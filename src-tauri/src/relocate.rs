@@ -876,14 +876,35 @@ fn moved_like(path: &str, file_name: &str, from: &str, to: &str, exists: impl Fn
     exists(&moved).then_some(moved)
 }
 
-/// A path built with `/` in Windows' own separators, as `juce::File` keeps
-/// it, so the library stores what rekordbox would.
-fn native(path: PathBuf) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(path.to_string_lossy().replace('/', "\\"))
-    } else {
-        path
-    }
+/// A path in the form the library stores it.
+///
+/// [OBS rekordbox 7.2.14 Windows, issue #454] `FolderPath` holds forward
+/// slashes and an uppercase drive letter, `C:/Users/…`, for a track Relocate
+/// pointed somewhere, not Windows' backslashes. The index compares stored
+/// paths as text, so a path looked up for "already in the collection" has to
+/// be in that form too. A path without a drive letter is left as it is.
+fn stored_form(path: &Path) -> PathBuf {
+    PathBuf::from(rbl_db::write::rekordbox_folder_path(&path.to_string_lossy()))
+}
+
+/// The `(track, file)` pairs [`relocate_by_location`] would write: each of
+/// `tracks` still missing whose file turns up where [`moved_like`] looks
+/// (judged by `exists`) and that no other track holds, the file in the form
+/// the library stores it.
+fn planned_moves(library: &Library, tracks: &[String], from: &str, to: &str, exists: impl Fn(&Path) -> bool) -> Vec<(String, PathBuf)> {
+    tracks
+        .iter()
+        .filter_map(|id| library.row_of(id).map(|row| (id, row)))
+        .filter_map(|(id, row)| {
+            let path = library.folder_path.get(row as usize);
+            if !is_missing(path) {
+                return None;
+            }
+            let name = file_name(path)?;
+            let moved = stored_form(&moved_like(path, &name, from, to, &exists)?);
+            library.row_for_path(&moved).is_none().then(|| (id.clone(), moved))
+        })
+        .collect()
 }
 
 /// Relocate's "find other missing file using the location of this track":
@@ -907,20 +928,8 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
     let writing = Arc::clone(&state);
     let state_for_reload = Arc::clone(&state);
     let found = blocking("relocate_by_location", move || {
-        let moves: Vec<(String, PathBuf)> = tracks
-            .iter()
-            .filter_map(|id| library.row_of(id).map(|row| (id, row)))
-            .filter_map(|(id, row)| {
-                let path = library.folder_path.get(row as usize);
-                if !is_missing(path) {
-                    return None;
-                }
-                let name = file_name(path)?;
-                // perf-ok: a `stat` or two per track, under `blocking`.
-                let moved = native(moved_like(path, &name, &from, &to, Path::is_file)?);
-                library.row_for_path(&moved).is_none().then(|| (id.clone(), moved))
-            })
-            .collect();
+        // perf-ok: a `stat` or two per track, under `blocking`.
+        let moves = planned_moves(&library, &tracks, &from, &to, Path::is_file);
         if moves.is_empty() {
             return Ok(0);
         }
@@ -1360,8 +1369,14 @@ mod tests {
     /// An app over a fresh fixture library, as the window drives it, and the
     /// folder the fixture lives in.
     fn app_over_fixture() -> (tempfile::TempDir, tauri::App<tauri::test::MockRuntime>) {
+        app_over_fixture_seeded(|_| {})
+    }
+
+    /// [`app_over_fixture`] after `seed` has run over the fixture's database.
+    fn app_over_fixture_seeded(seed: impl FnOnce(&rusqlite::Connection)) -> (tempfile::TempDir, tauri::App<tauri::test::MockRuntime>) {
         let dir = tempfile::tempdir().unwrap();
         let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        seed(rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap().connection());
         let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
         let (library, _) = rbl_index::load(&db).unwrap();
         let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
@@ -1435,6 +1450,41 @@ mod tests {
         let library = state().library().unwrap();
         let row = library.row_of(&tracks[1]).unwrap();
         assert!(!is_missing(library.folder_path.get(row as usize)));
+    }
+
+    /// #454: a Relocate by location over a Windows-style `from`/`to` pair
+    /// (lowercase drive, backslashes) points the track at its file as
+    /// rekordbox stores it, `C:/…`, not as the dialog spelled it.
+    #[test]
+    fn a_relocate_by_location_plans_the_windows_path_in_rekordbox_form() {
+        let (_dir, app) = app_over_fixture();
+        let library = app.state::<Arc<AppState>>().library().unwrap();
+        let id = rbl_db::fixture::track_id(1);
+
+        let moves = planned_moves(&library, &[id.clone()], "/fixture/audio", "c:\\Users\\dj\\Music", |path| {
+            path.to_string_lossy().starts_with("c:\\Users")
+        });
+        assert_eq!(moves, vec![(id, PathBuf::from("C:/Users/dj/Music/track001.mp3"))]);
+    }
+
+    /// #454: the same file named `c:\…` (lowercase drive, backslashes) as the
+    /// library holds it as `C:/…` is refused as already in the collection.
+    /// A guard on the outcome, not on the pre-check in `relocate_track`: the
+    /// index folds case and punctuation out of paths, so it matches either
+    /// spelling with or without that pre-check.
+    #[test]
+    fn relocate_refuses_a_held_file_named_in_another_drive_and_separator_form() {
+        let held = rbl_db::fixture::track_id(1);
+        let (_dir, app) = app_over_fixture_seeded(|db| {
+            db.execute("UPDATE djmdContent SET FolderPath = 'C:/Music/held 454.wav' WHERE ID = ?1", [&held]).unwrap();
+        });
+        let state = || app.state::<Arc<AppState>>();
+        let second = rbl_db::fixture::track_id(2);
+        let before = link_of(&app, &second);
+
+        let taken = run(crate::commands::relocate_track(app.handle().clone(), state(), second.clone(), "c:\\Music\\held 454.wav".into()));
+        assert!(!taken.unwrap(), "the same file in another spelling is already held");
+        assert_eq!(link_of(&app, &second), before, "nothing written");
     }
 
     /// #502: an Auto Relocate run is one "Relocate" entry too, and a run
