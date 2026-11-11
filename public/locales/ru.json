@@ -1904,5 +1904,6 @@
   "Representative {path}": "Representative {path}",
   "Select {path}": "Select {path}",
   "Those tracks no longer share a title and artist.": "Those tracks no longer share a title and artist.",
-  "{groups} groups, {extra} extra copies": "{groups} groups, {extra} extra copies"
+  "{groups} groups, {extra} extra copies": "{groups} groups, {extra} extra copies",
+  "Rename {name}…": "Rename {name}…"
 }
