@@ -1156,7 +1156,7 @@ mod tests {
         assert_eq!(rig.ring.slots(), RING_BLOCKS, "the ring fills to its usual depth");
         let old = rig.clock.generation();
         rig.clock.bump_generation();
-        rig.worker.handle(Command::Seek(8_192));
+        { let c = rig.request_seek(8_192); rig.worker.handle(c); }
         while rig.worker.produce() {}
         let mut fresh = 0;
         while let Ok(block) = rig.ring.pop() {
@@ -1401,12 +1401,12 @@ mod tests {
     #[test]
     fn a_seek_past_the_end_ends_the_track_rather_than_failing_the_load() {
         let mut rig = Rig::new(1.0, false);
-        rig.worker.handle(Command::Seek(TOTAL + 44_100));
+        { let c = rig.request_seek(TOTAL + 44_100); rig.worker.handle(c); }
         assert_eq!(rig.clock.position(), TOTAL, "the head is at the end");
         assert!(!rig.worker.produce(), "nothing to play past the end");
         assert!(rig.clock.end_of_stream());
         // PLAY on a deck that has ended seeks to 0, and it plays again.
-        rig.worker.handle(Command::Seek(0));
+        { let c = rig.request_seek(0); rig.worker.handle(c); }
         assert!(!rig.clock.end_of_stream());
         let render = rig.render(BLOCK_FRAMES);
         assert!(render.frames.first().is_some_and(|&frame| frame.abs() < 0.01), "plays from the top: {:?}", render.frames.first());
