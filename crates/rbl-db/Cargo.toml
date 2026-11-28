@@ -31,6 +31,7 @@ lofty = { version = "0.22", default-features = false }
 # Artwork: the library keeps every image at three sizes (the original, a
 # 240×240 and an 80×80), and a stick takes the two small ones.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+unicode-normalization = "0.1"
 
 # `rb_file_id` on Windows is the NTFS file index, read with
 # GetFileInformationByHandle.

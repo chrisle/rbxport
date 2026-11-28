@@ -5956,7 +5956,16 @@ impl ImportPath {
     }
 
     fn new(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<Self> {
-        Self::from_native(&path.to_string_lossy(), mapping, cfg!(windows))
+        let import_path = Self::from_native(&path.to_string_lossy(), mapping, cfg!(windows))?;
+        #[cfg(target_os = "macos")]
+        let import_path = {
+            let mut import_path = import_path;
+            if path.to_str().is_some() {
+                import_path.add_unicode_aliases(mapping, regular_file_identity);
+            }
+            import_path
+        };
+        Ok(import_path)
     }
 
     fn from_native(raw: &str, mapping: Option<&crate::DriveMapping>, windows: bool) -> Result<Self> {
@@ -5995,6 +6004,55 @@ impl ImportPath {
         }
         Ok(Self { raw: raw.to_owned(), folder, aliases })
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn add_unicode_aliases(
+        &mut self,
+        mapping: Option<&crate::DriveMapping>,
+        identity: impl Fn(&Path) -> Option<(u64, u64)>,
+    ) {
+        use unicode_normalization::UnicodeNormalization;
+
+        if self.raw.is_ascii() && self.folder.is_ascii() {
+            return;
+        }
+        // Consider both namespaces when the current or stored drive prefix
+        // itself contains accents. Only the reader-resolved path can prove
+        // that a database alias addresses the file we are importing.
+        let mut candidates = Vec::new();
+        for path in [&self.raw, &self.folder] {
+            for spelling in [path.nfc().collect::<String>(), path.nfd().collect()] {
+                if spelling == *path {
+                    continue;
+                }
+                if let Some(mapping) = mapping {
+                    candidates.push(mapping.store(&spelling).into_owned());
+                }
+                candidates.push(spelling);
+            }
+        }
+        let mut source_identity = None;
+        for alias in candidates {
+            if self.aliases.contains(&alias) {
+                continue;
+            }
+            let Some(source) = *source_identity.get_or_insert_with(|| identity(Path::new(&self.raw))) else {
+                return;
+            };
+            let resolved = mapping.map_or(std::borrow::Cow::Borrowed(alias.as_str()), |m| m.apply(&alias));
+            if identity(Path::new(resolved.as_ref())) == Some(source) {
+                self.aliases.push(alias);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn regular_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::metadata(path).ok()?;
+    (metadata.is_file() && metadata.ino() != 0).then(|| (metadata.dev(), metadata.ino()))
 }
 
 fn has_drive_root(raw: &str) -> bool {
@@ -7426,8 +7484,15 @@ fn prune_backups(dir: &Path, keep: usize) {
 
 #[cfg(test)]
 mod import_path_tests {
-    use super::ImportPath;
+    use std::path::{Path, PathBuf};
+
+    use super::{ImportOutcome, ImportPath, Rng, insert_files};
     use crate::DriveMapping;
+    use crate::import::TrackTags;
+    use rusqlite::Connection;
+
+    const NFC: &str = "/fixture/Volé/Français.wav";
+    const NFD: &str = "/fixture/Vole\u{301}/Franc\u{327}ais.wav";
 
     #[test]
     fn native_import_path_spelling_and_inverse_mapping() -> Result<(), Box<dyn std::error::Error>> {
@@ -7449,6 +7514,97 @@ mod import_path_tests {
         assert_eq!(ImportPath::from_native("YY:/Music.wav", Some(&reverse), true)?.folder, "YY:/Music.wav");
         let off_volume = ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true)?;
         assert_eq!(off_volume.aliases, vec![r"X:\off-volume.wav", r"x:\off-volume.wav"]);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_unicode_aliases_find_local_rows_in_either_direction() -> Result<(), Box<dyn std::error::Error>> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE djmdContent (ID TEXT, FolderPath TEXT, rb_local_deleted INTEGER DEFAULT 0,
+            ContentLink INTEGER, ServiceID INTEGER)")?;
+
+        for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
+            conn.execute("INSERT INTO djmdContent (ID, FolderPath, ServiceID) VALUES ('cloud', ?1, 1)", [alternate])?;
+            let mut path = ImportPath::from_native(native, None, false)?;
+            path.add_unicode_aliases(None, |_| Some((7, 8)));
+            assert_eq!(path.raw, native);
+            assert_eq!(path.folder, native);
+            assert_eq!(path.existing_id(&conn)?, None);
+
+            conn.execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = 'cloud'", [native])?;
+            assert_eq!(path.existing_id(&conn)?.as_deref(), Some("cloud"));
+            conn.execute("DELETE FROM djmdContent", [])?;
+
+            conn.execute("INSERT INTO djmdContent (ID, FolderPath) VALUES ('local', ?1)", [alternate])?;
+            assert_eq!(path.existing_id(&conn)?.as_deref(), Some("local"));
+            conn.execute("INSERT INTO djmdContent (ID, FolderPath) VALUES ('other', ?1)", [native])?;
+            assert!(matches!(path.existing_id(&conn), Err(crate::DbError::Conflict(_))));
+            conn.execute("DELETE FROM djmdContent", [])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_aliases_require_matching_volume_and_file_identity() -> Result<(), Box<dyn std::error::Error>> {
+        let mut missing = ImportPath::from_native(NFD, None, false)?;
+        missing.add_unicode_aliases(None, |path| (path == Path::new(NFD)).then_some((7, 8)));
+        assert_eq!(missing.folder, NFD);
+        assert_eq!(missing.aliases, [NFD]);
+
+        for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
+            let mut distinct = ImportPath::from_native(native, None, false)?;
+            distinct.add_unicode_aliases(None, |path| {
+                if path == Path::new(alternate) { Some((9, 8)) } else { Some((7, 8)) }
+            });
+            assert_eq!(distinct.folder, native);
+            assert_eq!(distinct.aliases, [native]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_drive_alias_is_checked_at_its_reader_resolved_path() -> Result<(), Box<dyn std::error::Error>> {
+        let mapping = DriveMapping::new("/fixture/base/", "/fixture/Vole\u{301}/").ok_or("mapping")?;
+        let base_nfc = "/fixture/base/Français.wav";
+        let base_nfd = "/fixture/base/Franc\u{327}ais.wav";
+        let resolved = "/fixture/Vole\u{301}/Français.wav";
+
+        let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
+        path.add_unicode_aliases(Some(&mapping), |candidate| {
+            (candidate == Path::new(NFD) || candidate == Path::new(resolved)).then_some((7, 8))
+        });
+        assert_eq!(path.raw, NFD);
+        assert_eq!(path.folder, base_nfd);
+        assert!(path.aliases.iter().any(|alias| alias == base_nfc));
+        assert!(!path.aliases.iter().any(|alias| alias == NFC));
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_reuses_verified_unicode_aliases_and_preserves_the_first_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
+            let conn = Connection::open_in_memory()?;
+            conn.execute_batch(include_str!("master_schema.sql"))?;
+            let stamp = "2026-01-01 00:00:00.000 +00:00";
+            conn.execute("INSERT INTO agentRegistry (registry_id, int_1, created_at, updated_at)
+                VALUES ('localUpdateCount', 1, ?1, ?1)", [stamp])?;
+            let paths = [PathBuf::from(native), PathBuf::from(alternate)];
+            let plans = [native, alternate].map(|spelling| {
+                let mut plan = ImportPath::from_native(spelling, None, false)?;
+                plan.add_unicode_aliases(None, |_| Some((7, 8)));
+                Ok(plan)
+            });
+            let tags = vec![Ok(TrackTags::default()), Ok(TrackTags::default())];
+            let (outcomes, _) = insert_files(&conn, &mut Rng::from_seed(7), &paths, &plans, tags, stamp)?;
+            assert!(matches!(&outcomes[..], [ImportOutcome::Added(added), ImportOutcome::Existing(existing)] if added == existing));
+            let (stored, filename, count): (String, String, u32) = conn.query_row(
+                "SELECT FolderPath, FileNameL, (SELECT count(*) FROM djmdContent) FROM djmdContent", [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(stored, native);
+            assert_eq!(Some(filename.as_str()), paths[0].file_name().and_then(|name| name.to_str()));
+            assert_eq!(count, 1);
+        }
         Ok(())
     }
 }

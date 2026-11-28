@@ -4028,6 +4028,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
+ "unicode-normalization",
  "windows-sys 0.61.2",
 ]
 
