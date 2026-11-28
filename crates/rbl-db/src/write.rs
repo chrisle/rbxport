@@ -3013,10 +3013,7 @@ impl Writer {
             .connection()
             .query_row("SELECT DBID, DeviceID FROM djmdProperty LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap_or((None, None));
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let file_name = stored_file_name(path);
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -5914,17 +5911,22 @@ impl ImportPath {
     }
 
     fn new(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<Self> {
-        Self::from_native(&path.to_string_lossy(), mapping, cfg!(windows))
+        Self::from_native(&path.to_string_lossy(), mapping, cfg!(windows), cfg!(target_os = "macos"))
     }
 
-    fn from_native(raw: &str, mapping: Option<&crate::DriveMapping>, windows: bool) -> Result<Self> {
+    fn from_native(given: &str, mapping: Option<&crate::DriveMapping>, windows: bool, macos: bool) -> Result<Self> {
+        // On macOS the path is stored precomposed, as rekordbox stores it
+        // ([`rekordbox_spelling`]); the spelling handed in stays an alias so
+        // a row written byte for byte by an earlier version is still found.
+        let spelled = rekordbox_spelling(given, macos);
+        let raw = spelled.as_str();
         // Ordinary Windows drive paths use unified spelling in the database.
         // A Unix filename may contain a literal backslash; the physical PathBuf
         // used for tags and rb_file_id is never changed.
         let unified = import_path_spelling(raw, windows);
         let folder = stored_folder(raw, &unified, mapping)?;
         let mut aliases = vec![folder.clone()];
-        for alias in [raw, &unified] {
+        for alias in [raw, &unified, given] {
             // A preserved old-base spelling must not acquire the other
             // volume's canonical alias just because separators were unified.
             if alias == unified.as_str() && folder == raw && mapping.is_some_and(|m| m.apply(alias) != alias) {
@@ -5959,6 +5961,39 @@ fn has_drive_root(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// `text` as rekordbox stores a path or file name: in Unicode NFC on macOS,
+/// unchanged elsewhere.
+///
+/// [OBS rekordbox 6/7 macOS, a 2,300-track library on an APFS drive, rows
+/// made 2024–2026] All 287 rows rekordbox made for a file whose path holds
+/// an accent store `FolderPath` and `FileNameL` precomposed (`Kälte` as
+/// U+00E4), including 126 whose file is named decomposed on disk (`a` +
+/// U+0308, as Finder names it) and was created before the row. None stores a
+/// decomposed spelling, so rekordbox composes the name it is handed. APFS
+/// and HFS+ open a name in either form, so the NFC path still finds the file
+/// (the duplicate rows below carried the same `rb_file_id`). A row stored
+/// decomposed does not compare equal to rekordbox's precomposed one, so
+/// dropping a folder imported 134 of those files a second time next to the
+/// tracks rekordbox already had.
+///
+/// Other platforms are left alone: NTFS and Linux file systems treat the two
+/// forms as different names, so rewriting one could point at no file.
+fn rekordbox_spelling(text: &str, macos: bool) -> String {
+    use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+    if macos && is_nfc_quick(text.chars()) != IsNormalized::Yes {
+        text.nfc().collect()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The `FileNameL` rekordbox stores for `path`.
+fn stored_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| rekordbox_spelling(&n.to_string_lossy(), cfg!(target_os = "macos")))
+        .unwrap_or_default()
 }
 
 fn import_path_spelling(raw: &str, windows: bool) -> String {
@@ -5996,7 +6031,7 @@ fn stored_folder(raw: &str, unified: &str, mapping: Option<&crate::DriveMapping>
 }
 
 fn stored_file_path(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<String> {
-    let raw = path.to_string_lossy();
+    let raw = rekordbox_spelling(&path.to_string_lossy(), cfg!(target_os = "macos"));
     let unified = import_path_spelling(&raw, cfg!(windows));
     stored_folder(&raw, &unified, mapping)
 }
@@ -6131,7 +6166,7 @@ fn insert_files(
             None => next_usn(tx)?,
             Some(counted) => counted.max(registry_counter(tx)?.saturating_add(1)),
         };
-        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let file_name = stored_file_name(path);
         insert_content(
             tx,
             &NewContent {
@@ -7353,23 +7388,42 @@ mod import_path_tests {
     #[test]
     fn native_import_path_spelling_and_inverse_mapping() -> Result<(), Box<dyn std::error::Error>> {
         let mapping = DriveMapping::new("/Volumes/Shared/", "E:/").ok_or("mapping")?;
-        let stored = ImportPath::from_native(r"e:\Music\Mixed Case.wav", Some(&mapping), true)?;
+        let stored = ImportPath::from_native(r"e:\Music\Mixed Case.wav", Some(&mapping), true, false)?;
         assert_eq!(stored.folder, "/Volumes/Shared/Music/Mixed Case.wav");
         assert!(stored.aliases.contains(&r"e:\Music\Mixed Case.wav".to_owned()));
         assert!(stored.aliases.contains(&r"E:\Music\Mixed Case.wav".to_owned()));
-        assert_eq!(ImportPath::from_native(r"C:\Other\file.wav", Some(&mapping), true)?.folder, "C:/Other/file.wav");
-        assert_eq!(ImportPath::from_native(r"/tmp/a\b.wav", None, false)?.folder, r"/tmp/a\b.wav");
-        assert_eq!(ImportPath::from_native(r"C:\Default.wav", None, true)?.folder, "C:/Default.wav");
+        assert_eq!(ImportPath::from_native(r"C:\Other\file.wav", Some(&mapping), true, false)?.folder, "C:/Other/file.wav");
+        assert_eq!(ImportPath::from_native(r"/tmp/a\b.wav", None, false, false)?.folder, r"/tmp/a\b.wav");
+        assert_eq!(ImportPath::from_native(r"C:\Default.wav", None, true, false)?.folder, "C:/Default.wav");
         for special in [r"\\?\C:\Long\file.wav", r"\\server\share\file.wav", r"relative\file.wav", r"C:relative\file.wav"] {
-            assert_eq!(ImportPath::from_native(special, None, true)?.folder, special);
+            assert_eq!(ImportPath::from_native(special, None, true, false)?.folder, special);
         }
         let reverse = DriveMapping::new("X:/", "Y:/").ok_or("mapping")?;
-        assert_eq!(ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true)?.folder, r"X:\off-volume.wav");
-        assert!(ImportPath::from_native("X:/off-volume.wav", Some(&reverse), true).is_err());
-        assert_eq!(ImportPath::from_native("Y:/Music.wav", Some(&reverse), true)?.folder, "X:/Music.wav");
-        assert_eq!(ImportPath::from_native("YY:/Music.wav", Some(&reverse), true)?.folder, "YY:/Music.wav");
-        let off_volume = ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true)?;
+        assert_eq!(ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true, false)?.folder, r"X:\off-volume.wav");
+        assert!(ImportPath::from_native("X:/off-volume.wav", Some(&reverse), true, false).is_err());
+        assert_eq!(ImportPath::from_native("Y:/Music.wav", Some(&reverse), true, false)?.folder, "X:/Music.wav");
+        assert_eq!(ImportPath::from_native("YY:/Music.wav", Some(&reverse), true, false)?.folder, "YY:/Music.wav");
+        let off_volume = ImportPath::from_native(r"X:\off-volume.wav", Some(&reverse), true, false)?;
         assert_eq!(off_volume.aliases, vec![r"X:\off-volume.wav", r"x:\off-volume.wav"]);
+        Ok(())
+    }
+
+    /// On macOS a decomposed path is stored precomposed, as rekordbox
+    /// stores it, and the spelling handed in is still looked up so a row an
+    /// earlier version wrote byte for byte is found rather than doubled.
+    /// Elsewhere the two forms are different files and nothing changes.
+    #[test]
+    fn a_decomposed_path_is_stored_precomposed_on_macos() -> Result<(), Box<dyn std::error::Error>> {
+        let nfd = "/Volumes/T7/DJ/Arca - Sen\u{303}orita.mp3";
+        let nfc = "/Volumes/T7/DJ/Arca - Se\u{f1}orita.mp3";
+        let mac = ImportPath::from_native(nfd, None, false, true)?;
+        assert_eq!(mac.folder, nfc);
+        assert_eq!(mac.raw, nfc);
+        assert_eq!(mac.aliases, vec![nfc, nfd]);
+        assert_eq!(ImportPath::from_native(nfc, None, false, true)?.aliases, vec![nfc]);
+        let other = ImportPath::from_native(nfd, None, false, false)?;
+        assert_eq!(other.folder, nfd);
+        assert_eq!(other.aliases, vec![nfd]);
         Ok(())
     }
 }
