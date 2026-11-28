@@ -28,7 +28,13 @@ fn fixture_with(shape: Shape) -> Fixture {
 
 fn local_import_folder(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
-    if cfg!(windows) { raw.replace('\\', "/") } else { raw.into_owned() }
+    if cfg!(windows) { raw.replace('\\', "/") } else { rekordbox_spelling(&raw) }
+}
+
+/// A path or file name as rekordbox stores it: precomposed (NFC) on macOS.
+fn rekordbox_spelling(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if cfg!(target_os = "macos") { text.nfc().collect() } else { text.to_owned() }
 }
 
 fn fixture() -> Fixture {
@@ -5500,13 +5506,13 @@ fn rating_comment_and_colour_skip_a_track_that_already_has_them() {
 }
 
 /// #458, #459: a file whose name holds "É" or "ä ö ü" imports like any
-/// other, in either Unicode form, and its row keeps the path byte for byte
-/// as it was handed in, which is what rekordbox stores for a dropped file
-/// (`juce::NSViewComponentPeer::getDroppedFiles` takes `-[NSURL path]`
-/// unchanged) [OBS static, rekordbox 7.2.19]. Importing the same path again
-/// finds the row rather than making a second one.
+/// other, in either Unicode form. Its row keeps the path as it was handed
+/// in, except that on macOS it is stored precomposed (NFC), as every row
+/// rekordbox makes there is, whatever form the file is named in on disk.
+/// Importing the same path again finds the row rather than making a second
+/// one.
 #[test]
-fn files_named_with_accents_import_and_keep_their_exact_path() {
+fn files_named_with_accents_import_and_keep_their_path() {
     use rbl_db::write::ImportOutcome;
 
     let root = tempfile::tempdir().unwrap();
@@ -5543,7 +5549,7 @@ fn files_named_with_accents_import_and_keep_their_exact_path() {
         let path = file.to_str().unwrap();
         let file_name = file.file_name().unwrap().to_str().unwrap();
         assert_eq!(folder, local_import_folder(file).as_bytes(), "FolderPath of {path}");
-        assert_eq!(name, file_name.as_bytes(), "FileNameL of {path}");
+        assert_eq!(name, rekordbox_spelling(file_name).as_bytes(), "FileNameL of {path}");
         // An untagged file is titled after its name, accents and all.
         assert_eq!(title, file.file_stem().unwrap().to_str().unwrap());
     }
@@ -5551,6 +5557,115 @@ fn files_named_with_accents_import_and_keep_their_exact_path() {
     let again = f.writer.import_files(&files).unwrap();
     assert!(again.iter().all(|o| matches!(o, ImportOutcome::Existing(_))), "{again:?}");
     assert_consistent(&f);
+}
+
+/// A file Finder names decomposed (`n` + U+0303), whose track rekordbox
+/// already holds under the precomposed path (U+00F1), is that track: a drop
+/// of its folder finds it instead of importing the file a second time, and so
+/// does a single import or a lookup. A row an earlier version stored with the
+/// decomposed bytes is found too.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_decomposed_name_finds_the_track_rekordbox_stored_precomposed() {
+    use rbl_db::write::ImportOutcome;
+
+    let root = tempfile::tempdir().unwrap();
+    let nfd = root.path().join("Arca - Sen\u{303}orita.mp3");
+    let nfc = root.path().join("Arca - Se\u{f1}orita.mp3");
+    tagged_mp3(&nfd, &[]);
+
+    let mut f = fixture();
+    // The row as rekordbox makes it: path and name precomposed.
+    let added = f.writer.import_files(std::slice::from_ref(&nfc)).unwrap();
+    let [ImportOutcome::Added(id)] = &added[..] else { panic!("the precomposed path should import: {added:?}") };
+    let id = id.clone();
+    let (folder, name): (Vec<u8>, Vec<u8>) = f
+        .conn()
+        .query_row(
+            "SELECT CAST(FolderPath AS BLOB), CAST(FileNameL AS BLOB) FROM djmdContent WHERE ID = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(folder, nfc.to_str().unwrap().as_bytes());
+    assert_eq!(name, "Arca - Se\u{f1}orita.mp3".as_bytes());
+
+    let outcomes = f.writer.import_files(std::slice::from_ref(&nfd)).unwrap();
+    assert!(matches!(&outcomes[..], [ImportOutcome::Existing(found)] if *found == id), "{outcomes:?}");
+    assert_eq!(f.writer.track_id_at(&nfd).unwrap(), Some(id.clone()));
+    assert!(f.writer.import_file(&nfd).is_err(), "a single import is refused as already in the library");
+
+    // A row written byte for byte by an earlier version.
+    f.conn()
+        .execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = ?2", params![nfd.to_str().unwrap(), id])
+        .unwrap();
+    assert_eq!(f.writer.track_id_at(&nfc).unwrap(), Some(id.clone()));
+    assert!(f.writer.import_file(&nfc).is_err(), "the legacy row already owns the file");
+    let outcomes = f.writer.import_files(std::slice::from_ref(&nfc)).unwrap();
+    assert!(matches!(&outcomes[..], [ImportOutcome::Existing(found)] if *found == id), "{outcomes:?}");
+
+    let live: i64 = f
+        .conn()
+        .query_row("SELECT COUNT(*) FROM djmdContent WHERE rb_local_deleted = 0 AND ID = ?1", params![id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live, 1);
+    assert_consistent(&f);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_unicode_aliases_keep_the_exact_service_path_exception() {
+    use rbl_db::write::ImportOutcome;
+
+    let root = tempfile::tempdir().unwrap();
+    let nfd = root.path().join("Sen\u{303}orita.mp3");
+    let nfc = root.path().join("Se\u{f1}orita.mp3");
+    tagged_mp3(&nfd, &[]);
+
+    for (exact, alternate) in [(&nfd, &nfc), (&nfc, &nfd)] {
+        let mut f = fixture();
+        let id = track_id(0);
+        f.conn().execute(
+            "UPDATE djmdContent SET FolderPath = ?1, ServiceID = 1 WHERE ID = ?2",
+            params![exact.to_str().unwrap(), id],
+        ).unwrap();
+        assert_eq!(f.writer.track_id_at(exact).unwrap().as_deref(), Some(id.as_str()));
+        assert!(matches!(f.writer.import_files(std::slice::from_ref(exact)).unwrap().as_slice(),
+            [ImportOutcome::Existing(found)] if *found == id));
+        assert_eq!(f.writer.track_id_at(alternate).unwrap(), None);
+        assert!(matches!(f.writer.import_files(std::slice::from_ref(alternate)).unwrap().as_slice(),
+            [ImportOutcome::Added(found)] if *found != id));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn manual_relocate_stores_the_verified_precomposed_path_and_preserves_filename() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let chosen = root.path().join("Sen\u{303}orita.mp3");
+    let precomposed = root.path().join("Se\u{f1}orita.mp3");
+    std::fs::write(&chosen, b"audio").unwrap();
+
+    let mut f = fixture();
+    let id = track_id(0);
+    let before = link(&f, &id);
+    let (_, edit) = f.writer.relocate_manual_with_undo(&[(id.clone(), chosen.clone())]).unwrap();
+    let after = link(&f, &id);
+    let stored = after.0.as_deref().unwrap();
+    assert_eq!(stored, precomposed.to_str().unwrap());
+    assert_eq!(after.1, before.1);
+
+    let resolved = f.writer.library().real_folder_path(stored);
+    let resolved_metadata = std::fs::metadata(resolved).unwrap();
+    let chosen_metadata = chosen.metadata().unwrap();
+    assert_eq!((resolved_metadata.dev(), resolved_metadata.ino()),
+        (chosen_metadata.dev(), chosen_metadata.ino()));
+    f.writer.undo_relocation(&edit).unwrap();
+    assert_eq!(link(&f, &id), before);
+    f.writer.redo_relocation(&edit).unwrap();
+    assert_eq!(link(&f, &id), after);
 }
 
 // ------------------------------------------- Replace existing undo (#426)

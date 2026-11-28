@@ -429,7 +429,8 @@ mod tests {
             ("\u{e4} \u{f6} \u{fc}.mp3", "/Music/a\u{308} o\u{308} u\u{308}.mp3"),
         ];
         for (name, path) in cases {
-            // The path is the pasteboard's, untouched: it is what rekordbox stores.
+            // The path is the pasteboard's, untouched; the import stores it as
+            // rekordbox does (precomposed on macOS).
             assert_eq!(validate_paths(&[name.into()], vec![path.into()]), Ok(vec![path.to_owned()]), "{name}");
         }
     }

@@ -3276,10 +3276,7 @@ impl Writer {
         // The library's own device: `djmdProperty` names it, and every one of
         // the 645 rows rekordbox 7 imported on this machine carries the pair.
         let (master_db, device) = library_device(self.library.connection())?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let file_name = stored.file_name(path);
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -6900,11 +6897,16 @@ impl ImportPath {
         let import_path = {
             let mut import_path = import_path;
             if path.to_str().is_some() {
-                import_path.add_unicode_aliases(mapping, regular_file_identity);
+                import_path.add_unicode_aliases(mapping, crate::path_map::active(), regular_file_identity);
             }
             import_path
         };
         Ok(import_path)
+    }
+
+    fn file_name(&self, path: &Path) -> String {
+        let spelling = if cfg!(target_os = "macos") { Path::new(&self.folder) } else { path };
+        spelling.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
     fn from_native(raw: &str, mapping: Option<&crate::DriveMapping>, windows: bool) -> Result<Self> {
@@ -6948,6 +6950,7 @@ impl ImportPath {
     fn add_unicode_aliases(
         &mut self,
         mapping: Option<&crate::DriveMapping>,
+        rules: std::sync::Arc<crate::path_map::PathRules>,
         identity: impl Fn(&Path) -> Option<(u64, u64)>,
     ) {
         use unicode_normalization::UnicodeNormalization;
@@ -6957,7 +6960,8 @@ impl ImportPath {
         }
         // Track reads resolve the reserved cloud namespace after drive
         // substitution. A local stat cannot verify aliases in that namespace.
-        let working_folder = mapping.map_or(std::borrow::Cow::Borrowed(self.folder.as_str()), |m| m.apply(&self.folder));
+        let resolver = crate::track_path::TrackPaths::new(mapping.cloned(), None, None).with_rules(rules);
+        let working_folder = resolver.stored_to_local(&self.folder);
         if self.raw.starts_with("/contents_") || working_folder.starts_with("/contents_") {
             return;
         }
@@ -6976,19 +6980,25 @@ impl ImportPath {
                 candidates.push(spelling);
             }
         }
+        // [OBS rekordbox 6/7 macOS, APFS] New local rows use NFC for both
+        // stored fields. Keep the selected spelling for exact row matches.
+        let precomposed = self.folder.nfc().collect::<String>();
         let mut source_identity = None;
         for alias in candidates {
             if self.aliases.contains(&alias) {
                 continue;
             }
-            let resolved = mapping.map_or(std::borrow::Cow::Borrowed(alias.as_str()), |m| m.apply(&alias));
+            let resolved = resolver.stored_to_local(&alias);
             if resolved.starts_with("/contents_") {
                 continue;
             }
             let Some(source) = *source_identity.get_or_insert_with(|| identity(Path::new(&self.raw))) else {
                 return;
             };
-            if identity(Path::new(resolved.as_ref())) == Some(source) {
+            if identity(Path::new(&resolved)) == Some(source) {
+                if alias == precomposed {
+                    self.folder.clone_from(&alias);
+                }
                 self.aliases.push(alias);
             }
         }
@@ -7044,9 +7054,7 @@ fn stored_folder(raw: &str, unified: &str, mapping: Option<&crate::DriveMapping>
 }
 
 fn stored_file_path(path: &Path, mapping: Option<&crate::DriveMapping>) -> Result<String> {
-    let raw = path.to_string_lossy();
-    let unified = import_path_spelling(&raw, cfg!(windows));
-    stored_folder(&raw, &unified, mapping)
+    Ok(ImportPath::new(path, mapping)?.folder)
 }
 
 fn import_paths(library: &Library, paths: &[PathBuf]) -> Vec<Result<ImportPath>> {
@@ -7196,7 +7204,7 @@ fn insert_files(
             None => next_usn(tx)?,
             Some(counted) => counted.max(registry_counter(tx)?.saturating_add(1)),
         };
-        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let file_name = stored.file_name(path);
         insert_content(
             tx,
             &NewContent {
@@ -8834,9 +8842,9 @@ mod import_path_tests {
         for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
             conn.execute("INSERT INTO djmdContent (ID, FolderPath, ServiceID) VALUES ('cloud', ?1, 1)", [alternate])?;
             let mut path = ImportPath::from_native(native, None, false)?;
-            path.add_unicode_aliases(None, |_| Some((7, 8)));
+            path.add_unicode_aliases(None, Default::default(), |_| Some((7, 8)));
             assert_eq!(path.raw, native);
-            assert_eq!(path.folder, native);
+            assert_eq!(path.folder, NFC);
             assert_eq!(path.existing_id(&conn)?, None);
 
             conn.execute("UPDATE djmdContent SET FolderPath = ?1 WHERE ID = 'cloud'", [native])?;
@@ -8873,7 +8881,7 @@ mod import_path_tests {
         for (native, alternate) in [(&nfc, &nfd), (&nfd, &nfc)] {
             let path = ImportPath::new(native, None)?;
             assert_eq!(path.raw, native.to_string_lossy());
-            assert_eq!(path.folder, path.raw);
+            assert_eq!(path.folder, if shared_identity { nfc.to_string_lossy() } else { native.to_string_lossy() });
             assert_eq!(path.aliases.iter().any(|alias| Path::new(alias) == alternate), shared_identity);
         }
         assert_eq!(super::regular_file_identity(temp.path()), None);
@@ -8883,13 +8891,13 @@ mod import_path_tests {
     #[test]
     fn unicode_aliases_require_matching_volume_and_file_identity() -> Result<(), Box<dyn std::error::Error>> {
         let mut missing = ImportPath::from_native(NFD, None, false)?;
-        missing.add_unicode_aliases(None, |path| (path == Path::new(NFD)).then_some((7, 8)));
+        missing.add_unicode_aliases(None, Default::default(), |path| (path == Path::new(NFD)).then_some((7, 8)));
         assert_eq!(missing.folder, NFD);
         assert_eq!(missing.aliases, [NFD]);
 
         for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
             let mut distinct = ImportPath::from_native(native, None, false)?;
-            distinct.add_unicode_aliases(None, |path| {
+            distinct.add_unicode_aliases(None, Default::default(), |path| {
                 if path == Path::new(alternate) { Some((9, 8)) } else { Some((7, 8)) }
             });
             assert_eq!(distinct.folder, native);
@@ -8902,17 +8910,31 @@ mod import_path_tests {
     fn unicode_drive_alias_is_checked_at_its_reader_resolved_path() -> Result<(), Box<dyn std::error::Error>> {
         let mapping = DriveMapping::new("/fixture/base/", "/fixture/Vole\u{301}/").ok_or("mapping")?;
         let base_nfc = "/fixture/base/Français.wav";
-        let base_nfd = "/fixture/base/Franc\u{327}ais.wav";
         let resolved = "/fixture/Vole\u{301}/Français.wav";
 
         let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
-        path.add_unicode_aliases(Some(&mapping), |candidate| {
+        path.add_unicode_aliases(Some(&mapping), Default::default(), |candidate| {
             (candidate == Path::new(NFD) || candidate == Path::new(resolved)).then_some((7, 8))
         });
         assert_eq!(path.raw, NFD);
-        assert_eq!(path.folder, base_nfd);
+        assert_eq!(path.folder, base_nfc);
         assert!(path.aliases.iter().any(|alias| alias == base_nfc));
         assert!(!path.aliases.iter().any(|alias| alias == NFC));
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_storage_keeps_the_original_when_a_rule_redirects_the_precomposed_alias() -> Result<(), Box<dyn std::error::Error>> {
+        let rules = crate::path_map::PathRules::new(&[crate::path_map::PathRule {
+            source: "/fixture/Volé".to_owned(),
+            target: "/different-volume".to_owned(),
+        }])?;
+        let mut path = ImportPath::from_native(NFD, None, false)?;
+        path.add_unicode_aliases(None, std::sync::Arc::new(rules), |candidate| {
+            if candidate == Path::new(NFD) { Some((7, 8)) } else { Some((9, 8)) }
+        });
+        assert_eq!(path.folder, NFD);
+        assert_eq!(path.aliases, [NFD]);
         Ok(())
     }
 
@@ -8922,7 +8944,7 @@ mod import_path_tests {
         let mapped_alias = "/contents_42/Français.wav";
         assert_eq!(mapping.apply(NFC), mapped_alias);
         let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
-        path.add_unicode_aliases(Some(&mapping), |candidate| {
+        path.add_unicode_aliases(Some(&mapping), Default::default(), |candidate| {
             (candidate == Path::new(NFD) || candidate == Path::new(mapped_alias)).then_some((7, 8))
         });
 
@@ -8937,7 +8959,7 @@ mod import_path_tests {
     }
 
     #[test]
-    fn a_batch_reuses_verified_unicode_aliases_and_preserves_the_first_spelling() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_batch_reuses_verified_unicode_aliases_and_stores_the_precomposed_spelling() -> Result<(), Box<dyn std::error::Error>> {
         for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
             let conn = Connection::open_in_memory()?;
             conn.execute_batch(include_str!("master_schema.sql"))?;
@@ -8947,7 +8969,7 @@ mod import_path_tests {
             let paths = [PathBuf::from(native), PathBuf::from(alternate)];
             let plans = [native, alternate].map(|spelling| {
                 let mut plan = ImportPath::from_native(spelling, None, false)?;
-                plan.add_unicode_aliases(None, |_| Some((7, 8)));
+                plan.add_unicode_aliases(None, Default::default(), |_| Some((7, 8)));
                 Ok(plan)
             });
             let tags = vec![Ok(TrackTags::default()), Ok(TrackTags::default())];
@@ -8957,8 +8979,8 @@ mod import_path_tests {
                 "SELECT FolderPath, FileNameL, (SELECT count(*) FROM djmdContent) FROM djmdContent", [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            assert_eq!(stored, native);
-            assert_eq!(Some(filename.as_str()), paths[0].file_name().and_then(|name| name.to_str()));
+            assert_eq!(stored, NFC);
+            assert_eq!(Some(filename.as_str()), Path::new(if cfg!(target_os = "macos") { NFC } else { native }).file_name().and_then(|name| name.to_str()));
             assert_eq!(count, 1);
         }
         Ok(())
