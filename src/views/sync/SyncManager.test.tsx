@@ -1712,7 +1712,7 @@ describe("mounted-volume estimate identity", () => {
   const estimate = (enoughSpace: boolean, bytes = 2 * 1024 ** 3): SyncEstimate => ({
     path, copyBytes: bytes, reuseBytes: 0, freeBytes: 0, tracksNew: 1, tracksChanged: 0,
     tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: false,
-    netAdditionalBytes: bytes, peakBytes: bytes, enoughSpace,
+    netAdditionalBytes: bytes, peakBytes: enoughSpace ? bytes : 28 * 1024 ** 3, enoughSpace,
   });
   const select = async () => {
     vi.useFakeTimers();
@@ -1809,6 +1809,25 @@ describe("mounted-volume estimate identity", () => {
       expect(syncDevices.mock.calls[0]?.[1]).toEqual([path]);
       expect(status()).not.toContain("Not enough temporary space");
     } else expect(status()).toContain("USB B: Not enough temporary space to sync safely");
+  });
+
+  it.each([24, 30])("lets native sync check current free space after an insufficient estimate (listed %s GiB)", async (listedGiB) => {
+    const devicesWithFreeSpace = (freeGiB: number) => DEVICES.map(device => device.path === path
+      ? { ...device, freeBytes: freeGiB * 1024 ** 3 }
+      : { ...device });
+    listDevices.mockResolvedValue(devicesWithFreeSpace(listedGiB));
+    click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh"));
+    await settle();
+    expect(host.textContent).toContain(`${listedGiB}.0 GB free`);
+    // Native measured 24 GiB independently and needed 28 GiB at its peak.
+    estimateSync.mockResolvedValueOnce([{ ...estimate(false), projectedFreeBytes: 22 * 1024 ** 3 }]);
+    await select();
+    expect(host.textContent).toContain("Not enough temporary space to sync safely");
+    listDevices.mockResolvedValue(devicesWithFreeSpace(30));
+    click(syncButton());
+    await settle();
+    expect(syncDevices).toHaveBeenCalledTimes(1);
+    expect(syncDevices.mock.calls[0]?.[1]).toEqual([path]);
   });
 
   it("ignores only the replaced volume's old insufficiency during fresh multi-device preflight", async () => {

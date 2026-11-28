@@ -752,7 +752,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         for (const path of destinations) {
           const measured = estimates.get(path);
           const current = currentDevices.find(device => device.path === path);
-          if (measured && current && measured.volumeId === current.volumeId && measured.estimate.enoughSpace === false) {
+          const peakBytes = measured?.estimate.peakBytes;
+          // The estimate samples capacity separately from device discovery.
+          // Confirm its refusal against the free space observed at preflight.
+          if (measured && current && measured.volumeId === current.volumeId && measured.estimate.enoughSpace === false
+            && peakBytes !== undefined && current.totalBytes > 0 && current.freeBytes < peakBytes) {
             ineligible.set(path, t("Not enough temporary space to sync safely"));
           }
         }
