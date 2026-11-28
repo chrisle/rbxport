@@ -217,21 +217,13 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
     let gone = retain_live(state, &mut tracks)?;
     // Our manifest also works on legacy-only exports; validate its source path against master.db.
     let manifest = rbl_export::Manifest::load(root).filter(|m| m.db_id == 0 || m.db_id == db_id);
-    let mut rating_tracks = HashMap::new();
-    if let Some(manifest) = &manifest {
-        // The manifest records the path as the index resolved it.
-        let drive = state.read_db(|db| Ok(db.drive_mapping())).map_err(write_error)?;
-        for t in &manifest.tracks {
-            let id = t.library_id.to_string();
-            let stored = state.read_db(|db| Ok(db.connection().query_row("SELECT FolderPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [&id], |r| r.get::<_,String>(0)).ok())).map_err(write_error)?;
-            let matched = stored.is_some_and(|p| drive.as_ref().map_or(std::borrow::Cow::Borrowed(p.as_str()), |d| d.apply(&p)) == t.source.as_str());
-            if matched {
-                rating_tracks.insert(t.export_id, id.clone());
-                let analysis = if t.anlz_dir.is_empty() { String::new() } else { format!("{}/ANLZ0000.DAT", t.anlz_dir) };
-                tracks.entry(t.export_id).or_insert((id, analysis));
-            }
-        }
-    }
+    let rating_tracks = if let Some(manifest) = &manifest {
+        state.read_db(|db| {
+            Ok(match_manifest_sources(db.connection(), db.drive_mapping().as_ref(), &manifest.tracks, &mut tracks))
+        }).map_err(write_error)?
+    } else {
+        HashMap::new()
+    };
     // Resolve all rating conflicts before any requested imports write to the library.
     if ratings { ratings::import(state, root, manifest.as_ref(), &rating_tracks, db_id, &mut report)?; }
     if cues && tracks.is_empty() { return Err(err("No tracks from this library were found on the device.")); }
@@ -660,6 +652,34 @@ fn retain_live(state: &AppState, tracks: &mut HashMap<u32, (String, String)>) ->
     Ok(before - tracks.len())
 }
 
+/// Match the recorded source path against one live master-library reader.
+/// A large manifest reuses its lookup instead of preparing SQL per track.
+fn match_manifest_sources(
+    connection: &rusqlite::Connection,
+    drive: Option<&rbl_db::DriveMapping>,
+    manifest_tracks: &[rbl_export::ManifestTrack],
+    tracks: &mut HashMap<u32, (String, String)>,
+) -> HashMap<u32, String> {
+    let mut rating_tracks = HashMap::new();
+    if manifest_tracks.is_empty() { return rating_tracks; }
+    // An unavailable optional manifest lookup must leave existing device matches intact.
+    let Ok(mut lookup) = connection.prepare("SELECT FolderPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0") else {
+        return rating_tracks;
+    };
+    for track in manifest_tracks {
+        let id = track.library_id.to_string();
+        let stored = lookup.query_row([&id], |row| row.get::<_, String>(0)).ok();
+        // The manifest records the path as the index resolved it.
+        let matched = stored.is_some_and(|path| drive.map_or(std::borrow::Cow::Borrowed(path.as_str()), |mapping| mapping.apply(&path)) == track.source);
+        if matched {
+            rating_tracks.insert(track.export_id, id.clone());
+            let analysis = if track.anlz_dir.is_empty() { String::new() } else { format!("{}/ANLZ0000.DAT", track.anlz_dir) };
+            tracks.entry(track.export_id).or_insert((id, analysis));
+        }
+    }
+    rating_tracks
+}
+
 /// Whether the library's cue rows for `id` are the ones `import_usb_cues`
 /// would write for `entries`. Compared as a set: the order rows were
 /// inserted in carries no meaning.
@@ -708,6 +728,35 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::io::Seek;
+    #[test]
+    fn manifest_sources_match_only_live_resolved_paths_and_preserve_device_matches() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE djmdContent (ID TEXT, FolderPath TEXT, rb_local_deleted INTEGER);
+             INSERT INTO djmdContent VALUES ('1', '/old/a.wav', 0), ('2', '/old/b.wav', 0),
+                 ('3', '/old/c.wav', 1), ('4', '/other/d.wav', 0);",
+        ).unwrap();
+        let track = |export_id, library_id, source| serde_json::from_value::<rbl_export::ManifestTrack>(serde_json::json!({
+            "export_id": export_id, "library_id": library_id, "source": source,
+            "audio": "", "anlz_dir": "PIONEER/ANLZ", "size": 0, "modified": 0, "analysis": 0,
+        })).unwrap();
+        let manifest = [track(10, 1, "/new/a.wav"), track(20, 2, "/new/b.wav"),
+            track(30, 3, "/new/c.wav"), track(40, 4, "/new/d.wav"), track(50, 5, "/new/e.wav")];
+        let drive = rbl_db::DriveMapping::new("/old/", "/new/").unwrap();
+        let device_match = ("6".to_owned(), "device.DAT".to_owned());
+        let mut tracks = HashMap::from([(20, device_match.clone())]);
+        let ratings = match_manifest_sources(&db, Some(&drive), &manifest, &mut tracks);
+        assert_eq!(ratings, HashMap::from([(10, "1".to_owned()), (20, "2".to_owned())]));
+        assert_eq!(tracks, HashMap::from([(10, ("1".to_owned(), "PIONEER/ANLZ/ANLZ0000.DAT".to_owned())), (20, device_match)]));
+
+        // An unavailable manifest lookup must not discard OneLibrary matches.
+        let missing_table = rusqlite::Connection::open_in_memory().unwrap();
+        let before = tracks.clone();
+        let ratings = match_manifest_sources(&missing_table, Some(&drive), &manifest, &mut tracks);
+        assert!(ratings.is_empty());
+        assert_eq!(tracks, before);
+    }
+
     #[test]
     fn oversized_analysis_is_rejected_before_reading() {
         let dir = tempfile::tempdir().unwrap();
