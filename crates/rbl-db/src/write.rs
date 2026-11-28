@@ -7544,6 +7544,34 @@ mod import_path_tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_import_path_checks_unicode_aliases_against_live_file_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs::File;
+        use std::os::unix::fs::MetadataExt;
+        use unicode_normalization::UnicodeNormalization;
+
+        let temp = tempfile::tempdir()?;
+        let created = temp.path().join("Français.wav");
+        File::create(&created)?;
+        let created_name = created.to_str().ok_or("non-Unicode temporary directory")?;
+        let nfc = PathBuf::from(created_name.nfc().collect::<String>());
+        let nfd = PathBuf::from(created_name.nfd().collect::<String>());
+        let shared_identity = nfc.metadata().ok().zip(nfd.metadata().ok()).is_some_and(|(left, right)| {
+            left.ino() != 0 && left.ino() == right.ino() && left.dev() == right.dev()
+        });
+        eprintln!("macOS temp filesystem resolves NFC and NFD to the same nonzero file identity: {shared_identity}");
+        assert_ne!(nfc, nfd);
+        for (native, alternate) in [(&nfc, &nfd), (&nfd, &nfc)] {
+            let path = ImportPath::new(native, None)?;
+            assert_eq!(path.raw, native.to_string_lossy());
+            assert_eq!(path.folder, path.raw);
+            assert_eq!(path.aliases.iter().any(|alias| Path::new(alias) == alternate), shared_identity);
+        }
+        assert_eq!(super::regular_file_identity(temp.path()), None);
+        Ok(())
+    }
+
     #[test]
     fn unicode_aliases_require_matching_volume_and_file_identity() -> Result<(), Box<dyn std::error::Error>> {
         let mut missing = ImportPath::from_native(NFD, None, false)?;
