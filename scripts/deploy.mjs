@@ -1,19 +1,9 @@
 #!/usr/bin/env node
 
 /**
- * Fetches Git refs, verifies a clean, pushed dev tip descended from main,
- * and dispatches the GitHub Release workflow through gh; it does not build locally.
- * Run: pnpm deploy [--notes-instructions TEXT]. Requires authenticated gh and
- * remote access. Optional SKIP_TESTS=true and SKIP_VERSION_BUMP=true control
- * workflow inputs. Unless the version bump is skipped, Codex curates the release
- * notes (TEXT, or RELEASE_NOTES_INSTRUCTIONS, is appended to its prompt) and the
- * result is pushed as a git note on the source commit for the workflow to read;
- * a dispatch input would be dropped while main does not declare it.
+ * Verify a clean, pushed dev tip and submit it to the manual Kestra release flow.
  */
 import { spawnSync } from "node:child_process";
-import { curateReleaseNotes } from "./curate-release-notes.mjs";
-
-const NOTES_REF = "release-notes";
 
 function notesInstructions(argv) {
   const index = argv.indexOf("--notes-instructions");
@@ -51,13 +41,14 @@ function requireCondition(condition, message) {
 function usage() {
   return `Usage: npm run deploy [-- --notes-instructions "TEXT"]
 
-Dispatches the Release workflow from the exact clean, pushed dev tip.
+Starts projects.rbxport.release in Kestra from the exact clean, pushed dev tip.
 
 Options:
   --notes-instructions TEXT  Extra instructions for the release-notes curator,
                              for this release only (or RELEASE_NOTES_INSTRUCTIONS)
 
 Environment:
+  KESTRACTL_HOST            URL of the RBXport Kestra instance
   SKIP_TESTS=true          Skip release validation tests
   SKIP_VERSION_BUMP=true   Reuse the current version`;
 }
@@ -79,29 +70,20 @@ function deploy() {
   if (ancestry.error) throw ancestry.error;
   requireCondition(ancestry.status === 0, "main is not an ancestor of dev");
 
-  if (skipVersionBump !== "true") {
-    const previous = command("git", ["tag", "--merged", "HEAD", "--list", "v*", "--sort=-version:refname"], true)
-      .split("\n").find(Boolean);
-    requireCondition(previous, "no previous release tag found");
-    console.log(`Asking Codex to curate release notes for ${previous}..${head.slice(0, 7)}.`);
-    const curated = JSON.stringify(curateReleaseNotes({ previous, source: head, instructions }));
-    // Sync the shared notes ref first so the push stays a fast-forward.
-    spawnSync("git", ["fetch", "origin", `+refs/notes/${NOTES_REF}:refs/notes/${NOTES_REF}`], { stdio: "ignore" });
-    command("git", ["notes", "--ref", NOTES_REF, "add", "-f", "-m", curated, head]);
-    command("git", ["push", "origin", `refs/notes/${NOTES_REF}`]);
-  } else if (instructions) {
-    throw new Error("--notes-instructions cannot be used with SKIP_VERSION_BUMP=true");
-  }
+  requireCondition(!instructions || skipVersionBump !== "true",
+    "--notes-instructions cannot be used with SKIP_VERSION_BUMP=true");
+  requireCondition(process.env.KESTRACTL_HOST, "set KESTRACTL_HOST to the RBXport Kestra instance");
 
-  const workflowArguments = [
-    "workflow", "run", "Release",
-    "--repo", "chrisle/rbxport",
-    "--ref", "dev",
-    "-f", `skip_tests=${skipTests}`,
-    "-f", `skip_version_bump=${skipVersionBump}`,
+  const args = [
+    "executions", "run", "projects.rbxport", "release",
+    "--input", "publish_release=true",
+    "--input", `expected_dev_sha=${head}`,
+    "--input", `skip_tests=${skipTests}`,
+    "--input", `skip_version_bump=${skipVersionBump}`,
   ];
-  command("gh", workflowArguments);
-  console.log(`Release workflow dispatched from ${head.slice(0, 7)}.`);
+  if (instructions) args.push("--input", `notes_instructions=${instructions}`);
+  command("kestractl", args);
+  console.log(`Kestra release started from ${head.slice(0, 7)}.`);
 }
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {

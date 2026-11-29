@@ -1,3 +1,5 @@
+# Deprecated in favor of projects.rbxport.release in Kestra.
+# See .github/workflows/README.md for cutover status.
 name: Release
 
 # Release coordinator. Validation, packaging, publication, and Store submission

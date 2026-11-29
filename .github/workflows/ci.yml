@@ -1,3 +1,5 @@
+# Deprecated in favor of projects.rbxport.validate_pr in Kestra.
+# See .github/workflows/README.md for cutover status.
 name: Validate
 
 # This workflow never receives deployment secrets and never runs packaging or

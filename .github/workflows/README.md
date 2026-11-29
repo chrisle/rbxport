@@ -8,6 +8,28 @@ Manual full validation and the release workflow keep every input at its default
 and therefore run the exhaustive cross-platform, browser, budget, MSRV, and
 workspace test gates before deployment.
 
+## Kestra migration
+
+| Deprecated GitHub Actions workflows | Kestra replacement |
+| --- | --- |
+| `ci.yml`, `validation.yml`, and `validate-*.yml` | `projects.rbxport.validate_pr` |
+| `release.yml`, `build-installer.yml`, `release-publish.yml`, and `release-store.yml` | `projects.rbxport.release` |
+
+GitHub pull-request events enter Kestra through the signed shared webhook
+receiver. Kestra reports `Kestra / Validate` on the exact commit. A webhook
+run validates and reports the result. Fast-forwarding `dev` requires an
+explicitly reviewed SHA supplied to Kestra.
+
+To release, start `projects.rbxport.release` manually with `publish_release=true`
+and the current `dev` SHA. From a clean checkout of the pushed `dev` tip,
+`npm run deploy` starts the same flow using `kestractl`. Set `KESTRACTL_HOST`
+to the RBXport Kestra instance and configure its authentication in `kestractl`.
+
+The standalone Nix packaging and scheduled Nix updates, issue labeling,
+event-driven support sync, and the private Triode release are outside this
+migration. In particular, the Nix smoke and pin steps in the Kestra release
+cover the published RBXport build.
+
 ## Entry points
 
 - `ci.yml` uses `scripts/ci/validation-plan.mjs` to classify changed files,
