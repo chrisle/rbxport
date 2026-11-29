@@ -3,9 +3,8 @@
 [Documentation](../README.md) · [Contributing](../../CONTRIBUTING.md)
 
 The release entry point is `npm run deploy` from a clean, pushed `dev` checkout.
-A normal push does not publish a release. Read the deployment script and
-workflow before operating them; they create tags, promote branches, publish
-installers, and submit a Microsoft Store update.
+Set `KESTRACTL_HOST` to the RBXport Kestra instance and configure authentication
+in `kestractl`. A normal push does not publish a release.
 
 ## Versions and release notes
 
@@ -31,25 +30,19 @@ before committing them. Existing release tags are immutable.
 
 ## Validation and release sequence
 
-Same-repository PRs to `dev` and `main` use `.github/workflows/ci.yml` to call
-the release workflow in validation-only mode. CI can commit machine-applicable
-Clippy fixes and missing English locale fallbacks before validating the updated
-PR SHA. Fork PRs do not run on the self-hosted fleet.
+Same-repository PRs to `dev` and `main` use `projects.rbxport.validate_pr`.
+The shared webhook receiver forwards signed GitHub events, and Kestra selects
+the checks for the changed paths and reports `Kestra / Validate` on the exact
+commit. Fork PRs do not run on the self-hosted fleet.
 
-The release validation gate covers Rust tests and Clippy, the Rust 1.89 minimum
-supported version, Windows compilation and desktop checks, Linux window smoke,
-and frontend lint/build/unit/budget/Playwright and Intel macOS runtime checks.
-See [Testing](testing.md) for local checks and their evidence boundaries.
+The manual release flow, `projects.rbxport.release`, invokes full validation
+on the release commit, including desktop checks. See [Testing](testing.md)
+for local checks and their evidence boundaries.
 
-The deployment script checks the clean, pushed `dev` tip and that `main` is
-its ancestor. It asks the local Codex CLI to curate notes from the release diff
-with read-only checkout access, attaches the result to the source commit as a
-git note (`refs/notes/release-notes`), then dispatches the Release workflow,
-which reads the note (a dispatch input would be dropped while `main` does not
-declare it) and falls back to commit-derived notes when there is none. To give
-the curator extra instructions for one release, run
-`npm run deploy -- --notes-instructions "…"` or set
-`RELEASE_NOTES_INSTRUCTIONS`.
+The deployment script checks that the local `dev` tip is clean and pushed,
+and that `main` is its ancestor. It sends that SHA to Kestra. The release
+runner uses Codex to curate notes. To add instructions for one release, run
+`npm run deploy -- --notes-instructions "…"` or set `RELEASE_NOTES_INSTRUCTIONS`.
 
 When it starts, the workflow records the version and notes in a
 `chore(release): cut X.Y.Z` commit on `dev` and validates that exact commit.
@@ -65,7 +58,7 @@ is configured, publication checks the live feeds' versions and installer URLs.
 Only after publication succeeds does it prune old versioned artifacts, keeping
 the five newest versions, and announce the notes on Discord.
 
-When the repository ships the Nix packaging, the publish job also writes
+After publication is verified, a separate Kestra task writes
 `packaging/nix/pin.json` (the published Linux AppImage's version and SRI hash,
 preserving the source-build hashes) and pushes `chore(nix): seed <version>` to
 `dev`, so the Nix package ships that release. That pin is the only way a Nix
@@ -87,16 +80,10 @@ upgrade: check the embedded hook's theme handling, then remove the pin.
 
 ## Microsoft Store
 
-The `store-submit` job runs after the release publication job succeeds. It
-downloads the same run's Windows artifact and verifies the MSIX identity,
-publisher, x64 architecture, and language list before submission.
-
-The `microsoft-store` environment supplies `MS_STORE_PRODUCT_ID` and Partner
-Center credentials. The job configures the Microsoft Store Developer CLI and
-publishes the package for certification, then queries submission status.
-Certification is asynchronous: successful submission does not establish that
-the update is available in the Store. The former manual draft workflow is
-replaced by this release job.
+After R2 publication and verification, Kestra submits the verified MSIX to
+Microsoft Partner Center in parallel with the Nix pin update. The release
+runner uses the Microsoft Store Developer CLI to submit the package for
+certification and query its status. Certification is asynchronous.
 
 ## Operation and verification
 

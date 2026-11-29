@@ -14,7 +14,7 @@ toolchain for native dependencies, and the Tauri 2 platform prerequisites.
 | Platform | Desktop requirements |
 | --- | --- |
 | macOS | Xcode Command Line Tools and the system WebKit framework. |
-| Windows | MSVC build tools, Windows SDK, and WebView2. Native dependency builds also use Perl; inspect the Windows setup in `.github/workflows/release.yml`. |
+| Windows | MSVC build tools, Windows SDK, and WebView2. Native dependency builds also use Strawberry Perl. |
 | Linux | WebKitGTK 4.1, GTK 3, AppIndicator, SVG, ALSA development libraries, and patchelf. |
 
 The Debian/Ubuntu package list used by CI is:
