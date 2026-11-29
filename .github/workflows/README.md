@@ -11,4 +11,5 @@ Kestra runs RBXport PR validation and releases.
   authentication in `kestractl`. See [Releases](../../docs/development/releases.md).
 
 The remaining GitHub Actions workflows handle issue labels, event-driven
-support sync, and standalone Nix packaging and scheduled Nix updates.
+support sync, and the scheduled refresh of Nix dependency locks and source-build
+hashes. Kestra handles release-time Nix smoke checks and AppImage pin updates.
