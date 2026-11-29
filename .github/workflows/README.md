@@ -10,6 +10,10 @@ Kestra runs RBXport PR validation and releases.
   Set `KESTRACTL_HOST` to the RBXport Kestra instance and configure its
   authentication in `kestractl`. See [Releases](../../docs/development/releases.md).
 
-The remaining GitHub Actions workflows handle issue labels, event-driven
-support sync, and the scheduled refresh of Nix dependency locks and source-build
-hashes. Kestra handles release-time Nix smoke checks and AppImage pin updates.
+- `projects.rbxport.nix_update` refreshes the flake lock and source-build
+  hashes at 06:00 UTC on the first day of each month. It smoke-tests the pinned
+  package before pushing any changes to `dev`. The release flow separately
+  smoke-tests the new AppImage and updates the published pin.
+
+The remaining GitHub Actions workflows handle issue labels and event-driven
+support sync.
