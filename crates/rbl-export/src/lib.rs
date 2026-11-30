@@ -1645,7 +1645,7 @@ fn export_cancellable_inner(
     // Audio a carried track names that was already missing from the stick
     // before this export: the databases keep naming it, as they did.
     let mut absent_audio: BTreeSet<String> = BTreeSet::new();
-    let audio_plan = prepared_audio::batch(destination, tracks, &ids, layouts, previous.as_ref(), root_name,
+    let audio_plan = prepared_audio::batch(destination, tracks, &ids, layouts, &previous_in_place, previous.as_ref(), root_name,
         &in_place_paths, &adopted_paths, compatibility, cache, &source_contents_unchanged, &inspected_source_hashes,
         xdj_r1_support, cancelled, &mut |index, track| {
             publication.check_root()?;
@@ -1689,7 +1689,7 @@ fn export_cancellable_inner(
         let source = track.source_path.to_string_lossy().into_owned();
         let key = track_key(track.id, &source);
         let prepared_audio::ReadyAudio { placement: prepared_audio::PreparedAudio { place, size, modified, absent, conversion },
-            in_place, adopted, retained_audio, moved, source_receipt_matches, copy_now, source_hash,
+            in_place, adopted, retained_audio, moved, moved_copy_stamp, source_receipt_matches, copy_now, source_hash,
             existing_audio_hash, unchanged, .. } = match audio? {
             prepared_audio::AudioPreparation::Missing => { report.skipped.push(track.title.clone()); continue; }
             prepared_audio::AudioPreparation::Failed(error) => { fail_track(&mut report, track, &error); continue; }
@@ -1715,9 +1715,11 @@ fn export_cancellable_inner(
         if absent {
             output_size = size;
         } else if retained_audio || moved.is_some() {
-            output_size = size;
+            // A relocated compatibility copy has the size we verified on
+            // the device, which may differ from its input file.
+            output_size = moved.and(moved_copy_stamp).map_or(size, |stamp| stamp.0);
             report.reused += 1;
-            report.bytes_reused += size;
+            report.bytes_reused += output_size;
         } else if in_place {
             output_size = size;
             report.reused += 1;
