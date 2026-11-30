@@ -164,6 +164,16 @@ impl Manifest {
         (matches!(manifest.version, 1 | MANIFEST_VERSION)).then_some(manifest)
     }
 
+    /// Resolves a manifest without a DBID in memory when the USB's sync
+    /// record identifies the selected master library.
+    pub(crate) fn verify_legacy_owner(&mut self, destination: &Path, db_id: u64) {
+        if self.db_id == 0 && db_id != 0
+            && crate::sync_record::read(destination).is_some_and(|record| record.db_id == db_id)
+        {
+            self.db_id = db_id;
+        }
+    }
+
     /// Writes the record, replacing any previous one.
     ///
     /// Written to a temporary name and renamed, so a stick pulled mid-write

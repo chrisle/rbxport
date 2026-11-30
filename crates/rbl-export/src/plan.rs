@@ -27,7 +27,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     if destination.join(crate::PUBLICATION).exists() {
         return Err(crate::ExportError::Conflict("This USB requires recovery before its space can be estimated. Sync it to recover.".into()));
     }
-    let previous = Manifest::load(destination);
+    let mut previous = Manifest::load(destination);
     crate::r1::protect(destination, previous.as_ref())?;
     let signatures = incremental::databases(destination)?;
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
@@ -45,6 +45,9 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     let mut before = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| g.databases == signatures))
         .and_then(|m| m.baseline.clone()).map_or_else(|| Snapshot::read(destination), Ok)?;
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
+    if let Some(old) = &mut previous {
+        old.verify_legacy_owner(destination, db_id);
+    }
     let playlist_record = crate::reconcile::playlist_namespace(destination, &mut before, previous.as_ref(), db_id);
     let rewritten = crate::reconcile::rewritten(playlist_record.as_ref(), &before, previous.as_ref(), tracks, playlists, db_id);
     before.check_baseline_except_at(previous.as_ref(), db_id, &rewritten, Some(destination))?;
@@ -278,6 +281,44 @@ mod tests {
         std::fs::write(base.with_extension("2EX"), vec![4_u8; 150_000]).unwrap();
         SourceTrack { id, source_path: source, title: format!("Track {id}"), artist: "Artist".into(), album: "Album".into(),
             duration_sec: 120, sample_rate: 44_100, analysis_source: Some(base), ..Default::default() }
+    }
+
+    #[test]
+    fn legacy_owner_preview_uses_a_matching_stock_sync_record_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = root.path().join("PIONEER/rekordbox/exportLibrary.db");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        let mut builder = rbl_onelibrary::build::Builder::create(&catalog).unwrap();
+        builder.add_playlist_node(1, "Set", 0, 1, false).unwrap();
+        builder.finish("Device", "2026-11-30", 124).unwrap();
+        let record = catalog.with_file_name("playlists3Plus.sync");
+        std::fs::write(&record, b"<Sync DBID=\"123\" AutomaticSync=\"0\"><Playlists><NODE Id=\"A\" Dev_ID=\"1\" Attribute=\"0\" CheckType=\"1\"/></Playlists></Sync>").unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "written": "", "playlists": [{"export_id": 1, "library_id": 10, "name": "Set"}],
+        })).unwrap();
+        manifest.save(root.path()).unwrap();
+        let receipt = Manifest::path(root.path());
+        let before = [&catalog, &record, &receipt].map(|path| std::fs::read(path).unwrap());
+        let selected = [SourcePlaylist { id: 10, name: "Set".into(), ..Default::default() }];
+        let estimate = |db_id| preview(root.path(), &[], &selected, &[], &ExportOptions {
+            sync: Some(&crate::SyncSource { db_id, ..Default::default() }), ..Default::default()
+        });
+        let unverified = |error: crate::ExportError| {
+            assert!(matches!(error, crate::ExportError::Conflict(ref message)
+                if message.starts_with("This USB belongs to a different or older unverified master library.")), "{error}");
+        };
+
+        assert_eq!(estimate(123).unwrap().playlists[0].device_id, 1);
+        unverified(estimate(456).unwrap_err());
+        assert_eq!([&catalog, &record, &receipt].map(|path| std::fs::read(path).unwrap()), before);
+
+        std::fs::remove_file(&record).unwrap();
+        unverified(estimate(123).unwrap_err());
+        assert!(!record.exists());
+        std::fs::write(&record, &before[1]).unwrap();
+        Manifest { db_id: 456, ..manifest }.save(root.path()).unwrap();
+        unverified(estimate(123).unwrap_err());
+        assert_eq!(Manifest::load(root.path()).unwrap().db_id, 456);
     }
 
     #[test]

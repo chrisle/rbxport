@@ -1381,12 +1381,8 @@ fn export_cancellable_inner(
     } else { snapshot::Snapshot::read(destination)? };
     let trusted = incremental::trusted_paths(destination, previous.as_ref())?;
     let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
-    if let Some(old) = previous.as_mut().filter(|m| m.db_id == 0 && db_id != 0) {
-        if sync_record::read(destination).is_some_and(|r| r.db_id == db_id) {
-            // Old manifests lacked DBID. Upgrade only when rekordbox's own
-            // record identifies the same source database.
-            old.db_id = db_id;
-        }
+    if let Some(old) = &mut previous {
+        old.verify_legacy_owner(destination, db_id);
     }
     let playlist_record = reconcile::playlist_namespace(destination, &mut before, previous.as_ref(), db_id);
     let rewritten = reconcile::rewritten(playlist_record.as_ref(), &before, previous.as_ref(), tracks, playlists, db_id);
