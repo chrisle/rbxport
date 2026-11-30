@@ -200,10 +200,8 @@ fn device_thread(
     drop(stream);
 }
 
-/// What the callback rendered while the stream ran, for a log a person can read
-/// when a report says the stream opened and ran but nothing was heard:
-/// `audible=false` means the app fed the device silence; `audible=true` means
-/// the signal left the callback and was lost after it.
+/// The callback's stereo mixer signal before output channel mapping and
+/// sample conversion. Both steps can affect what reaches the device.
 fn log_signal(what: &str, report: SignalReport) {
     tracing::info!(callbacks = report.callbacks, peak = report.peak, audible = report.audible(), "{what}");
 }
@@ -390,14 +388,7 @@ where
                     stereo.fill(0.0);
                     render(stereo);
                     probe.record(stereo);
-                    // Stereo into however many lanes the device has: a third
-                    // and further channels stay silent rather than repeating.
-                    for (frame, lane) in stereo.chunks_exact(2).zip(chunk.chunks_mut(lanes)) {
-                        for (at, sample) in lane.iter_mut().enumerate() {
-                            let value = if at < 2 { frame.get(at).copied().unwrap_or(0.0) } else { 0.0 };
-                            *sample = T::from_sample(value);
-                        }
-                    }
+                    write_output_channels(stereo, chunk, lanes);
                 }
                 health.record(started.elapsed(), out.len() / lanes, rate);
             },
@@ -405,6 +396,25 @@ where
             None,
         )
         .map_err(|e| DeckError::Device(e.to_string()))
+}
+
+fn write_output_channels<T: cpal::SizedSample + cpal::FromSample<f32>>(stereo: &[f32], out: &mut [T], lanes: usize) {
+    let (frames, _) = stereo.as_chunks::<2>();
+    if lanes == 1 {
+        // A mono output needs both sides of the mix, at unity gain for
+        // centered material and without clipping in-phase stereo.
+        for ([left, right], sample) in frames.iter().zip(out) {
+            *sample = T::from_sample((left + right) * 0.5);
+        }
+        return;
+    }
+    // Preserve the left and right channels and silence any extra lanes.
+    for (frame, lane) in frames.iter().zip(out.chunks_mut(lanes)) {
+        for (at, sample) in lane.iter_mut().enumerate() {
+            let value = frame.get(at).copied().unwrap_or(0.0);
+            *sample = T::from_sample(value);
+        }
+    }
 }
 
 /// A sink with no device behind it: the test pulls it by hand.
@@ -475,6 +485,30 @@ impl Sink for NullSink {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the fixture uses exact binary sample values")]
+    fn mono_preserves_audio_from_both_stereo_channels() {
+        let frames = [0.0, 0.5, 0.5, 0.0, -0.5, -0.5, 0.5, -0.5, 1.0, 1.0];
+        let mut output = [99.0; 5];
+        write_output_channels(&frames, &mut output, 1);
+        assert_eq!(output, [0.25, 0.25, -0.5, 0.0, 1.0]);
+        let mut pcm = [i16::MAX; 5];
+        write_output_channels(&frames, &mut pcm, 1);
+        assert_eq!(pcm, [8192, 8192, -16384, 0, i16::MAX]);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the driver receives the exact input samples")]
+    fn stereo_and_extra_lanes_keep_the_existing_channel_layout() {
+        let frames = [0.25, -0.5, -0.75, 1.0];
+        let mut stereo = [99.0; 4];
+        write_output_channels(&frames, &mut stereo, 2);
+        assert_eq!(stereo, frames);
+        let mut multichannel = [99.0; 8];
+        write_output_channels(&frames, &mut multichannel, 4);
+        assert_eq!(multichannel, [0.25, -0.5, 0.0, 0.0, -0.75, 1.0, 0.0, 0.0]);
+    }
 
     #[test]
     fn a_stopped_null_sink_gives_silence_and_does_not_pull() {
