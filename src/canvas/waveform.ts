@@ -46,6 +46,24 @@ export function strideOf(palette: WavePalette, detail: boolean): number {
   }
 }
 
+/** First detail point with height, after a short silent prefix. Color-only
+ * bits can be set in silent PWV3/PWV5 points. */
+export function detailWaveAttackColumn(data: Uint8Array, palette: WavePalette): number | null {
+  const stride = strideOf(palette, true);
+  const columns = Math.min(Math.floor(data.length / stride), 16);
+  for (let column = 0; column < columns; column += 1) {
+    const at = column * stride;
+    let hasHeight: boolean;
+    switch (palette) {
+      case "blue": hasHeight = ((data[at] ?? 0) & HEIGHT_MASK) !== 0; break;
+      case "rgb": hasHeight = (((data[at + 1] ?? 0) >> 2) & HEIGHT_MASK) !== 0; break;
+      case "3band": hasHeight = data.subarray(at, at + 3).some(value => value !== 0); break;
+    }
+    if (hasHeight) return column === 0 ? null : column;
+  }
+  return null;
+}
+
 /** The tag to ask the backend for, per palette and resolution. */
 export function waveformKindOf(palette: WavePalette, detail: boolean):
   "bands" | "bandsDetail" | "mono" | "monoDetail" | "colour" | "colourDetail" {

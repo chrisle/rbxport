@@ -32,6 +32,7 @@ import {
   beatCountText,
   detailWaveWindow,
   detailWaveOriginMs,
+  pcmOpeningAttackMs,
   clickSeconds,
   isClick,
   ZOOM_STEPS,
@@ -805,15 +806,25 @@ describe("detailWaveWindow", () => {
   });
 });
 
-describe("detailWaveOriginMs", () => {
-  it("removes DFBL's fractional MP3 encoder delay without dropping whole PWV7 columns", () => {
-    const bytes = new Uint8Array(12 * 3);
-    bytes.set([7, 40, 103], 7 * 3);
-    expect(detailWaveOriginMs(25, bytes, 3)).toBeCloseTo(25, 6);
+describe("detail waveform origin", () => {
+  it("preserves fractional delay correction when source audio corroborates it", () => {
+    expect(detailWaveOriginMs(50, 25)).toBeCloseTo(25, 6);
   });
 
-  it("does not align a waveform that already has audio at its origin", () => {
-    expect(detailWaveOriginMs(25, new Uint8Array([1, 2, 3, 0, 0, 0]), 3)).toBe(0);
+  it("leaves matching attacks and unavailable source timing unchanged", () => {
+    expect(detailWaveOriginMs(50, 46.5)).toBe(0);
+    expect(detailWaveOriginMs(50, 51)).toBe(0);
+    expect(detailWaveOriginMs(50, null)).toBe(0);
+    expect(detailWaveOriginMs(100, 25)).toBe(0);
+  });
+
+  it("uses the first audible signed PCM peak and ignores noise and incomplete points", () => {
+    const bytes = new Uint8Array(25);
+    const pcm = new DataView(bytes.buffer);
+    pcm.setInt16(0, 12, true);
+    pcm.setInt16(12, -800, true);
+    expect(pcmOpeningAttackMs(bytes)).toBe(1.5);
+    expect(pcmOpeningAttackMs(bytes.subarray(0, 13))).toBeNull();
   });
 });
 

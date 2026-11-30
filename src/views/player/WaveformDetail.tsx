@@ -10,13 +10,14 @@
  * stale on the next frame. This draws straight from the bytes instead, which
  * are a few hundred of them and cost nothing to redraw.
  */
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 
 import { drawPcmWave, drawWave, strideOf, waveformKindOf, type HalfWaveform, type WavePalette } from "@/canvas";
 import { getBackend } from "@/ipc/client";
 import { forgetDetailWaveform, loadDetailWaveform, subscribeDetailWaveform } from "@/lib/detailWaveformCache";
 import { exactBackingSize } from "@/lib/canvasSize";
-import { detailWaveOriginMs, detailWaveWindow, waveSlice } from "@/lib/player";
+import { detailWaveAttackColumn } from "@/canvas/waveform";
+import { DETAIL_WAVE_COLUMNS_PER_SECOND, detailWaveOriginMs, detailWaveWindow, pcmOpeningAttackMs, waveSlice } from "@/lib/player";
 import { usePreferences } from "@/store/usePreferences";
 
 /** Waveform bytes are not interchangeable: PCM is eight bytes per point and
@@ -29,6 +30,16 @@ interface LoadedWaveform {
  * chosen palette when the overview fell back to the `.DAT`'s preview. */
 interface LoadedTag extends LoadedWaveform {
   palette: WavePalette;
+}
+interface DrawnTag extends LoadedTag {
+  loadIntent: number;
+  originMs: number;
+}
+export interface WaveformSourceOpening {
+  trackId: string;
+  loadIntent: number;
+  attack: Promise<number | null>;
+  attackMs?: number | null;
 }
 interface PcmBuffer extends LoadedWaveform {
   loadIntent: number;
@@ -68,8 +79,8 @@ export interface WaveformDetailProps {
   detail?: boolean;
   /** Decoded audio duration, used to put fixed-rate detail columns on their millisecond clock. */
   durationMs?: number;
-  /** First timestamped beat, for removing a leading encoder delay from PWV7's clock. */
-  firstBeatMs?: number | undefined;
+  /** The deck owns the source clock across PCM and tag renderer remounts. */
+  sourceOpening?: RefObject<WaveformSourceOpening | null>;
   /** Rows to leave clear at the top and bottom, in CSS pixels. */
   inset?: { top: number; bottom: number };
   /** A source-audio window to draw as a stereo PCM envelope instead of PWV7. */
@@ -78,10 +89,14 @@ export interface WaveformDetailProps {
 
 export const WaveformDetail = memo(function WaveformDetail({
   trackId, loadIntent = 0, progress, span = 0.08, width, height, half = false, detail = false,
-  durationMs = 0, firstBeatMs, inset = { top: 0, bottom: 0 }, pcmWindow: requestedPcmWindow,
+  durationMs = 0, sourceOpening: deckOpening, inset = { top: 0, bottom: 0 }, pcmWindow: requestedPcmWindow,
 }: WaveformDetailProps) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const [data, setData] = useState<LoadedTag | null>(null);
+  const [data, setData] = useState<DrawnTag | null>(null);
+  // Like the PCM window, bind the clock probe to the accepted media load.
+  // Grid edits, palette changes and tag updates reuse the same source read.
+  const localOpening = useRef<WaveformSourceOpening | null>(null);
+  const sourceOpening = deckOpening ?? localOpening;
   const [pcmData, setPcmData] = useState<PcmBuffer | null>(null);
   const [pcmRetry, setPcmRetry] = useState(0);
   const pendingPcm = useRef<Omit<PcmBuffer, "bytes"> | null>(null);
@@ -130,11 +145,35 @@ export const WaveformDetail = memo(function WaveformDetail({
     const what = `${trackId}:${detail}:${palette}`;
     if (shown.current !== what) setData(null);
     shown.current = what;
-    void loadTag(trackId, palette, detail, retryPendingMiss).then((loaded) => {
-      if (live && committed.current === request) setData(loaded);
+    void loadTag(trackId, palette, detail, retryPendingMiss).then(async (loaded) => {
+      if (!live || committed.current !== request) return;
+      const attackColumn = detail ? detailWaveAttackColumn(loaded.bytes, loaded.palette) : null;
+      if (attackColumn === null) {
+        setData({ ...loaded, loadIntent, originMs: 0 });
+        return;
+      }
+      let opening = sourceOpening.current;
+      if (opening?.trackId !== trackId || opening.loadIntent !== loadIntent) {
+        // The opening probe is one 960-byte response, even on long tracks.
+        const attack = getBackend().then(backend => backend.trackPcmWaveform(trackId, 0, 120, 120))
+          .then(pcmOpeningAttackMs).catch(() => null);
+        const next: WaveformSourceOpening = { trackId, loadIntent, attack };
+        sourceOpening.current = next;
+        opening = next;
+        void attack.then(attackMs => { next.attackMs = attackMs; });
+      }
+      const tagAttack = (attackColumn + 0.5) * 1000 / DETAIL_WAVE_COLUMNS_PER_SECOND;
+      if (opening.attackMs !== undefined) {
+        setData({ ...loaded, loadIntent, originMs: detailWaveOriginMs(tagAttack, opening.attackMs) });
+        return;
+      }
+      // A new or remounted renderer can show the tag before PCM is ready.
+      setData({ ...loaded, loadIntent, originMs: 0 });
+      const attackMs = await opening.attack;
+      if (live && committed.current === request) setData({ ...loaded, loadIntent, originMs: detailWaveOriginMs(tagAttack, attackMs) });
     });
     return () => { live = false; };
-  }, [request]);
+  }, [request, sourceOpening]);
 
   // PCM is decoded from the loaded audio file. Analysis updates its tags,
   // but do not retire a source-audio buffer or its in-flight replacement.
@@ -241,7 +280,7 @@ export const WaveformDetail = memo(function WaveformDetail({
     // The bytes' own palette: the chosen one, or blue for the overview's
     // `PWAV` fallback, whose layout differs.
     const stride = strideOf(data.palette, detail);
-    const originMs = detailWaveOriginMs(firstBeatMs, data.bytes, stride);
+    const originMs = data.loadIntent === loadIntent ? data.originMs : 0;
     const timed = detailWaveWindow(progress, span, durationMs, Math.floor(data.bytes.length / stride), originMs);
     const { first, last, x0, width: span_ } = waveSlice(timed.progress, timed.span, data.bytes.length, w, stride);
     // The inset is given in CSS pixels; the canvas is in device pixels.
@@ -255,7 +294,7 @@ export const WaveformDetail = memo(function WaveformDetail({
       bottom: inset.bottom * scale,
     });
     ctx.restore();
-  }, [data, pcmData, trackId, loadIntent, revision, progress, span, durationMs, firstBeatMs, width, height, half, detail, palette, inset.top, inset.bottom, pcmWindow]);
+  }, [data, pcmData, trackId, loadIntent, revision, progress, span, durationMs, width, height, half, detail, palette, inset.top, inset.bottom, pcmWindow]);
 
   return <canvas ref={ref} style={{ width: "100%", height: "100%", display: "block" }} />;
 });

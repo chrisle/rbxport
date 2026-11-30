@@ -8,7 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const drawn = vi.hoisted(() => ({ wave: vi.fn(), pcm: vi.fn() }));
+const drawn = vi.hoisted(() => ({ wave: vi.fn(), pcm: vi.fn(), translate: vi.fn() }));
 
 vi.mock("@/canvas", () => ({
   drawWave: drawn.wave,
@@ -24,7 +24,7 @@ vi.mock("@/canvas", () => ({
 import { __setBackend as setIpcBackend } from "@/ipc/client";
 import { watchDetailWaveforms } from "@/lib/detailWaveformCache";
 import type { Backend } from "@/ipc/types";
-import { WaveformDetail } from "./WaveformDetail";
+import { WaveformDetail, type WaveformSourceOpening } from "./WaveformDetail";
 import { PreferencesProvider } from "@/store/usePreferences";
 import { DEFAULT_PREFERENCES } from "@/lib/preferences";
 
@@ -81,6 +81,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   drawn.wave.mockReset();
   drawn.pcm.mockReset();
+  drawn.translate.mockReset();
   pcm = deferred<Uint8Array>();
   pwv7 = deferred<Uint8Array>();
   fetchPcm = vi.fn(() => pcm.promise);
@@ -93,7 +94,7 @@ beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
   clearRect: vi.fn(),
     save: vi.fn(),
-    translate: vi.fn(),
+    translate: drawn.translate,
     restore: vi.fn(),
   } as unknown as CanvasRenderingContext2D);
   host = document.createElement("div");
@@ -106,6 +107,155 @@ afterEach(() => {
   host.remove();
   vi.restoreAllMocks();
   __setBackend(null);
+});
+
+function renderTaggedDetail(firstBeatMs: number, loadIntent = 0, trackId = "opening-leading-silence") {
+  const grid = { firstBeatMs };
+  act(() => root.render(<WaveformDetail {...grid} trackId={trackId} loadIntent={loadIntent} progress={0.05}
+    span={0.2} durationMs={1000} width={400} height={80} detail />));
+}
+
+function openingAudio(attackColumn: number): Uint8Array {
+  const bytes = new Uint8Array(120 * 8);
+  const samples = new DataView(bytes.buffer);
+  samples.setInt16(attackColumn * 8 + 2, 16_384, true);
+  return bytes;
+}
+
+describe("detail waveform timing", () => {
+  it("leaves genuine leading silence in place when a downbeat moves earlier than its attack", async () => {
+    const tag = new Uint8Array(150 * 3);
+    tag.set([7, 40, 103], 7 * 3); // The tag and audio both begin at about 50 ms.
+    fetchPcm.mockResolvedValue(openingAudio(50));
+
+    renderTaggedDetail(125);
+    pwv7.resolve(tag);
+    await settle();
+    const before = drawn.translate.mock.lastCall;
+    expect(before).toBeDefined();
+
+    renderTaggedDetail(25);
+    await settle();
+    expect(drawn.translate.mock.lastCall).toEqual(before);
+    expect(fetchPcm).toHaveBeenCalledExactlyOnceWith("opening-leading-silence", 0, 120, 120);
+  });
+
+  it("keeps source-confirmed delay correction when analysis refetches the same load", async () => {
+    const tag = new Uint8Array(150 * 3);
+    tag.set([7, 40, 103], 7 * 3);
+    const read = vi.fn().mockResolvedValue(tag);
+    let analysisUpdated: (trackId: string) => void = () => {};
+    fetchPcm.mockResolvedValue(openingAudio(24));
+    __setBackend({
+      trackWaveform: read,
+      trackPcmWaveform: fetchPcm,
+      onAnalysisChanged: () => () => {},
+      onAnalysisProgress: (listener: (trackId: string) => void) => {
+        analysisUpdated = listener;
+        return () => {};
+      },
+    } as unknown as Backend);
+
+    renderTaggedDetail(25, 0, "opening-confirmed-delay");
+    await settle();
+    const translate = drawn.translate;
+    expect(translate.mock.lastCall?.[0]).toBeCloseTo(49);
+
+    translate.mockClear();
+    act(() => analysisUpdated("opening-confirmed-delay"));
+    await settle();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(fetchPcm).toHaveBeenCalledExactlyOnceWith("opening-confirmed-delay", 0, 120, 120);
+    expect(translate.mock.calls.length).toBeGreaterThan(0);
+    for (const [x] of translate.mock.calls) expect(x).toBeCloseTo(49);
+  });
+
+  it.each(["rgb", "blue"] as const)("uses height for a silent %s prefix", async waveformColor => {
+    const tag = new Uint8Array(150 * (waveformColor === "rgb" ? 2 : 1));
+    if (waveformColor === "rgb") {
+      for (let at = 0; at < tag.length; at += 2) tag.set([0xff, 0x80], at);
+      tag.set([0xff, 0xfc], 7 * 2); // PWV5 white: only the five height bits become nonzero.
+    } else {
+      tag.fill(0xe0); // PWV3 whiteness, zero height.
+      tag[7] = 0xff;
+    }
+    fetchPcm.mockResolvedValue(openingAudio(24));
+    act(() => root.render(
+      <PreferencesProvider value={{
+        preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, waveformColor } },
+        update: () => {}, reset: () => {},
+      }}>
+        <WaveformDetail trackId={`opening-${waveformColor}-prefix`} progress={0.05} span={0.2}
+          durationMs={1000} width={400} height={80} detail />
+      </PreferencesProvider>,
+    ));
+    pwv7.resolve(tag);
+    await settle();
+    expect(fetchPcm).toHaveBeenCalledExactlyOnceWith(`opening-${waveformColor}-prefix`, 0, 120, 120);
+    expect(drawn.translate.mock.lastCall?.[0]).toBeCloseTo(49);
+  });
+
+  it("drops a late opening read from an older load of the same media", async () => {
+    const tag = new Uint8Array(150 * 3);
+    tag.set([7, 40, 103], 7 * 3);
+    fetchPcm.mockReturnValueOnce(pcm.promise).mockResolvedValueOnce(openingAudio(50));
+    renderTaggedDetail(25, 0, "device:usb-track");
+    pwv7.resolve(tag);
+    await settle();
+    expect(fetchPcm).toHaveBeenCalledTimes(1);
+
+    renderTaggedDetail(25, 1, "device:usb-track");
+    await settle();
+    expect(fetchPcm).toHaveBeenCalledTimes(2);
+    const translate = drawn.translate;
+    expect(translate.mock.lastCall?.[0]).toBeCloseTo(100);
+    translate.mockClear();
+
+    pcm.resolve(openingAudio(24));
+    await settle();
+    expect(translate).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("reuses the deck's opening read across a tag renderer remount (pending=%s)", async pending => {
+    const tag = new Uint8Array(150 * 3);
+    tag.set([7, 40, 103], 7 * 3);
+    fetchPcm.mockReturnValue(pcm.promise);
+    const sourceOpening: { current: WaveformSourceOpening | null } = { current: null };
+    const renderDetail = (key: string) => act(() => root.render(<WaveformDetail key={key}
+      trackId={`opening-remount-${pending}`} sourceOpening={sourceOpening} progress={0.05} span={0.2}
+      durationMs={1000} width={400} height={80} detail />));
+
+    renderDetail("initial-tag-view");
+    pwv7.resolve(tag);
+    await settle();
+    if (!pending) {
+      pcm.resolve(openingAudio(24));
+      await settle();
+    }
+    drawn.translate.mockClear();
+    renderDetail("replacement-tag-view");
+    await settle();
+    expect(fetchPcm).toHaveBeenCalledExactlyOnceWith(`opening-remount-${pending}`, 0, 120, 120);
+    if (pending) {
+      expect(drawn.translate.mock.lastCall?.[0]).toBeCloseTo(100);
+      pcm.resolve(openingAudio(24));
+      await settle();
+    } else {
+      for (const [x] of drawn.translate.mock.calls) expect(x).toBeCloseTo(49);
+    }
+    expect(drawn.translate.mock.lastCall?.[0]).toBeCloseTo(49);
+  });
+
+  it("retains the unshifted tag if source PCM is unavailable", async () => {
+    const tag = new Uint8Array(150 * 3);
+    tag.set([7, 40, 103], 7 * 3);
+    fetchPcm.mockRejectedValue(new Error("unsupported audio"));
+    renderTaggedDetail(25, 0, "opening-unsupported-pcm");
+    pwv7.resolve(tag);
+    await settle();
+    expect(drawn.translate.mock.lastCall?.[0]).toBeCloseTo(100);
+    expect(drawn.wave).toHaveBeenCalled();
+  });
 });
 
 describe("wheel crossing from PCM back to PWV7", () => {

@@ -101,7 +101,7 @@ import { detectPlatform, dispatchBinding, FIXED_JUMPS, matchBinding, type Action
 import { runCommand, type CommandHandler, type CommandHandlers, type CommandInput } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
 import { keyMap } from "@/lib/keyPresets";
-import { WaveformDetail } from "./WaveformDetail";
+import { WaveformDetail, type WaveformSourceOpening } from "./WaveformDetail";
 import { SimplePlayer } from "./SimplePlayer";
 import { JumpMenu } from "./JumpMenu";
 import { VocalStrip } from "./VocalStrip";
@@ -914,6 +914,7 @@ export const Player = memo(function Player({
     return measureOverview(element);
   }, [measureOverview]);
   const [detailRef, detail] = useElementSize<HTMLDivElement>();
+  const sourceOpening = useRef<WaveformSourceOpening | null>(null);
   // Written to by the frame loop below rather than rendered: see the effect.
   const overviewHead = useRef<HTMLSpanElement>(null);
   const detailHead = useRef<HTMLSpanElement>(null);
@@ -2679,7 +2680,7 @@ export const Player = memo(function Player({
                   progress={anchor}
                   span={span * OVERDRAW}
                   durationMs={total * 1000}
-                  firstBeatMs={grid.times[0]}
+                  sourceOpening={sourceOpening}
                   width={detail.width * OVERDRAW}
                   height={detail.height}
                   detail
