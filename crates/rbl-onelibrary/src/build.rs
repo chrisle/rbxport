@@ -504,18 +504,30 @@ impl Builder {
         // does not replay it would read a database missing everything written.
         self.conn.execute_batch("COMMIT")?;
         drop(self.conn);
-        // Each step says what it was doing: "Operation not supported" alone
-        // does not tell a flush from a rename (#122, #283).
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.staged)
-            .and_then(|file| rbl_core::durable::flush(&file))
-            .map_err(|e| std::io::Error::new(e.kind(), format!("could not flush the new database: {e}")))?;
+        flush_staged_database(&self.staged, rbl_core::durable::flush)?;
         rbl_core::durable::persist_new(self.staged, &self.target)
             .map_err(|e| std::io::Error::new(e.kind(), format!("could not move the new database into place: {e}")))?;
         rbl_core::durable::sync_dir(self.target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         Ok(())
     }
+}
+
+fn flush_staged_database(
+    path: &Path,
+    flush: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("could not reopen the new database for writing: {error}"),
+            )
+        })?;
+    flush(&file).map_err(|error| {
+        std::io::Error::new(error.kind(), format!("could not flush the new database: {error}"))
+    })
 }
 
 /// The lookup tables a track refers to.
@@ -550,5 +562,33 @@ impl LookupTable {
             Self::Label => "label_id",
             Self::Key => "key_id",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn distinguishes_reopening_from_flushing_the_staged_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("exportLibrary.db");
+        let raw = std::fs::OpenOptions::new().write(true).open(&staged).unwrap_err();
+        let reopened = super::flush_staged_database(&staged, |_| panic!("no writable file to flush"))
+            .unwrap_err();
+
+        std::fs::write(&staged, b"staged database").unwrap();
+        let flushed = super::flush_staged_database(&staged, |file| {
+            assert!(file.metadata()?.is_file());
+            Err(std::io::Error::from_raw_os_error(raw.raw_os_error().unwrap()))
+        })
+        .unwrap_err();
+
+        assert_eq!(reopened.kind(), raw.kind());
+        assert_eq!(flushed.kind(), raw.kind());
+        assert_eq!(flushed.to_string(), format!("could not flush the new database: {raw}"));
+        assert_eq!(
+            reopened.to_string(),
+            format!("could not reopen the new database for writing: {raw}")
+        );
     }
 }
