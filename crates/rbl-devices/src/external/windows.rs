@@ -6,8 +6,11 @@
 
 use std::{
     mem::offset_of,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Component, Path, Prefix},
 };
 
 use windows_sys::Win32::{
@@ -18,12 +21,12 @@ use windows_sys::Win32::{
             DEVPROP_TYPE_BOOLEAN,
         },
     },
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{GetLastError, ERROR_MORE_DATA, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
         BusTypeMmc as BUS_MMC, BusTypeSd as BUS_SD, BusTypeUsb as BUS_USB, CreateFileW,
-        GetDriveTypeW, GetVolumeNameForVolumeMountPointW, FILE_DEVICE_DISK, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
-        STORAGE_BUS_TYPE,
+        GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW,
+        FILE_DEVICE_DISK, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, STORAGE_BUS_TYPE,
     },
     System::{
         Ioctl::{
@@ -44,19 +47,17 @@ pub(super) fn is_external(mount_point: &Path) -> bool {
 }
 
 fn probe(mount_point: &Path) -> Option<bool> {
-    let [letter, b':', b'\\' | b'/'] = mount_point.to_str()?.as_bytes() else {
-        return None;
-    };
-    if !letter.is_ascii_alphabetic() {
-        return None;
+    let mount = mount_path(mount_point)?;
+    let name = volume_name(&mount)?;
+    if !is_registered_mount(&name, &mount) {
+        return Some(false);
     }
-    let root = drive_root(u16::from(letter.to_ascii_uppercase()));
-    // SAFETY: root is a NUL-terminated drive root.
-    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    // SAFETY: name is the NUL-terminated volume GUID with its trailing slash.
+    let drive_type = unsafe { GetDriveTypeW(name.as_ptr()) };
     if !matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE) {
         return Some(false);
     }
-    let volume = open_volume(&root)?;
+    let volume = open_volume(name)?;
     let disk = disk_number(&volume)?;
     let fixed_extent = drive_type != DRIVE_FIXED || single_extent_on_disk(&volume, disk);
     if !fixed_extent {
@@ -114,14 +115,42 @@ fn drive_root(letter: u16) -> [u16; 4] {
     [letter, u16::from(b':'), u16::from(b'\\'), 0]
 }
 
-fn open_volume(root: &[u16; 4]) -> Option<OwnedHandle> {
+fn mount_path(path: &Path) -> Option<Vec<u16>> {
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else {
+        return None;
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return None;
+    };
+    if components.next() != Some(Component::RootDir) {
+        return None;
+    }
+    let mut path = drive_root(u16::from(letter.to_ascii_uppercase()))[..3].to_vec();
+    for component in components {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        for unit in name.encode_wide() {
+            if unit == 0 || unit == u16::from(b':') {
+                return None;
+            }
+            path.push(unit);
+        }
+        path.push(u16::from(b'\\'));
+    }
+    path.push(0);
+    Some(path)
+}
+
+fn volume_name(mount: &[u16]) -> Option<[u16; 64]> {
     // A volume GUID comes from Mount Manager. A directory alias or file
     // provider that merely presents a drive letter is insufficient.
     let mut name = [0_u16; 64];
-    // SAFETY: root is NUL-terminated and name holds the advertised capacity.
+    // SAFETY: mount ends in a backslash and NUL; name holds the given capacity.
     let ok = unsafe {
         GetVolumeNameForVolumeMountPointW(
-            root.as_ptr(),
+            mount.as_ptr(),
             name.as_mut_ptr(),
             u32::try_from(name.len()).ok()?,
         )
@@ -129,6 +158,67 @@ fn open_volume(root: &[u16; 4]) -> Option<OwnedHandle> {
     if ok == 0 {
         return None;
     }
+    Some(name)
+}
+
+fn is_registered_mount(name: &[u16; 64], mount: &[u16]) -> bool {
+    const MAX_MOUNT_LIST: usize = 65_536;
+    let mut paths = vec![0_u16; 260];
+    for _ in 0..2 {
+        let mut count = 0;
+        let Ok(capacity) = u32::try_from(paths.len()) else {
+            return false;
+        };
+        // SAFETY: name is the NUL-terminated volume GUID and paths holds capacity entries.
+        let ok = unsafe {
+            GetVolumePathNamesForVolumeNameW(
+                name.as_ptr(),
+                paths.as_mut_ptr(),
+                capacity,
+                &raw mut count,
+            )
+        };
+        if ok != 0 {
+            let Some(paths) = usize::try_from(count).ok().and_then(|n| paths.get(..n)) else {
+                return false;
+            };
+            return mount_list_contains(paths, mount);
+        }
+        // SAFETY: GetLastError refers to this thread's immediately preceding failed API call.
+        if unsafe { GetLastError() } != ERROR_MORE_DATA {
+            return false;
+        }
+        let Ok(required) = usize::try_from(count) else {
+            return false;
+        };
+        if required <= paths.len() || required > MAX_MOUNT_LIST {
+            return false;
+        }
+        paths.resize(required, 0);
+    }
+    false
+}
+
+fn mount_list_contains(paths: &[u16], mount: &[u16]) -> bool {
+    let Some((letter, tail)) = mount.strip_suffix(&[0]).and_then(<[u16]>::split_first) else {
+        return false;
+    };
+    paths.ends_with(&[0, 0])
+        && paths
+            .split(|&unit| unit == 0)
+            .take_while(|path| !path.is_empty())
+            .any(|path| {
+                let Some((actual_letter, actual_tail)) = path.split_first() else {
+                    return false;
+                };
+                let same_drive = u8::try_from(*actual_letter)
+                    .ok()
+                    .is_some_and(|actual| u16::from(actual.to_ascii_uppercase()) == *letter);
+                same_drive && actual_tail == tail
+            })
+}
+
+fn open_volume(mut name: [u16; 64]) -> Option<OwnedHandle> {
     let end = name.iter().position(|&unit| unit == 0)?.checked_sub(1)?;
     if name[end] != u16::from(b'\\') {
         return None;
@@ -169,7 +259,8 @@ fn system_disk_number() -> Option<u32> {
     {
         return None;
     }
-    disk_number(&open_volume(&drive_root(directory[0]))?)
+    let name = volume_name(&drive_root(directory[0]))?;
+    disk_number(&open_volume(name)?)
 }
 
 fn control<'a>(
@@ -301,6 +392,47 @@ mod tests {
         },
         System::WindowsProgramming::DRIVE_REMOTE,
     };
+
+    #[test]
+    fn windows_mount_probe_accepts_drive_roots_and_folder_mount_syntax() {
+        let wide = |value: &str| value.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(mount_path(Path::new(r"e:\")), Some(wide("E:\\\0")));
+        assert_eq!(
+            mount_path(Path::new(r"c:/DJ mounts/Média")),
+            Some(wide("C:\\DJ mounts\\Média\\\0"))
+        );
+        for path in [
+            r"c:DJ mounts",
+            r"\DJ mounts",
+            r"\\server\share\",
+            r"\\.\E:\",
+            r"C:\DJ mounts\..\Elsewhere",
+            r"C:\dir:stream",
+        ] {
+            assert_eq!(mount_path(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn windows_mount_probe_requires_an_exact_registered_mount() {
+        let wide = |value: &str| value.encode_utf16().collect::<Vec<_>>();
+        let paths = wide("E:\\\0c:\\DJ mounts\\Média\\\0\0");
+        assert!(mount_list_contains(&paths, &wide("E:\\\0")));
+        assert!(mount_list_contains(
+            &paths,
+            &wide("C:\\DJ mounts\\Média\\\0")
+        ));
+        assert!(!mount_list_contains(&paths, &wide("C:\\DJ mounts\\\0")));
+        assert!(!mount_list_contains(
+            &paths,
+            &wide("C:\\DJ mounts\\Média\\Contents\\\0")
+        ));
+        assert!(!mount_list_contains(&paths, &wide("C:\\Other alias\\\0")));
+        assert!(!mount_list_contains(
+            &paths[..paths.len() - 1],
+            &wide("E:\\\0")
+        ));
+    }
 
     #[test]
     fn windows_sync_requires_an_external_physical_bus() {

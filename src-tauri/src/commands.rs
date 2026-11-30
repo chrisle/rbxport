@@ -1321,7 +1321,7 @@ pub async fn export_playlist<R: tauri::Runtime>(
     let progress_app = app.clone();
     let report = blocking("export_playlist", move || {
         let destination = std::path::Path::new(&destination);
-        let mut reservation = reserve_export(&progress_app, destination)?;
+        let mut reservation = reserve_export(&progress_app, destination, None)?;
         reservation.xdj_r1_support = xdj_r1_support.unwrap_or(false);
         let selection = playlist_export_selection(&state, &library, &share, destination, &playlist, delete_unlisted_music.unwrap_or(false))?;
         write_export_registered(&progress_app, destination, &selection, defaults.as_ref(), compatibility_format, &reservation)
@@ -1425,17 +1425,12 @@ pub async fn sync_devices<R: tauri::Runtime>(
             }
             unique.push(destination);
         }
-        // A saved selection can outlive a mount. Validate it against the
-        // same physical-device list used by Sync Manager before reserving it.
-        let external_mounts: std::collections::HashSet<_> = rbl_devices::list().into_iter()
-            .map(|device| device.mount_point)
-            .collect();
-        let reservations: Vec<_> = destinations.iter().map(|path| {
+        let volumes = capture_sync_destinations(&destinations, || {
+            rbl_devices::list().into_iter().map(|device| device.mount_point).collect()
+        });
+        let reservations: Vec<_> = destinations.iter().zip(volumes).map(|(path, volume)| {
             let path = std::path::Path::new(path);
-            if !external_mounts.contains(path) {
-                return Err(AppError::internal("The selected sync destination is not a connected external drive."));
-            }
-            reserve_export(&app, path).map(|mut ticket| {
+            reserve_export(&app, path, Some(volume?)).map(|mut ticket| {
                 ticket.verify_all = verify_all.unwrap_or(false);
                 ticket.xdj_r1_support = xdj_r1_support.unwrap_or(false);
                 ticket
@@ -1702,7 +1697,7 @@ pub async fn export_tracks_to_device<R: tauri::Runtime>(
     let progress_app = app.clone();
     let report = blocking("export_tracks_to_device", move || {
         let stick = std::path::Path::new(&destination);
-        let mut reservation = reserve_export(&progress_app, stick)?;
+        let mut reservation = reserve_export(&progress_app, stick, None)?;
         reservation.xdj_r1_support = xdj_r1_support.unwrap_or(false);
         let selection = track_export_selection(&state, &library, &share, stick, &tracks)?;
         write_export_registered(&progress_app, stick, &selection, defaults.as_ref(), compatibility_format, &reservation)
@@ -2226,12 +2221,42 @@ impl<R: tauri::Runtime> Drop for ExportReservation<R> {
     }
 }
 
-fn reserve_export<R: tauri::Runtime>(app: &tauri::AppHandle<R>, destination: &std::path::Path) -> AppResult<ExportReservation<R>> {
-    if rbl_db::is_rekordbox_app_running() { return Err(AppError::new(ErrorKind::ReadOnly, "Quit rekordbox before syncing this USB.")); }
+fn capture_export_volume(destination: &std::path::Path) -> AppResult<rbl_core::durable::VolumeIdentity> {
     if !destination.is_dir() {
         return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected. It may have been unplugged or renamed."));
     }
-    let volume = rbl_core::durable::VolumeIdentity::capture(destination).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))?;
+    rbl_core::durable::VolumeIdentity::capture(destination).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))
+}
+
+fn capture_sync_destinations(
+    destinations: &[String],
+    external_mounts: impl FnOnce() -> std::collections::HashSet<std::path::PathBuf>,
+) -> Vec<AppResult<rbl_core::durable::VolumeIdentity>> {
+    // Keep the same directory handles from before enumeration through export.
+    // The mount path can be reused between the scan and job reservation.
+    let paths = destinations.iter().map(std::path::Path::new);
+    let captured: Vec<_> = paths.clone().map(capture_export_volume).collect();
+    let external_mounts = external_mounts();
+    paths.zip(captured).map(|(path, volume)| {
+        let volume = volume?;
+        if !external_mounts.contains(path) {
+            return Err(AppError::new(ErrorKind::NotFound, "The selected sync destination is not a connected external drive."));
+        }
+        volume.check(path).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))?;
+        Ok(volume)
+    }).collect()
+}
+
+fn reserve_export<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    destination: &std::path::Path,
+    verified_volume: Option<rbl_core::durable::VolumeIdentity>,
+) -> AppResult<ExportReservation<R>> {
+    if rbl_db::is_rekordbox_app_running() { return Err(AppError::new(ErrorKind::ReadOnly, "Quit rekordbox before syncing this USB.")); }
+    let volume = match verified_volume {
+        Some(volume) => volume,
+        None => capture_export_volume(destination)?,
+    };
     let path = destination.to_string_lossy().into_owned();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let id = NEXT_EXPORT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
@@ -5272,6 +5297,28 @@ pub async fn filter_values(
 mod tests {
     use super::{device_dtos, expand_import_paths, read_analysis};
 
+    #[test]
+    fn sync_destination_keeps_the_identity_verified_during_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        let replaced = root.path().join("replaced");
+        let stable = root.path().join("stable");
+        let unlisted = root.path().join("unlisted");
+        for path in [&replaced, &stable, &unlisted] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let selected = [&replaced, &stable, &unlisted].map(|path| path.to_string_lossy().into_owned());
+        let captured = super::capture_sync_destinations(&selected, || {
+            std::fs::rename(&replaced, root.path().join("disconnected")).unwrap();
+            std::fs::create_dir(&replaced).unwrap();
+            [replaced, stable.clone()].into_iter().collect()
+        });
+        let [changed, verified, missing] = captured.as_slice() else { panic!("one result per destination"); };
+        let Err(changed) = changed else { panic!("reused mount must be refused"); };
+        assert!(changed.message.contains("The destination changed"));
+        verified.as_ref().unwrap().check(&stable).unwrap();
+        let Err(missing) = missing else { panic!("unlisted mount must be refused"); };
+        assert!(missing.message.contains("not a connected external drive"));
+    }
 
     #[test]
     fn missing_export_context_checks_each_selected_track_once_without_library_access() {
