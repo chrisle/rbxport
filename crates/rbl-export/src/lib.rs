@@ -28,6 +28,7 @@ mod playlist_order;
 mod prepared_audio;
 mod legacy_menus;
 mod legacy_recovery;
+mod loose_preview;
 pub use legacy_menus::{DeviceMenus, read_owned as read_device_menus};
 mod reconcile;
 mod verification;
@@ -1345,14 +1346,23 @@ fn export_cancellable_inner(
     // An explicit full check must not reuse a same-stamp local conversion or
     // probe. Ordinary sync continues to use shared preparation.
     let cache = cache.filter(|_| !verify_all);
-    let request = incremental::request(tracks, playlists, my_tags, options)?;
-    let source_revisions = incremental::inputs(tracks)?;
     let database_signatures = incremental::databases(destination)?;
     let generation_matches = previous.as_ref().and_then(|m| m.generation.as_ref())
         .is_some_and(|g| g.transform_version == incremental::TRANSFORM_VERSION && g.databases == database_signatures);
+    let preview_repairs = loose_preview::candidates(destination, previous.as_ref().filter(|_| generation_matches), cancelled);
+    if cancelled() { return Err(ExportError::Cancelled); }
+    let mut repaired_request = None;
+    if !preview_repairs.is_empty() {
+        let mut corrected = tracks.to_vec();
+        let _ = loose_preview::apply(destination, &mut corrected, &preview_repairs);
+        repaired_request = Some(corrected);
+    }
+    let request = incremental::request(repaired_request.as_deref().unwrap_or(tracks), playlists, my_tags, options)?;
+    let source_revisions = incremental::inputs(tracks)?;
     if let Some(old) = previous.as_ref().filter(|_| generation_matches) {
         if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs == source_revisions
             && !g.needs_source_analysis_recovery())
+            && preview_repairs.is_empty()
             && settings_files.is_empty() && !requested_audio_migration(destination, tracks, previous.as_ref())
             && incremental::receipts_match(destination, old.generation.as_ref().ok_or_else(|| ExportError::Conflict("Missing generation receipt".into()))?)? {
             return Ok(ExportReport {
@@ -1397,6 +1407,7 @@ fn export_cancellable_inner(
         return Err(ExportError::Conflict(format!("Not enough temporary space to sync safely: approximately {} bytes required while the previous library is retained", plan.peak_bytes)));
     }
     let (mut tracks, playlists, device_additions) = (plan.tracks, plan.playlists, plan.device_additions);
+    let applied_preview_repairs = loose_preview::apply(destination, &mut tracks, &preview_repairs);
     let mut source_contents_unchanged = BTreeSet::new();
     let mut inspected_source_hashes = BTreeMap::new();
     let recorded_sources: BTreeMap<_, _> = previous.as_ref().into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
@@ -2299,6 +2310,7 @@ fn export_cancellable_inner(
     report.tracks_updated += materialized;
     // Catch another writer changing a database while this export was staging.
     incremental::recheck();
+    loose_preview::recheck(destination, &preview_repairs, &applied_preview_repairs)?;
     for (path, expected) in &full_source_hashes {
         if file_hash_cancellable(path, cancelled)? != *expected { return Err(ExportError::Conflict("Source changed while it was being prepared".into())); }
     }

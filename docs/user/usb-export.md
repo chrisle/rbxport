@@ -204,6 +204,12 @@ ending in a dot or a space) is copied under `Contents/` instead, as rekordbox
 does. Export never deletes or replaces such a file, including when the track
 later leaves the selection or music cleanup is enabled.
 
+On macOS and Linux, a later export can also repair missing preview registration
+for loose tracks that RBXport previously analysed on the device, when its saved
+record still identifies the same source file and unchanged analysis. Audio and
+analysis bytes are preserved. Windows, rebound sources, and tracks without that
+record are left unchanged by this repair.
+
 ## Delete music outside playlists
 
 Off by default. When enabled, export removes RBXport-exported audio outside

@@ -1875,6 +1875,87 @@ mod tests {
         assert_eq!(collection_count(), before_collection);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn owned_loose_preview_registration_is_repaired_without_changing_files() {
+        let mut normal_repeat = None;
+        for (owned, initial_link) in [(true, 0xc0700), (true, 0), (false, 0)] {
+            let (_src, dest) = stick();
+            let root = dest.path();
+            let initial = device::read(root, Format::DeviceLibrary).unwrap();
+            let playlist = initial.nodes.iter().find(|node| node.name == "Friday").unwrap().id;
+            let wav = root.join("historical.wav");
+            write_test_wav(&wav);
+            let mut source = crate::analysis::usb_source(&wav).unwrap();
+            // The historical production add route omitted this metadata only.
+            source.metadata.content_link = initial_link;
+            rbl_export::add_in_place_to_playlist(root, Format::DeviceLibrary, playlist, &[source]).unwrap();
+            let manifest = rbl_export::Manifest::load(root).unwrap();
+            let entry = manifest.tracks.iter().find(|track| track.audio == "/historical.wav").unwrap();
+            assert_eq!(entry.library_id, 0);
+            assert!(entry.in_place);
+            assert_eq!(entry.preserved, Some(false));
+            assert_eq!(entry.analysis_extensions.len(), 3);
+            assert_eq!(entry.analysis_hashes.len(), 3);
+            assert_eq!(manifest.generation.as_ref().unwrap().device_sources[&entry.export_id].metadata.content_link, initial_link);
+            let track_id = entry.export_id;
+            let generation = manifest.generation.as_ref().unwrap();
+            let cached = &generation.device_sources[&track_id];
+            assert_eq!(cached.source_path, Path::new("historical.wav"));
+            let input = generation.inputs.get(&entry.source).unwrap().as_ref().unwrap();
+            assert!(input.identity.is_some());
+            assert_eq!(Some(input), rbl_export::incremental::revision_fresh(&wav).unwrap().as_ref());
+            for extension in ["DAT", "EXT", "2EX"] {
+                let relative = format!("{}/ANLZ0000.{extension}", entry.anlz_dir.trim_start_matches('/'));
+                let file = root.join(&relative);
+                assert_eq!(generation.outputs.get(&relative), Some(&rbl_export::incremental::copy_revision_fresh(&file).unwrap()));
+                assert_eq!(entry.analysis_hashes.get(extension), Some(&rbl_export::manifest::hash(&std::fs::read(file).unwrap())));
+            }
+            let before = device::read(root, Format::DeviceLibrary).unwrap();
+            let dat = root.join(before.track(track_id).unwrap().analysis_path.trim_start_matches('/'));
+            let files = [wav.clone(), dat.clone(), rbl_anlz::sibling(&dat, "EXT"), rbl_anlz::sibling(&dat, "2EX")];
+            let bytes: Vec<_> = files.iter().map(|path| std::fs::read(path).unwrap()).collect();
+            if !owned {
+                std::fs::remove_file(rbl_export::Manifest::path(root)).unwrap();
+            }
+            let catalog_links = || {
+                let bytes = std::fs::read(root.join("PIONEER/rekordbox/export.pdb")).unwrap();
+                let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+                let legacy = pdb.track_rows(pdb.table(rbl_pdb::PageType::Tracks).unwrap()).into_iter().find(|track| track.id == track_id).unwrap().content_link;
+                let db = rbl_onelibrary::ExportLibrary::open_read_only(&root.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+                let one: Option<u32> = db.connection().query_row("SELECT contentLink FROM content WHERE content_id = ?1", [track_id], |row| row.get(0)).unwrap();
+                (legacy, one)
+            };
+            assert_eq!(catalog_links(), (initial_link, (initial_link != 0).then_some(initial_link)));
+            let add = || tauri::async_runtime::block_on(device_playlist_add_files(
+                root.to_str().unwrap().into(), "deviceLibrary".into(), playlist.to_string(),
+                vec![rbl_index::folder::loose_id(&wav)], None,
+            ));
+            assert_eq!(add().unwrap().changed, 0);
+            assert_eq!(catalog_links(), if owned { (0xc0700, Some(0xc0700)) } else { (0, None) });
+            assert_eq!(device::read(root, Format::DeviceLibrary).unwrap(), before);
+            let one = device::read(root, Format::OneLibrary).unwrap();
+            assert_eq!(one.nodes, before.nodes);
+            assert_eq!(one.tracks, before.tracks);
+            assert_eq!(files.iter().map(|path| std::fs::read(path).unwrap()).collect::<Vec<_>>(), bytes);
+            if !owned { continue; } // Adoption without receipts retains the existing zero registration.
+            let catalogs = ["export.pdb", "exportLibrary.db"].map(|name| std::fs::read(root.join("PIONEER/rekordbox").join(name)).unwrap());
+            let repeat = rbl_export::add_in_place_to_playlist(root, Format::DeviceLibrary, playlist, &[
+                rbl_export::SourceTrack { source_path: wav.clone(), ..Default::default() },
+            ]).unwrap();
+            eprintln!("owned={owned} initial_link={initial_link:x} repeat_up_to_date={} builds={} copied={}", repeat.up_to_date, repeat.metrics.database_builds, repeat.bytes_copied);
+            assert!(repeat.up_to_date);
+            assert_eq!(repeat.metrics.database_builds, 0);
+            if initial_link != 0 {
+                normal_repeat = Some((repeat.up_to_date, repeat.metrics.database_builds));
+            } else {
+                assert_eq!((repeat.up_to_date, repeat.metrics.database_builds), normal_repeat.unwrap(), "repair adds no rebuild beyond the ordinary nonzero-row repeat");
+            }
+            assert_eq!(repeat.bytes_copied, 0);
+            assert_eq!(["export.pdb", "exportLibrary.db"].map(|name| std::fs::read(root.join("PIONEER/rekordbox").join(name)).unwrap()), catalogs);
+        }
+    }
+
     #[test]
     fn loose_wav_r1_option_defaults_off_and_enables_additional_library() {
         for enabled in [None, Some(true)] {

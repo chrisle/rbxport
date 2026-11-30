@@ -79,6 +79,10 @@ pub struct ExportMetadata {
     pub content_link: u32,
 }
 
+/// Local-file registration written by rekordbox for a locally analysed track.
+/// The device export uses [`device_content_link`] to retain its analysis flags.
+pub const CONTENT_LINK_LOCAL: u32 = 0x002c_0600;
+
 /// The `contentLink` rekordbox gives a track it exports, from the library
 /// row's `djmdContent.ContentLink`: the bits `0x000c_1600` kept and `0x100`
 /// set [OBS static: rekordbox 7.2.19 arm64,
