@@ -1281,6 +1281,8 @@ pub struct ExportOptions<'a> {
     /// their place, instead of being taken off. Export Playlist and Export
     /// Track add to a device as rekordbox's do; a SYNC leaves this off.
     pub keep_unlisted: bool,
+    /// Selected master playlists whose entry timestamps have invalid SQLite storage.
+    pub invalid_playlist_timestamps: Option<&'a BTreeSet<u64>>,
     pub db_id_override: Option<u64>,
     pub my_tag_master_db_id_override: Option<u32>,
 }
@@ -1404,7 +1406,7 @@ fn export_cancellable_inner(
     let _inspection = incremental::Inspection::new();
     let started = std::time::Instant::now();
     let requested_tracks = tracks;
-    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override, xdj_r1_support } = options;
+    let &ExportOptions { defaults, sync, compatibility, root, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override, xdj_r1_support, .. } = options;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));

@@ -64,7 +64,7 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
     crate::r1::protect(destination, previous)?;
     let on_disk = |bytes: u64| allocation(bytes, unit);
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
-    let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options.keep_unlisted, record)?;
+    let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options, record)?;
     let estimate = crate::estimate::estimate_inspected(
         destination, db_id, &tracks, false, options.compatibility, previous, Some(before), options.cache, unit,
     );
@@ -342,6 +342,69 @@ mod tests {
         Manifest { db_id: 456, ..manifest }.save(root.path()).unwrap();
         unverified(estimate(123).unwrap_err());
         assert_eq!(Manifest::load(root.path()).unwrap().db_id, 456);
+    }
+
+    #[test]
+    fn invalid_entry_timestamps_protect_first_adoption_and_allow_an_owned_empty_retry() {
+        let device = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let track = track(source.path(), 42, 4096);
+        let selected = SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() };
+        let sync = crate::SyncSource { db_id: 123, ..Default::default() };
+        let invalid = [selected.id].into();
+        let options = ExportOptions { sync: Some(&sync), invalid_playlist_timestamps: Some(&invalid), ..Default::default() };
+        let tracks = &[track];
+        let playlists = std::slice::from_ref(&selected);
+        let preview_device = || preview(device.path(), tracks, playlists, &[], &options);
+        let write_device = || crate::export_with_options(device.path(), tracks, playlists, &[], &options, &mut |_| {});
+
+        assert_eq!(preview_device().unwrap().playlists[0].device_id, 0);
+        let empty = SourcePlaylist { track_indices: vec![], ..selected.clone() };
+        let first = crate::export_with_options(device.path(), &[], &[empty], &[], &options, &mut |_| {}).unwrap();
+        assert!(first.verified);
+        assert!(Manifest::load(device.path()).unwrap().baseline.is_some());
+        assert_ne!(preview_device().unwrap().playlists[0].device_id, 0);
+
+        let foreign = tempfile::tempdir().unwrap();
+        let catalog = foreign.path().join("PIONEER/rekordbox/exportLibrary.db");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        let mut builder = rbl_onelibrary::build::Builder::create(&catalog).unwrap();
+        builder.add_playlist_node(1, "Set", 0, 1, false).unwrap();
+        let audio = "/Contents/Device-only.mp3";
+        let media = crate::under(foreign.path(), audio);
+        std::fs::create_dir_all(media.parent().unwrap()).unwrap();
+        std::fs::write(&media, [1_u8; 128]).unwrap();
+        builder.add_track(&rbl_onelibrary::build::Track {
+            content_id: 1, title: "Device only".into(), path: audio.into(), file_name: "Device-only.mp3".into(),
+            ..Default::default()
+        }).unwrap();
+        builder.add_to_playlist(1, 1, 1).unwrap();
+        builder.finish("Device", "2026-11-30", 124).unwrap();
+        let record = catalog.with_file_name("playlists3Plus.sync");
+        std::fs::write(&record, b"<Sync DBID=\"123\" AutomaticSync=\"0\"><Playlists><NODE Id=\"A\" Dev_ID=\"1\" Attribute=\"0\" CheckType=\"1\" Timestamp=\"1791846371399\"/></Playlists></Sync>").unwrap();
+        let before = [&catalog, &record, &media].map(|path| std::fs::read(path).unwrap());
+        let refused = |error: crate::ExportError| {
+            assert!(matches!(error, crate::ExportError::Conflict(ref message)
+                if message.contains("existing USB copy because the library entry timestamps could not be read")), "{error}");
+        };
+        let check_foreign = || {
+            let receipt = std::fs::read(Manifest::path(foreign.path())).ok();
+            refused(preview(foreign.path(), tracks, playlists, &[], &options).unwrap_err());
+            refused(crate::export_with_options(foreign.path(), tracks, playlists, &[], &options, &mut |_| {}).unwrap_err());
+            assert_eq!([&catalog, &record, &media].map(|path| std::fs::read(path).unwrap()), before);
+            assert_eq!(std::fs::read(Manifest::path(foreign.path())).ok(), receipt);
+        };
+        check_foreign();
+        let legacy: Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "db_id": 123, "written": "",
+            "playlists": [{"export_id": 1, "library_id": 10, "name": "Set"}],
+        })).unwrap();
+        legacy.save(foreign.path()).unwrap();
+        check_foreign();
+
+        let report = write_device().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.tracks, 1);
     }
 
     #[test]

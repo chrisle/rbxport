@@ -1638,11 +1638,13 @@ pub async fn estimate_sync(
                 let plan = match &selection {
                     Err(e) => Err(rbl_export::ExportError::Conflict(e.full_message())),
                     Ok(selection) => {
-                        let options = rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), sync: Some(&selection.sync), compatibility: compatibility_format,
-                            cache: Some(&EXPORT_CACHE), ..Default::default() };
                         selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), false)
                             .map_err(|e| rbl_export::ExportError::Conflict(e.to_string()))
-                            .and_then(|selection| rbl_export::plan::preview(std::path::Path::new(&path), &selection.tracks, &selection.playlists, &selection.my_tags, &options))
+                            .and_then(|selection| {
+                                let options = rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), sync: Some(&selection.sync), compatibility: compatibility_format,
+                                    cache: Some(&EXPORT_CACHE), invalid_playlist_timestamps: Some(&selection.invalid_playlist_timestamps), ..Default::default() };
+                                rbl_export::plan::preview(std::path::Path::new(&path), &selection.tracks, &selection.playlists, &selection.my_tags, &options)
+                            })
                     }
                 };
                 let (found, net, peak, database_bytes, asset_bytes, unknown_size, kept_existing, approximate, error) = match plan {
@@ -1830,6 +1832,7 @@ pub(crate) fn source_my_tag(tag: &rbl_db::export_info::MyTagRow) -> rbl_export::
 pub(crate) struct ExportSelection {
     pub tracks: Vec<rbl_export::SourceTrack>,
     pub playlists: Vec<rbl_export::SourcePlaylist>,
+    invalid_playlist_timestamps: std::collections::BTreeSet<u64>,
     /// Every My Tag of the library, listed on the stick whole as rekordbox
     /// lists them.
     pub my_tags: Vec<rbl_export::SourceMyTag>,
@@ -2028,7 +2031,7 @@ impl ExportSelection {
                 };
                 track_indices.push(at);
             }
-            let entries_changed_ms = entries_changed.get(&id).copied();
+            let entries_changed_ms = entries_changed.latest.get(&id).copied();
             source_playlists.push(rbl_export::SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id, name, track_indices, entries_changed_ms });
         }
         for row in loose_rows {
@@ -2067,7 +2070,7 @@ impl ExportSelection {
         // the ancestors were gathered in id order (#315).
         let rank = tree_rank(&tree_view);
         source_playlists.sort_by_key(|p| rank.get(&p.id).copied().unwrap_or(usize::MAX));
-        Ok(Self { tracks, playlists: source_playlists, my_tags, sync, keep_unlisted: false })
+        Ok(Self { tracks, playlists: source_playlists, invalid_playlist_timestamps: entries_changed.invalid_storage, my_tags, sync, keep_unlisted: false })
     }
 
     /// This selection with the loose tracks a stick's record names added,
@@ -2644,6 +2647,7 @@ fn write_export(
             compatibility: compatibility_format,
             root: preferred_root,
             keep_unlisted: selection.keep_unlisted,
+            invalid_playlist_timestamps: Some(&selection.invalid_playlist_timestamps),
             db_id_override: None,
             my_tag_master_db_id_override: None,
             settings_files: &imported_settings,
@@ -5335,7 +5339,7 @@ mod tests {
                 SourcePlaylist { id: 8, name: "Play".into(), parent_id: 7, track_indices: vec![0, 0, 2, usize::MAX], ..Default::default() },
                 SourcePlaylist { id: 9, name: "Play".into(), track_indices: vec![0, 1], ..Default::default() },
             ],
-            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false,
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, invalid_playlist_timestamps: Default::default(),
         };
         let files = super::missing_export_files(&selection, |path| {
             checked.set(checked.get() + 1);
@@ -5359,7 +5363,7 @@ mod tests {
                 SourcePlaylist { id: 8, parent_id: 7, name: "Play".into(), track_indices: vec![0], ..Default::default() },
                 SourcePlaylist { id: 9, parent_id: 99, name: "Other".into(), track_indices: vec![0], ..Default::default() },
             ],
-            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false,
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, invalid_playlist_timestamps: Default::default(),
         };
         let files = super::missing_export_files(&selection, |_| false);
         assert_eq!(files[0].title, "Untitled track");

@@ -5,7 +5,7 @@
 //! paths of a cloud-synced file are looked at once per export, and the index
 //! would carry them for 38,681 rows to answer for 61.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -120,13 +120,15 @@ pub fn cloud_db_id(conn: &Connection) -> Result<u32> {
 /// can set the value against a stick rekordbox made to tell whether the
 /// library's playlist changed since.
 ///
-/// A playlist with no entries, or with one whose time does not read, is
-/// left out: there is nothing to compare.
-pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<HashMap<u64, u64>> {
+/// A playlist with no entries, or with a relevant time that cannot be
+/// parsed, has no latest change. Invalid SQLite storage is reported
+/// separately so export can protect a matching foreign device playlist.
+pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<PlaylistEntryChanges> {
     let mut out: HashMap<u64, u64> = HashMap::new();
     if !has_table(conn, "djmdSongPlaylist") {
-        return Ok(out);
+        return Ok(PlaylistEntryChanges::default());
     }
+    let mut invalid_storage = BTreeSet::new();
     let mut unreadable: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
     for chunk in ids.chunks(900) {
@@ -136,17 +138,24 @@ pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<HashMa
              WHERE PlaylistID IN ({marks})"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+            let time = |column: usize| {
+                Ok::<_, rusqlite::Error>(match r.get_ref(column)?.as_str_or_null() {
+                    Ok(stamp) => (stamp.and_then(rbl_core::time::parse_millis), false),
+                    Err(_) => (None, true),
+                })
+            };
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, time(2)?, time(3)?))
         })?;
-        let time = |stamp: Option<&str>| stamp.and_then(rbl_core::time::parse_millis);
         for row in rows {
-            let (playlist, deleted, created, updated) = row?;
+            let (playlist, deleted, (created, invalid_created), (updated, invalid_updated)) = row?;
             let Ok(playlist) = playlist.trim().parse::<u64>() else { continue };
-            let updated = time(updated.as_deref());
+            if invalid_created || invalid_updated {
+                invalid_storage.insert(playlist);
+            }
             let at = if deleted {
                 updated
             } else {
-                time(created.as_deref()).zip(updated).map(|(created, updated)| created.max(updated))
+                created.zip(updated).map(|(created, updated)| created.max(updated))
             };
             match at {
                 Some(at) => {
@@ -160,7 +169,14 @@ pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<HashMa
         }
     }
     out.retain(|playlist, _| !unreadable.contains(playlist));
-    Ok(out)
+    Ok(PlaylistEntryChanges { latest: out, invalid_storage })
+}
+
+#[derive(Debug, Default)]
+pub struct PlaylistEntryChanges {
+    pub latest: HashMap<u64, u64>,
+    /// Playlist IDs with a timestamp column that cannot be read as optional UTF-8 text.
+    pub invalid_storage: BTreeSet<u64>,
 }
 
 /// What one exported track needs that the index does not hold.
@@ -434,7 +450,9 @@ mod tests {
                 ('8', '2026-10-12 23:06:12.000 +00:00', '2026-10-12 23:06:12.000 +00:00', 0);",
         )
         .unwrap();
-        let changed = playlist_entries_changed(&conn, &[3_498_738_517, 5, 6, 7, 8, 9]).unwrap();
+        let changes = playlist_entries_changed(&conn, &[3_498_738_517, 5, 6, 7, 8, 9]).unwrap();
+        assert!(changes.invalid_storage.is_empty());
+        let changed = changes.latest;
         let at = |stamp: &str| rbl_core::time::parse_millis(stamp).unwrap();
         assert_eq!(changed.get(&3_498_738_517), Some(&1_791_846_371_399), "the record's Timestamp");
         assert_eq!(changed.get(&5), Some(&at("2026-10-12 23:40:00.000 +00:00")), "a removal in the middle moves it");
@@ -442,6 +460,42 @@ mod tests {
         assert_eq!(changed.get(&7), Some(&(1_791_846_371_399 - 2 * 3_600_000)), "an older row's local offset");
         assert!(!changed.contains_key(&8), "a time with no offset is not guessed at");
         assert!(!changed.contains_key(&9), "no entries");
+    }
+
+    #[test]
+    fn unreadable_entry_times_only_omit_the_affected_playlist_timestamp() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdSongPlaylist (
+                PlaylistID TEXT, created_at DATETIME, updated_at DATETIME, rb_local_deleted INTEGER
+             );",
+        )
+        .unwrap();
+        let empty = playlist_entries_changed(&conn, &[1]).unwrap();
+        assert!(empty.latest.is_empty() && empty.invalid_storage.is_empty());
+
+        conn.execute_batch(
+            "INSERT INTO djmdSongPlaylist VALUES
+                ('1', '2026-10-12 23:06:11.399 +00:00', 1791846371399, 0),
+                ('1', '2026-10-12 23:18:03.154 +00:00', '2026-10-12 23:18:03.154 +00:00', 0),
+                ('2', x'FF', '2026-10-12 23:06:11.399 +00:00', 0),
+                ('3', '2026-10-12 23:06:11.399 +00:00', '2026-10-12 23:06:11.399 +00:00', 0),
+                ('4', 1791846371399, '2026-10-12 23:18:03.154 +00:00', 1),
+                ('5', '2026-10-12 23:06:11.399 +00:00', '2026-10-12 23:06:11.399 +00:00', 'invalid'),
+                ('6', CAST(x'FF' AS TEXT), NULL, 0),
+                ('7', NULL, '2026-10-12 23:06:11.399 +00:00', 0);",
+        )
+        .unwrap();
+        let changes = playlist_entries_changed(&conn, &[1, 2, 3, 4, 6, 7]).unwrap();
+        assert_eq!(changes.invalid_storage, [1, 2, 4, 6].into());
+        let changed = changes.latest;
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed.get(&3), Some(&1_791_846_371_399));
+        assert_eq!(changed.get(&4), Some(&1_791_847_083_154));
+        assert!(matches!(
+            playlist_entries_changed(&conn, &[5]),
+            Err(crate::DbError::Sqlite(rusqlite::Error::InvalidColumnType(1, _, _)))
+        ));
     }
 
     #[test]

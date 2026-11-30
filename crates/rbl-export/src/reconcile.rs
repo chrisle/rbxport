@@ -3,7 +3,7 @@
 use crate::{
     snapshot::{Library, Snapshot},
     sync_record::SyncRecord,
-    DeviceTrack, ExportError, Manifest, Result, SourcePlaylist, SourceTrack,
+    DeviceTrack, ExportError, ExportOptions, Manifest, Result, SourcePlaylist, SourceTrack,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -77,7 +77,7 @@ pub fn prepare(
     tracks: &[SourceTrack],
     playlists: &[SourcePlaylist],
     db_id: u64,
-    keep_unlisted: bool,
+    options: &ExportOptions<'_>,
     record: Option<&SyncRecord>,
 ) -> Result<Prepared> {
     // The library's entries, by track key, before any track is tied to the
@@ -105,20 +105,51 @@ pub fn prepare(
     let Some(current) = before.merged_library_above(recorded) else {
         return Ok(Prepared { tracks, playlists, device_additions: BTreeSet::new() });
     };
+    identify_playlists(&mut playlists, previous, record, before);
+    if let Some(invalid) = options.invalid_playlist_timestamps {
+        protect_foreign_membership(before, previous, db_id, &playlists, invalid)?;
+    }
     let existing_sources = sources(root, before)?;
     identify_tracks(&mut tracks, before, previous, db_id, &existing_sources);
-    identify_playlists(&mut playlists, previous, record, before);
     let (mut additions, dropped) = device_additions(before, previous, &keys, &playlists);
     if previous.is_none() {
         additions.extend(rekordbox_device_additions(before, record, &tracks, &playlists));
     }
     let kept: BTreeSet<u32> = additions.values().flatten().flatten().copied().collect();
-    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, keep_unlisted, &kept, &dropped)?;
+    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, options.keep_unlisted, &kept, &dropped)?;
     keep_device_additions(&tracks, &mut playlists, &additions)?;
-    if keep_unlisted {
+    if options.keep_unlisted {
         keep_stick_order(&mut playlists, previous);
     }
     Ok(Prepared { tracks, playlists, device_additions: additions.into_keys().collect() })
+}
+
+/// Unknown change times cannot authorize replacing foreign playlist entries.
+/// Even matching source rows can be skipped before publication if their audio
+/// fails, so a verified empty device playlist is the only safe foreign match.
+fn protect_foreign_membership(
+    before: &Snapshot,
+    previous: Option<&Manifest>,
+    db_id: u64,
+    playlists: &[SourcePlaylist],
+    invalid: &BTreeSet<u64>,
+) -> Result<()> {
+    let possible_owner = previous.filter(|m| m.db_id == db_id);
+    for p in playlists.iter().filter(|p| p.device_id != 0 && !p.device_only && !p.folder && invalid.contains(&p.id)) {
+        let owned = possible_owner.is_some_and(|m| {
+            m.playlists.iter().any(|old| {
+                old.export_id == p.device_id && old.library_id == p.id && !old.device_only && !old.folder
+            }) && m.baseline.as_ref().is_some_and(|baseline| stick_now(baseline, p.device_id).is_some())
+        });
+        if owned || stick_now(before, p.device_id).is_some_and(|members| members.is_empty()) {
+            continue;
+        }
+        return Err(ExportError::Conflict(format!(
+            "Cannot safely sync playlist '{}' over its existing USB copy because the library entry timestamps could not be read",
+            p.name,
+        )));
+    }
+    Ok(())
 }
 
 /// What [`prepare`] makes of a selection.
