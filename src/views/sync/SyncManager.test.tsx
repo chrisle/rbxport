@@ -1391,6 +1391,31 @@ it("passes the full integrity check set in Preferences to the backend", async ()
   expect(syncDevices.mock.calls[0]?.[7]).toBe(true);
 });
 
+it("keeps an incomplete conversion estimate out of capacity projections and allows sync", async () => {
+  vi.useFakeTimers();
+  estimateSync.mockResolvedValueOnce([{
+    path: "/Volumes/USB B", copyBytes: 40 * 1024 ** 3, reuseBytes: 0, freeBytes: 0,
+    tracksNew: 1, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0,
+    approximate: true, unknownSize: true, peakBytes: 40 * 1024 ** 3, enoughSpace: false,
+  }]);
+  click(box("Closing")); click(box("USB B")); await settle();
+  const storage = host.querySelector('[aria-label="USB B storage used"]');
+  const measured = storage?.getAttribute("aria-valuenow");
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(host.textContent).toContain("Space estimate is incomplete");
+  expect(host.textContent).not.toContain("more than fits");
+  expect(host.textContent).not.toContain("to add");
+  expect(host.textContent).not.toContain("Needs ");
+  expect(host.textContent).not.toContain("left after sync");
+  expect(host.textContent).not.toContain("Not enough temporary space");
+  expect(storage?.getAttribute("aria-valuenow")).toBe(measured);
+  expect(storage?.getAttribute("aria-valuetext")).not.toContain("left after sync");
+  expect(storage?.querySelectorAll("span")).toHaveLength(1);
+  expect(syncButton()?.disabled).toBe(false);
+  click(syncButton()); await settle();
+  expect(syncDevices.mock.calls[0]?.[1]).toEqual(["/Volumes/USB B"]);
+});
+
 it("excludes only a stick without enough temporary space, even when the final files fit", async () => {
   vi.useFakeTimers();
   estimateSync.mockImplementation((_playlists: string[], destinations: string[]) => Promise.resolve(destinations.map(path => ({

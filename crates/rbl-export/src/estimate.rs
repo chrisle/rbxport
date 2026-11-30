@@ -125,8 +125,14 @@ pub(crate) fn estimate_inspected(
         let conversion = compatibility
             .filter(|_| !track.device.as_ref().is_some_and(|d| d.preserve))
             .map(CompatibilityFormat::audio)
-            .filter(|_| cache.map_or_else(|| rbl_audio::compatibility::needs_conversion(&track.source_path).unwrap_or(false), |cache| cache.needs_conversion(&track.source_path).unwrap_or(false)));
-        let profile = conversion.map_or("", rbl_audio::compatibility::Format::profile);
+            .and_then(|target| {
+                let properties = match cache {
+                    Some(cache) => cache.properties(&track.source_path).ok(),
+                    None => rbl_audio::compatibility::inspect(&track.source_path).ok(),
+                }?;
+                (!properties.compatible).then_some((target, properties))
+            });
+        let profile = conversion.as_ref().map_or("", |(target, _)| target.profile());
         let carried = recorded.get(&key).copied();
         // The stick's own copy of a track another writer exported from this
         // library, which the sync keeps as it is (`adopted_paths`).
@@ -160,10 +166,13 @@ pub(crate) fn estimate_inspected(
         } else {
             result.tracks_new += 1;
         }
-        let copied = conversion.map_or(size, |target| {
-            if let Some(size) = cache.and_then(|cache| cache.converted_size(&track.source_path, target)) { return size; }
-            let duration = cache.and_then(|cache| cache.properties(&track.source_path).ok())
-                .and_then(|p| p.frames.zip(p.sample_rate.filter(|rate| *rate > 0)))
+        let copied = conversion.as_ref().map_or(size, |(target, properties)| {
+            let exact = cache.and_then(|cache| cache.converted_size(&track.source_path, *target))
+                .or_else(|| properties.converted_pcm_bytes(*target));
+            if let Some(bytes) = exact { return bytes; }
+            // A duration estimate is not a safe basis for refusing the sync.
+            result.approximate = true;
+            let duration = properties.frames.zip(properties.sample_rate.filter(|rate| *rate > 0))
                 .map_or(u64::from(track.duration_sec), |(frames, rate)| frames.div_ceil(u64::from(rate)));
             match target {
                 rbl_audio::compatibility::Format::Wav | rbl_audio::compatibility::Format::Aiff => duration.saturating_add(1).saturating_mul(44_100 * 4).saturating_add(4096),
@@ -173,7 +182,6 @@ pub(crate) fn estimate_inspected(
         result.copy_bytes += copied;
         result.copy_allocated += crate::plan::allocation(copied, unit);
         result.actions.insert(key, if conversion.is_some() { AudioAction::Convert } else { AudioAction::Copy });
-        result.approximate |= conversion.is_some();
     }
 
     if let Some(manifest) = previous.as_ref() {

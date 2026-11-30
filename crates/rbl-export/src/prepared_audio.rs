@@ -1023,7 +1023,7 @@ mod tests {
             ..Default::default()
         };
         let converted = crate::ExportOptions {
-            compatibility: Some(CompatibilityFormat::Aiff),
+            compatibility: Some(CompatibilityFormat::Mp3),
             ..Default::default()
         };
         let empty = crate::Manifest {

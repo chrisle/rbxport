@@ -1580,15 +1580,16 @@ fn export_cancellable_inner(
                                 rbl_audio::compatibility::convert_observed(&track.source_path, &audio_dest, target, &mut |done, total| {
                                     progress(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
                                     !cancelled()
-                                }).map_err(|e| std::io::Error::other(format!("{}: {e}", track.title)))
+                                }).map_err(|error| conversion_write_error(error, &track.title))
                             }
+                            Err(ExportError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull => Err(error),
                             Err(e) => Err(std::io::Error::other(e.to_string())),
                         }
                     } else {
                         rbl_audio::compatibility::convert_observed(&track.source_path, &audio_dest, target, &mut |done, total| {
                             progress(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
                             !cancelled()
-                        }).map_err(|e| std::io::Error::other(format!("{}: {e}", track.title)))
+                        }).map_err(|error| conversion_write_error(error, &track.title))
                     }
                 },
                 None => copy_staged_observed(&track.source_path, &audio_dest, &mut |done, total| {
@@ -2960,6 +2961,23 @@ pub fn copy_my_settings(destination: &Path, source: &Path) -> Result<usize> {
 fn fail_track(report: &mut ExportReport, track: &SourceTrack, reason: &str) {
     tracing::warn!(title = %track.title, path = %track.source_path.display(), %reason, "track left out of the export");
     report.failed.push(format!("{}: {reason}", track.title));
+}
+
+#[cfg(test)]
+#[test]
+fn conversion_storage_full_is_an_export_stopping_error() {
+    let error = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    let propagated = conversion_write_error(rbl_audio::AudioError::Io(error), "Track");
+    assert_eq!(propagated.kind(), std::io::ErrorKind::StorageFull);
+}
+
+// Out-of-space must abort staged publication, including direct conversion
+// when the preview could not know the size of the encoded output.
+fn conversion_write_error(error: rbl_audio::AudioError, title: &str) -> std::io::Error {
+    match error {
+        rbl_audio::AudioError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => error,
+        error => std::io::Error::other(format!("{title}: {error}")),
+    }
 }
 
 fn context(what: String) -> impl Fn(std::io::Error) -> std::io::Error {

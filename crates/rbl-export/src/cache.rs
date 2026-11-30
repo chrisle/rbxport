@@ -243,7 +243,7 @@ impl PreparationCache {
     /// Discard receipts after an explicit content check detects a revision
     /// that file information cannot distinguish. Keep files open consumers use.
     pub fn invalidate(&self, source: &Path) -> Result<()> {
-        for profile in ["original-v1", "probe-v2", "source-hash-v1", "pcm16-44100-stereo-v1", "pcm16be-44100-stereo-v1", "mp3-320-44100-stereo-v1"] {
+        for profile in ["original-v1", "probe-v2", "probe-v3", "source-hash-v1", "pcm16-44100-stereo-v1", "pcm16be-44100-stereo-v1", "mp3-320-44100-stereo-v1"] {
             let (key, _) = Self::key(source, profile)?;
             let gate = self.gates.lock().map_err(|e| std::io::Error::other(e.to_string()))?
                 .entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
@@ -269,7 +269,7 @@ impl PreparationCache {
     }
 
     pub fn properties(&self, source: &Path) -> Result<rbl_audio::compatibility::AudioProperties> {
-        let (key, revision) = Self::key(source, "probe-v2")?;
+        let (key, revision) = Self::key(source, "probe-v3")?;
         let mut probes = self.probes.lock().map_err(|e| std::io::Error::other(e.to_string()))?;
         if let Some(value) = probes.get(&key) { return Ok(value.clone()); }
         let path = self.root.join(format!("{key}.probe"));

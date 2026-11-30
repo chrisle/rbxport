@@ -752,7 +752,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         for (const path of destinations) {
           const measured = estimates.get(path);
           const current = currentDevices.find(device => device.path === path);
-          if (measured && current && measured.volumeId === current.volumeId && measured.estimate.enoughSpace === false) {
+          if (measured && current && measured.volumeId === current.volumeId && !measured.estimate.unknownSize && measured.estimate.enoughSpace === false) {
             ineligible.set(path, t("Not enough temporary space to sync safely"));
           }
         }
@@ -1150,7 +1150,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               // takes off: the stick's own copies are already in "used".
               const measured = on ? estimates.get(device.path) : undefined;
               const estimate = measured?.volumeId === device.volumeId ? measured?.estimate : undefined;
-              const net = estimate?.netAdditionalBytes ?? (estimate ? estimate.copyBytes - estimate.freeBytes : 0);
+              const knownSize = estimate !== undefined && !estimate.unknownSize;
+              const net = knownSize ? (estimate.netAdditionalBytes ?? estimate.copyBytes - estimate.freeBytes) : 0;
               const adding = Math.max(0, net);
               const freeing = Math.max(0, -net);
               const projectedFree = estimate?.projectedFreeBytes ?? Math.max(0, device.freeBytes - net);
@@ -1158,7 +1159,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               const addPercent = usedPercent !== null && device.totalBytes > 0 ? Math.min(100 - usedPercent, adding / device.totalBytes * 100) : 0;
               const overBy = adding - device.freeBytes;
               const approx = estimate?.approximate ? "~" : "";
-              const estimateTitle = estimate ? [
+              const estimateTitle = knownSize ? [
                 t("{count} tracks to copy ({size})", { count: estimate.tracksNew + estimate.tracksChanged, size: formatSpace(estimate.copyBytes) || "0 MB" }),
                 t("{count} already on the stick ({size})", { count: estimate.tracksKept, size: formatSpace(estimate.reuseBytes) || "0 MB" }),
                 t("{count} to remove ({size})", { count: estimate.tracksRemoved, size: formatSpace(estimate.freeBytes) || "0 MB" }),
@@ -1188,7 +1189,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                   <div className={styles.spaceBar} role={freePercent === null ? "img" : "meter"}
                     aria-label={`${device.name} storage used`} aria-valuemin={usedPercent === null ? undefined : 0}
                     aria-valuemax={usedPercent === null ? undefined : 100} aria-valuenow={retainedPercent === null ? undefined : Math.min(100, retainedPercent + addPercent)}
-                    aria-valuetext={usedPercent === null ? t("Space unknown") : estimate ? t("{used} used now; {free} left after sync", { used, free: `${approx}${formatSpace(projectedFree) || "0 MB"}` }) : t("{used} used; {free}", { used, free })} title={estimateTitle ? `${free}\n${estimateTitle}` : free}>
+                    aria-valuetext={usedPercent === null ? t("Space unknown") : knownSize ? t("{used} used now; {free} left after sync", { used, free: `${approx}${formatSpace(projectedFree) || "0 MB"}` }) : t("{used} used; {free}", { used, free })} title={estimateTitle ? `${free}\n${estimateTitle}` : free}>
                     {retainedPercent !== null ? <span style={{ width: `${retainedPercent}%` }} /> : null}
                     {addPercent > 0 ? <span className={styles.pending} data-over={overBy > 0 || undefined} style={{ width: `${addPercent}%` }} /> : null}
                   </div>
@@ -1202,8 +1203,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                   </div>
                   {on && estimatesLoading ? <p className={styles.estimate} aria-live="polite">{t("Calculating space…")}</p> : estimate?.error ? <p className={styles.estimate} aria-live="polite">{estimate.error}</p> : estimate ? <p className={styles.estimate} aria-live="polite">
                     {estimate.unknownSize ? t("Space estimate is incomplete") : t("{space} left after sync", { space: `${approx}${formatSpace(projectedFree) || "0 MB"}` })}
-                    {estimate.peakBytes !== undefined ? ` · ${t("Needs {space} free while syncing", { space: `${approx}${formatSpace(estimate.peakBytes) || "0 MB"}` })}` : ""}
-                    {estimate.enoughSpace === false ? <span role="alert"> · {t("Not enough temporary space to sync safely")}</span> : null}
+                    {knownSize && estimate.peakBytes !== undefined ? ` · ${t("Needs {space} free while syncing", { space: `${approx}${formatSpace(estimate.peakBytes) || "0 MB"}` })}` : ""}
+                    {knownSize && estimate.enoughSpace === false ? <span role="alert"> · {t("Not enough temporary space to sync safely")}</span> : null}
                     {(estimate.keptExisting ?? 0) > 0 ? ` · ${t("{count} existing tracks kept because their sources are unavailable", { count: estimate.keptExisting ?? 0 })}` : ""}
                   </p> : null}
                   {job ? <div className={styles.exportProgress} data-state={job.state}>

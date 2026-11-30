@@ -197,7 +197,7 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
         recorded.get(&key).is_some_and(|old| estimate.actions.get(&key).is_some_and(|a| matches!(a, crate::estimate::AudioAction::Copy | crate::estimate::AudioAction::Convert))
             && incremental::revision(&t.source_path).is_ok_and(|r| r.is_some_and(|r| r.size == old.size)))
     });
-    let unknown_size = uncertain_overlap || uncertain_revisions || estimate.uncertain_adoption_bytes > 0 || (options.compatibility.is_some() && tracks.iter().any(|t| t.duration_sec == 0 && !t.device.as_ref().is_some_and(|d| d.preserve)));
+    let unknown_size = uncertain_overlap || uncertain_revisions || estimate.uncertain_adoption_bytes > 0 || estimate.approximate;
     Ok(SyncPlan { tracks, playlists, approximate: true, estimate, database_bytes, asset_bytes, peak_bytes, overlap_bytes,
         net_additional_bytes: i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX }), unknown_size, kept_existing, device_additions })
 }
@@ -275,6 +275,42 @@ mod tests {
         std::fs::write(base.with_extension("2EX"), vec![4_u8; 150_000]).unwrap();
         SourceTrack { id, source_path: source, title: format!("Track {id}"), artist: "Artist".into(), album: "Album".into(),
             duration_sec: 120, sample_rate: 44_100, analysis_source: Some(base), ..Default::default() }
+    }
+
+    #[test]
+    fn cold_pcm_estimate_uses_the_converter_frame_count() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac");
+        let target = crate::CompatibilityFormat::Wav;
+        let track = SourceTrack { id: 1, source_path: source.clone(), ..Default::default() };
+        let plan = preview(root.path(), &[track], &[], &[], &ExportOptions {
+            compatibility: Some(target), ..Default::default()
+        }).unwrap();
+
+        let written = rbl_audio::compatibility::convert(&source, &root.path().join("output.wav"), target.audio()).unwrap();
+        assert!(!plan.unknown_size);
+        assert_eq!(plan.estimate.copy_bytes, written);
+        assert_eq!(plan.estimate.copy_allocated, allocation(written, allocation_unit(root.path())));
+    }
+
+    #[test]
+    fn cold_aac_conversion_does_not_require_guessed_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-db/tests/fixtures/silent.m4a");
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let cache = crate::cache::PreparationCache::new(root.path().join("cache"));
+        let target = crate::CompatibilityFormat::Aiff;
+        let track = SourceTrack { id: 1, source_path: source.clone(), duration_sec: 1, ..Default::default() };
+        let options = ExportOptions { compatibility: Some(target), cache: Some(&cache), ..Default::default() };
+        let estimate = || preview(&destination, std::slice::from_ref(&track), &[], &[], &options).unwrap();
+        let cold = estimate();
+        assert!(cold.unknown_size, "cold AAC metadata cannot provide a hard capacity requirement");
+        let actual = cache.with_converted(&source, target.audio(), &mut |_, _| {}, &|| false, |_, size, _| Ok(size)).unwrap();
+        let measured = estimate();
+        assert!(!measured.unknown_size);
+        assert_eq!(measured.estimate.copy_bytes, actual);
+        assert!(cold.peak_bytes > measured.peak_bytes);
     }
 
     #[test]

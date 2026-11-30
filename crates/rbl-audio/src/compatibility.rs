@@ -7,7 +7,7 @@ use std::path::Path;
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{
-        DecoderOptions, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE,
+        CodecParameters, DecoderOptions, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE,
         CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE,
         CODEC_TYPE_PCM_S32LE,
     },
@@ -90,6 +90,31 @@ pub struct AudioProperties {
     pub bit_depth: Option<u32>,
     pub channels: Option<u32>,
     pub frames: Option<u64>,
+    /// The frame count the converter requires the decoder to produce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion_frames: Option<u64>,
+}
+
+impl AudioProperties {
+    /// Size of a successful PCM conversion when the input frame count is known.
+    pub fn converted_pcm_bytes(&self, target: Format) -> Option<u64> {
+        let header = match target {
+            Format::Wav => 44,
+            Format::Aiff => 54,
+            Format::Mp3 => return None,
+        };
+        let rate = u64::from(self.sample_rate.filter(|rate| *rate > 0)?);
+        let frames = self.conversion_frames?.checked_mul(u64::from(RATE))? / rate;
+        frames.checked_mul(4)?.checked_add(header)
+    }
+}
+
+fn conversion_frames(params: &CodecParameters) -> Option<u64> {
+    match params.codec {
+        CODEC_TYPE_FLAC | CODEC_TYPE_PCM_S16LE | CODEC_TYPE_PCM_S24LE
+        | CODEC_TYPE_PCM_S32LE | CODEC_TYPE_PCM_F32LE => params.n_frames,
+        _ => None,
+    }
 }
 
 pub fn inspect(path: &Path) -> Result<AudioProperties> {
@@ -120,7 +145,7 @@ pub fn inspect(path: &Path) -> Result<AudioProperties> {
         && matches!(p.sample_rate, Some(44_100 | 48_000))
         && p.channels.is_some_and(|c| matches!(c.count(), 1 | 2)),
         sample_rate: p.sample_rate, bit_depth: p.bits_per_sample,
-        channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames })
+        channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames, conversion_frames: conversion_frames(p) })
 }
 
 struct Output {
@@ -308,18 +333,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
     let track = format.default_track().ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
     let params = &track.codec_params;
-    let expected_frames = if matches!(
-        params.codec,
-        CODEC_TYPE_FLAC
-            | CODEC_TYPE_PCM_S16LE
-            | CODEC_TYPE_PCM_S24LE
-            | CODEC_TYPE_PCM_S32LE
-            | CODEC_TYPE_PCM_F32LE
-    ) {
-        params.n_frames
-    } else {
-        None
-    };
+    let expected_frames = conversion_frames(params);
     let rate = params
         .sample_rate
         .ok_or_else(|| error("unknown sample rate"))?;
