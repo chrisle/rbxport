@@ -1736,6 +1736,7 @@
   "{time} elapsed",
   "{track}: audio changed; reanalyze it before exporting waveforms and cues",
   "{track}: could not update; existing USB version kept",
+  "{track}: exported with incomplete analysis",
   "{track}: exported without analysis",
   "{track}: format excluded from XDJ-R1",
   "{track}: source analysis unavailable; existing USB analysis kept",

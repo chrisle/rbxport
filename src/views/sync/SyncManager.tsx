@@ -784,6 +784,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             : warning.reason === "r1-format-excluded" ? t("{track}: format excluded from XDJ-R1", { track: warning.title })
             : warning.reason === "analysis-kept" ? t("{track}: source analysis unavailable; existing USB analysis kept", { track: warning.title })
             : warning.reason === "analysis-unavailable" ? t("{track}: exported without analysis", { track: warning.title })
+            : warning.reason === "analysis-partial" ? t("{track}: exported with incomplete analysis", { track: warning.title })
             : warning.reason === "analysis-stale" ? t("{track}: audio changed; reanalyze it before exporting waveforms and cues", { track: warning.title })
             : t("{track}: could not update; existing USB version kept", { track: warning.title })}${warning.detail ? ` · ${warning.detail}` : ""}`),
           ...(r.report && !r.report.verified ? [`${nameOf(r.path)}: ${t("The written library did not read back correctly.")}`] : []),

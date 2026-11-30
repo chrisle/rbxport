@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::{Manifest, ManifestTrack, SourceTrack, SourcePlaylist, SourceMyTag, ExportOptions, Result};
 
 /// Analysis bytes must be regenerated when an export transform changes.
-/// Revision 6 completes default hot-cue RGB after revision 5 FLAC indexes.
-pub const TRANSFORM_VERSION: u32 = 6;
+/// Revision 7 recovers valid waveforms from partly damaged source analysis.
+pub const TRANSFORM_VERSION: u32 = 7;
 
 /// What `export.pdb`'s rows hold. Part of the request, so a stick written
 /// with an older layout is rebuilt on its next sync even when nothing else
@@ -292,22 +292,67 @@ pub fn load_analysis(track: &SourceTrack) -> Result<Vec<(String, Vec<u8>)>> {
     load_analysis_with(track, |path| std::fs::read(path))
 }
 
-fn load_analysis_with(track: &SourceTrack, mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>) -> Result<Vec<(String, Vec<u8>)>> {
-    let Some(base) = &track.analysis_source else { return Ok(track.analysis.clone()); };
-    let mut files = Vec::new();
+fn load_analysis_with(track: &SourceTrack, read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>) -> Result<Vec<(String, Vec<u8>)>> {
+    Ok(read_source_analysis(track, read, false)?.files)
+}
+
+#[derive(Default)]
+pub(crate) struct SourceAnalysis {
+    pub files: Vec<(String, Vec<u8>)>,
+    malformed_companions: Vec<(&'static str, String)>,
+}
+
+impl SourceAnalysis {
+    pub fn is_partial(&self) -> bool {
+        !self.malformed_companions.is_empty()
+    }
+
+    pub fn fallback_has_all_extensions(&self, fallback: &[(String, Vec<u8>)]) -> bool {
+        self.files.iter().map(|(ext, _)| ext.as_str())
+            .chain(self.malformed_companions.iter().map(|(ext, _)| *ext))
+            .all(|extension| fallback.iter().any(|(ext, _)| ext == extension))
+    }
+
+    pub fn diagnostic(&self) -> Option<String> {
+        self.is_partial().then(|| self.malformed_companions.iter()
+            .map(|(_, reason)| reason.as_str()).collect::<Vec<_>>().join("; "))
+    }
+}
+
+/// A bad optional source companion must not hide the valid DAT or the other
+/// companion. Retained USB analysis still uses the strict reader.
+pub(crate) fn load_source_analysis(track: &SourceTrack) -> Result<SourceAnalysis> {
+    let allow_partial = !track.device.as_ref().is_some_and(|device| device.preserve);
+    read_source_analysis(track, |path| std::fs::read(path), allow_partial)
+}
+
+fn read_source_analysis(
+    track: &SourceTrack,
+    mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    allow_partial: bool,
+) -> Result<SourceAnalysis> {
+    let Some(base) = &track.analysis_source else {
+        return Ok(SourceAnalysis { files: track.analysis.clone(), ..SourceAnalysis::default() });
+    };
+    let mut analysis = SourceAnalysis::default();
     for (ext, path) in analysis_paths(base) {
         match read(&path) {
             Ok(bytes) => {
                 read_bytes(&path, bytes.len() as u64);
-                rbl_anlz::parse(&bytes).map_err(|e| std::io::Error::other(format!("Invalid analysis {}: {e}", path.display())))?;
-                files.push((ext.to_owned(), bytes));
+                match rbl_anlz::parse(&bytes) {
+                    Ok(_) => analysis.files.push((ext.to_owned(), bytes)),
+                    Err(e) if allow_partial && ext != "DAT" => {
+                        analysis.malformed_companions.push((ext, format!("Invalid {ext} analysis: {e}")));
+                    }
+                    Err(e) => return Err(std::io::Error::other(format!("Invalid analysis {}: {e}", path.display())).into()),
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && ext != "DAT" => {},
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(analysis),
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(files)
+    Ok(analysis)
 }
 
 #[cfg(test)]
@@ -316,7 +361,10 @@ mod primary_analysis_tests {
     use super::*;
 
     fn image() -> Vec<u8> {
-        rbl_anlz::AnlzBuilder::new().path("/generated.wav").waveform_preview(b"PWAV", &[9; 400]).finish()
+        rbl_anlz::AnlzBuilder::new().path("/generated.wav")
+            .waveform_preview(b"PWAV", &[9; 400])
+            .waveform_preview(b"PWV2", &[5; 100])
+            .finish()
     }
 
     #[test]
@@ -347,6 +395,45 @@ mod primary_analysis_tests {
         }).unwrap();
         assert_eq!(requested, [base.clone(), base.with_extension("EXT"), base.with_extension("2EX")]);
         assert_eq!(loaded.len(), 3);
+    }
+
+    #[test]
+    fn a_malformed_optional_file_does_not_hide_valid_blue_analysis() {
+        let base = PathBuf::from("/fixture/ANLZ0000.DAT");
+        let track = SourceTrack { analysis_source: Some(base.clone()), ..Default::default() };
+        let dat = image();
+        let ext = rbl_anlz::AnlzBuilder::new().waveform_scroll(b"PWV3", 1, &[0x65; 150]).finish();
+        let two = rbl_anlz::AnlzBuilder::new().waveform_scroll(b"PWV7", 3, &[4; 450]).finish();
+        let originals = [("DAT".to_owned(), dat), ("EXT".to_owned(), ext), ("2EX".to_owned(), two)];
+
+        for bad_extension in ["EXT", "2EX"] {
+            let read = |path: &Path| {
+                let extension = path.extension().unwrap();
+                if extension == bad_extension {
+                    Ok(Vec::new())
+                } else {
+                    Ok(originals.iter().find(|(ext, _)| extension == ext.as_str()).unwrap().1.clone())
+                }
+            };
+            assert!(load_analysis_with(&track, read).is_err(), "retained USB analysis stays strict");
+            let source = read_source_analysis(&track, read, true).unwrap();
+            assert!(source.is_partial());
+            assert!(source.diagnostic().unwrap().contains(bad_extension));
+            assert!(source.fallback_has_all_extensions(&originals));
+            assert!(!source.fallback_has_all_extensions(&originals[..1]));
+            assert_eq!(source.files, originals.iter().filter(|(ext, _)| ext != bad_extension).cloned().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_malformed_primary_or_optional_read_error_is_not_partial_analysis() {
+        let base = PathBuf::from("/fixture/ANLZ0000.DAT");
+        let track = SourceTrack { analysis_source: Some(base.clone()), ..Default::default() };
+        assert!(read_source_analysis(&track, |_| Ok(Vec::new()), true).is_err());
+        assert!(read_source_analysis(&track, |path| {
+            if path == base { Ok(image()) }
+            else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+        }, true).is_err());
     }
 
     #[test]

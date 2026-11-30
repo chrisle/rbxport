@@ -1692,10 +1692,12 @@ fn export_cancellable_inner(
         } else if let Some(c) = analysis_reused {
             c.analysis_extensions.iter().map(|e| (e.clone(), Vec::new())).collect()
         } else {
-            let loaded = incremental::load_analysis(track);
+            let loaded = incremental::load_source_analysis(track);
             let missing = track.analysis_source.as_ref().is_some_and(|p| !p.is_file());
-            if missing || loaded.is_err() {
-                let retained = carried.filter(|c| (unchanged || retained_audio || in_place || adopted || moved.is_some()) && !c.anlz_dir.is_empty());
+            let partial = loaded.as_ref().is_ok_and(incremental::SourceAnalysis::is_partial);
+            if missing || partial || loaded.is_err() {
+                let retained = carried.filter(|c| (unchanged || retained_audio || in_place || adopted || moved.is_some())
+                    && (!partial || !content_changed) && !c.anlz_dir.is_empty());
                 let (kept, is_kept) = match retained {
                     Some(c) => {
                         // A retained manifest can name an analysis directory
@@ -1725,11 +1727,23 @@ fn export_cancellable_inner(
                     }
                     None => (Vec::new(), false),
                 };
-                let detail = loaded.as_ref().err().map(ToString::to_string);
+                let detail = match &loaded {
+                    Ok(analysis) => analysis.diagnostic(),
+                    Err(error) => Some(error.to_string()),
+                };
+                // Keep an intact bundle for the same audio when one exists.
+                // Otherwise keep the usable source files, without mixing old
+                // and newly written analysis companions.
+                let (files, reason) = match loaded {
+                    Ok(analysis) if partial && !missing && !analysis.fallback_has_all_extensions(&kept) =>
+                        (analysis.files, "analysis-partial"),
+                    _ if is_kept => (kept, "analysis-kept"),
+                    _ => (kept, "analysis-unavailable"),
+                };
                 report.warnings.push(ExportWarning { track_id: track.id, title: track.title.clone(),
-                    reason: if is_kept { "analysis-kept" } else { "analysis-unavailable" }.into(), detail });
-                kept
-            } else { loaded? }
+                    reason: reason.into(), detail });
+                files
+            } else { loaded?.files }
         };
         let track = &hydrated;
         let exported_analysis = if analysis_reused.is_some() || track.device.as_ref().is_some_and(|d| d.preserve) { None } else {
@@ -3135,6 +3149,70 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn blue_analysis_is_published_and_linked_with_a_malformed_two_ex() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let audio = source.path().join("waveform.mp3");
+        std::fs::write(&audio, [7_u8; 4096]).unwrap();
+        let dat = rbl_anlz::AnlzBuilder::new()
+            .path("?/waveform.mp3")
+            .waveform_preview(b"PWAV", &[9; 400])
+            .waveform_preview(b"PWV2", &[5; 100])
+            .finish();
+        let ext = rbl_anlz::AnlzBuilder::new()
+            .path("?/waveform.mp3")
+            .waveform_scroll(b"PWV3", 1, &[0x65; 150])
+            .finish();
+        let two = rbl_anlz::AnlzBuilder::new()
+            .path("?/waveform.mp3")
+            .waveform_scroll(b"PWV7", 3, &[4; 450])
+            .finish();
+        let base = source.path().join("ANLZ0000.DAT");
+        std::fs::write(&base, &dat).unwrap();
+        std::fs::write(base.with_extension("EXT"), &ext).unwrap();
+        std::fs::write(base.with_extension("2EX"), []).unwrap();
+        let tracks = [super::SourceTrack {
+            id: 1,
+            source_path: audio,
+            title: "Waveform".into(),
+            analysis_source: Some(base.clone()),
+            ..Default::default()
+        }];
+        let export = || super::export(destination.path(), &tracks, &[]).unwrap();
+        let published = export();
+        assert!(published.verified);
+        assert_eq!(published.warnings[0].reason, "analysis-partial");
+
+        let libraries = super::snapshot::Snapshot::read(destination.path()).unwrap();
+        let legacy = &libraries.legacy.as_ref().unwrap().tracks[0];
+        let one = &libraries.one.as_ref().unwrap().tracks[0];
+        assert_eq!(legacy.analysis, one.analysis);
+        assert_eq!(legacy.path, one.path);
+        let linked = super::checked_under(destination.path(), &legacy.analysis).unwrap();
+        let exported_dat = rbl_anlz::Anlz::read(&linked).unwrap();
+        let exported_ext = rbl_anlz::Anlz::read(&linked.with_extension("EXT")).unwrap();
+        assert_eq!(exported_dat.path().as_deref(), Some(legacy.path.as_str()));
+        assert_eq!(exported_ext.path().as_deref(), Some(legacy.path.as_str()));
+        assert_eq!(exported_dat.waveform(b"PWAV"), Some((1, &[9; 400][..])));
+        assert_eq!(exported_dat.waveform(b"PWV2"), Some((1, &[5; 100][..])));
+        assert_eq!(exported_ext.waveform(b"PWV3"), Some((1, &[0x65; 150][..])));
+        assert!(!linked.with_extension("2EX").exists());
+        let again = export();
+        assert!(again.up_to_date);
+        assert_eq!((again.bytes_copied, again.analysis_files), (0, 0));
+        assert_eq!(again.warnings[0].reason, "analysis-partial");
+
+        std::fs::write(base.with_extension("2EX"), &two).unwrap();
+        assert!(export().verified);
+        let saved_companion = std::fs::read(linked.with_extension("2EX")).unwrap();
+        std::fs::write(base.with_extension("2EX"), []).unwrap();
+        let retained = export();
+        assert!(retained.verified);
+        assert_eq!(retained.warnings[0].reason, "analysis-kept");
+        assert_eq!(std::fs::read(linked.with_extension("2EX")).unwrap(), saved_companion);
+    }
+
     #[test]
     fn one_library_io_keeps_the_os_kind_and_flush_context() {
         #[cfg(unix)]
