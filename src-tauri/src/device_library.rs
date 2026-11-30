@@ -1843,6 +1843,27 @@ mod tests {
             let parsed = rbl_anlz::Anlz::read(file).unwrap();
             assert_eq!(parsed.path().as_deref(), Some("/Music/click.wav"));
         }
+        let ext = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "EXT")).unwrap();
+        let preview = ext.section(b"PWV4").unwrap();
+        assert_eq!(u32::from_be_bytes(preview.header[0..4].try_into().unwrap()), 6);
+        assert_eq!(u32::from_be_bytes(preview.header[4..8].try_into().unwrap()), 1200);
+        assert_eq!(preview.payload.len(), 1200 * 6);
+        let pdb_bytes = std::fs::read(root.join("PIONEER/rekordbox/export.pdb")).unwrap();
+        let pdb = rbl_pdb::Pdb::parse(&pdb_bytes).unwrap();
+        let pdb_track = pdb.tables.iter().filter(|table| table.page_type == rbl_pdb::PageType::Tracks)
+            .flat_map(|table| pdb.track_rows(table))
+            .find(|track| track.id == added.id).unwrap();
+        let one_db = rbl_onelibrary::ExportLibrary::open_read_only(
+            &root.join("PIONEER/rekordbox/exportLibrary.db"),
+        ).unwrap();
+        let one_link: Option<u32> = one_db.connection().query_row(
+            "SELECT contentLink FROM content WHERE content_id = ?1", [added.id], |row| row.get(0),
+        ).unwrap();
+        // Stock's Devices preview checks this registration before opening EXT,
+        // even for Blue; valid PWV4 bytes alone cannot make it available.
+        assert_eq!(pdb_track.content_link, 0x000c_0700);
+        assert_eq!(one_link, Some(pdb_track.content_link));
+        drop(one_db);
         assert!(rbl_export::verify(root).unwrap().is_ok());
         assert_eq!(std::fs::read(&wav).unwrap(), audio);
         assert!(!root.join("Contents").join("click.wav").exists());

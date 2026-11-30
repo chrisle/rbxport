@@ -557,6 +557,7 @@ pub(crate) fn usb_source(path: &std::path::Path) -> AppResult<rbl_export::Source
             track_number: u32::from(tags.track_no),
             bit_depth: u16::from(tags.bit_depth),
             analysed: u32::try_from(rbl_db::write::ANALYSED_BY_THIS_APP).unwrap_or_default(),
+            content_link: rbl_core::device_content_link(rbl_db::write::CONTENT_LINK_LOCAL),
             ..rbl_core::ExportMetadata::default()
         },
         cues: Some(Vec::new()),

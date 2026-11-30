@@ -117,7 +117,7 @@ pub const ANALYSED_BY_THIS_APP: i64 = ANALYSED_FULL;
 /// RBX-imported track (0x2c0600). A NULL `ContentLink` suppresses its browser
 /// preview even when all analysis files exist. Preserve existing values:
 /// the other bits also describe states unrelated to our analysis.
-const CONTENT_LINK_LOCAL: i64 = 0x002c_0600;
+pub const CONTENT_LINK_LOCAL: u32 = 0x002c_0600;
 
 /// What [`Writer::set_analysis`] registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
