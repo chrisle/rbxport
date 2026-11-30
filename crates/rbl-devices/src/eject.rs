@@ -162,6 +162,11 @@ fn platform_eject(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+pub(crate) fn storage_disk_node(number: u32) -> io::Result<u32> {
+    windows::disk_node(number)
+}
 #[cfg(windows)]
 use windows::platform_eject;
 

@@ -135,7 +135,7 @@ fn pnp_error(what: &str, code: CONFIGRET) -> io::Error {
 
 /// The device node of disk number `number`, found among the present disk
 /// interfaces by asking each one for its number.
-fn disk_node(number: u32) -> io::Result<u32> {
+pub(super) fn disk_node(number: u32) -> io::Result<u32> {
     let interfaces = disk_interfaces()?;
     for interface in super::multi_strings(&interfaces) {
         let mut path = interface.to_vec();

@@ -103,10 +103,19 @@ fn platform_volume_roots() -> Vec<Entry> {
     // card reader.
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut out = system_volume(&disks).into_iter().collect::<Vec<_>>();
-    out.extend(crate::devices_from(&disks).into_iter().map(|device| Entry {
-        name: device.name,
-        path: device.mount_point,
-    }));
+    // Explorer can browse internal and virtual volumes such as cloud music
+    // mounts. Sync destinations separately require physical external media.
+    let mut mounted: Vec<_> = disks.list().iter().filter(|disk| {
+        let path = disk.mount_point();
+        disk.is_removable() || ["/Volumes", "/media", "/run/media", "/mnt"]
+            .iter().any(|root| path.starts_with(root) && path != Path::new(root))
+    }).map(|disk| Entry {
+        name: crate::display_name(disk.mount_point(), &disk.name().to_string_lossy()),
+        path: disk.mount_point().to_owned(),
+    }).collect();
+    mounted.sort_by(|a, b| a.path.cmp(&b.path));
+    mounted.dedup_by(|a, b| a.path == b.path);
+    out.extend(mounted);
     out
 }
 

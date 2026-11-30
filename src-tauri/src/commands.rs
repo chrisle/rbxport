@@ -1425,9 +1425,22 @@ pub async fn sync_devices<R: tauri::Runtime>(
             }
             unique.push(destination);
         }
-        let reservations: Vec<_> = destinations.iter().map(|path| reserve_export(&app, std::path::Path::new(path)).map(|mut ticket| {
-            ticket.verify_all = verify_all.unwrap_or(false); ticket.xdj_r1_support = xdj_r1_support.unwrap_or(false); ticket
-        })).collect();
+        // A saved selection can outlive a mount. Validate it against the
+        // same physical-device list used by Sync Manager before reserving it.
+        let external_mounts: std::collections::HashSet<_> = rbl_devices::list().into_iter()
+            .map(|device| device.mount_point)
+            .collect();
+        let reservations: Vec<_> = destinations.iter().map(|path| {
+            let path = std::path::Path::new(path);
+            if !external_mounts.contains(path) {
+                return Err(AppError::internal("The selected sync destination is not a connected external drive."));
+            }
+            reserve_export(&app, path).map(|mut ticket| {
+                ticket.verify_all = verify_all.unwrap_or(false);
+                ticket.xdj_r1_support = xdj_r1_support.unwrap_or(false);
+                ticket
+            })
+        }).collect();
         let selection =
             ExportSelection::from_playlists(&state, &library, &share, &playlists, automatic.unwrap_or(false))?;
         let selection = Arc::new(selection);

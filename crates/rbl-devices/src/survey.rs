@@ -19,6 +19,8 @@ pub struct DiskEntry {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub removable: bool,
+    /// Whether the platform verified physical external storage.
+    pub external: bool,
 }
 
 /// A disk with the decision made about it. The mount point and name have the
@@ -68,7 +70,7 @@ pub fn decide(disks: &[DiskEntry], home: Option<&Path>) -> Vec<DiskDecision> {
     let mut decisions: Vec<DiskDecision> = disks
         .iter()
         .map(|disk| {
-            let (offered, reason) = match crate::offer_reason(&disk.mount_point, disk.removable) {
+            let (offered, reason) = match crate::offer_reason(&disk.mount_point, disk.external) {
                 Ok(reason) => (true, reason),
                 Err(reason) => (false, reason),
             };
@@ -147,6 +149,7 @@ pub(crate) fn entries_from(disks: &sysinfo::Disks) -> Vec<DiskEntry> {
             total_bytes: disk.total_space(),
             free_bytes: disk.available_space(),
             removable: disk.is_removable(),
+            external: super::external::is_external(disk.mount_point()),
         })
         .collect()
 }
@@ -156,7 +159,7 @@ pub(crate) fn entries_from(disks: &sysinfo::Disks) -> Vec<DiskEntry> {
 mod tests {
     use super::*;
 
-    fn disk(mount: &str, name: &str, fs: &str, total: u64, removable: bool) -> DiskEntry {
+    fn disk(mount: &str, name: &str, fs: &str, total: u64, removable: bool, external: bool) -> DiskEntry {
         DiskEntry {
             mount_point: PathBuf::from(mount),
             name: name.into(),
@@ -164,6 +167,7 @@ mod tests {
             total_bytes: total,
             free_bytes: total / 2,
             removable,
+            external,
         }
     }
 
@@ -171,14 +175,15 @@ mod tests {
 
     fn fixture() -> Vec<DiskEntry> {
         vec![
-            disk("/Volumes/EXFAT", "EXFAT", "exfat", TB, false),
-            disk("/Volumes/APFS", "APFS", "apfs", TB, false),
-            disk("/Volumes/NTFS", "NTFS", "ntfs", TB, false),
-            disk("/Volumes/HFS", "HFS", "hfs", 500_000_000_000, true),
-            disk("/Volumes/FAT", "FAT", "msdos", 32_000_000_000, true),
-            disk("/System/Volumes/Data", "Macintosh HD - Data", "apfs", TB, false),
-            disk("/", "Macintosh HD", "apfs", TB, false),
-            disk("/mnt/odd", "odd", "ext4", TB, false),
+            disk("/Volumes/EXFAT", "EXFAT", "exfat", TB, false, true),
+            disk("/Volumes/APFS", "APFS", "apfs", TB, false, true),
+            disk("/Volumes/NTFS", "NTFS", "ntfs", TB, false, true),
+            disk("/Volumes/HFS", "HFS", "hfs", 500_000_000_000, true, true),
+            disk("/Volumes/FAT", "FAT", "msdos", 32_000_000_000, true, true),
+            disk("/System/Volumes/Data", "Macintosh HD - Data", "apfs", TB, false, false),
+            disk("/", "Macintosh HD", "apfs", TB, false, false),
+            disk("/mnt/odd", "odd", "ext4", TB, false, false),
+            disk("/Volumes/Google Drive", "Google Drive", "msdos", TB, true, false),
         ]
     }
 
@@ -189,16 +194,17 @@ mod tests {
     #[test]
     fn every_listed_disk_gets_a_decision_and_a_reason() {
         let all = decide(&fixture(), None);
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         for (mount, fs, offered, reason) in [
-            ("/Volumes/EXFAT", "exfat", true, "mounted under /Volumes"),
-            ("/Volumes/APFS", "apfs", true, "mounted under /Volumes"),
-            ("/Volumes/NTFS", "ntfs", true, "mounted under /Volumes"),
-            ("/Volumes/HFS", "hfs", true, "reported removable"),
-            ("/Volumes/FAT", "msdos", true, "reported removable"),
+            ("/Volumes/EXFAT", "exfat", true, "confirmed external storage"),
+            ("/Volumes/APFS", "apfs", true, "confirmed external storage"),
+            ("/Volumes/NTFS", "ntfs", true, "confirmed external storage"),
+            ("/Volumes/HFS", "hfs", true, "confirmed external storage"),
+            ("/Volumes/FAT", "msdos", true, "confirmed external storage"),
             ("/System/Volumes/Data", "apfs", false, "system or boot volume"),
             ("/", "apfs", false, "system or boot volume"),
-            ("/mnt/odd", "ext4", true, "mounted under a Linux mount directory"),
+            ("/mnt/odd", "ext4", false, "not confirmed as physical external storage"),
+            ("/Volumes/Google Drive", "msdos", false, "not confirmed as physical external storage"),
         ] {
             let d = find(&all, mount);
             assert_eq!((d.file_system.as_str(), d.offered, d.reason), (fs, offered, reason), "{mount}");
@@ -206,25 +212,19 @@ mod tests {
     }
 
     #[test]
-    fn a_non_removable_disk_outside_any_mount_directory_is_skipped_with_that_reason() {
-        let all = decide(&[disk("/data", "data", "ext4", TB, false), disk("C:\\", "OS", "NTFS", TB, false)], None);
-        assert!(!all[0].offered && all[0].reason == "not removable and not under a mount directory");
-        assert!(!find(&all, "C:\\").offered);
-        assert_eq!(find(&all, "C:\\").reason, "system or boot volume");
-    }
-
-    #[test]
-    fn the_decision_agrees_with_what_is_offered() {
-        for d in fixture() {
-            let decided = decide(std::slice::from_ref(&d), None).remove(0);
-            assert_eq!(decided.offered, crate::is_offerable(&d.mount_point, d.removable), "{:?}", d.mount_point);
-        }
+    fn listing_and_diagnostics_use_the_same_external_classification() {
+        let entries = fixture();
+        let devices = crate::devices_from_entries(entries.clone());
+        let decisions = decide(&entries, None);
+        let offered: Vec<_> = decisions.iter().filter(|disk| disk.offered)
+            .map(|disk| Path::new(&disk.mount_point)).collect();
+        assert_eq!(devices.iter().map(|device| device.mount_point.as_path()).collect::<Vec<_>>(), offered);
     }
 
     #[test]
     fn the_record_carries_the_filesystem_and_size_and_no_home_path() {
         let home = Path::new("/Users/dj");
-        let all = decide(&[disk("/Users/dj/mnt/SSD", "dj's SSD", "exfat", TB, false)], Some(home));
+        let all = decide(&[disk("/Users/dj/mnt/SSD", "dj's SSD", "exfat", TB, false, false)], Some(home));
         let record = all[0].record();
         assert!(record.contains("fs=\"exfat\""), "{record}");
         assert!(record.contains("total_bytes=1000000000000"), "{record}");
@@ -247,7 +247,7 @@ mod tests {
 
         // A drive arriving, or reporting another filesystem, is.
         let mut arrived = fixture();
-        arrived.push(disk("/Volumes/NEW", "NEW", "exfat", TB, false));
+        arrived.push(disk("/Volumes/NEW", "NEW", "exfat", TB, false, true));
         assert!(changed(Some(&first), &decide(&arrived, None)));
         let mut renamed_fs = fixture();
         renamed_fs[0].file_system = "ntfs".into();
