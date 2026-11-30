@@ -49,13 +49,12 @@ Options:
 
 Environment:
   KESTRACTL_HOST            URL of the RBXport Kestra instance
-  SKIP_TESTS=true          Skip release validation tests
   SKIP_VERSION_BUMP=true   Reuse the current version`;
 }
 
 function deploy() {
   const instructions = notesInstructions(process.argv.slice(2));
-  const skipTests = setting("SKIP_TESTS");
+  requireCondition(setting("SKIP_TESTS") !== "true", "Full validation is required before fast-forwarding main.");
   const skipVersionBump = setting("SKIP_VERSION_BUMP");
 
   command("git", ["fetch", "origin", "dev", "main", "--tags"]);
@@ -78,7 +77,6 @@ function deploy() {
     "executions", "run", "projects.rbxport", "release",
     "--input", "publish_release=true",
     "--input", `expected_dev_sha=${head}`,
-    "--input", `skip_tests=${skipTests}`,
     "--input", `skip_version_bump=${skipVersionBump}`,
   ];
   if (instructions) args.push("--input", `notes_instructions=${instructions}`);

@@ -31,13 +31,15 @@ before committing them. Existing release tags are immutable.
 ## Validation and release sequence
 
 Same-repository PRs to `dev` and `main` use `projects.rbxport.validate_pr`.
-The shared webhook receiver forwards signed GitHub events, and Kestra selects
-the checks for the changed paths and reports `Kestra / Validate` on the exact
-commit. Fork PRs do not run on the self-hosted fleet.
+The shared webhook receiver forwards signed GitHub events. PRs to `dev` run
+affected unit suites by default. A manual PR run with `unit_only: false` enables
+the other checks selected by the changed paths. Kestra reports
+`Kestra / Validate` on the exact commit. Fork PRs do not run on the self-hosted
+fleet.
 
-The manual release flow, `projects.rbxport.release`, invokes full validation
-on the release commit, including desktop checks. See [Testing](testing.md)
-for local checks and their evidence boundaries.
+The manual release flow, `projects.rbxport.release`, requires full validation
+on the exact release commit, including desktop checks, before it fast-forwards
+`main`. See [Testing](testing.md) for local checks and their evidence boundaries.
 
 The deployment script checks that the local `dev` tip is clean and pushed,
 and that `main` is its ancestor. It sends that SHA to Kestra. The release
@@ -87,9 +89,8 @@ certification and query its status. Certification is asynchronous.
 
 ## Operation and verification
 
-Read `node scripts/deploy.mjs --help` for supported inputs. `SKIP_TESTS=true`
-skips validation; `SKIP_VERSION_BUMP=true` reuses the current tagged version.
-These options do not establish that omitted checks passed.
+Read `node scripts/deploy.mjs --help` for supported inputs.
+`SKIP_VERSION_BUMP=true` reuses the current tagged version.
 
 Report local checks, CI, public-download verification, and Store certification
 separately. A workflow dispatch is the start of a release; confirm the exact

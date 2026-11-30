@@ -21,7 +21,7 @@ export const tiers = [
     status: "active",
     trigger: "each push to a pull request; a newer push cancels the older run",
     lanes: validationKeys,
-    selection: "path plan from scripts/ci/validation-plan.mjs, affected Rust packages only",
+    selection: "affected unit suites by default for PRs to dev, or other path-selected lanes when requested",
   },
   {
     id: "integration",

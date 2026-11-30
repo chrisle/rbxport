@@ -14,7 +14,7 @@ missing from this page.
 | Tier | Status | Trigger | Runs |
 | --- | --- | --- | --- |
 | `local` | active | While working, by a person or an agent | Scoped commands only: `cargo test -p <crate> [filter]`, `pnpm vitest run <paths>`, one `pnpm e2e <spec>`. |
-| `pull-request` | active | Each push to a pull request. A newer push cancels the older run. | The lanes the path plan selects, with Rust limited to the affected packages. |
+| `pull-request` | active | Each push to a pull request. A newer push cancels the older run. | Affected unit suites by default for PRs to `dev`. Broader validation runs the other lanes selected by the path plan. |
 | `integration` | planned | Push to `dev`; only the latest tip runs | Full Rust workspace and full frontend on Linux. Catches two pull requests that are green alone and broken together. |
 | `nightly` | planned | Scheduled, only when `dev` changed since the last green run | The cross-platform lanes: Windows, Intel macOS, Linux window. |
 | `release` | active | The Release workflow | Every lane, plus packaging, signing and installer checks. |
@@ -28,8 +28,11 @@ tier. See [Testing](testing.md#private-suites).
 
 ## Lanes
 
-Each lane is one output of the path plan. The pull-request tier runs a lane
-only when a changed path selects it; the release tier runs all of them.
+Each lane is one output of the path plan. PRs to `dev` default to selected
+Rust, frontend and script unit suites. Rust runs the affected packages with
+`cargo test --lib --bins`. Frontend unit selection uses the PR base.
+A manual run with `unit_only: false` enables the other selected lanes.
+The release tier runs all lanes before promotion to `main`.
 
 | Lane | Check |
 | --- | --- |
@@ -56,8 +59,8 @@ only when a changed path selects it; the release tier runs all of them.
 - **A new lane is a decision.** Add it to `validationKeys`, give it a path in
   the plan, run it in the `release` tier, and list it above. The test fails
   until all four are done.
-- **Skipping is explicit.** `skip_tests` on a release is for a source that was
-  already validated in full, and the release notes should say which run.
+- **Promotion requires validation.** The release flow runs the full suite on
+  the exact release commit before advancing `main`.
 - **A superseded run is wasted work.** The pull-request workflow cancels the
   older run for the same pull request when a new push arrives. A force-push or
   rebase therefore costs one run, not two.
@@ -69,8 +72,7 @@ These are agreed but not implemented. Each is its own change.
 1. **`integration` on push to `dev`**, debounced so only the latest tip runs.
    This adds runner load, so it waits for the disk and caching work.
 2. **`nightly`**, gated on `dev` having changed.
-3. **Releases that reuse a recorded pass** for the same source tree, so
-   `skip_tests` is verified and not a checkbox.
+3. **Releases that reuse a recorded pass** for the same source tree.
 4. **One compile for Clippy, its autofix and the tests.** Today the autofix
    job, the Clippy step and the test step each build the workspace cold on
    separate ephemeral runners.
