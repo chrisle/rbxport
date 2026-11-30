@@ -4881,7 +4881,17 @@ impl Writer {
         let existing: Option<String> = tx.query_row("SELECT ID FROM djmdHistory WHERE UUID=?1 AND rb_local_deleted=0", [source_uuid], |r| r.get(0)).optional()?;
         let session = match existing {
             Some(id) => id,
-            None => history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?,
+            None => {
+                // The desktop's exact import receipt survives a soft delete.
+                let deleted: bool = tx.query_row(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM djmdHistory WHERE UUID=?1 AND Attribute=0 AND rb_local_deleted=1
+                     )",
+                    [source_uuid], |row| row.get(0),
+                )?;
+                if deleted { return Ok(0); }
+                history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
+            }
         };
         let previous: i64 = tx.query_row("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", [&session], |r| r.get(0))?;
         let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?

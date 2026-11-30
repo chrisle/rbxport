@@ -1560,6 +1560,66 @@ mod tests {
     }
 
     #[test]
+    fn history_import_leaves_a_deleted_desktop_session_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[(7, "History 002", &[1])]);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 1);
+        let receipt = imported_history_rows(&state, "History 002")[0].0.clone();
+        // Model the desktop collection's tombstone after deleting this session.
+        state.write(|writer| {
+            writer.library().connection().execute(
+                "UPDATE djmdHistory SET rb_local_deleted=1 WHERE UUID=?1", [&receipt],
+            )?;
+            Ok(())
+        }).unwrap();
+
+        write_history_sessions(&state, &usb, &[(7, "History 002", &[1]), (8, "Other session", &[2])]);
+        let usb_before = std::fs::read(&one).unwrap();
+        let repeated = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!(repeated.histories, 1, "only the distinct incoming session is new");
+        assert_eq!(imported_history_rows(&state, "Other session").len(), 1);
+        let desktop = state.read_db(|db| {
+            let rows = db.connection().query_row(
+                "SELECT COUNT(*), sum(rb_local_deleted) FROM djmdHistory WHERE UUID=?1",
+                [&receipt], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            let plays: i64 = db.connection().query_row(
+                "SELECT COUNT(*) FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID WHERE h.UUID=?1",
+                [&receipt], |row| row.get(0),
+            )?;
+            Ok((rows, plays))
+        }).unwrap();
+        assert_eq!(desktop, ((1, 1), 1));
+        assert_eq!(std::fs::read(&one).unwrap(), usb_before);
+
+        // Recreate the state older importers could leave: the same receipt
+        // on a tombstone and on an already-imported live copy.
+        state.write(|writer| {
+            let conn = writer.library().connection();
+            conn.execute(
+                "INSERT INTO djmdHistory (ID, Name, Attribute, UUID, rb_local_deleted, rb_local_usn, created_at, updated_at)
+                 SELECT '999999', Name, Attribute, UUID, 0, rb_local_usn, created_at, updated_at
+                   FROM djmdHistory WHERE UUID=?1 AND rb_local_deleted=1", [&receipt],
+            )?;
+            conn.execute(
+                "INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_local_usn, created_at, updated_at)
+                 SELECT '999998', '999999', s.ContentID, s.TrackNo, 'fixture-live-play', s.rb_local_usn, s.created_at, s.updated_at
+                   FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID
+                  WHERE h.UUID=?1 AND h.rb_local_deleted=1", [&receipt],
+            )?;
+            Ok(())
+        }).unwrap();
+        write_history_sessions(&state, &usb, &[(7, "History 002", &[1]), (9, "Later session", &[2])]);
+        let usb_before = std::fs::read(&one).unwrap();
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 1);
+        assert_eq!(imported_history_rows(&state, "Later session").len(), 1);
+        assert_eq!(imported_history_rows(&state, "History 002").len(), 2);
+        assert_eq!(std::fs::read(one).unwrap(), usb_before);
+    }
+
+    #[test]
     fn history_import_refuses_disagreeing_catalog_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());
