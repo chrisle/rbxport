@@ -470,3 +470,16 @@ pub fn playlist_entry_row(entry_index: u32, track_id: u32, playlist_id: u32) -> 
     row.extend_from_slice(&playlist_id.to_le_bytes());
     row
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn artist_sub_column_is_independent_of_visibility_and_fresh_defaults() {
+        // ARTIST is menu item 2 / sort row 2; COMMENTS is item 21 / row 7.
+        assert_eq!(super::sort_row(2, 2, true, 3, true), [2, 0, 2, 0, 2, 3, 0, 0]);
+        assert_eq!(super::sort_row(2, 2, false, 0, true), [2, 0, 2, 0, 3, 0, 0, 0]);
+        assert_eq!(super::sort_row(21, 7, false, 0, false), [21, 0, 7, 0, 1, 0, 0, 0]);
+        assert!(crate::reference::SORTS.iter().all(|row| row[4] & 2 == 0),
+            "fresh defaults must not carry a reference device's personal column choice");
+    }
+}
