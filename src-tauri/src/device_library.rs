@@ -897,10 +897,12 @@ fn import_analysis_revision(
 /// tree's `?/<file name>` ([`rbl_anlz::share_tree_ppth`]), every other
 /// section byte for byte as on the stick. They and the row are one
 /// journalled edit ([`crate::file_journal`]), so a failure or a crash
-/// leaves neither. The cues use the `.EXT`'s extended list when present,
-/// retaining colours and comments. DAT-only exports use the legacy list
-/// [ASSUME: the stick's analysis cues are the ones its database lists; an
-/// export writes both from the same cues].
+/// leaves neither. Any PCO2 in EXT retains the existing modern-list authority,
+/// including empty lists. Without PCO2, validated legacy lists provide DAT
+/// memory cues/A–C and EXT D–P; malformed legacy lists add no cue rows.
+/// DAT-only exports keep their existing legacy-list handling.
+/// [ASSUME: analysis cues agree with the device database; exports write both
+/// from the same cues. First-copy import does not override them from SQL.]
 /// The stick is only read, and only below its mount point.
 /// Prepare only source images here: no collection writer or edit gate is held
 /// while USB payloads are read. Resolve companions by the existing import policy.
@@ -954,9 +956,11 @@ fn prepare_stick_analysis(
     if let Some(dat) = dat {
         let ext = read(&dat_relative.with_extension("EXT"))?;
         let two_ex = read(&dat_relative.with_extension("2EX"))?;
-        cues = ext
-            .as_ref()
-            .map_or_else(|| dat.legacy_cue_entries(), rbl_anlz::Anlz::cue_entries);
+        cues = match ext.as_ref() {
+            None => dat.legacy_cue_entries(),
+            Some(ext) if ext.section(b"PCO2").is_some() => ext.cue_entries(),
+            Some(ext) => legacy_first_copy_cues(&dat, ext).unwrap_or_default(),
+        };
         let ppth = rbl_anlz::share_tree_ppth(&copy.to_string_lossy());
         files.push(("DAT", dat.with_path(&ppth)));
         for (extension, anlz) in [("EXT", ext), ("2EX", two_ex)] {
@@ -973,6 +977,67 @@ fn prepare_stick_analysis(
         cues,
         source,
     })
+}
+
+/// An EXT without modern cue lists still carries D–P in legacy PCOB;
+/// DAT owns A–C and memory cues. Never use this fallback for an explicitly
+/// empty PCO2. Stock first-copy loading reads these two legacy layers before
+/// looking up optional extended cue details (`load_exported_info` @0x101620b50,
+/// @0x101620bd8 and @0x1016216e0, rekordbox 7.2.19 macOS arm64).
+fn legacy_first_copy_cues(
+    dat: &rbl_anlz::Anlz,
+    ext: &rbl_anlz::Anlz,
+) -> Option<Vec<rbl_anlz::CueEntry>> {
+    let mut cues = Vec::new();
+    let mut hot_slots = [false; 17];
+    for (anlz, extended) in [(dat, false), (ext, true)] {
+        for section in anlz
+            .sections
+            .iter()
+            .filter(|s| s.tag == rbl_core::FourCc::new(b"PCOB"))
+        {
+            let header = section.header.get(..12)?;
+            let list_type = u32::from_be_bytes(header[..4].try_into().ok()?);
+            if list_type > 1 {
+                return None;
+            }
+            let count = usize::from(u16::from_be_bytes([header[6], header[7]]));
+            let entries = section.as_legacy_cue_entries()?;
+            if entries.len() != count {
+                return None;
+            }
+            // The tolerant display decoder must not authorize a partial list.
+            let mut consumed = 0usize;
+            for entry in &entries {
+                let length = section.payload.get(consumed + 8..consumed + 12)?;
+                let length = u32::from_be_bytes(length.try_into().ok()?) as usize;
+                consumed = consumed.checked_add(length)?;
+                if (list_type == 0) != (entry.hot_cue == 0) {
+                    return None;
+                }
+            }
+            if consumed != section.payload.len() {
+                return None;
+            }
+            for cue in entries.into_iter().filter(|cue| {
+                if extended {
+                    (4..=16).contains(&cue.hot_cue)
+                } else {
+                    cue.hot_cue <= 3
+                }
+            }) {
+                if cue.hot_cue != 0 {
+                    let slot = &mut hot_slots[cue.hot_cue as usize];
+                    if *slot {
+                        return None;
+                    }
+                    *slot = true;
+                }
+                cues.push(cue);
+            }
+        }
+    }
+    Some(cues)
 }
 
 /// One track still owns one durable journal and one row transaction. A failed

@@ -396,3 +396,136 @@ fn copied_import_flushes_source_images_at_the_byte_boundary() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn first_copy_legacy_cues_without_pco2_preserves_explicit_authority() {
+    for (format, control) in [
+        (Format::OneLibrary, 0),
+        (Format::DeviceLibrary, 0),
+        (Format::OneLibrary, 1), // Explicit empty PCO2 owns the empty result.
+        (Format::OneLibrary, 2), // Malformed legacy fallback does not block analysis.
+        (Format::OneLibrary, 3), // Malformed EXT container is still refused.
+    ] {
+        let rig = rig_with(|i, track| {
+            analysed_on_the_stick(i, track);
+            if i == 0 {
+                let cues = track.cues.as_mut().unwrap();
+                cues[1].kind = 4;
+                cues[1].active_loop = true;
+                let mut upper = cues[0].clone();
+                upper.kind = 17; // Hot P (Kind 4 is reserved for Active Loop).
+                upper.time_ms = 2941;
+                cues.push(upper);
+            }
+        });
+        rig.came_from_elsewhere(0);
+        let library = device::read(rig.stick.path(), format).unwrap();
+        let track = library
+            .tracks
+            .iter()
+            .find(|track| track.title == "Track 0")
+            .unwrap();
+        let dat_path = audio_path(rig.stick.path(), &track.analysis_path);
+        let ext_path = rbl_anlz::sibling(&dat_path, "EXT");
+        let dat = rbl_anlz::Anlz::read(&dat_path).unwrap();
+        let mut ext = rbl_anlz::Anlz::read(&ext_path).unwrap();
+        assert_eq!(dat.legacy_cue_entries().len(), 2);
+        assert_eq!(ext.legacy_cue_entries()[0].hot_cue, 16);
+        assert!(ext.section(b"PWV3").is_some());
+        if control == 1 {
+            for section in ext.sections.iter_mut().filter(|s| &s.tag.0 == b"PCO2") {
+                section.header[4..6].copy_from_slice(&0_u16.to_be_bytes());
+                section.payload.clear();
+            }
+        } else {
+            ext.sections.retain(|s| &s.tag.0 != b"PCO2");
+        }
+        if control == 2 {
+            let list = ext
+                .sections
+                .iter_mut()
+                .find(|s| &s.tag.0 == b"PCOB" && !s.payload.is_empty())
+                .unwrap();
+            list.header[6..8].copy_from_slice(&2_u16.to_be_bytes());
+        }
+        let mut ext_bytes = ext.to_bytes();
+        if control == 3 {
+            ext_bytes.truncate(15);
+        }
+        std::fs::write(&ext_path, &ext_bytes).unwrap();
+        let before = contents_under(rig.stick.path());
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(state_over(&rig)));
+        let output = tempfile::tempdir().unwrap();
+        let playlist = library
+            .nodes
+            .iter()
+            .find(|node| node.name == "Friday")
+            .unwrap();
+        let imported = tauri::async_runtime::block_on(device_playlist_import(
+            app.handle().clone(),
+            app.state(),
+            rig.stick.path().to_string_lossy().into_owned(),
+            if format == Format::OneLibrary {
+                "oneLibrary"
+            } else {
+                "deviceLibrary"
+            }
+            .into(),
+            playlist.id.to_string(),
+            MissingTracks::Copy,
+            Some(output.path().to_string_lossy().into_owned()),
+        ))
+        .unwrap();
+        let failed = u32::from(control == 3);
+        assert_eq!(
+            (imported.copied, imported.analysed, imported.analysis_failed),
+            (1, 1 - failed, failed)
+        );
+        let copied = rig
+            .entries(imported.id.as_ref().unwrap())
+            .into_iter()
+            .find(|id| id != &rbl_db::fixture::track_id(0) && id != &rbl_db::fixture::track_id(1))
+            .unwrap();
+        let db = rbl_db::Library::open(rig.location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let mut stmt = db.connection().prepare("SELECT InMsec,OutMsec,Kind FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0 ORDER BY InMsec").unwrap();
+        let rows: Vec<(i64, Option<i64>, i64)> = stmt
+            .query_map([&copied], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let expected = if control == 0 {
+            vec![(25, None, 1), (494, Some(2369), 4), (2941, None, 17)]
+        } else {
+            vec![]
+        };
+        assert_eq!(rows, expected, "{format:?}, control={control}");
+        if control != 3 {
+            let (analysis, folder): (String, String) = db
+                .connection()
+                .query_row(
+                    "SELECT AnalysisDataPath,FolderPath FROM djmdContent WHERE ID=?1",
+                    [&copied],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let target = rbl_anlz::resolve(&rig.location.share_root, &analysis);
+            let ppth = rbl_anlz::share_tree_ppth(&folder);
+            assert_eq!(std::fs::read(&target).unwrap(), dat.with_path(&ppth));
+            assert_eq!(
+                std::fs::read(rbl_anlz::sibling(&target, "EXT")).unwrap(),
+                ext.with_path(&ppth)
+            );
+            assert_eq!(
+                std::fs::read(folder).unwrap(),
+                std::fs::read(audio_path(rig.stick.path(), &track.path)).unwrap()
+            );
+        }
+        assert_eq!(
+            contents_under(rig.stick.path()),
+            before,
+            "source bytes unchanged"
+        );
+        assert!(files_under(&rig.dir.path().join("backups/analysis-journal")).is_empty());
+    }
+}

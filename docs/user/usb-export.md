@@ -192,7 +192,9 @@ its BPM and key, its waveforms and beat grid (the stick's analysis files,
 copied into your library), and its hot cues, memory cues and loops. Its
 other details come from the file's tags. A track the stick never analysed
 takes the stick's BPM and key only. Tracks already in your collection are
-left as they are. The stick is only read.
+left as they are. When an EXT has no modern cue lists, first-copy import uses
+legacy memory cues and hot cues A–C from DAT and D–P from EXT. An explicitly
+empty modern cue list remains empty. The stick is only read.
 
 ## Music already on the device
 
