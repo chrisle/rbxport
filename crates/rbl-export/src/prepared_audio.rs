@@ -627,7 +627,7 @@ pub(super) fn preview_overlap(
         previous,
         &in_place,
         &previous_in_place,
-    );
+    )?;
     let entries = batch(
         destination,
         tracks,
@@ -767,7 +767,8 @@ mod tests {
             Some(previous),
             &kept,
             &previous_in_place,
-        );
+        )
+        .unwrap();
         batch(
             root,
             &plan.tracks,

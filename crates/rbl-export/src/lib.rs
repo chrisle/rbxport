@@ -751,7 +751,74 @@ fn requested_audio_migration(destination: &Path, tracks: &[SourceTrack], previou
             .is_some_and(|old| historical_audio_alias(destination, &old.audio).is_some()))
 }
 
-fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, previous: Option<&Manifest>, in_place: &[Option<String>], previous_in_place: &BTreeSet<String>) -> Vec<Layout> {
+// exFAT's upcase table can identify names that Unicode lowercase still
+// distinguishes (for example σ and ς). Apply both when reserving new names.
+fn audio_reservation_key(path: &str) -> String {
+    path_key(path).to_uppercase()
+}
+
+fn upcase_conflicts<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut lower_spelling = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
+    for path in paths {
+        let lower = path_key(path);
+        let upper = lower.to_uppercase();
+        if lower_spelling.insert(upper.clone(), lower.clone()).is_some_and(|old| old != lower) {
+            conflicts.insert(upper);
+        }
+    }
+    conflicts
+}
+
+fn existing_audio_file(destination: &Path, audio: &str) -> Option<PathBuf> {
+    let path = checked_under(destination, audio).ok()?;
+    path.symlink_metadata().ok()?.is_file().then_some(path)
+}
+
+struct AudioWitness {
+    lower: String,
+    file: PathBuf,
+    managed: bool,
+}
+
+fn distinct_audio(
+    group: &[AudioWitness],
+    candidate: &AudioWitness,
+) -> Result<bool> {
+    let mut distinct = true;
+    for prior in group {
+        if prior.lower == candidate.lower {
+            distinct = false;
+            continue;
+        }
+        if (prior.managed || candidate.managed)
+            && rbl_core::durable::same_root(&prior.file, &candidate.file)?
+        {
+            return Err(ExportError::Conflict(
+                "Two exported audio paths point to the same file. The device was left unchanged.".into(),
+            ));
+        }
+    }
+    Ok(distinct)
+}
+
+fn reject_aliased_managed_audio(destination: &Path, manifest: &Manifest) -> Result<()> {
+    let conflicts = upcase_conflicts(manifest.tracks.iter().map(|track| track.audio.as_str()));
+    let mut files: BTreeMap<String, Vec<AudioWitness>> = BTreeMap::new();
+    for track in &manifest.tracks {
+        let lower = path_key(&track.audio);
+        let upper = lower.to_uppercase();
+        if !conflicts.contains(&upper) { continue; }
+        let Some(file) = existing_audio_file(destination, &track.audio) else { continue; };
+        let group = files.entry(upper).or_default();
+        let candidate = AudioWitness { lower, file, managed: !track.in_place && track.preserved != Some(true) };
+        distinct_audio(group, &candidate)?;
+        group.push(candidate);
+    }
+    Ok(())
+}
+
+fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, previous: Option<&Manifest>, in_place: &[Option<String>], previous_in_place: &BTreeSet<String>) -> Result<Vec<Layout>> {
     let recorded: BTreeMap<_, _> = previous.into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
     // Library files on the stick keep their names, and nothing copied may land
     // on one: not this run's, nor one an earlier run pointed at and left.
@@ -762,11 +829,13 @@ fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, 
     // `DatabaseMediator::calc_device_file_path` (7.2.19 arm64 @0x1009b6e0c)
     // tries `<name>-1.<ext>`, `<name>-2.<ext>`, … until one is free
     // (@0x1009b6eb0..0x1009b70cc; see `device_import`) (#599).
-    let mut used: BTreeSet<String> = in_place.iter().flatten().map(|path| path_key(path))
-        .chain(previous_in_place.iter().cloned())
-        .chain(tracks.iter().filter_map(|t| t.device.as_ref().filter(|d| d.preserve)).map(|d| path_key(&d.audio)))
+    let fixed_paths: Vec<_> = in_place.iter().flatten().map(String::as_str)
+        .chain(tracks.iter().filter_map(|t| t.device.as_ref().filter(|d| d.preserve)).map(|d| d.audio.as_str()))
         .collect();
-    tracks.iter().zip(ids).zip(in_place).map(|((track, id), in_place)| {
+    let mut unverified_keys: BTreeSet<_> = previous_in_place.iter().map(|key| key.to_uppercase()).collect();
+    let mut used = unverified_keys.clone();
+    used.extend(fixed_paths.iter().map(|path| audio_reservation_key(path)));
+    let mut placements: Vec<_> = tracks.iter().zip(ids).zip(in_place).map(|((track, id), in_place)| {
         let mut place = layout(track, *id);
         if let Some(device) = track.device.as_ref().filter(|d| d.preserve) {
             place.audio.clone_from(&device.audio);
@@ -779,24 +848,61 @@ fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, 
             // Kept where the stick has it, never renamed: renaming the
             // audio alone left its analysis under the old path's directory,
             // which a player no longer finds.
-            return place;
+            return (place, true, false);
         } else if let Some(audio) = in_place {
             place.audio.clone_from(audio);
             audio.rsplit('/').next().unwrap_or_default().clone_into(&mut place.file_name);
         }
         place.anlz_dir = place.anlz_dir.replacen("/PIONEER/", &format!("/{root}/"), 1);
         // A file left in place is where the library keeps it: never renamed.
-        if in_place.is_some() { return place; }
+        if in_place.is_some() { return (place, true, false); }
         // Keep a previous collision suffix when another colliding track goes away.
-        if let Some(old) = recorded.get(&track_key(track.id, &track.source_path.to_string_lossy())) {
-            if old.conversion.is_empty() && Path::new(&old.audio).parent() == Path::new(&place.audio).parent() && old.source == track.source_path.to_string_lossy() {
-                place.audio = if !old.in_place && old.preserved != Some(true) {
-                    historical_audio_alias(destination, &old.audio).unwrap_or_else(|| old.audio.clone())
-                } else { old.audio.clone() };
-                place.file_name = Path::new(&old.audio).file_name().map_or_else(|| place.file_name.clone(), |f| f.to_string_lossy().into_owned());
-            }
+        let previous = recorded.get(&track_key(track.id, &track.source_path.to_string_lossy())).filter(|old|
+            old.conversion.is_empty() && Path::new(&old.audio).parent() == Path::new(&place.audio).parent()
+                && old.source == track.source_path.to_string_lossy());
+        let mut managed = false;
+        if let Some(old) = previous {
+            managed = !old.in_place && old.preserved != Some(true);
+            place.audio = if managed {
+                historical_audio_alias(destination, &old.audio).unwrap_or_else(|| old.audio.clone())
+            } else { old.audio.clone() };
+            place.file_name = Path::new(&old.audio).file_name().map_or_else(|| place.file_name.clone(), |f| f.to_string_lossy().into_owned());
         }
-        if !used.insert(path_key(&place.audio)) {
+        (place, false, managed)
+    }).collect();
+    // Give verified existing managed files priority only where the extra
+    // upcase comparison finds a collision. Normal layouts need no disk probe.
+    let conflicts = upcase_conflicts(
+        fixed_paths.iter().copied().chain(placements.iter().map(|(place, _, _)| place.audio.as_str())),
+    );
+    let mut verified_files: BTreeMap<String, Vec<AudioWitness>> = BTreeMap::new();
+    for path in fixed_paths {
+        let lower = path_key(path);
+        let upper = lower.to_uppercase();
+        if !conflicts.contains(&upper) { continue; }
+        if let Some(file) = existing_audio_file(destination, path) {
+            verified_files.entry(upper).or_default().push(AudioWitness { lower, file, managed: false });
+        } else {
+            unverified_keys.insert(upper);
+        }
+    }
+    for (place, fixed, managed) in &mut placements {
+        if *fixed || !*managed { continue; }
+        let lower = path_key(&place.audio);
+        let upper = lower.to_uppercase();
+        if !conflicts.contains(&upper) { continue; }
+        let Some(file) = existing_audio_file(destination, &place.audio) else { continue; };
+        let existing = verified_files.entry(upper.clone()).or_default();
+        let candidate = AudioWitness { lower, file, managed: true };
+        if distinct_audio(existing, &candidate)? && !unverified_keys.contains(&upper) {
+            used.insert(upper);
+            *fixed = true;
+        }
+        existing.push(candidate);
+    }
+    Ok(placements.into_iter().zip(ids).map(|((mut place, fixed, _), id)| {
+        if fixed { return place; }
+        if !used.insert(audio_reservation_key(&place.audio)) {
             let original = Path::new(&place.audio);
             let stem = original.file_stem().unwrap_or_default().to_string_lossy();
             let ext = original.extension().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
@@ -805,12 +911,12 @@ fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, 
                 let suffix = if serial == 0 { format!("-{id}") } else { format!("-{id}-{serial}") };
                 let name = format!("{stem}{suffix}{ext}");
                 let audio = sibling(&place.audio, &name);
-                if used.insert(path_key(&audio)) { place.audio = audio; place.file_name = name; break; }
+                if used.insert(audio_reservation_key(&audio)) { place.audio = audio; place.file_name = name; break; }
                 serial += 1;
             }
         }
         place
-    }).collect()
+    }).collect())
 }
 
 /// Compare bytes, not merely size/mtime: removable media may have been edited.
@@ -1319,6 +1425,9 @@ fn export_cancellable_inner(
     let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let mut previous = Manifest::load(destination);
+    if let Some(previous) = &previous {
+        reject_aliased_managed_audio(destination, previous)?;
+    }
     r1::protect(destination, previous.as_ref())?;
     let mut full_source_hashes = BTreeMap::new();
     if verify_all && previous.is_some() {
@@ -1528,7 +1637,7 @@ fn export_cancellable_inner(
     // An adopted copy keeps its place as a library file on the stick does:
     // never renamed, and nothing else copied over it.
     let kept_paths: Vec<Option<String>> = in_place_paths.iter().zip(&adopted_paths).map(|(a, b)| a.clone().or_else(|| b.clone())).collect();
-    let layouts = layouts(destination, tracks, &ids, root_name, previous.as_ref(), &kept_paths, &previous_in_place);
+    let layouts = layouts(destination, tracks, &ids, root_name, previous.as_ref(), &kept_paths, &previous_in_place)?;
     // Losing access to a selected source must never delete its good USB copy.
     // A track only carried from the stick has no other source; its missing
     // audio is the stick's own state, kept below as it is.
@@ -3288,6 +3397,162 @@ mod tests {
             let name: String = read.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
             assert_eq!(name, "Checkpointed");
         }
+    }
+
+    #[test]
+    fn export_allocates_separate_audio_paths_for_exfat_upcase_aliases() {
+        let basename = format!("{}.mp3", "é".repeat(80));
+        let tracks = [("a", "A\u{300}nne / & ς"), ("b", "Ànne / & σ"), ("c", "Ànne / & τ")].map(|(folder, artist)| super::SourceTrack {
+            source_path: std::path::Path::new(folder).join(&basename),
+            artist: artist.into(),
+            ..Default::default()
+        });
+        let destination = std::path::Path::new("unused-destination");
+        let placements = super::layouts(
+            destination, &tracks, &[1, 2, 3], "PIONEER", None, &[None, None, None],
+            &std::collections::BTreeSet::new(),
+        ).unwrap();
+        assert!(basename.len() > super::FILE_NAME_MAX);
+        for placement in &placements {
+            assert!(placement.audio.starts_with("/Contents/Ànne _ & "));
+            assert!(placement.file_name.ends_with(".mp3"));
+            assert!(placement.file_name.encode_utf16().count() <= 255);
+        }
+
+        // Microsoft exFAT §7.2.5.1, Table 25, maps both U+03C2 and
+        // U+03C3 to U+03A3. Model just those two entries in this oracle.
+        let physical_keys: Vec<_> = placements.iter()
+            .map(|placement| placement.audio.replace(['ς', 'σ'], "Σ"))
+            .collect();
+        assert_ne!(physical_keys[0], physical_keys[2], "different artists stay distinct");
+        assert_eq!(placements[0].file_name, placements[2].file_name, "unrelated name needs no suffix");
+        assert_ne!(physical_keys[0], physical_keys[1], "exFAT aliases need separate filenames");
+    }
+
+    #[test]
+    fn export_allocates_separate_audio_paths_around_existing_spellings() {
+        use super::{DeviceTrack, SourceTrack};
+        let preserved_path = "/Contents/ς/UnknownAlbum/same.mp3";
+        let in_place_path = "/Contents/σ/UnknownAlbum/same.mp3";
+        let tracks = [
+            SourceTrack {
+                device: Some(DeviceTrack {
+                    preserve: true,
+                    audio: preserved_path.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            SourceTrack { ..Default::default() },
+            SourceTrack {
+                source_path: "fresh/same.mp3".into(),
+                artist: "Σ".into(),
+                ..Default::default()
+            },
+        ];
+        let previous_in_place = std::collections::BTreeSet::from([
+            super::path_key("/Contents/ς/UnknownAlbum/same-3.mp3"),
+        ]);
+        let placements = super::layouts(
+            std::path::Path::new("unused-destination"), &tracks, &[1, 2, 3], "PIONEER", None,
+            &[None, Some(in_place_path.into()), None], &previous_in_place,
+        ).unwrap();
+        assert_eq!(placements[0].audio, preserved_path);
+        assert_eq!(placements[1].audio, in_place_path);
+        assert_eq!(placements[2].audio, "/Contents/Σ/UnknownAlbum/same-3-1.mp3");
+    }
+
+    #[test]
+    fn export_allocates_separate_audio_paths_without_renaming_distinct_managed_files() {
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let tracks = [(3, "Σ"), (1, "ς"), (2, "σ")].map(|(id, artist)| super::SourceTrack {
+            id,
+            source_path: format!("{id}/same.mp3").into(),
+            artist: artist.into(),
+            ..Default::default()
+        });
+        let old_audio = ["/Contents/ς/UnknownAlbum/same.mp3", "/Contents/σ/UnknownAlbum/same.mp3"];
+        let [first, second] = old_audio.map(|path| super::under(root, path));
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::write(&first, b"first recording").unwrap();
+        let case_sensitive = !second.exists();
+        if case_sensitive {
+            std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+            std::fs::write(&second, b"second recording").unwrap();
+            assert!(!rbl_core::durable::same_root(&first, &second).unwrap());
+        }
+        let entries: Vec<_> = tracks[1..].iter().zip(old_audio).map(|(track, audio)| {
+            serde_json::json!({
+                "library_id": track.id, "export_id": track.id, "source": track.source_path,
+                "audio": audio, "anlz_dir": "", "size": 0, "modified": 0, "analysis": 0,
+                "preserved": false,
+            })
+        }).collect();
+        let mut previous: super::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 2, "tracks": entries, "playlists": [], "written": "2026-11-30",
+        })).unwrap();
+        let message = "USB sync conflict: Two exported audio paths point to the same file. The device was left unchanged.";
+        let assert_saved_refusal = |manifest: &super::Manifest| {
+            manifest.save(root).unwrap();
+            let original = std::fs::read(super::Manifest::path(root)).unwrap();
+            assert_eq!(super::export(root, &tracks, &[]).unwrap_err().to_string(), message);
+            assert_eq!(std::fs::read(super::Manifest::path(root)).unwrap(), original);
+            assert_eq!(std::fs::read(&first).unwrap(), b"first recording");
+            assert_eq!(std::fs::read(&second).unwrap(), b"first recording");
+        };
+        if !case_sensitive {
+            assert!(rbl_core::durable::same_root(&first, &second).unwrap());
+            for already_in_place in [false, true] {
+                previous.tracks[1].in_place = already_in_place;
+                assert_saved_refusal(&previous);
+            }
+            // The second spelling can also arrive as a newly selected
+            // in-place file that was not previously in the manifest.
+            previous.tracks.pop();
+            assert_eq!(super::layouts(
+                root, &tracks, &[3, 1, 2], "PIONEER", Some(&previous),
+                &[None, None, Some(old_audio[1].into())], &std::collections::BTreeSet::new(),
+            ).err().unwrap().to_string(), message);
+            return;
+        }
+        super::reject_aliased_managed_audio(root, &previous).unwrap();
+        let allocate = || super::layouts(
+            root, &tracks, &[3, 1, 2], "PIONEER", Some(&previous), &[None, None, None],
+            &std::collections::BTreeSet::new(),
+        ).unwrap();
+
+        let placements = allocate();
+        assert_eq!(placements[1].audio, old_audio[0]);
+        assert_eq!(placements[0].audio, "/Contents/Σ/UnknownAlbum/same-3.mp3");
+        assert_eq!(placements[2].audio, old_audio[1]);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first recording");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second recording");
+        let mixed = super::layouts(
+            root, &tracks, &[3, 1, 2], "PIONEER", Some(&previous),
+            &[None, None, Some(old_audio[1].into())], &std::collections::BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(mixed[1].audio, old_audio[0]);
+        assert_eq!(mixed[2].audio, old_audio[1]);
+        assert_eq!(mixed[0].audio, "/Contents/Σ/UnknownAlbum/same-3.mp3");
+        std::fs::remove_file(&second).unwrap();
+        super::reject_aliased_managed_audio(root, &previous).unwrap();
+        let missing = allocate();
+        assert_eq!(missing[0].audio, "/Contents/Σ/UnknownAlbum/same-3.mp3");
+        assert_eq!(missing[1].audio, old_audio[0]);
+        assert_eq!(missing[2].audio, "/Contents/σ/UnknownAlbum/same-2.mp3");
+        let [first_witness, missing_witness] = old_audio.map(|audio| super::AudioWitness {
+            lower: super::path_key(audio),
+            file: super::under(root, audio),
+            managed: true,
+        });
+        assert!(matches!(
+            super::distinct_audio(&[first_witness], &missing_witness),
+            Err(super::ExportError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        std::fs::hard_link(&first, &second).unwrap();
+        assert!(rbl_core::durable::same_root(&first, &second).unwrap());
+        assert_saved_refusal(&previous);
     }
 
     #[test]
