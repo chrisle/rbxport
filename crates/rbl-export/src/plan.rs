@@ -32,6 +32,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     let signatures = incremental::databases(destination)?;
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
         g.request == incremental::request(tracks, playlists, tags, options).unwrap_or_default()
+            && !g.needs_source_analysis_recovery()
             && g.databases == signatures && incremental::inputs(tracks).is_ok_and(|inputs| inputs == g.inputs)
             && incremental::receipts_match(destination, g).unwrap_or(false)
     }) && options.settings_files.is_empty()) {
@@ -92,7 +93,9 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
             }
         }
         let unchanged = old.is_some_and(|c| {
-            incremental::analysis_recipe(track, &c.audio).is_ok_and(|r| previous.and_then(|m| m.generation.as_ref()).is_some_and(|g| g.analysis_recipes.get(&key) == Some(&r)))
+            incremental::analysis_recipe(track, &c.audio).is_ok_and(|r| previous.and_then(|m| m.generation.as_ref()).is_some_and(|g| {
+                g.analysis_recipes.get(&key) == Some(&r) && !g.has_source_analysis_warning(track.id)
+            }))
                 && c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/'))))
         });
         if !unchanged {

@@ -1219,6 +1219,69 @@ pub fn export_cancellable(
         .map_err(|error| if cancelled() { ExportError::Cancelled } else { error })
 }
 
+fn render_export_analysis(
+    track: &SourceTrack,
+    audio_path: &str,
+    converted: bool,
+    extension: &str,
+    bytes: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut parsed = rbl_anlz::parse(bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let path_bytes = rbl_anlz::AnlzBuilder::new().path(audio_path).finish();
+    let path = rbl_anlz::parse(&path_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    // A DAT/EXT/2EX has one PPTH. Drop it by tag rather than by
+    // decoded value, so a malformed legacy path cannot survive
+    // alongside the replacement path.
+    parsed.sections.retain(|s| s.tag != rbl_core::FourCc::new(b"PPTH"));
+    parsed.sections.splice(0..0, path.sections);
+    // Older RBXport analysis files predate the PVBR section. A
+    // freshly initialized Pioneer DAT always writes it between
+    // PPTH and PQTZ, even when there are no VBR frames. Repair
+    // those stale files while exporting rather than asking the
+    // user to re-analyse every affected track.
+    if extension.eq_ignore_ascii_case("DAT") && (converted || parsed.section(b"PVBR").is_none()) {
+        // Seek offsets from the source must never point into a
+        // different encoding. Compatibility outputs are PCM or
+        // CBR MP3, so they need no source VBR seek table.
+        parsed.sections.retain(|s| s.tag != rbl_core::FourCc::new(b"PVBR"));
+        parsed.sections.insert(1, rbl_anlz::write::vbr_table_zero_section());
+    }
+    parsed.sections = parsed.sections.iter().map(rbl_anlz::Section::with_export_phrase_mask).collect();
+    // Analysis written before issue #278 put whiteness bits in
+    // `PWV2` and zero-height preview columns, neither of which
+    // rekordbox writes; a Nexus player (XDJ-1000MK2) then rejects
+    // the track's whole preview, and with it the detail waveform
+    // and hot-cue markers on load. rekordbox-written `PWAV` and
+    // `PWV2` pass through unchanged.
+    parsed.sections = parsed.sections.iter().map(rbl_anlz::encode::with_device_preview).collect();
+    if let Some(cues) = &track.cues {
+        if extension == "DAT" || extension == "EXT" {
+            // The lists go where the file's own were, as
+            // rekordbox orders them (an EXT is `PWV3`, the
+            // cue lists, then `PWV5` and `PWV4`), not after
+            // the last waveform (#822). Nothing before the
+            // first list is removed, so its index still holds.
+            let at = parsed.sections.iter().position(rbl_anlz::Section::is_cue_list).unwrap_or(parsed.sections.len());
+            parsed.sections.retain(|s| !s.is_cue_list());
+            parsed.sections.splice(at..at, rbl_anlz::cues::sections(cues, extension == "EXT"));
+        }
+    }
+    // Add a missing FLAC seek index to the EXT. A converted
+    // track is no longer that FLAC, so its offsets cannot stay.
+    if extension.eq_ignore_ascii_case("EXT") {
+        let pvb2 = rbl_core::FourCc::new(b"PVB2");
+        let flac = !converted && audio_path.to_ascii_lowercase().ends_with(".flac");
+        if !flac {
+            parsed.sections.retain(|s| s.tag != pvb2);
+        } else if parsed.section(b"PVB2").is_none() {
+            if let Some(seek) = flac_seek::section(&track.source_path).ok().flatten() {
+                parsed.sections.push(seek);
+            }
+        }
+    }
+    Ok(parsed.to_bytes())
+}
+
 #[allow(clippy::too_many_lines, reason = "ordered export publication pipeline")]
 fn export_cancellable_inner(
     destination: &Path,
@@ -1288,7 +1351,8 @@ fn export_cancellable_inner(
     let generation_matches = previous.as_ref().and_then(|m| m.generation.as_ref())
         .is_some_and(|g| g.transform_version == incremental::TRANSFORM_VERSION && g.databases == database_signatures);
     if let Some(old) = previous.as_ref().filter(|_| generation_matches) {
-        if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs == source_revisions)
+        if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs == source_revisions
+            && !g.needs_source_analysis_recovery())
             && settings_files.is_empty() && !requested_audio_migration(destination, tracks, previous.as_ref())
             && incremental::receipts_match(destination, old.generation.as_ref().ok_or_else(|| ExportError::Conflict("Missing generation receipt".into()))?)? {
             return Ok(ExportReport {
@@ -1636,7 +1700,9 @@ fn export_cancellable_inner(
         } else { recipe.clone() };
         let mut analysis_reused = carried.filter(|c| c.anlz_dir == place.anlz_dir)
             .filter(|c| previous.as_ref().and_then(|m| m.generation.as_ref())
-                .is_some_and(|g| g.transform_version == incremental::TRANSFORM_VERSION && g.analysis_recipes.get(&key) == Some(&comparison_recipe))
+                .is_some_and(|g| g.transform_version == incremental::TRANSFORM_VERSION
+                    && !g.has_source_analysis_warning(track.id)
+                    && g.analysis_recipes.get(&key) == Some(&comparison_recipe))
                 && c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))));
         let mut hydrated = track.clone();
         let source_changed = !source_receipt_matches && !source_contents_unchanged.contains(&key) && !track.source_unavailable && !preserved;
@@ -1697,9 +1763,15 @@ fn export_cancellable_inner(
             let partial = loaded.as_ref().is_ok_and(incremental::SourceAnalysis::is_partial);
             if missing || partial || loaded.is_err() {
                 let retained = carried.filter(|c| (unchanged || retained_audio || in_place || adopted || moved.is_some())
-                    && (!partial || !content_changed) && !c.anlz_dir.is_empty());
+                    && (!partial || !content_changed) && !c.anlz_dir.is_empty())
+                    .map(|c| {
+                        let has_receipts = c.analysis_extensions.iter().all(|e| {
+                            trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))
+                        });
+                        (c, has_receipts)
+                    });
                 let (kept, is_kept) = match retained {
-                    Some(c) => {
+                    Some((c, has_receipts)) if !partial || (has_receipts && !c.analysis_extensions.is_empty()) => {
                         // A retained manifest can name an analysis directory
                         // that is not the database's current one. Validate
                         // every companion before load_analysis reads any of
@@ -1709,8 +1781,14 @@ fn export_cancellable_inner(
                             checked_under(destination, &format!("{}/ANLZ0000.{extension}", c.anlz_dir))?;
                         }
                         let fallback = SourceTrack { analysis_source: Some(fallback_base), ..Default::default() };
-                        if c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))) {
-                            (incremental::load_analysis(&fallback)?, true)
+                        if has_receipts {
+                            let loaded = incremental::load_analysis(&fallback);
+                            let kept = if partial { loaded.unwrap_or_default() } else { loaded? };
+                            if partial && kept.iter().any(|(ext, _)| !c.analysis_extensions.contains(ext)) {
+                                (Vec::new(), false)
+                            } else {
+                                (kept, true)
+                            }
                         } else {
                             // Changed since the last sync, most likely by a
                             // player's cue or grid edit. The library has no
@@ -1725,18 +1803,26 @@ fn export_cancellable_inner(
                             (kept, is_kept)
                         }
                     }
-                    None => (Vec::new(), false),
+                    _ => (Vec::new(), false),
                 };
                 let detail = match &loaded {
                     Ok(analysis) => analysis.diagnostic(),
                     Err(error) => Some(error.to_string()),
                 };
-                // Keep an intact bundle for the same audio when one exists.
-                // Otherwise keep the usable source files, without mixing old
-                // and newly written analysis companions.
+                // The same audio can be reanalyzed. An old complete bundle
+                // may stand in only when all readable, newly rendered source
+                // files match. Never mix incompatible revisions or use edits
+                // that cannot be tied to our published bytes.
                 let (files, reason) = match loaded {
-                    Ok(analysis) if partial && !missing && !analysis.fallback_has_all_extensions(&kept) =>
-                        (analysis.files, "analysis-partial"),
+                    Ok(analysis) if partial && !missing => {
+                        let matches = analysis.fallback_has_all_extensions(&kept)
+                            && analysis.files.iter().try_fold(true, |matches, (ext, bytes)| {
+                                if !matches { return Ok::<_, std::io::Error>(false); }
+                                let expected = render_export_analysis(track, &place.audio, conversion.is_some(), ext, bytes)?;
+                                Ok(kept.iter().any(|(old_ext, old_bytes)| old_ext == ext && old_bytes == &expected))
+                            })?;
+                        if matches { (kept, "analysis-kept") } else { (analysis.files, "analysis-partial") }
+                    }
                     _ if is_kept => (kept, "analysis-kept"),
                     _ => (kept, "analysis-unavailable"),
                 };
@@ -1748,60 +1834,8 @@ fn export_cancellable_inner(
         let track = &hydrated;
         let exported_analysis = if analysis_reused.is_some() || track.device.as_ref().is_some_and(|d| d.preserve) { None } else {
             Some(track.analysis.iter().map(|(extension, bytes)| {
-                let mut parsed = rbl_anlz::parse(bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
-                let path_bytes = rbl_anlz::AnlzBuilder::new().path(&place.audio).finish();
-                let path = rbl_anlz::parse(&path_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
-                // A DAT/EXT/2EX has one PPTH. Drop it by tag rather than by
-                // decoded value, so a malformed legacy path cannot survive
-                // alongside the replacement path.
-                parsed.sections.retain(|s| s.tag != rbl_core::FourCc::new(b"PPTH"));
-                parsed.sections.splice(0..0, path.sections);
-                // Older RBXport analysis files predate the PVBR section. A
-                // freshly initialized Pioneer DAT always writes it between
-                // PPTH and PQTZ, even when there are no VBR frames. Repair
-                // those stale files while exporting rather than asking the
-                // user to re-analyse every affected track.
-                if extension.eq_ignore_ascii_case("DAT") && (conversion.is_some() || parsed.section(b"PVBR").is_none()) {
-                    // Seek offsets from the source must never point into a
-                    // different encoding. Compatibility outputs are PCM or
-                    // CBR MP3, so they need no source VBR seek table.
-                    parsed.sections.retain(|s| s.tag != rbl_core::FourCc::new(b"PVBR"));
-                    parsed.sections.insert(1, rbl_anlz::write::vbr_table_zero_section());
-                }
-                parsed.sections = parsed.sections.iter().map(rbl_anlz::Section::with_export_phrase_mask).collect();
-                // Analysis written before issue #278 put whiteness bits in
-                // `PWV2` and zero-height preview columns, neither of which
-                // rekordbox writes; a Nexus player (XDJ-1000MK2) then rejects
-                // the track's whole preview, and with it the detail waveform
-                // and hot-cue markers on load. rekordbox-written `PWAV` and
-                // `PWV2` pass through unchanged.
-                parsed.sections = parsed.sections.iter().map(rbl_anlz::encode::with_device_preview).collect();
-                if let Some(cues) = &track.cues {
-                    if extension == "DAT" || extension == "EXT" {
-                        // The lists go where the file's own were, as
-                        // rekordbox orders them (an EXT is `PWV3`, the
-                        // cue lists, then `PWV5` and `PWV4`), not after
-                        // the last waveform (#822). Nothing before the
-                        // first list is removed, so its index still holds.
-                        let at = parsed.sections.iter().position(rbl_anlz::Section::is_cue_list).unwrap_or(parsed.sections.len());
-                        parsed.sections.retain(|s| !s.is_cue_list());
-                        parsed.sections.splice(at..at, rbl_anlz::cues::sections(cues, extension == "EXT"));
-                    }
-                }
-                // Add a missing FLAC seek index to the EXT. A converted
-                // track is no longer that FLAC, so its offsets cannot stay.
-                if extension.eq_ignore_ascii_case("EXT") {
-                    let pvb2 = rbl_core::FourCc::new(b"PVB2");
-                    let flac = conversion.is_none() && place.audio.to_ascii_lowercase().ends_with(".flac");
-                    if !flac {
-                        parsed.sections.retain(|s| s.tag != pvb2);
-                    } else if parsed.section(b"PVB2").is_none() {
-                        if let Some(seek) = flac_seek::section(&track.source_path).ok().flatten() {
-                            parsed.sections.push(seek);
-                        }
-                    }
-                }
-                Ok::<_, std::io::Error>((extension.clone(), parsed.to_bytes()))
+                render_export_analysis(track, &place.audio, conversion.is_some(), extension, bytes)
+                    .map(|rendered| (extension.clone(), rendered))
             }).collect::<std::io::Result<Vec<_>>>()?)
         };
         let analysis = exported_analysis.as_deref().unwrap_or(&track.analysis);
@@ -2190,6 +2224,7 @@ fn export_cancellable_inner(
             r1_files,
             device_sources: reconcile::capture_sources(publication.stage(), &after)?,
             kept_existing: report.kept_existing, warnings: report.warnings.clone(),
+            source_analysis_recovery: true,
             request, inputs: source_revisions.clone(), outputs: BTreeMap::new(), databases: BTreeMap::new(),
             analysis_recipes, artwork_recipes, transform_version: incremental::TRANSFORM_VERSION,
         }),
@@ -3179,8 +3214,11 @@ mod tests {
             analysis_source: Some(base.clone()),
             ..Default::default()
         }];
-        let export = || super::export(destination.path(), &tracks, &[]).unwrap();
-        let published = export();
+        let export = |name: &str| {
+            let playlist = super::SourcePlaylist { id: 1, name: name.into(), track_indices: vec![0], ..Default::default() };
+            super::export(destination.path(), &tracks, &[playlist]).unwrap()
+        };
+        let published = export("Original");
         assert!(published.verified);
         assert_eq!(published.warnings[0].reason, "analysis-partial");
 
@@ -3198,19 +3236,60 @@ mod tests {
         assert_eq!(exported_dat.waveform(b"PWV2"), Some((1, &[5; 100][..])));
         assert_eq!(exported_ext.waveform(b"PWV3"), Some((1, &[0x65; 150][..])));
         assert!(!linked.with_extension("2EX").exists());
-        let again = export();
+        let again = export("Original");
         assert!(again.up_to_date);
         assert_eq!((again.bytes_copied, again.analysis_files), (0, 0));
         assert_eq!(again.warnings[0].reason, "analysis-partial");
+        let renamed = export("Renamed");
+        assert!(!renamed.up_to_date);
+        assert_eq!(renamed.warnings[0].reason, "analysis-partial");
+        assert_eq!(export("Renamed").warnings[0].reason, "analysis-partial");
+
+        // A v6 publication that reported the old whole-bundle failure can
+        // retry that track without retiring its trusted audio receipts.
+        let mut old = super::Manifest::load(destination.path()).unwrap();
+        let generation = old.generation.as_mut().unwrap();
+        generation.source_analysis_recovery = false;
+        generation.warnings[0].reason = "analysis-unavailable".into();
+        generation.warnings[0].detail = Some("Invalid analysis ANLZ0000.2EX: fixture".into());
+        old.save(destination.path()).unwrap();
+        let migrated = export("Renamed");
+        assert!(!migrated.up_to_date);
+        assert_eq!(migrated.warnings[0].reason, "analysis-partial");
+        assert_eq!(migrated.bytes_copied, 0);
 
         std::fs::write(base.with_extension("2EX"), &two).unwrap();
-        assert!(export().verified);
+        assert!(export("Renamed").verified);
         let saved_companion = std::fs::read(linked.with_extension("2EX")).unwrap();
         std::fs::write(base.with_extension("2EX"), []).unwrap();
-        let retained = export();
+        let retained = export("Renamed");
         assert!(retained.verified);
         assert_eq!(retained.warnings[0].reason, "analysis-kept");
         assert_eq!(std::fs::read(linked.with_extension("2EX")).unwrap(), saved_companion);
+
+        let changed_ext = rbl_anlz::AnlzBuilder::new()
+            .path("?/waveform.mp3")
+            .waveform_scroll(b"PWV3", 1, &[0x43; 120])
+            .finish();
+        std::fs::write(base.with_extension("EXT"), changed_ext).unwrap();
+        let reanalyzed = export("Renamed");
+        assert!(reanalyzed.verified);
+        assert_eq!(reanalyzed.warnings[0].reason, "analysis-partial");
+        assert!(!linked.with_extension("2EX").exists());
+        let exported = rbl_anlz::Anlz::read(&linked.with_extension("EXT")).unwrap();
+        assert_eq!(exported.waveform(b"PWV3"), Some((1, &[0x43; 120][..])));
+
+        std::fs::write(base.with_extension("2EX"), &two).unwrap();
+        assert!(export("Renamed").verified);
+        let untrusted = rbl_anlz::AnlzBuilder::new()
+            .waveform_scroll(b"PWV7", 3, &[8; 300])
+            .finish();
+        std::fs::write(linked.with_extension("2EX"), untrusted).unwrap();
+        std::fs::write(base.with_extension("2EX"), []).unwrap();
+        let verified = export("Renamed");
+        assert!(verified.verified);
+        assert_eq!(verified.warnings[0].reason, "analysis-partial");
+        assert!(!linked.with_extension("2EX").exists());
     }
 
     #[test]

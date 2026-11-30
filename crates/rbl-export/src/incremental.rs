@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::{Manifest, ManifestTrack, SourceTrack, SourcePlaylist, SourceMyTag, ExportOptions, Result};
 
 /// Analysis bytes must be regenerated when an export transform changes.
-/// Revision 7 recovers valid waveforms from partly damaged source analysis.
-pub const TRANSFORM_VERSION: u32 = 7;
+/// Revision 6 completes default hot-cue RGB after revision 5 FLAC indexes.
+pub const TRANSFORM_VERSION: u32 = 6;
 
 /// What `export.pdb`'s rows hold. Part of the request, so a stick written
 /// with an older layout is rebuilt on its next sync even when nothing else
@@ -120,6 +120,9 @@ pub struct Generation {
     pub kept_existing: usize,
     #[serde(default)]
     pub warnings: Vec<crate::ExportWarning>,
+    /// Old readers discarded the entire source when a companion was malformed.
+    #[serde(default)]
+    pub source_analysis_recovery: bool,
     pub request: String,
     pub inputs: BTreeMap<String, Option<FileRevision>>,
     pub outputs: BTreeMap<String, Option<FileRevision>>,
@@ -127,6 +130,21 @@ pub struct Generation {
     pub analysis_recipes: BTreeMap<String, String>,
     pub artwork_recipes: BTreeMap<String, String>,
     pub transform_version: u32,
+}
+
+impl Generation {
+    pub(crate) fn needs_source_analysis_recovery(&self) -> bool {
+        !self.source_analysis_recovery && self.warnings.iter().any(|warning| {
+            matches!(warning.reason.as_str(), "analysis-kept" | "analysis-unavailable")
+                && warning.detail.as_deref().is_some_and(|detail| detail.starts_with("Invalid analysis "))
+        })
+    }
+
+    pub(crate) fn has_source_analysis_warning(&self, track_id: u64) -> bool {
+        self.warnings.iter().any(|warning| warning.track_id == track_id && matches!(
+            warning.reason.as_str(), "analysis-kept" | "analysis-unavailable" | "analysis-partial"
+        ))
+    }
 }
 
 pub fn digest(value: &impl Serialize) -> Result<String> {
