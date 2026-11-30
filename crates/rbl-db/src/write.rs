@@ -6016,6 +6016,12 @@ impl ImportPath {
         if self.raw.is_ascii() && self.folder.is_ascii() {
             return;
         }
+        // Track reads resolve the reserved cloud namespace after drive
+        // substitution. A local stat cannot verify aliases in that namespace.
+        let working_folder = mapping.map_or(std::borrow::Cow::Borrowed(self.folder.as_str()), |m| m.apply(&self.folder));
+        if self.raw.starts_with("/contents_") || working_folder.starts_with("/contents_") {
+            return;
+        }
         // Consider both namespaces when the current or stored drive prefix
         // itself contains accents. Only the reader-resolved path can prove
         // that a database alias addresses the file we are importing.
@@ -6036,10 +6042,13 @@ impl ImportPath {
             if self.aliases.contains(&alias) {
                 continue;
             }
+            let resolved = mapping.map_or(std::borrow::Cow::Borrowed(alias.as_str()), |m| m.apply(&alias));
+            if resolved.starts_with("/contents_") {
+                continue;
+            }
             let Some(source) = *source_identity.get_or_insert_with(|| identity(Path::new(&self.raw))) else {
                 return;
             };
-            let resolved = mapping.map_or(std::borrow::Cow::Borrowed(alias.as_str()), |m| m.apply(&alias));
             if identity(Path::new(resolved.as_ref())) == Some(source) {
                 self.aliases.push(alias);
             }
@@ -7605,6 +7614,26 @@ mod import_path_tests {
         assert_eq!(path.folder, base_nfd);
         assert!(path.aliases.iter().any(|alias| alias == base_nfc));
         assert!(!path.aliases.iter().any(|alias| alias == NFC));
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_drive_alias_cannot_match_a_cloud_contents_path() -> Result<(), Box<dyn std::error::Error>> {
+        let mapping = DriveMapping::new("/fixture/Volé/", "/contents_42/").ok_or("mapping")?;
+        let mapped_alias = "/contents_42/Français.wav";
+        assert_eq!(mapping.apply(NFC), mapped_alias);
+        let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
+        path.add_unicode_aliases(Some(&mapping), |candidate| {
+            (candidate == Path::new(NFD) || candidate == Path::new(mapped_alias)).then_some((7, 8))
+        });
+
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE djmdContent (ID TEXT, FolderPath TEXT, rb_local_deleted INTEGER DEFAULT 0,
+            ContentLink INTEGER, ServiceID INTEGER)")?;
+        conn.execute("INSERT INTO djmdContent (ID, FolderPath, ContentLink, ServiceID) VALUES ('alternate', ?1, 0, 0)", [NFC])?;
+        assert_eq!(path.existing_id(&conn)?, None, "the reader resolves the alternate under Dropbox");
+        conn.execute("INSERT INTO djmdContent (ID, FolderPath) VALUES ('native', ?1)", [NFD])?;
+        assert_eq!(path.existing_id(&conn)?.as_deref(), Some("native"));
         Ok(())
     }
 
