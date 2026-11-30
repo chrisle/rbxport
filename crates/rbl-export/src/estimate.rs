@@ -81,20 +81,21 @@ pub fn estimate(
     compatibility: Option<CompatibilityFormat>,
 ) -> Estimate {
     let unit = crate::plan::allocation_unit(destination);
-    estimate_inspected(destination, db_id, tracks, delete_unlisted_music, compatibility, None, None, unit)
+    let previous = Manifest::load(destination);
+    estimate_inspected(destination, db_id, tracks, delete_unlisted_music, compatibility, previous.as_ref(), None, None, unit)
 }
 
-/// [`estimate`], given the stick's snapshot and the preparation cache when the
-/// caller has them, and the stick's allocation unit
+/// [`estimate`], given the manifest and the stick's snapshot and preparation
+/// cache when the caller has them, and the stick's allocation unit
 /// ([`crate::plan::allocation_unit`]).
 #[allow(clippy::too_many_arguments, reason = "the inputs a plan already holds, passed through rather than read again")]
 pub(crate) fn estimate_inspected(
     destination: &Path, db_id: u64, tracks: &[SourceTrack], delete_unlisted_music: bool,
-    compatibility: Option<CompatibilityFormat>, snapshot: Option<&Snapshot>, cache: Option<&crate::cache::PreparationCache>,
-    unit: u64,
+    compatibility: Option<CompatibilityFormat>, previous: Option<&Manifest>, snapshot: Option<&Snapshot>,
+    cache: Option<&crate::cache::PreparationCache>, unit: u64,
 ) -> Estimate {
-    let previous = Manifest::load(destination).filter(|m| m.db_id == db_id);
-    let previous_place = previous_in_place(destination, previous.as_ref());
+    let previous = previous.filter(|m| m.db_id == db_id);
+    let previous_place = previous_in_place(destination, previous);
     let on_stick = in_place_paths(destination, tracks, &previous_place);
     let held = snapshot.map_or_else(|| held_copies(destination, db_id), |s| held_copies_from(s, db_id));
     // The first entry per key, as a lookup by key finds it; built once, so a
@@ -151,7 +152,7 @@ pub(crate) fn estimate_inspected(
         let unchanged = carried.is_some_and(|c| {
             !c.in_place && c.size == size && c.modified == modified && c.conversion == profile
                 && crate::copy_stamp(&under(destination, &c.audio)).is_ok_and(|now| crate::same_copy(c.copy_stamp, now))
-                && previous.as_ref().and_then(|m| m.generation.as_ref()).is_none_or(|g| {
+                && previous.and_then(|m| m.generation.as_ref()).is_none_or(|g| {
                     g.inputs.get(&track.source_path.to_string_lossy().into_owned()).is_none_or(|old| crate::incremental::revision(&track.source_path).is_ok_and(|now| now == *old))
                 })
         });
@@ -184,7 +185,7 @@ pub(crate) fn estimate_inspected(
         result.actions.insert(key, if conversion.is_some() { AudioAction::Convert } else { AudioAction::Copy });
     }
 
-    if let Some(manifest) = previous.as_ref() {
+    if let Some(manifest) = previous {
         let loose: BTreeSet<u64> = manifest.loose.iter().copied().collect();
         for entry in manifest.tracks.iter().filter(|t| !seen.contains(&t.key())) {
             // The library's own files are never the sync's to delete, and a

@@ -65,7 +65,9 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
     let on_disk = |bytes: u64| allocation(bytes, unit);
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
     let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options.keep_unlisted, record)?;
-    let estimate = crate::estimate::estimate_inspected(destination, db_id, &tracks, false, options.compatibility, Some(before), options.cache, unit);
+    let estimate = crate::estimate::estimate_inspected(
+        destination, db_id, &tracks, false, options.compatibility, previous, Some(before), options.cache, unit,
+    );
     let trusted = incremental::trusted_paths(destination, previous)?;
     let recorded: std::collections::HashMap<_, _> = previous.into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
     let selected: std::collections::HashSet<_> = tracks.iter().map(|t| crate::track_key(t.id, &t.source_path.to_string_lossy())).collect();
@@ -286,21 +288,37 @@ mod tests {
     #[test]
     fn legacy_owner_preview_uses_a_matching_stock_sync_record_without_writing() {
         let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let source_path = source.path().join("track.mp3");
+        let audio = "/Contents/Artist/Album/track.mp3";
+        let copy = crate::under(root.path(), audio);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&source_path, vec![1_u8; 4096]).unwrap();
+        std::fs::copy(&source_path, &copy).unwrap();
+        let (size, modified) = crate::source_stamp(&std::fs::metadata(&source_path).unwrap());
         let catalog = root.path().join("PIONEER/rekordbox/exportLibrary.db");
         std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
         let mut builder = rbl_onelibrary::build::Builder::create(&catalog).unwrap();
+        builder.add_track(&rbl_onelibrary::build::Track {
+            content_id: 1, title: "Track".into(), path: audio.into(), file_name: "track.mp3".into(),
+            ..Default::default()
+        }).unwrap();
         builder.add_playlist_node(1, "Set", 0, 1, false).unwrap();
+        builder.add_to_playlist(1, 1, 1).unwrap();
         builder.finish("Device", "2026-11-30", 124).unwrap();
         let record = catalog.with_file_name("playlists3Plus.sync");
         std::fs::write(&record, b"<Sync DBID=\"123\" AutomaticSync=\"0\"><Playlists><NODE Id=\"A\" Dev_ID=\"1\" Attribute=\"0\" CheckType=\"1\"/></Playlists></Sync>").unwrap();
         let manifest: Manifest = serde_json::from_value(serde_json::json!({
             "version": 1, "written": "", "playlists": [{"export_id": 1, "library_id": 10, "name": "Set"}],
+            "tracks": [{"export_id": 1, "library_id": 42, "source": source_path, "audio": audio,
+                "anlz_dir": "", "analysis": 0, "size": size, "modified": modified, "copy_stamp": crate::copy_stamp(&copy).unwrap()}],
         })).unwrap();
         manifest.save(root.path()).unwrap();
         let receipt = Manifest::path(root.path());
-        let before = [&catalog, &record, &receipt].map(|path| std::fs::read(path).unwrap());
-        let selected = [SourcePlaylist { id: 10, name: "Set".into(), ..Default::default() }];
-        let estimate = |db_id| preview(root.path(), &[], &selected, &[], &ExportOptions {
+        let before = [&catalog, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap());
+        let selected = [SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() }];
+        let tracks = [SourceTrack { id: 42, source_path, title: "Track".into(), ..Default::default() }];
+        let estimate = |db_id| preview(root.path(), &tracks, &selected, &[], &ExportOptions {
             sync: Some(&crate::SyncSource { db_id, ..Default::default() }), ..Default::default()
         });
         let unverified = |error: crate::ExportError| {
@@ -308,9 +326,14 @@ mod tests {
                 if message.starts_with("This USB belongs to a different or older unverified master library.")), "{error}");
         };
 
-        assert_eq!(estimate(123).unwrap().playlists[0].device_id, 1);
+        let plan = estimate(123).unwrap();
+        assert_eq!(plan.playlists[0].device_id, 1);
+        assert_eq!((plan.estimate.copy_bytes, plan.estimate.reuse_bytes), (0, size));
+        assert!(!plan.unknown_size);
+        let standalone = crate::estimate::estimate(root.path(), 123, &tracks, false, None);
+        assert_eq!((standalone.copy_bytes, standalone.reuse_bytes), (size, 0));
         unverified(estimate(456).unwrap_err());
-        assert_eq!([&catalog, &record, &receipt].map(|path| std::fs::read(path).unwrap()), before);
+        assert_eq!([&catalog, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap()), before);
 
         std::fs::remove_file(&record).unwrap();
         unverified(estimate(123).unwrap_err());
