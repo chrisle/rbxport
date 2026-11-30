@@ -4,12 +4,29 @@
 
 Research record for #487 (settings to add Auto Relocate search folders). It
 compares rekordbox's "Auto Relocate Search Folders" preferences with what
-rbxport has. It is research only: Auto Relocate stays hidden and its settings
-are not exposed, because the product decision on #415 is still open.
+rbxport has. The search-folder settings are hidden from Preferences.
 
 Tags: `[OBS]` observed or read in evidence, `[ASSUME]` inferred,
 `[UNKNOWN]` not settled. The Windows rig (chris-win11) was off-limits for this
 ticket, so nothing here was observed live by this work.
+
+## Missing tracks reported in #433
+
+The report describes having to locate each missing track manually. The
+October 13 triage recorded that Auto Relocate was hidden at the time. At
+dev commit `17b48e3`, the source shows an **Auto Relocate** button in the
+Missing File Manager and a command in a missing track's context menu. This
+source check does not establish why the reporter's tracks were missed.
+
+To use manual relocation, open **File → Display All Missing Files**, select
+the missing tracks, and click **Relocate**. You can also choose **Relocate**
+from a missing track's context menu. Choose the new file for the first
+missing track. With more missing tracks selected, RBXport asks whether to
+find the others using that file's location. Choose **Yes** to look for the
+remaining selected tracks at their corresponding paths under the new
+location. This helps when a folder tree moved together. Run Relocate again
+for tracks still missing, or choose **No** at the prompt to pick the next
+file yourself. Canceling the file chooser ends the current run.
 
 ## What rekordbox does
 
