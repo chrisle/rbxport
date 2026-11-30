@@ -8,7 +8,7 @@ first using the evidence conventions below.
 ```mermaid
 flowchart TD
     start[New issue or proposed behavior] --> evidence{Is the claimed rekordbox behavior established?}
-    evidence -->|No| investigate[Collect read-only evidence\nmanual, library diff, capture, static analysis,\nemulator, or physical-device observation]
+    evidence -->|No| investigate[Collect read-only evidence\nmanual, library diff, retained capture,\nstatic analysis, or ATEMU]
     investigate --> established{Behavior established?}
     established -->|No| research[Keep open as a bounded research task\nRecord the exact unknown and evidence needed; do not guess]
     established -->|Yes| impact{Does it affect data integrity\nor playback timing?}
@@ -16,7 +16,7 @@ flowchart TD
 
     impact -->|Yes| required[Parity is required\nImplement the rekordbox-compatible behavior]
     required --> validate{Can it affect USB, LINK,\nor a physical player?}
-    validate -->|Yes| device[Validate with the strongest available evidence\nfixture/diff, capture, emulator, then physical device when available]
+    validate -->|Yes| device[Validate with the strongest available evidence\nfixture/diff, retained capture, or supported ATEMU model]
     validate -->|No| regression[Add focused regression coverage]
     device --> regression
     regression --> dev[Merge to dev and close when focused evidence passes]
@@ -40,7 +40,9 @@ flowchart TD
    knowingly cause player misbehavior.
 2. **Match Rekordbox quirks when evidence supports them.** The goal is
    best-effort compatibility, including device-specific behavior revealed by
-   reverse engineering. Owning every player is not a prerequisite for work.
+   reverse engineering. Physical player verification is unavailable. Use ATEMU
+   where it can run the relevant model, and implement best effort from other
+   evidence where it cannot.
 3. **Keep evidence bounded.** Mark claims `[OBS]`, `[ASSUME]`, or `[UNKNOWN]`.
    A result for one device or firmware does not prove the result for another.
 4. **Treat proven Rekordbox workflows as parity candidates.** Examples include
@@ -57,10 +59,9 @@ flowchart TD
 7. **Close after `dev` and relevant verification.** A fixed ticket may close
    once its code is merged to `dev` and the relevant unit, integration, or
    stronger evidence passes. Do not wait for reporter confirmation, a separate
-   Chris approval, or physical-hardware access. A physical check is valuable
-   additional evidence when available, not a universal merge gate. A ticket
-   may also close when parity is demonstrated or the report is established as
-   a configuration or non-defect issue.
+   Chris approval, or physical-hardware access. A ticket may also close when
+   parity is demonstrated or the report is established as a configuration or
+   non-defect issue.
 
 ## Evidence and validation ladder
 
@@ -69,9 +70,8 @@ Prefer the strongest practical evidence for the risk:
 1. A read-only rekordbox observation or official manual.
 2. A library/export diff against a known rekordbox result.
 3. A packet capture or static application/firmware analysis.
-4. Emulator or fixture regression coverage.
-5. A physical-device browse, load, and playback check when the change reaches
-   a player and suitable hardware is available.
+4. Generated fixture regression coverage.
+5. ATEMU runtime verification on the relevant model and firmware, when supported.
 
-For device-dependent work, lack of a particular player must be recorded as an
-`[UNKNOWN]` boundary, not converted into a claim of compatibility.
+For device-dependent work, record unverified hardware behavior as `[UNKNOWN]`.
+State which workflow, format, model, and firmware the evidence covers.
