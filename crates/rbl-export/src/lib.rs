@@ -2322,13 +2322,20 @@ fn export_cancellable_inner(
     r1::protect(destination, previous.as_ref())?;
     // SQLite readers can rebuild or update the WAL index themselves. It is
     // shared coordination/cache state, not database content (sqlite.org/walformat.html).
-    // Ignore only that file in this late conflict check. Keep committed receipt
-    // matching unchanged, and still journal the old DB, WAL and SHM together.
     let shm = format!("{root_name}/rekordbox/exportLibrary.db-shm");
     let mut current_databases = incremental::databases(destination)?;
     current_databases.remove(&shm);
     let mut initial_databases = database_signatures;
     initial_databases.remove(&shm);
+    // A reader can also create an empty WAL on a checkpointed database.
+    // Ignore only its appearance here, retaining all other WAL changes.
+    // Committed receipts and journal publication still include both sidecars.
+    let wal = format!("{root_name}/rekordbox/exportLibrary.db-wal");
+    if initial_databases.get(&wal) == Some(&None)
+        && current_databases.get(&wal).and_then(Option::as_deref) == Some(blake3::hash(&[]).to_hex().as_str())
+    {
+        current_databases.insert(wal, None);
+    }
     let changed_input = if current_databases != initial_databases {
         Some("databases")
     } else if snapshot::analysis_stamp(destination, &before)? != analysis_before {
@@ -3192,6 +3199,97 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn checkpointed_one_library_wal_does_not_conflict_with_export() {
+        check_one_library_wal_during_export(false);
+    }
+
+    #[test]
+    fn committed_one_library_wal_still_conflicts_with_export() {
+        check_one_library_wal_during_export(true);
+    }
+
+    fn check_one_library_wal_during_export(commit_during_export: bool) {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let audio = source.path().join("generated.mp3");
+        std::fs::write(&audio, [7_u8; 128]).unwrap();
+        let tracks = [super::SourceTrack {
+            id: 1,
+            source_path: audio,
+            title: "Generated".into(),
+            analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/generated.mp3").finish())],
+            ..Default::default()
+        }];
+        let root = destination.path();
+        let run = |name: &str, progress: &mut dyn FnMut(&super::ExportProgress)| {
+            let playlist = super::SourcePlaylist {
+                id: 1, name: name.into(), track_indices: vec![0], ..Default::default()
+            };
+            super::export_with_options(root, &tracks, &[playlist], &[], &super::ExportOptions {
+                sync: Some(&super::SyncSource { db_id: 123, ..Default::default() }),
+                ..Default::default()
+            }, progress)
+        };
+        assert!(run("Before", &mut |_| {}).unwrap().verified);
+        let database = root.join("PIONEER/rekordbox/exportLibrary.db");
+        let wal = database.with_extension("db-wal");
+        let shm = database.with_extension("db-shm");
+        {
+            let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+            let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+            writer.execute("UPDATE property SET deviceName='Checkpointed'", []).unwrap();
+            let busy: i64 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
+            assert_eq!(busy, 0);
+        }
+        assert!(!wal.exists() && !shm.exists());
+        let initial = std::fs::read(&database).unwrap();
+        let mut concurrent_writer = None;
+        let mut staged = false;
+        let mut publishing = false;
+        let result = run("After", &mut |progress| {
+            if progress.stage == "publishing" {
+                publishing = true;
+            }
+            if progress.stage != "database" || staged {
+                return;
+            }
+            staged = true;
+            assert_eq!(std::fs::read(&database).unwrap(), initial);
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "our reader created an empty WAL");
+            if commit_during_export {
+                let writer = rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+                writer.pragma_update(None, "cipher", "sqlcipher").unwrap();
+                writer.pragma_update(None, "legacy", 4).unwrap();
+                writer.pragma_update(None, "key", rbl_onelibrary::key::passphrase().unwrap()).unwrap();
+                writer.execute("UPDATE property SET deviceName='Concurrent edit'", []).unwrap();
+                assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+                concurrent_writer = Some(writer);
+            }
+        });
+        assert!(staged);
+        if commit_during_export {
+            assert!(!publishing);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "USB sync conflict: The device changed during sync. Close other writers and retry."
+            );
+            assert_eq!(std::fs::read(&database).unwrap(), initial);
+            assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+            let writer = concurrent_writer.unwrap();
+            let name: String = writer.query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
+            assert_eq!(name, "Concurrent edit");
+        } else {
+            let report = result.unwrap();
+            assert!(publishing && report.verified);
+            assert!(!wal.exists() && !shm.exists());
+            let read = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
+            let name: String = read.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
+            assert_eq!(name, "Checkpointed");
+        }
+    }
+
     #[test]
     fn blue_analysis_is_published_and_linked_with_a_malformed_two_ex() {
         let source = tempfile::tempdir().unwrap();
