@@ -220,6 +220,20 @@ USB-capable players; filesystem and model-specific library requirements
 still apply. The [CDJ-350 specifications](https://www.pioneerdj.com/en/product/player/cdj-350/)
 are one format reference, not proof of every player's compatibility.
 
+## XDJ-700 shows “FORMAT USB” or freezes while browsing
+
+On an XDJ-700 running firmware 1.15, check that the USB drive uses an MBR
+partition table and that its FAT32 partition is type `0x0C` (FAT32 LBA).
+A volume can appear as FAT32 on your computer while its MBR partition has
+type `0x83` (Linux). The player showed “FORMAT USB” for that layout and
+recognized the drive once it used the FAT32 partition type.
+
+If the player recognizes the USB but freezes while browsing, try a fresh
+export from a current RBXport build to a spare USB with the layout above.
+Current exports align long text in Device Library track, artist, and album
+records. Correcting that alignment restored browsing on previously exported
+USB drives.
+
 ## Conversion and incremental sync
 
 When playlists or export preferences change, Sync Manager updates each USB's
