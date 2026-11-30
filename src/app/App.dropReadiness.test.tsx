@@ -173,3 +173,34 @@ it("preserves admitted direct and queued imports through a readiness refresh", a
   expect(imports.mock.calls.map(call => call[0])).toEqual([["/tmp/generated-ready.mp3"], ["/tmp/second-ready.mp3"]]);
   expect(held.paths).toHaveBeenCalledTimes(1);
 });
+
+
+it("keeps both open Collection lists droppable after deleting their selected playlist", async () => {
+  const { backend, imports, target, announceReady, selected } = await mountLibrary("playlist");
+  await announceReady();
+  const deleted = vi.spyOn(backend.edits, "deletePlaylist");
+  act(() => { target().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+  const remove = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+    .find(item => item.textContent === "Delete Playlist");
+  expect(remove).toBeDefined();
+  act(() => { remove?.click(); });
+  await vi.waitFor(async () => {
+    await settle();
+    expect(deleted).toHaveBeenCalledExactlyOnceWith(selected.id);
+    expect(await backend.playlistTree()).not.toContainEqual(expect.objectContaining({ id: selected.id }));
+    expect(host.querySelector('nav[data-browser-side="main"] [role="treeitem"][data-kind="playlist"]')?.textContent).not.toContain(selected.name);
+  });
+  const drops = [held.mainDrop, held.subDrop];
+  expect(drops.map(handler => typeof handler)).toEqual(["function", "function"]);
+  for (const [index, handler] of drops.entries()) {
+    const name = `deleted-playlist-drop-${index}.mp3`;
+    held.paths.mockResolvedValueOnce([`/tmp/${name}`]);
+    act(() => handler?.([new File([], name)]));
+    await vi.waitFor(async () => { await settle(); expect(imports).toHaveBeenCalledTimes(index + 1); });
+  }
+  const reports = await Promise.all(imports.mock.results.map(result => result.value as ReturnType<Backend["importPathsSlice"]>));
+  expect(reports.map(result => result.imported)).toEqual([1, 1]);
+  const collection = await backend.openView({ source: { kind: "collection" }, sort: "trackNo", descending: false, query: "deleted-playlist-drop" });
+  const rows = await backend.fetchRows(collection.viewId, 0, 10, []);
+  expect(rows.map(row => row.id).sort()).toEqual(reports.map(result => result.tracks[0]!.id).sort());
+});

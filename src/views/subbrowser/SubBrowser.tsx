@@ -323,7 +323,7 @@ export const SubBrowser = memo(function SubBrowser({
         onDropTracks={selected?.kind === "playlist" ? list.onDropTracks : undefined}
         onDropFiles={
           tree.onDropFiles && !list.readOnly &&
-          (spec.source.kind === "playlist" || selected?.kind === "allTracks" || selected?.kind === "collection")
+          (selected === null || spec.source.kind === "playlist" || selected.kind === "allTracks" || selected.kind === "collection")
             ? dropFilesIntoPlaylist : undefined
         }
         onRemoveFromPlaylist={removeFromPlaylist}

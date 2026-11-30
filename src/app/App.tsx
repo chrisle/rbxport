@@ -1466,13 +1466,14 @@ function AppBody() {
 
   /**
    * The Playlists heading also displays the Collection. A drop into that
-   * open list imports into the Collection, as it does in All Tracks.
+   * open list imports into the Collection, as it does in All Tracks. A null
+   * selection displays the Collection too, for example after deleting a playlist.
    */
   const importDroppedFilesIntoOpen = useMemo(
     () =>
-      !canDropCollectionFiles || (selectedNode?.kind !== "playlist" && selectedNode?.kind !== "allTracks" && selectedNode?.kind !== "collection")
+      !canDropCollectionFiles || (selectedNode !== null && selectedNode.kind !== "playlist" && selectedNode.kind !== "allTracks" && selectedNode.kind !== "collection")
         ? undefined
-        : (files: File[]) => importDroppedFilesTo(selectedNode.kind === "playlist" ? selectedNode.id : "all", files),
+        : (files: File[]) => importDroppedFilesTo(selectedNode?.kind === "playlist" ? selectedNode.id : "all", files),
     [canDropCollectionFiles, selectedNode, importDroppedFilesTo],
   );
 
