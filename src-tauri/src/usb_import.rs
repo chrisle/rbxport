@@ -5,6 +5,7 @@ use tauri::{State, Manager};
 use crate::{commands::{announce_history, blocking, reload, write_error, wrote_outside_history}, dto::{DeviceLibraryTreeDto, DevicePlaylistNodeDto}, error::{AppError, AppResult, ErrorKind}, state::AppState};
 
 mod ratings;
+mod history;
 
 fn err(e: impl std::fmt::Display) -> AppError {
     let detail = format!("USB import: {e}");
@@ -203,7 +204,8 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
     recover_stale_stages(state.backup_dir())?;
     let export = rbl_devices::settings::export_root(root);
     let one_path = export.join("rekordbox/exportLibrary.db");
-    let one = if one_path.exists() { Some(rbl_onelibrary::ExportLibrary::open_read_only(&one_path).map_err(err)?) } else { None };
+    let history_only = history && !cues && !ratings && !settings;
+    let one = if !history_only && one_path.exists() { Some(rbl_onelibrary::ExportLibrary::open_read_only(&one_path).map_err(err)?) } else { None };
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
     // USB id -> master id, analysis path. masterDbId prevents importing another library's ids.
     let mut tracks: HashMap<u32, (String, String)> = HashMap::new();
@@ -214,10 +216,10 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
         }
     }
     // Checked before the manifest's entries join: theirs are already checked.
-    let gone = retain_live(state, &mut tracks)?;
+    let gone = if history_only { 0 } else { retain_live(state, &mut tracks)? };
     // Our manifest also works on legacy-only exports; validate its source path against master.db.
     let manifest = rbl_export::Manifest::load(root).filter(|m| m.db_id == 0 || m.db_id == db_id);
-    let rating_tracks = if let Some(manifest) = &manifest {
+    let rating_tracks = if let Some(manifest) = manifest.as_ref().filter(|_| !history_only) {
         state.read_db(|db| {
             Ok(match_manifest_sources(db.connection(), db.drive_mapping().as_ref(), &manifest.tracks, &mut tracks))
         }).map_err(write_error)?
@@ -473,8 +475,22 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
         drop(marker);
     }
     if history {
-        let histories = rbl_export::snapshot::Snapshot::read_history_import(root)
+        use rusqlite::OptionalExtension;
+        let (catalogs, histories) = rbl_export::snapshot::Snapshot::read_history_import_with_snapshot(root)
             .map_err(|e| err(format!("Could not read play history: {e}")))?;
+        let history_tracks = state.read_db(|db| {
+            let mapping = db.drive_mapping();
+            let mut query = db.connection().prepare("SELECT FolderPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0")?;
+            history::match_tracks(&catalogs, &histories, manifest.as_ref(), db_id, |id, source| {
+                let row = query.query_row([id.to_string()], |r| r.get::<_, Option<String>>(0)).optional()?;
+                Ok::<_, rbl_db::DbError>(match source {
+                    None => row.is_some(),
+                    Some(source) => row.flatten().is_some_and(|path| {
+                        mapping.as_ref().map_or(std::borrow::Cow::Borrowed(path.as_str()), |map| map.apply(&path)) == source
+                    }),
+                })
+            })
+        }).map_err(write_error)?;
         // Resolve one session at a time; only an eligible nonempty session
         // opens a writer. Each import still owns its existing transaction.
         let mut sessions = histories.into_iter().filter_map(|entry| {
@@ -482,12 +498,18 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
             let source = &entry.source;
             // Name and track order can group an alias for display. They do
             // not prove its positions belong to the selected source session.
-            if !source.has_ordered_ordinals() {
+            if !source.has_ordered_ordinals() || entry.aliases.iter().any(|alias| !alias.has_ordered_ordinals()) {
                 report.skipped += source.plays.len();
                 report.ambiguous_history_order.push(session.name);
                 return None;
             }
-            let matched: Vec<String> = source.plays.iter().filter_map(|play| tracks.get(&play.content_id).map(|t| t.0.clone())).collect();
+            if !history_tracks.aliases_match(source, &entry.aliases) {
+                report.skipped += source.plays.len();
+                report.warnings.push(format!("History '{}' has disagreeing track associations across its USB catalogs; it was left on the USB.", session.name));
+                return None;
+            }
+            let tracks = history_tracks.for_source(source);
+            let matched: Vec<String> = source.plays.iter().filter_map(|play| tracks.get(&play.content_id).cloned()).collect();
             if matched.len() != source.plays.len() {
                 report.skipped += source.plays.len() - matched.len();
                 report.warnings.push(format!("History '{}' contains tracks that could not be matched to this library; it was left on the USB.", session.name));
@@ -1491,6 +1513,122 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(values)
         }).unwrap()
+    }
+
+    fn legacy_history_catalog(one: &Path, owner: u32, content: u32, name: &str, audio: &str) -> PathBuf {
+        let mut pdb = rbl_pdb::build::FileBuilder::new(4096);
+        let track = rbl_pdb::rows::TrackInput {
+            id: 1, master_db_id: owner, master_content_id: content,
+            title: "Legacy track B".into(), file_path: audio.into(),
+            analyze_path: "/PIONEER/USBANLZ/P000/00000001/ANLZ0001.DAT".into(),
+            ..Default::default()
+        };
+        pdb.add_table(0, &[rbl_pdb::rows::track_row(&track)]);
+        pdb.add_table(11, &[rbl_pdb::rows::simple_named_row(7, name)]);
+        let mut play = 1_u32.to_le_bytes().to_vec();
+        play.extend_from_slice(&7_u32.to_le_bytes());
+        play.extend_from_slice(&1_u16.to_le_bytes());
+        play.extend_from_slice(&[0, 0]);
+        pdb.add_table(12, &[play]);
+        let legacy = one.with_file_name("export.pdb");
+        std::fs::write(&legacy, pdb.finish()).unwrap();
+        legacy
+    }
+
+    #[test]
+    fn history_import_uses_the_catalog_that_supplied_the_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[]);
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let wanted = rbl_db::fixture::track_id(1);
+        let legacy = legacy_history_catalog(&one, u32::try_from(db_id).unwrap(), wanted.parse().unwrap(),
+            "Legacy collision", "/Contents/legacy-B.mp3");
+        let before = (std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap());
+        let source = rbl_export::snapshot::Snapshot::read_history_import(&usb).unwrap();
+        assert_eq!(source.len(), 1);
+        assert_eq!(source[0].source.format, rbl_export::snapshot::HistoryFormat::DeviceLibrary);
+        assert_eq!(source[0].source.plays[0].content_id, 1);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 1);
+        let imported = imported_history_rows(&state, "Legacy collision");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].1, wanted, "legacy play must not use OneLibrary's colliding track A");
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 0);
+        assert_eq!(imported_history_rows(&state, "Legacy collision"), imported);
+        assert_eq!((std::fs::read(one).unwrap(), std::fs::read(legacy).unwrap()), before);
+    }
+
+    #[test]
+    fn history_import_refuses_disagreeing_catalog_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[(7, "Same name", &[1])]);
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let legacy = legacy_history_catalog(&one, u32::try_from(db_id).unwrap(),
+            rbl_db::fixture::track_id(1).parse().unwrap(), "Same name", "/Contents/legacy-B.mp3");
+        let before = (std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap());
+        let sources = rbl_export::snapshot::Snapshot::read_history_import(&usb).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].aliases.len(), 1);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let opens = state.writer_opens();
+        let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((report.histories, report.skipped), (0, 1));
+        assert_eq!(state.writer_opens(), opens);
+        assert!(report.warnings[0].contains("disagreeing track associations"));
+        assert!(report.ambiguous_history_order.is_empty());
+        assert!(imported_history_rows(&state, "%").is_empty());
+        assert_eq!((std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap()), before);
+
+        // The same raw IDs really are mirrored when both source catalogs
+        // point to the same live collection track. Import once, not per alias.
+        legacy_history_catalog(&one, u32::try_from(db_id).unwrap(),
+            rbl_db::fixture::track_id(0).parse().unwrap(), "Same name", "/Contents/0.mp3");
+        let corrected = (std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap());
+        let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((report.histories, report.skipped), (1, 0));
+        assert!(report.warnings.is_empty());
+        let imported = imported_history_rows(&state, "Same name");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].1, rbl_db::fixture::track_id(0));
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 0);
+        assert_eq!(imported_history_rows(&state, "Same name"), imported);
+        assert_eq!((std::fs::read(one).unwrap(), std::fs::read(legacy).unwrap()), corrected);
+    }
+
+    #[test]
+    fn history_import_keeps_verified_older_manifest_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[]);
+        let wanted = rbl_db::fixture::track_id(1);
+        let source = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT FolderPath FROM djmdContent WHERE ID=?1", [&wanted], |row| row.get::<_, String>(0))?)).unwrap();
+        let legacy = legacy_history_catalog(&one, 0, 0, "Older manifest", "/Contents/legacy-B.mp3");
+        let manifest: rbl_export::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 2, "db_id": 0, "written": "generated", "tracks": [{
+                "export_id": 1, "library_id": wanted.parse::<u64>().unwrap(), "source": source,
+                "audio": "Contents/legacy-B.mp3", "anlz_dir": "", "size": 0, "modified": 0, "analysis": 0
+            }]
+        })).unwrap();
+        manifest.save(&usb).unwrap();
+        let before = (std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap(),
+            std::fs::read(rbl_export::Manifest::path(&usb)).unwrap());
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 1);
+        let imported = imported_history_rows(&state, "Older manifest");
+        assert_eq!(imported[0].1, wanted);
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 0);
+        assert_eq!(imported_history_rows(&state, "Older manifest"), imported);
+        assert_eq!((std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap(),
+            std::fs::read(rbl_export::Manifest::path(&usb)).unwrap()), before);
+        legacy_history_catalog(&one, 0, 0, "Changed catalog path", "/Contents/unrelated.mp3");
+        let changed = std::fs::read(&legacy).unwrap();
+        let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((report.histories, report.skipped), (0, 1));
+        assert!(imported_history_rows(&state, "Changed catalog path").is_empty());
+        assert_eq!(std::fs::read(legacy).unwrap(), changed);
     }
 
     /// Connection lifetime must not scale with the number of history sessions.

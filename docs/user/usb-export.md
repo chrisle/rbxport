@@ -33,6 +33,10 @@ history or ratings, and rekordbox must be closed to import play history or
 ratings; a kind that cannot be imported for either reason is left out and the
 status line says why.
 
+History plays are matched through the USB database that recorded them. A
+session is left on the USB if any play cannot be matched, or if its two
+catalogs disagree about which collection tracks the grouped session names.
+
 This matches rekordbox, which brings device edits back into its collection
 only when you ask (**Update Collection** on the device, or the device-to-
 rekordbox arrow in its Sync Manager), not as part of a sync.

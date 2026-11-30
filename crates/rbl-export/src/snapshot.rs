@@ -184,11 +184,19 @@ impl Snapshot {
     }
 
     pub fn read_history_import(root: &Path) -> Result<Vec<HistoryImport>> {
-        let (_, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true)?;
-        Ok(histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
+        Self::read_history_import_with_snapshot(root).map(|(_, sessions)| sessions)
+    }
+
+    /// Read the unmerged track catalogs and history source records together.
+    /// Histories are returned separately; the snapshot supplies each format's
+    /// track rows and master identities without borrowing its sibling's IDs.
+    pub fn read_history_import_with_snapshot(root: &Path) -> Result<(Self, Vec<HistoryImport>)> {
+        let (snapshot, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true)?;
+        let sessions = histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
             let mut sources = entry.sources.into_iter();
             Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })
-        }).collect())
+        }).collect();
+        Ok((snapshot, sessions))
     }
 
     fn read_with_history(root: &Path, name: &str, preserve_sources: bool) -> Result<(Self, Vec<ReadHistory>)> {
