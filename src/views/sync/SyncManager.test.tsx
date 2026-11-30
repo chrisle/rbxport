@@ -198,6 +198,49 @@ afterEach(() => {
 });
 
 describe("SyncManager", () => {
+  it.each(["missed", "received"] as const)("finds a newly mounted external SSD when the startup notification is %s", async (notification) => {
+    const backend = await getBackend();
+    let register!: () => void;
+    const onDevicesChanged: Backend["onDevicesChanged"] = (listener) => Object.assign(
+      () => { devicesChanged = undefined; },
+      { ready: new Promise<void>(resolve => {
+        register = () => {
+          devicesChanged = listener;
+          resolve();
+        };
+      }) },
+    );
+    const ssd = { ...stick("SanDisk SSD"), totalBytes: 10 ** 12, fileSystem: "exFAT", removable: false };
+    let connected: Device[] = [];
+    listDevices.mockClear().mockImplementation(() => Promise.resolve(connected));
+
+    act(() => root.unmount());
+    __setBackend({ ...backend, onDevicesChanged });
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    expect(listDevices).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("Connect a USB device, then click Refresh.");
+
+    connected = [ssd];
+    let finishScan!: (devices: Device[]) => void;
+    listDevices.mockImplementationOnce(() => new Promise<Device[]>(resolve => { finishScan = resolve; }));
+    expect(devicesChanged).toBeUndefined();
+    act(() => {
+      register();
+      if (notification === "received") devicesChanged?.();
+    });
+    await settle();
+    expect(listDevices).toHaveBeenCalledTimes(2);
+    if (notification === "missed") {
+      expect([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh")?.disabled).toBe(false);
+    }
+    act(() => finishScan(connected));
+    await settle();
+    expect(box("SanDisk SSD")).not.toBeNull();
+    expect(listDevices).toHaveBeenCalledTimes(2);
+  });
+
   it("disables sync while rekordbox is open and enables it after rekordbox closes", async () => {
     act(() => root.unmount());
     vi.useFakeTimers();

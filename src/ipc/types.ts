@@ -642,8 +642,9 @@ export interface Backend {
   /**
    * Called when a volume is mounted or unmounted, so the panel can refresh
    * without waiting for focus or a click. Returns its own unsubscribe.
+   * Native registrations expose readiness so the initial scan can catch up.
    */
-  onDevicesChanged(listener: () => void): () => void;
+  onDevicesChanged(listener: () => void): (() => void) & { ready?: Promise<void> };
 
   /**
    * Native menu clicks, as the item's id.

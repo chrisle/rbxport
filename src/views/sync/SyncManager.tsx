@@ -374,11 +374,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     deviceScan.current.generation++;
     deviceScan.current.retryEstimate = false;
   }, []);
-  const refreshDevices = useCallback(async (retryEstimate = false) => {
+  const refreshDevices = useCallback(async ({ retryEstimate = false, background = false } = {}) => {
     const scan = deviceScan.current;
     const generation = ++scan.generation;
     scan.retryEstimate ||= retryEstimate;
-    setLoadingDevices(true);
+    if (!background) setLoadingDevices(true);
     setDevicesError("");
     try {
       const backend = await getBackend();
@@ -404,27 +404,31 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     }
   }, []);
   useEffect(() => {
-    void refreshDevices().catch(() => {
-      // No devices to list: the column says so.
-    });
+    let live = true;
+    let stop: (() => void) | undefined;
+    let scanFromNotification = false;
+    const firstScan = refreshDevices().catch(() => {});
+    void getBackend().then(async backend => {
+      if (!live) return;
+      const subscription = backend.onDevicesChanged(() => {
+        if (!live) return;
+        scanFromNotification = true;
+        void refreshDevices().catch(() => {});
+      });
+      stop = subscription;
+      if (!subscription.ready) return;
+      // A mount can arrive after the first scan while listening starts.
+      // Keep the initial list visible and reconcile that gap just once.
+      await Promise.all([firstScan, subscription.ready]);
+      if (live && !scanFromNotification) await refreshDevices({ background: true });
+    }).catch(() => {});
+    return () => { live = false; stop?.(); };
   }, [refreshDevices]);
 
   const firstReadDone = !loadingTree && !loadingDevices && rekordboxOpen !== null;
   useEffect(() => {
     if (firstReadDone) onReady?.();
   }, [firstReadDone, onReady]);
-
-  useEffect(() => {
-    let live = true;
-    let stop: (() => void) | undefined;
-    void getBackend().then(backend => {
-      if (!live) return;
-      stop = backend.onDevicesChanged(() => {
-        if (live) void refreshDevices().catch(() => {});
-      });
-    });
-    return () => { live = false; stop?.(); };
-  }, [refreshDevices]);
 
   useEffect(() => {
     window_.current?.focus();
@@ -1134,7 +1138,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             <button
               type="button"
               className={styles.refresh}
-              onClick={() => void refreshDevices(true).catch(() => {})}
+              onClick={() => void refreshDevices({ retryEstimate: true }).catch(() => {})}
               disabled={busy || loadingDevices}
             >
               {loadingDevices ? "Refreshing…" : "Refresh"}
