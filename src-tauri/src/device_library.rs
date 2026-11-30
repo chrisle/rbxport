@@ -241,41 +241,37 @@ fn id_from(text: &str) -> AppResult<u32> {
     text.parse().map_err(|_| AppError::new(ErrorKind::Malformed, "That playlist is no longer on the device.").with_detail(format!("id {text:?}")))
 }
 
-/// The libraries on the stick at `path`, Device Library first. A stick with
-/// neither answers with none.
+/// The readable libraries on the stick at `path`, Device Library first.
+/// A stick without any catalogs answers with none.
 #[tauri::command]
 pub async fn device_libraries(path: String) -> AppResult<Vec<DeviceLibraryDto>> {
     blocking("device_libraries", move || {
         let mount = connected(&path)?;
-        rbl_export::export_root_name(&mount).map_err(|error| device_error(&error))?;
-        Ok(readable_libraries(&mount))
+        readable_libraries(&mount).map_err(|error| device_error(&error))
     })
     .await
 }
 
-/// Each library on the stick that can be read, Device Library first.
-///
-/// The two are separate databases and rekordbox lists each under the stick
-/// on its own, so one that cannot be read (a damaged or half-written
-/// `exportLibrary.db`, say) leaves the other in the tree rather than taking
-/// the whole stick's tree with it (#631). Why it could not be read goes to
-/// the log: the interface shows the stick with nothing under it, as it
-/// shows a folder it may not open, and says nothing more.
-fn readable_libraries(mount: &Path) -> Vec<DeviceLibraryDto> {
-    if let Err(error) = rbl_export::export_root_name(mount) {
-        tracing::warn!(device = %mount.display(), %error, "the device's libraries cannot be listed");
-        return Vec::new();
-    }
-    device::formats(mount)
-        .into_iter()
-        .filter_map(|format| match device::read(mount, format) {
-            Ok(library) => Some(library_dto(&library)),
+/// A damaged catalog must leave a readable sibling visible (#631). If none
+/// of the detected catalogs can be read, return the first failure so the
+/// Devices tree can distinguish a read error from a blank stick.
+fn readable_libraries(mount: &Path) -> rbl_export::Result<Vec<DeviceLibraryDto>> {
+    rbl_export::export_root_name(mount)?;
+    let mut libraries = Vec::new();
+    let mut first_error = None;
+    for format in device::formats(mount) {
+        match device::read(mount, format) {
+            Ok(library) => libraries.push(library_dto(&library)),
             Err(error) => {
-                tracing::warn!(device = %mount.display(), library = format_name(format), %error, "a library on the device cannot be read; it is left out of the tree");
-                None
+                tracing::warn!(device = %mount.display(), library = format_name(format), %error, "a library on the device cannot be read");
+                first_error.get_or_insert(error);
             }
-        })
-        .collect()
+        }
+    }
+    match first_error {
+        Some(error) if libraries.is_empty() => Err(error),
+        _ => Ok(libraries),
+    }
 }
 
 fn library_dto(library: &device::Library) -> DeviceLibraryDto {
@@ -2180,32 +2176,53 @@ mod tests {
         // #631: one unreadable library emptied the whole stick in the tree.
         let (_src, dest) = stick();
         damage(dest.path(), Format::OneLibrary);
-        let found = readable_libraries(dest.path());
+        let found = readable_libraries(dest.path()).unwrap();
         assert_eq!(found.iter().map(|l| l.format).collect::<Vec<_>>(), ["deviceLibrary"]);
         let tree: Vec<&str> = found[0].nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(tree, ["Sets", "Friday", "Warm Up"]);
 
         let (_src, dest) = stick();
         damage(dest.path(), Format::DeviceLibrary);
-        let found = readable_libraries(dest.path());
+        let found = readable_libraries(dest.path()).unwrap();
         assert_eq!(found.iter().map(|l| l.format).collect::<Vec<_>>(), ["oneLibrary"]);
         assert_eq!(found[0].tracks, 3);
     }
 
     #[test]
-    fn a_stick_whose_libraries_cannot_be_read_lists_none() {
-        let (_src, dest) = stick();
-        damage(dest.path(), Format::DeviceLibrary);
-        damage(dest.path(), Format::OneLibrary);
-        assert!(readable_libraries(dest.path()).is_empty());
+    fn an_unreadable_catalog_is_not_an_empty_device() {
         let blank = tempfile::tempdir().unwrap();
-        assert!(readable_libraries(blank.path()).is_empty());
-        // Libraries under both PIONEER and .PIONEER: which is the stick's is
-        // not this tree's to guess, so neither is listed (and the log says why).
+        let list = || tauri::async_runtime::block_on(device_libraries(blank.path().to_string_lossy().into_owned()));
+        assert!(list().unwrap().is_empty());
+
+        let dir = blank.path().join("PIONEER/rekordbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        damage(blank.path(), Format::DeviceLibrary);
+        let first = list().unwrap_err();
+        assert_eq!(first.kind, ErrorKind::Malformed);
+        assert!(first.message.starts_with("Cannot read the device library: "));
+
+        damage(blank.path(), Format::OneLibrary);
+        let all = list().unwrap_err();
+        assert_eq!(all.kind, first.kind);
+        assert_eq!(all.message, first.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_device_read_lease_is_not_an_empty_device() {
         let (_src, dest) = stick();
-        std::fs::create_dir_all(dest.path().join(".PIONEER/rekordbox")).unwrap();
-        std::fs::copy(dest.path().join("PIONEER/rekordbox/export.pdb"), dest.path().join(".PIONEER/rekordbox/export.pdb")).unwrap();
-        assert!(readable_libraries(dest.path()).is_empty());
+        let path = dest.path().to_string_lossy().into_owned();
+        assert_eq!(tauri::async_runtime::block_on(device_libraries(path.clone())).unwrap().len(), 2);
+        let lock = dest.path().join(".rbxport-write.lock");
+        if lock.exists() {
+            std::fs::remove_file(&lock).unwrap();
+        }
+        std::os::unix::fs::symlink(&lock, &lock).unwrap();
+        let lease_error = rbl_core::durable::read_lease(dest.path()).unwrap_err().to_string();
+        let error = tauri::async_runtime::block_on(device_libraries(path)).unwrap_err();
+        assert_eq!(error.message, "The device library could not be read or written.");
+        assert_eq!(error.detail.as_deref(), Some(lease_error.as_str()));
+        assert!(std::fs::symlink_metadata(&lock).unwrap().file_type().is_symlink());
     }
 
     #[test]
