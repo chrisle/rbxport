@@ -112,6 +112,9 @@ pub struct Snapshot {
     pub legacy: Option<Library>,
     pub one: Option<Library>,
     pub identity: BTreeMap<u32, (u64, u64)>,
+    /// Read from live Device Library rows for the first-sync overwrite check.
+    #[serde(skip)]
+    pub legacy_identity: BTreeMap<u32, (u64, u64)>,
     pub history: Vec<History>,
     #[serde(default)]
     pub legacy_history: Vec<History>,
@@ -271,14 +274,21 @@ impl Snapshot {
     /// On a stick never synced from here there is no record of which of its
     /// two databases is right, so a track or playlist they describe
     /// differently stops the sync: carrying one version would silently drop
-    /// the other. A row the selection rewrites is the exception. It ends up
-    /// in both databases as the library has it, whatever either said before,
-    /// as rekordbox's export overwrites a device track it already holds
+    /// the other. A row the selection rewrites is the exception when both
+    /// formats refer to the same recording. It ends up in both databases as
+    /// the library has it, as rekordbox's export overwrites a track it holds
     /// (`DatabaseMediator::overwrite_export`, #331).
     pub fn check_baseline_except(&self, previous: Option<&Manifest>, db_id: u64, rewritten: &Rewritten) -> Result<()> {
+        self.check_baseline_except_at(previous, db_id, rewritten, None)
+    }
+
+    pub(crate) fn check_baseline_except_at(
+        &self, previous: Option<&Manifest>, db_id: u64, rewritten: &Rewritten, destination: Option<&Path>,
+    ) -> Result<()> {
         if previous.and_then(|m| m.baseline.as_ref()).is_none() {
             if let (Some(a), Some(b)) = (&self.legacy, &self.one) {
-                match first_difference(a, b, rewritten) {
+                match first_difference(a, b, rewritten, |legacy, one| self.track_identity_conflict(legacy, one, destination)) {
+                    Some(Difference::TrackIdentity(id, detail)) => return Err(ExportError::Conflict(format!("The USB's two libraries, export.pdb and exportLibrary.db, {detail} for track ID {id}, so this first sync stopped before changing anything. Reconcile the two device libraries in rekordbox before syncing again."))),
                     Some(Difference::Track(detail)) => return Err(ExportError::Conflict(format!("The USB's two libraries, export.pdb and exportLibrary.db, differ on {detail}, so this first sync stopped before changing anything. Include that track in this sync if it is in your library, or delete it from the USB in rekordbox, then sync again."))),
                     Some(Difference::Playlist(detail)) => return Err(ExportError::Conflict(format!("The USB's two libraries, export.pdb and exportLibrary.db, differ on {detail}, so this first sync stopped before changing anything. Delete that playlist from the USB in rekordbox, then sync again."))),
                     None => {}
@@ -303,6 +313,34 @@ impl Snapshot {
         }
         Ok(())
     }
+    fn track_identity_conflict(&self, legacy: &Track, one: &Track, destination: Option<&Path>) -> Option<&'static str> {
+        let different_known = |a, b| a != 0 && b != 0 && a != b;
+        let owners = self.legacy_identity.get(&legacy.id).zip(self.identity.get(&one.id));
+        if owners.is_some_and(|(&(legacy_db, legacy_content), &(one_db, one_content))| {
+            different_known(legacy_db, one_db) || different_known(legacy_content, one_content)
+        }) {
+            return Some("record conflicting master IDs");
+        }
+
+        let legacy_path = legacy.path.trim_start_matches('/');
+        let one_path = one.path.trim_start_matches('/');
+        if legacy_path.is_empty() || one_path.is_empty() || legacy_path == one_path {
+            return None;
+        }
+        // Missing files and path or identity errors only leave the comparison
+        // unknown. They do not invalidate a track the collection can rewrite.
+        let root = destination?;
+        let legacy_file = crate::checked_under(root, legacy_path).ok()?;
+        let one_file = crate::checked_under(root, one_path).ok()?;
+        if legacy_file.is_file() && one_file.is_file()
+            && rbl_core::durable::same_root(&legacy_file, &one_file).is_ok_and(|same| !same)
+        {
+            Some("point to different audio paths")
+        } else {
+            None
+        }
+    }
+
     pub fn check_changes(&self, previous: Option<&Manifest>, next: &Self) -> Result<()> {
         self.check_changes_except(previous, next, &BTreeSet::new())
     }
@@ -550,6 +588,7 @@ pub(crate) fn track_differences(a: &Track, b: &Track) -> Vec<&'static str> {
 /// What [`first_difference`] found, described for a message.
 #[derive(Debug, PartialEq, Eq)]
 enum Difference {
+    TrackIdentity(u32, &'static str),
     /// "the artist of track 'X'"
     Track(String),
     /// "playlist 'Y'"
@@ -557,11 +596,22 @@ enum Difference {
 }
 
 /// The first track or playlist both databases hold but describe differently,
-/// leaving out what `rewritten` names.
-fn first_difference(legacy: &Library, one: &Library, rewritten: &Rewritten) -> Option<Difference> {
+/// leaving out metadata differences for tracks and playlists `rewritten` names.
+fn first_difference(
+    legacy: &Library,
+    one: &Library,
+    rewritten: &Rewritten,
+    identity_conflict: impl Fn(&Track, &Track) -> Option<&'static str>,
+) -> Option<Difference> {
     let tracks: BTreeMap<u32, &Track> = one.tracks.iter().map(|t| (t.id, t)).collect();
-    for track in legacy.tracks.iter().filter(|t| !rewritten.tracks.contains(&t.id)) {
+    for track in &legacy.tracks {
         let Some(other) = tracks.get(&track.id) else { continue };
+        if let Some(detail) = identity_conflict(track, other) {
+            return Some(Difference::TrackIdentity(track.id, detail));
+        }
+        if rewritten.tracks.contains(&track.id) {
+            continue;
+        }
         let differ = track_differences(track, other);
         if !differ.is_empty() {
             return Some(Difference::Track(format!("the {} of track '{}'", differ.join(", "), track.title)));
@@ -688,6 +738,9 @@ fn read_legacy_into(out: &mut Snapshot, pdb: &Path, history: &mut Vec<ReadHistor
         .table(PageType::Tracks)
         .map(|t| parsed.track_rows(t))
         .unwrap_or_default();
+    out.legacy_identity.extend(tracks.iter().map(|t| {
+        (t.id, (u64::from(t.master_db_id), u64::from(t.master_content_id)))
+    }));
     let entries = parsed
         .table(PageType::PlaylistEntries)
         .map(|t| parsed.playlist_entries(t))
@@ -1163,5 +1216,165 @@ mod my_tag_position_tests {
             got.iter().map(|t| (t.id, t.seq)).collect::<Vec<_>>(),
             vec![(11, 1), (13, 2), (31, 1)]
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod first_sync_rewrite_tests {
+    use super::*;
+    use rbl_pdb::{build::FileBuilder, rows::{track_row, TrackInput}, PageType, Pdb};
+
+    const DEVICE: u32 = 19;
+    const DB: u64 = 42;
+    const CONTENT: u64 = 3;
+
+    fn check_rewrite(legacy: TrackInput) -> Result<()> {
+        check_rewrite_at(legacy, None)
+    }
+
+    fn check_rewrite_at(legacy: TrackInput, destination: Option<&Path>) -> Result<()> {
+        let (before, rewritten) = rewrite_fixture(legacy);
+        before.check_baseline_except_at(None, DB, &rewritten, destination)
+    }
+
+    fn rewrite_fixture(legacy: TrackInput) -> (Snapshot, Rewritten) {
+        let mut builder = FileBuilder::new(4096);
+        builder.add_table(0, &[track_row(&legacy)]);
+        let bytes = builder.finish();
+        let pdb = Pdb::parse(&bytes).unwrap();
+        let decoded = pdb.track_rows(pdb.table(PageType::Tracks).unwrap());
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            (decoded[0].id, decoded[0].master_db_id, decoded[0].master_content_id),
+            (DEVICE, legacy.master_db_id, legacy.master_content_id)
+        );
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut before = Snapshot {
+            identity: BTreeMap::from([(DEVICE, (DB, CONTENT))]),
+            one: Some(Library {
+                tracks: vec![Track {
+                    id: DEVICE,
+                    title: "Selected recording".into(),
+                    path: "/Contents/selected.mp3".into(),
+                    analysis: "/PIONEER/USBANLZ/P001/selected/ANLZ0000.DAT".into(),
+                    bpm: 12000,
+                    comment: "OneLibrary edit".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        read_legacy_into(&mut before, file.path(), &mut Vec::new(), false).unwrap();
+        assert!(matches!(first_difference(
+            before.legacy.as_ref().unwrap(),
+            before.one.as_ref().unwrap(),
+            &Rewritten::default(),
+            |_, _| None,
+        ), Some(Difference::Track(_))));
+
+        let selected = [crate::SourceTrack { id: CONTENT, ..Default::default() }];
+        let rewritten = crate::reconcile::rewritten(None, &before, None, &selected, &[], DB);
+        (before, rewritten)
+    }
+
+    #[test]
+    fn first_sync_rewrite_refuses_a_device_id_shared_by_distinct_recordings() {
+        let result = check_rewrite(TrackInput {
+            id: DEVICE,
+            master_db_id: 76,
+            master_content_id: 85,
+            title: "Separate recording".into(),
+            file_path: "/Contents/separate.mp3".into(),
+            analyze_path: "/PIONEER/USBANLZ/P001/separate/ANLZ0000.DAT".into(),
+            tempo_x100: 9800,
+            ..Default::default()
+        });
+        assert!(
+            matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("conflicting master IDs")),
+            "{result:?}"
+        );
+    }
+
+    fn same_recording() -> TrackInput {
+        TrackInput {
+            id: DEVICE,
+            master_db_id: 42,
+            master_content_id: 3,
+            title: "Selected recording".into(),
+            file_path: "/Contents/selected.mp3".into(),
+            analyze_path: "/PIONEER/USBANLZ/P001/selected/ANLZ0000.DAT".into(),
+            tempo_x100: 12000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn first_sync_rewrite_refuses_a_master_conflict_even_with_the_same_audio_path() {
+        let mut track = same_recording();
+        track.master_content_id = 85;
+        let result = check_rewrite(track);
+        assert!(
+            matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("conflicting master IDs")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn first_sync_rewrite_refuses_distinct_audio_even_with_the_same_master() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = root.path().join("Contents");
+        std::fs::create_dir(&contents).unwrap();
+        std::fs::write(contents.join("selected.mp3"), b"one file").unwrap();
+        std::fs::write(contents.join("separate.mp3"), b"another file").unwrap();
+        let mut track = same_recording();
+        track.file_path = "/Contents/separate.mp3".into();
+        let result = check_rewrite_at(track, Some(root.path()));
+        assert!(
+            matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("different audio paths")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn first_sync_rewrite_allows_metadata_update_of_the_same_recording() {
+        check_rewrite(same_recording()).unwrap();
+
+        let mut track = same_recording();
+        track.master_content_id = 0;
+        track.file_path = "Contents/selected.mp3".into();
+        check_rewrite(track).unwrap();
+    }
+
+    #[test]
+    fn first_sync_rewrite_allows_paths_verified_to_name_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = root.path().join("Contents");
+        std::fs::create_dir(&contents).unwrap();
+        std::fs::write(contents.join("selected.mp3"), b"one file").unwrap();
+        std::fs::hard_link(contents.join("selected.mp3"), contents.join("alias.mp3")).unwrap();
+        let mut track = same_recording();
+        track.file_path = "/Contents/alias.mp3".into();
+        check_rewrite_at(track, Some(root.path())).unwrap();
+    }
+
+    #[test]
+    fn first_sync_rewrite_allows_a_missing_old_path_for_the_same_master() {
+        let root = tempfile::tempdir().unwrap();
+        let contents = root.path().join("Contents");
+        std::fs::create_dir(&contents).unwrap();
+        std::fs::write(contents.join("selected.mp3"), b"one file").unwrap();
+        let mut track = same_recording();
+        track.file_path = "/Contents/missing.mp3".into();
+        let (before, rewritten) = rewrite_fixture(track);
+        before.check_baseline_except_at(None, DB, &rewritten, Some(root.path())).unwrap();
+        before.check_baseline_except(None, DB, &rewritten).unwrap();
+        assert!(matches!(
+            before.check_baseline(None, DB),
+            Err(ExportError::Conflict(detail)) if detail.contains("differ on") && detail.contains("file path")
+        ));
     }
 }

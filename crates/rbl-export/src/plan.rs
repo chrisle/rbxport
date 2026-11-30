@@ -47,7 +47,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
     let playlist_record = crate::reconcile::playlist_namespace(destination, &mut before, previous.as_ref(), db_id);
     let rewritten = crate::reconcile::rewritten(playlist_record.as_ref(), &before, previous.as_ref(), tracks, playlists, db_id);
-    before.check_baseline_except(previous.as_ref(), db_id, &rewritten)?;
+    before.check_baseline_except_at(previous.as_ref(), db_id, &rewritten, Some(destination))?;
     from_baseline(destination, &before, previous.as_ref(), tracks, playlists, options, playlist_record.as_ref())
 }
 

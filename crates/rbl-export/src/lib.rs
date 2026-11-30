@@ -1380,7 +1380,7 @@ fn export_cancellable_inner(
     }
     let playlist_record = reconcile::playlist_namespace(destination, &mut before, previous.as_ref(), db_id);
     let rewritten = reconcile::rewritten(playlist_record.as_ref(), &before, previous.as_ref(), tracks, playlists, db_id);
-    before.check_baseline_except(previous.as_ref(), db_id, &rewritten)?;
+    before.check_baseline_except_at(previous.as_ref(), db_id, &rewritten, Some(destination))?;
     // Read every analysis file the stick names only once the sync is going
     // ahead: on a large stick that is most of what preparing takes, and a
     // refused sync should say so at once (#331).
