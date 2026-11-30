@@ -2440,14 +2440,17 @@ fn export_cancellable_inner(
     current_databases.remove(&shm);
     let mut initial_databases = database_signatures;
     initial_databases.remove(&shm);
-    // A reader can also create an empty WAL on a checkpointed database.
-    // Ignore only its appearance here, retaining all other WAL changes.
+    // Opening a reader may create an empty WAL on a checkpointed database,
+    // and closing the last writer may remove it. Neither changes durable data.
     // Committed receipts and journal publication still include both sidecars.
     let wal = format!("{root_name}/rekordbox/exportLibrary.db-wal");
-    if initial_databases.get(&wal) == Some(&None)
-        && current_databases.get(&wal).and_then(Option::as_deref) == Some(blake3::hash(&[]).to_hex().as_str())
-    {
-        current_databases.insert(wal, None);
+    let empty_wal = blake3::hash(&[]).to_hex();
+    for databases in [&mut initial_databases, &mut current_databases] {
+        if let Some(digest) = databases.get_mut(&wal) {
+            if digest.as_deref() == Some(empty_wal.as_str()) {
+                *digest = None;
+            }
+        }
     }
     let changed_input = if current_databases != initial_databases {
         Some("databases")
@@ -3314,15 +3317,32 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 mod tests {
     #[test]
     fn checkpointed_one_library_wal_does_not_conflict_with_export() {
-        check_one_library_wal_during_export(false);
+        check_one_library_wal_during_export(WalChange::ReaderOpens);
     }
 
     #[test]
     fn committed_one_library_wal_still_conflicts_with_export() {
-        check_one_library_wal_during_export(true);
+        check_one_library_wal_during_export(WalChange::WriterCommits);
     }
 
-    fn check_one_library_wal_during_export(commit_during_export: bool) {
+    #[test]
+    fn closing_an_idle_one_library_writer_does_not_conflict_with_export() {
+        check_one_library_wal_during_export(WalChange::WriterCloses { commit: false });
+    }
+
+    #[test]
+    fn closing_a_writer_that_changed_one_library_still_conflicts_with_export() {
+        check_one_library_wal_during_export(WalChange::WriterCloses { commit: true });
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WalChange {
+        ReaderOpens,
+        WriterCloses { commit: bool },
+        WriterCommits,
+    }
+
+    fn check_one_library_wal_during_export(change: WalChange) {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
         let audio = source.path().join("generated.mp3");
@@ -3331,6 +3351,7 @@ mod tests {
             id: 1,
             source_path: audio,
             title: "Generated".into(),
+            cues: Some(vec![rbl_anlz::cues::ExportCue { time_ms: 275, ..Default::default() }]),
             analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/generated.mp3").finish())],
             ..Default::default()
         }];
@@ -3345,33 +3366,65 @@ mod tests {
             }, progress)
         };
         assert!(run("Before", &mut |_| {}).unwrap().verified);
+        let manifest = super::Manifest::load(root).unwrap();
+        let exported = &manifest.tracks[0];
+        let audio = super::under(root, &exported.audio);
+        let cue = super::under(root, &exported.anlz_dir).join("ANLZ0000.DAT");
+        let original_audio = std::fs::read(&audio).unwrap();
+        let original_cue = std::fs::read(&cue).unwrap();
+        assert_eq!(rbl_anlz::Anlz::read(&cue).unwrap().legacy_cue_entries()[0].time_ms, 275);
         let database = root.join("PIONEER/rekordbox/exportLibrary.db");
         let wal = database.with_extension("db-wal");
         let shm = database.with_extension("db-shm");
-        {
+        let writer_closes = matches!(change, WalChange::WriterCloses { .. });
+        let mut existing_writer = {
             let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
             let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
             assert_eq!(mode, "wal");
             writer.execute("UPDATE property SET deviceName='Checkpointed'", []).unwrap();
             let busy: i64 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
             assert_eq!(busy, 0);
+            writer_closes.then_some(writer)
+        };
+        if existing_writer.is_some() {
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+            assert!(shm.exists());
+        } else {
+            assert!(!wal.exists() && !shm.exists());
         }
-        assert!(!wal.exists() && !shm.exists());
         let initial = std::fs::read(&database).unwrap();
         let mut concurrent_writer = None;
+        let mut checkpointed_edit = None;
         let mut staged = false;
         let mut publishing = false;
+        let change_at = if writer_closes { "verifying" } else { "database" };
         let result = run("After", &mut |progress| {
             if progress.stage == "publishing" {
                 publishing = true;
             }
-            if progress.stage != "database" || staged {
+            if progress.stage != change_at || staged {
                 return;
             }
             staged = true;
             assert_eq!(std::fs::read(&database).unwrap(), initial);
-            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "our reader created an empty WAL");
-            if commit_during_export {
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+            if let WalChange::WriterCloses { commit } = change {
+                let writer = existing_writer.take().unwrap();
+                if commit {
+                    writer.execute("UPDATE property SET deviceName='Checkpointed concurrent edit'", []).unwrap();
+                    assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+                }
+                drop(writer);
+                assert!(!wal.exists() && !shm.exists(), "the last writer removed the sidecars");
+                let main = std::fs::read(&database).unwrap();
+                if commit {
+                    assert_ne!(main, initial);
+                    checkpointed_edit = Some(main);
+                } else {
+                    assert_eq!(main, initial);
+                }
+            }
+            if change == WalChange::WriterCommits {
                 let writer = rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
                 writer.pragma_update(None, "cipher", "sqlcipher").unwrap();
                 writer.pragma_update(None, "legacy", 4).unwrap();
@@ -3382,7 +3435,9 @@ mod tests {
             }
         });
         assert!(staged);
-        if commit_during_export {
+        assert_eq!(std::fs::read(&audio).unwrap(), original_audio);
+        assert_eq!(std::fs::read(&cue).unwrap(), original_cue);
+        if change == WalChange::WriterCommits {
             assert!(!publishing);
             assert_eq!(
                 result.unwrap_err().to_string(),
@@ -3393,6 +3448,17 @@ mod tests {
             let writer = concurrent_writer.unwrap();
             let name: String = writer.query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
             assert_eq!(name, "Concurrent edit");
+        } else if let Some(main) = checkpointed_edit {
+            assert!(!publishing);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "USB sync conflict: The device changed during sync. Close other writers and retry."
+            );
+            assert_eq!(std::fs::read(&database).unwrap(), main);
+            assert!(!wal.exists() && !shm.exists());
+            let read = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
+            let name: String = read.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
+            assert_eq!(name, "Checkpointed concurrent edit");
         } else {
             let report = result.unwrap();
             assert!(publishing && report.verified);
