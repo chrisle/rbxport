@@ -28,5 +28,6 @@ rbl-anlz = { path = "../rbl-anlz" }
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Ioctl", "Win32_System_Power", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFURL", "CFDictionary", "CFNumber"] }
 objc2-disk-arbitration = { version = "0.3", default-features = false, features = ["std", "DADisk", "DASession"] }

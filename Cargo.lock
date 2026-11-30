@@ -4066,6 +4066,7 @@ version = "1.11.1"
 dependencies = [
  "dirs 5.0.1",
  "image",
+ "libc",
  "objc2-core-foundation",
  "objc2-disk-arbitration",
  "rbl-anlz",

@@ -1,13 +1,13 @@
 //! Noticing a stick being plugged in or pulled out.
 //!
-//! macOS has `DiskArbitration` and Windows `WM_DEVICECHANGE`, but both are
-//! reached through foreign calls the workspace forbids as `unsafe`. What both
-//! platforms offer safely is a cheap place to look: every non-boot volume on
-//! macOS is an entry under `/Volumes`, and on Windows a mounted drive is a
-//! letter that answers to `exists`. Reading either costs microseconds, so
-//! looking every couple of seconds is far inside the idle budget, and a stick
-//! is seen within that long of arriving whether or not the window has focus.
+//! The macOS watcher compares actual mount-table entries, so an existing
+//! directory at the mount point does not hide a later mount. Windows watches
+//! drive letters and Linux uses its disk list.
 
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::ffi::OsString;
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,9 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How often the watcher looks. Two seconds is quicker than a person reaches
-/// for the panel after plugging a stick in, and 26 stats or one `readdir` at
-/// that rate is nothing.
+/// How often the watcher checks for mount changes.
 pub const INTERVAL: Duration = Duration::from_secs(2);
 
 /// The thread sleeps in slices this long so a stop is prompt.
@@ -45,7 +43,7 @@ impl MountWatcher {
         let thread = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
-                let mut last = mounts();
+                let mut last = watch_snapshot();
                 let mut looked = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(SLICE.min(interval));
@@ -53,9 +51,9 @@ impl MountWatcher {
                         continue;
                     }
                     looked = Instant::now();
-                    let now = mounts();
-                    if now != last {
-                        last = now;
+                    let Some(now) = watch_snapshot() else { continue; };
+                    if last.as_ref() != Some(&now) {
+                        last = Some(now);
                         changed();
                     }
                 }
@@ -85,17 +83,39 @@ impl Drop for MountWatcher {
 /// and the tests see a stable set.
 #[must_use]
 pub fn mounts() -> Vec<PathBuf> {
-    if let Some(fake) = std::env::var_os(crate::FAKE_VOLUMES) {
-        let mut fakes: Vec<PathBuf> = fake
-            .to_string_lossy()
-            .split(':')
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        fakes.sort();
-        return fakes;
+    fake_mounts().unwrap_or_else(platform_mounts)
+}
+
+fn fake_mounts() -> Option<Vec<PathBuf>> {
+    let fake = std::env::var_os(crate::FAKE_VOLUMES)?;
+    let mut paths: Vec<_> = fake
+        .to_string_lossy()
+        .split(':')
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    paths.sort();
+    Some(paths)
+}
+
+type MountSnapshot = Vec<(PathBuf, OsString)>;
+
+#[cfg(target_os = "macos")]
+fn watch_snapshot() -> Option<MountSnapshot> {
+    if let Some(paths) = fake_mounts() {
+        return Some(path_snapshot(paths));
     }
-    platform_mounts()
+    macos::snapshot()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unnecessary_wraps, reason = "The shared watcher also handles failed macOS snapshots")]
+fn watch_snapshot() -> Option<MountSnapshot> {
+    Some(path_snapshot(mounts()))
+}
+
+fn path_snapshot(paths: Vec<PathBuf>) -> MountSnapshot {
+    paths.into_iter().map(|path| (path, OsString::new())).collect()
 }
 
 #[cfg(target_os = "macos")]
