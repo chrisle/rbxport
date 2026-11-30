@@ -1465,14 +1465,14 @@ function AppBody() {
   }), [importDroppedPaths, refuse, t, requireImportReady]);
 
   /**
-   * Files dropped into the open All Tracks or playlist list follow the same
-   * route as their tree rows. Empty lists accept files; other sources do not.
+   * The Playlists heading also displays the Collection. A drop into that
+   * open list imports into the Collection, as it does in All Tracks.
    */
   const importDroppedFilesIntoOpen = useMemo(
     () =>
-      !canDropCollectionFiles || (selectedNode?.kind !== "playlist" && selectedNode?.kind !== "allTracks")
+      !canDropCollectionFiles || (selectedNode?.kind !== "playlist" && selectedNode?.kind !== "allTracks" && selectedNode?.kind !== "collection")
         ? undefined
-        : (files: File[]) => importDroppedFilesTo(selectedNode.id, files),
+        : (files: File[]) => importDroppedFilesTo(selectedNode.kind === "playlist" ? selectedNode.id : "all", files),
     [canDropCollectionFiles, selectedNode, importDroppedFilesTo],
   );
 

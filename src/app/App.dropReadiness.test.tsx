@@ -62,12 +62,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
-async function mountLibrary(kind: "allTracks" | "playlist") {
+async function mountLibrary(kind: "allTracks" | "playlist" | "collection") {
+  if (kind === "collection") {
+    localStorage.setItem("rbl.preferences", JSON.stringify({
+      view: { allTracks: false }, advanced: { protectLibrary: false }, analysis: { auto: false },
+    }));
+  }
   const backend = createMockBackend({ trackCount: 1, writable: true });
   held.backend = backend;
   await backend.edits.createPlaylist("Cached import target", "root");
   const nodes = await backend.playlistTree();
-  const selected = nodes.find(node => kind === "allTracks" ? node.kind === kind : node.name === "Cached import target")!;
+  const selected = nodes.find(node => kind === "playlist" ? node.name === "Cached import target" : node.kind === kind)!;
   localStorage.setItem("rbl.session", JSON.stringify({ ...DEFAULT_SESSION, selectedNodeId: selected.id, tree: nodes, subOpen: true }));
   let ready = false;
   const listeners = new Set<() => void>();
@@ -86,7 +91,7 @@ async function mountLibrary(kind: "allTracks" | "playlist") {
   await act(async () => { root.render(<App />); await new Promise(resolve => setTimeout(resolve, 50)); });
   await vi.waitFor(async () => { await settle(); expect(host.querySelector('nav[data-browser-side="sub"]')).not.toBeNull(); });
   const subNode = [...host.querySelectorAll<HTMLElement>('nav[data-browser-side="sub"] [role="treeitem"]')]
-    .find(node => kind === "allTracks" ? node.dataset.kind === kind : node.textContent?.includes("Cached import target"))!;
+    .find(node => node.dataset.kind === kind && node.textContent?.includes(selected.name))!;
   await act(async () => {
     subNode.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     await Promise.resolve();
@@ -129,6 +134,26 @@ it.each(["allTracks", "playlist"] as const)("requires fresh library ownership fo
     sort: "trackNo", descending: false, query: "generated-ready" });
   const rows = await backend.fetchRows(view.viewId, 0, 10, []);
   expect(rows.map(row => row.id)).toEqual([report.tracks[0]!.id]);
+});
+
+it("imports into the Collection list in both browsers when All Tracks is hidden", async () => {
+  const { backend, imports, target, announceReady } = await mountLibrary("collection");
+  await announceReady();
+  expect(target().textContent).toContain("Playlists");
+  expect(host.querySelector('[role="treeitem"][data-kind="allTracks"]')).toBeNull();
+  const drops = [held.mainDrop, held.subDrop];
+  expect(drops.map(handler => typeof handler)).toEqual(["function", "function"]);
+  for (const [index, handler] of drops.entries()) {
+    const name = `collection-drop-${index}.mp3`;
+    held.paths.mockResolvedValueOnce([`/tmp/${name}`]);
+    act(() => handler?.([new File([], name)]));
+    await vi.waitFor(async () => { await settle(); expect(imports).toHaveBeenCalledTimes(index + 1); });
+  }
+  const reports = await Promise.all(imports.mock.results.map(result => result.value as ReturnType<Backend["importPathsSlice"]>));
+  expect(reports.map(result => result.imported)).toEqual([1, 1]);
+  const collection = await backend.openView({ source: { kind: "collection" }, sort: "trackNo", descending: false, query: "collection-drop" });
+  const rows = await backend.fetchRows(collection.viewId, 0, 10, []);
+  expect(rows.map(row => row.id).sort()).toEqual(reports.map(result => result.tracks[0]!.id).sort());
 });
 
 it("preserves admitted direct and queued imports through a readiness refresh", async () => {
