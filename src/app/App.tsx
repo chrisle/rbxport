@@ -2887,7 +2887,7 @@ function AppBody() {
   // A lazy row was opened: a stick reads its libraries, a folder on disk
   // its subfolders.
   const expandNode = useCallback(
-    (node: TreeNode) => (node.kind === "device" ? deviceLibraries.expand(node) : explorer.expand(node)),
+    (node: TreeNode, openedByUser?: boolean) => (node.kind === "device" ? deviceLibraries.expand(node, openedByUser) : explorer.expand(node)),
     [deviceLibraries, explorer],
   );
 

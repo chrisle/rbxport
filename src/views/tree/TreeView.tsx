@@ -436,7 +436,7 @@ export interface TreeViewProps {
    * A lazy node was opened: read what is under it. The Explorer's folders,
    * whose children are not known until somebody looks.
    */
-  onExpand?: (node: TreeNode) => void;
+  onExpand?: (node: TreeNode, openedByUser?: boolean) => void;
   /** Main-tree folder choices restored from the previous app session. */
   initialExpansion?: TreeExpansion;
   /** Keeps main-tree folder choices current for the next app session. */
@@ -700,7 +700,7 @@ export const TreeView = memo(function TreeView({
       });
       // Opening a lazy node is the moment to read what is under it. Told on
       // every open, and the owner ignores what it already holds.
-      if (node.lazy === true && wasCollapsed) onExpand?.(node);
+      if (node.lazy === true && wasCollapsed) onExpand?.(node, true);
     },
     [collapsed, onExpand],
   );

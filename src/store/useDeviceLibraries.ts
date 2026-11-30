@@ -17,8 +17,8 @@ import { deviceNodes, devicePath } from "@/lib/devices";
 export interface DeviceLibraries {
   /** The Devices section: each stick, and under an opened one its libraries. */
   nodes: TreeNode[];
-  /** A stick was opened: read its libraries, once. */
-  expand: (node: TreeNode) => void;
+  /** Read the stick once, retrying a failure when the user opens it again. */
+  expand: (node: TreeNode, retryFailed?: boolean) => void;
   /**
    * Changes one library's playlists on a stick, then reads the stick again.
    * Rejects with the backend's reason, having changed nothing.
@@ -31,7 +31,7 @@ export interface DeviceLibraries {
 
 interface DeviceOwner { volumeId: string }
 interface LibraryRead { owner: DeviceOwner }
-interface LoadedLibraries { owner: DeviceOwner; libraries: readonly DeviceLibrary[] }
+interface LoadedLibraries { owner: DeviceOwner; libraries: readonly DeviceLibrary[] | null }
 
 export function useDeviceLibraries(devices: readonly Device[], onError: (message: string) => void): DeviceLibraries {
   const [loaded, setLoaded] = useState<ReadonlyMap<string, LoadedLibraries>>(() => new Map());
@@ -61,7 +61,7 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
     pending.current.clear();
   }, []);
   const known = useRef(loaded);
-  useEffect(() => {
+  useLayoutEffect(() => {
     known.current = loaded;
   }, [loaded]);
 
@@ -71,7 +71,7 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
     const request = { owner };
     pending.current.set(path, request);
     const isCurrent = () => current.current?.get(path) === owner && pending.current.get(path) === request;
-    let found: readonly DeviceLibrary[] = [];
+    let found: readonly DeviceLibrary[] | null = null;
     let published = false;
     try {
       const backend = await getBackend();
@@ -90,11 +90,13 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
   }, [onError]);
 
   const expand = useCallback(
-    (node: TreeNode) => {
+    (node: TreeNode, retryFailed = false) => {
       const path = devicePath(node.id);
       if (path === null) return;
       const owner = current.current?.get(path);
-      if (!owner || known.current.get(path)?.owner === owner || pending.current.get(path)?.owner === owner) return;
+      if (!owner || pending.current.get(path)?.owner === owner) return;
+      const previous = known.current.get(path);
+      if (previous?.owner === owner && (previous.libraries !== null || !retryFailed)) return;
       void read(path);
     },
     [read],
@@ -139,7 +141,7 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
     const visible = new Map<string, readonly DeviceLibrary[]>();
     for (const device of devices) {
       const found = loaded.get(device.path);
-      if (found?.owner === owners.get(device.path) && found?.owner.volumeId === device.volumeId) {
+      if (found?.libraries && found.owner === owners.get(device.path) && found.owner.volumeId === device.volumeId) {
         visible.set(device.path, found.libraries);
       }
     }
