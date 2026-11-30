@@ -4870,33 +4870,60 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
-    /// Imports a USB session once, preserving order and repeated plays.
-    pub fn import_usb_history(&mut self, name: &str, source_uuid: &str, tracks: &[String]) -> Result<usize> {
+    /// Imports matched USB plays at their positions in the full source
+    /// session. Each play carries its source-derived UUID and optional match.
+    pub fn import_usb_history(&mut self, name: &str, source_uuid: &str, plays: &[(String, Option<&str>)]) -> Result<usize> {
+        if plays.iter().all(|(_, content)| content.is_none()) { return Ok(0); }
         self.prepare()?;
         let candidate = self.unused_id("djmdHistory")?;
         let stamp = time::now();
         let created = time::local_stamp();
-        let ids: Vec<_> = tracks.iter().map(|_| (self.rng.uuid4(), self.rng.uuid4())).collect();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<String> = tx.query_row("SELECT ID FROM djmdHistory WHERE UUID=?1 AND rb_local_deleted=0", [source_uuid], |r| r.get(0)).optional()?;
         let session = match existing {
             Some(id) => id,
             None => history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?,
         };
-        let previous: i64 = tx.query_row("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", [&session], |r| r.get(0))?;
-        let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?
-            .query_map([&session], |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
-        if !tracks.starts_with(&previous_tracks) {
-            return Err(DbError::WriteRefused("This USB history changed since its last import; it was left unchanged.".into()));
+        // A source-tracked row already counted even if later removed from
+        // the desktop history. Its UUID must not be inserted a second time.
+        let previous = tx.prepare(
+            "SELECT TrackNo, ContentID, UUID FROM djmdSongHistory
+             WHERE HistoryID=?1 AND (rb_local_deleted=0 OR substr(UUID,15,1)='8')"
+        )?.query_map([&session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let source_positions: std::collections::HashMap<_, _> = plays.iter()
+            .enumerate()
+            .map(|(index, (uuid, _))| (uuid.as_str(), index))
+            .collect();
+        let mut imported = vec![false; plays.len()];
+        let changed = || DbError::WriteRefused("This USB history changed since its last import; it was left unchanged.".into());
+        for (position, previous_content, previous_uuid) in previous {
+            let index = if previous_uuid.as_bytes().get(14) == Some(&b'4') {
+                // The old importer accepted only complete sessions. Reserve
+                // a legacy position even if its track no longer matches.
+                usize::try_from(position).ok().and_then(|n| n.checked_sub(1)).ok_or_else(changed)?
+            } else {
+                // Removing a desktop play can renumber the surviving rows.
+                *source_positions.get(previous_uuid.as_str()).ok_or_else(changed)?
+            };
+            let (_, content) = plays.get(index).ok_or_else(changed)?;
+            if imported[index] || content.is_some_and(|id| id != previous_content) {
+                return Err(changed());
+            }
+            imported[index] = true;
         }
-        if previous_tracks.len() == tracks.len() { return Ok(0); }
         let mut count = 0;
         let usn = next_usn(&tx)?;
-        for (index, (content, (id, uuid))) in tracks.iter().zip(ids).enumerate().skip(usize::try_from(previous.max(0)).map_err(|_| DbError::WriteRefused("history length exceeds this platform".into()))?) {
+        for (index, ((uuid, content), already_imported)) in plays.iter().zip(imported).enumerate() {
+            let Some(content) = content.filter(|_| !already_imported) else { continue; };
             if !content_exists(&tx, content)? { return Err(DbError::WriteRefused("USB history contains an unknown track".into())); }
-            tx.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)", params![id, session, content, i64::try_from(index + 1).map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?, uuid, usn, stamp])?;
+            let id = self.rng.uuid4();
+            let position = i64::try_from(index + 1)
+                .map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?;
+            tx.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)", params![id, session, content, position, uuid, usn, stamp])?;
             count += 1;
         }
+        if count == 0 { return Ok(0); }
         set_counter(&tx, usn)?;
         tx.commit()?;
         Ok(count)

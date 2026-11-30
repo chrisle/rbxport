@@ -4117,12 +4117,51 @@ fn usb_cues_keep_a_memory_cues_colour() {
 #[test]
 fn usb_history_is_repeat_safe_and_appends_new_plays() {
     let mut f = fixture();
-    let track = track_id(0).to_string();
+    let first = track_id(0);
+    let repeated = track_id(1);
     let uuid = "00000000-0000-4000-8000-000000000001";
-    assert_eq!(f.writer.import_usb_history("USB session", uuid, &[track.clone(), track.clone()]).unwrap(), 2);
-    assert_eq!(f.writer.import_usb_history("USB session", uuid, &[track.clone(), track.clone()]).unwrap(), 0);
-    assert_eq!(f.writer.import_usb_history("USB session", uuid, &[track.clone(), track.clone(), track]).unwrap(), 1);
+    let plays: Vec<_> = (1..=3).map(|i| (
+        format!("00000000-0000-8000-8000-{i:012x}"),
+        Some(if i == 1 { first.as_str() } else { repeated.as_str() }),
+    )).collect();
+    assert_eq!(f.writer.import_usb_history("USB session", uuid, &plays[..2]).unwrap(), 2);
+    // Simulate a session imported before USB play provenance was stored.
+    f.conn().execute("UPDATE djmdSongHistory SET UUID='00000000-0000-4000-8000-000000000002' WHERE UUID=?1", [&plays[0].0]).unwrap();
+    assert_eq!(f.writer.import_usb_history("USB session", uuid, &plays[..2]).unwrap(), 0);
+    let mut partial = plays.clone();
+    partial[0].1 = Some(repeated.as_str());
+    assert!(matches!(f.writer.import_usb_history("USB session", uuid, &partial), Err(DbError::WriteRefused(_))));
+    partial[0].1 = None;
+    assert_eq!(f.writer.import_usb_history("USB session", uuid, &partial).unwrap(), 1);
+    assert_eq!(f.writer.import_usb_history("USB session", uuid, &plays).unwrap(), 0);
     assert_eq!(f.count("SELECT COUNT(*) FROM djmdSongHistory WHERE rb_local_deleted=0 AND HistoryID IN (SELECT ID FROM djmdHistory WHERE UUID='00000000-0000-4000-8000-000000000001')"), 3);
+    f.conn().execute("UPDATE djmdSongHistory SET rb_local_deleted=1 WHERE UUID=?1", [&plays[2].0]).unwrap();
+    assert_eq!(f.writer.import_usb_history("USB session", uuid, &plays).unwrap(), 0);
+    let copies: i64 = f.conn().query_row("SELECT COUNT(*) FROM djmdSongHistory WHERE UUID=?1", [&plays[2].0], |row| row.get(0)).unwrap();
+    assert_eq!(copies, 1);
+}
+
+#[test]
+fn usb_history_survives_remove_from_history_renumbering() {
+    let mut f = fixture();
+    let first = track_id(0);
+    let second = track_id(1);
+    let uuid = "00000000-0000-4000-8000-000000000001";
+    let plays = [
+        ("00000000-0000-8000-8000-000000000001".to_owned(), Some(first.as_str())),
+        ("00000000-0000-8000-8000-000000000002".to_owned(), Some(second.as_str())),
+    ];
+    assert_eq!(f.writer.import_usb_history("USB session", uuid, &plays).unwrap(), 2);
+    let session: String = f.conn().query_row("SELECT ID FROM djmdHistory WHERE UUID=?1", [uuid], |row| row.get(0)).unwrap();
+    assert_eq!(f.writer.remove_from_history(&session, std::slice::from_ref(&first)).unwrap().rows, 1);
+    let position: i64 = f.conn().query_row("SELECT TrackNo FROM djmdSongHistory WHERE UUID=?1", [&plays[1].0], |row| row.get(0)).unwrap();
+    assert_eq!(position, 1);
+    assert_eq!(f.writer.import_usb_history("USB session", uuid, &plays).unwrap(), 0);
+    let counts: (i64, i64) = f.conn().query_row(
+        "SELECT COUNT(*), SUM(rb_local_deleted) FROM djmdSongHistory WHERE HistoryID=?1",
+        [&session], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (2, 1));
 }
 
 #[test]

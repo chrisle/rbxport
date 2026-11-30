@@ -495,25 +495,32 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 report.ambiguous_history_order.push(session.name);
                 return None;
             }
-            let matched: Vec<String> = source.plays.iter().filter_map(|play| tracks.get(&play.content_id).map(|t| t.0.clone())).collect();
-            if matched.len() != source.plays.len() {
-                report.skipped += source.plays.len() - matched.len();
-                report.warnings.push(format!("History '{}' contains tracks that could not be matched to this library; it was left on the USB.", session.name));
-                return None;
-            }
-            if matched.is_empty() { return None; }
-            Some((session, matched))
+            let matched = source.plays.iter().filter(|play| tracks.contains_key(&play.content_id)).count();
+            report.skipped += source.plays.len() - matched;
+            (matched > 0).then_some((session, entry.source))
         });
         if let Some(first) = sessions.next() {
+            let volume = rbl_devices::volume_id(root);
             let imported = state.write(|w| {
                 let mut imported = 0;
-                for (session, matched) in std::iter::once(first).chain(sessions) {
-                    // Keep existing import UUIDs readable. Raw on-media IDs
-                    // and positions alone cannot identify previously counted plays.
-                    let key = format!("{}:{}:{}", rbl_devices::volume_id(root), session.id, session.name);
+                for (session, source) in std::iter::once(first).chain(sessions) {
+                    // Keep the session UUID used by previous releases.
+                    let key = format!("{volume}:{}:{}", session.id, session.name);
                     let hash = rbl_export::manifest::hash(key.as_bytes());
                     let uuid = format!("00000000-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff);
-                    imported += w.import_usb_history(&format!("{} (USB {:06x})", session.name, hash & 0x00ff_ffff), &uuid, &matched)?;
+                    let plays: Vec<_> = source.plays.iter().enumerate().map(|(index, play)| {
+                        // Sync can renumber the on-media ordinals while
+                        // preserving the ordered content IDs of the session.
+                        let key = format!("{uuid}:{index}:{}", play.content_id);
+                        let digest = blake3::hash(key.as_bytes()).to_hex();
+                        let hex = digest.as_str();
+                        // Version 8 identifies source-derived UUIDs. The old
+                        // importer generated random version 4 UUIDs.
+                        let play_uuid = format!("{}-{}-8{}-8{}-{}", &hex[..8], &hex[8..12],
+                            &hex[12..15], &hex[15..18], &hex[18..30]);
+                        (play_uuid, tracks.get(&play.content_id).map(|t| t.0.as_str()))
+                    }).collect();
+                    imported += w.import_usb_history(&format!("{} (USB {:06x})", session.name, hash & 0x00ff_ffff), &uuid, &plays)?;
                 }
                 Ok(imported)
             }).map_err(write_error)?;
@@ -639,8 +646,8 @@ fn apply_cue_batch(
 /// A stick keeps naming a track by `masterContentId` after the track has
 /// left the library: removed from the collection, or the stick written from
 /// another copy of the same library (the same `masterDbId`). Such a track is
-/// treated as one from another library: its cues are not imported, and a
-/// history that plays it stays on the stick with a warning. Trusting the id
+/// treated as one from another library: its cues and individual history
+/// plays are skipped. Trusting the id
 /// failed the whole import part-way, with "Query returned no rows" for cues
 /// and "USB history contains an unknown track" for history, and so every
 /// sync that imports history first (#138).
@@ -1380,9 +1387,9 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), local_before);
         assert_eq!(std::fs::read(&one).unwrap(), usb_db_before);
         let history = import(&state, &editor, &usb, false, true, false, false).unwrap();
-        assert_eq!(history.histories, 1, "the session of library tracks comes in");
+        assert_eq!(history.histories, 2, "matched plays from both sessions come in");
         assert_eq!(history.skipped, 2);
-        assert_eq!(history.warnings, vec!["History 'With a gone track' contains tracks that could not be matched to this library; it was left on the USB.".to_owned()]);
+        assert_eq!(history.warnings, Vec::<String>::new());
         let imported: Vec<String> = state.read_db(|db| {
             let mut q = db.connection().prepare("SELECT s.ContentID FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID WHERE h.Name LIKE 'Only ours (USB %' AND s.rb_local_deleted=0")?;
             let rows = q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
@@ -1481,15 +1488,58 @@ mod tests {
     fn history_import_with_no_eligible_session_opens_no_writer() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());
-        let one = write_history_sessions(&state, &usb, &[(1, "Empty", &[]), (2, "Mixed", &[1, 4])]);
+        let one = write_history_sessions(&state, &usb, &[(1, "Empty", &[]), (2, "Unmatched", &[4])]);
         let before = std::fs::read(&one).unwrap();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let opens = state.writer_opens();
         let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
         assert_eq!(state.writer_opens(), opens);
         assert_eq!((report.histories, report.skipped), (0, 1));
-        assert_eq!(report.warnings, vec!["History 'Mixed' contains tracks that could not be matched to this library; it was left on the USB.".to_owned()]);
+        assert_eq!(report.warnings, Vec::<String>::new());
         assert_eq!(imported_history_rows(&state, "%"), []);
+        assert_eq!(std::fs::read(one).unwrap(), before);
+    }
+
+    #[test]
+    fn history_import_backfills_unmatched_plays_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[(1, "Mixed", &[4, 1, 4, 1])]);
+        let db = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        db.execute("UPDATE content SET masterContentId=?1 WHERE content_id=4",
+            [rbl_db::fixture::track_id(2)]).unwrap();
+        drop(db);
+        let before = std::fs::read(&one).unwrap();
+        let writable = rbl_db::Library::open(state.location().unwrap(), rbl_db::OpenMode::ReadWrite).unwrap();
+        let set_deleted = |deleted| {
+            writable.connection().execute("UPDATE djmdContent SET rb_local_deleted=?1 WHERE ID=?2",
+                rusqlite::params![deleted, rbl_db::fixture::track_id(2)]).unwrap();
+        };
+        set_deleted(true);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let run = || import(&state, &editor, &usb, false, true, false, false).unwrap();
+        let first = run();
+        assert_eq!((first.histories, first.skipped), (2, 2));
+        assert_eq!(first.warnings, Vec::<String>::new());
+        let partial = imported_history_rows(&state, "Mixed");
+        assert_eq!(partial.iter().map(|row| row.2).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(run().histories, 0);
+        assert_eq!(imported_history_rows(&state, "Mixed"), partial);
+
+        set_deleted(false);
+
+        let backfill = run();
+        assert_eq!((backfill.histories, backfill.skipped), (2, 0));
+        let full = imported_history_rows(&state, "Mixed");
+        assert_eq!(full.len(), 4);
+        assert_eq!(full[0].1, rbl_db::fixture::track_id(2));
+        assert_eq!(full[0].2, 1);
+        assert_eq!(full[1], partial[0]);
+        assert_eq!(full[2].1, rbl_db::fixture::track_id(2));
+        assert_eq!(full[2].2, 3);
+        assert_eq!(full[3], partial[1]);
+        assert_eq!(run().histories, 0);
+        assert_eq!(imported_history_rows(&state, "Mixed"), full);
         assert_eq!(std::fs::read(one).unwrap(), before);
     }
 
@@ -1544,8 +1594,15 @@ mod tests {
         assert_eq!((repeat.histories, repeat.skipped), (0, 3));
         assert_eq!(imported_history_rows(&state, "Valid gap"), rows);
         assert_eq!(play_counts(), initial_counts);
-        assert_eq!(std::fs::read(one).unwrap(), before);
+        assert_eq!(std::fs::read(&one).unwrap(), before);
         assert_eq!(std::fs::read(pdb).unwrap(), legacy_bytes);
+
+        let db = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        db.execute("UPDATE history_content SET sequenceNo=sequenceNo/2 WHERE history_id=3", []).unwrap();
+        drop(db);
+        let renumbered = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!(renumbered.histories, 0);
+        assert_eq!(imported_history_rows(&state, "Valid gap"), rows);
     }
 
     #[test]
