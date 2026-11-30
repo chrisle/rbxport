@@ -476,6 +476,14 @@ fn write_changes_locked(
         }
         Some(bytes)
     } else { None };
+    // A selected device edits both formats. Preflight the PDB menus before
+    // staging OneLibrary, so an unsupported sibling cannot leave a false save.
+    let dual_menu_pdb = match current.library.as_ref().zip(settings.library.as_ref()) {
+        Some((old, next)) if old.categories != next.categories || old.sorts != next.sorts || old.sub_column != next.sub_column => {
+            prepare_dual_menu_pdb(&root, next, settings.device_library_background)?
+        }
+        _ => None,
+    };
     rbl_core::durable::create_dir_all(staged_root.join("rekordbox"))?;
     let mut files = Vec::new();
     if dev_changed {
@@ -497,7 +505,7 @@ fn write_changes_locked(
             }
         }
     }
-    if let Some(bytes) = legacy_pdb {
+    if let Some(bytes) = legacy_pdb.or(dual_menu_pdb) {
         rbl_core::durable::write(&staged_root.join("rekordbox/export.pdb"), &bytes)?;
         files.push(relative.join("rekordbox/export.pdb"));
     } else if library_changed || background_changed {
@@ -514,6 +522,34 @@ fn write_changes_locked(
     Ok(())
 }
 
+// Called only for an explicit menu edit, while publication owns the device.
+fn prepare_dual_menu_pdb(root: &Path, next: &StickSettings, background: Option<u8>) -> Result<Option<Vec<u8>>, SettingsError> {
+    let path = root.join("rekordbox/export.pdb");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(_) => {
+            if !plain_legacy(root) { return Err(SettingsError::Menus); }
+            let bytes = std::fs::read(&path)?;
+            let owned = rbl_export::read_device_menus(&bytes).map_err(|_| SettingsError::Menus)?.ok_or(SettingsError::Menus)?;
+            let menus = rbl_export::DeviceMenus {
+                categories: rbl_onelibrary::settings::renumbered(&next.categories),
+                sorts: rbl_onelibrary::settings::renumbered(&next.sorts),
+                sub_column: next.sub_column,
+            };
+            menus.validate_change(&owned).map_err(|_| SettingsError::Menus)?;
+            let mut updated = updated_pdb_fields(&bytes, Some(next), background, false);
+            let (categories, sorts) = rbl_export::menu_rows(next);
+            for (kind, rows) in [(17, categories), (18, sorts)] {
+                updated = rbl_pdb::build::replace_single_page_table(&updated, kind, &rows)
+                    .or_else(|| rbl_pdb::build::replace_table(&updated, kind, &rows))
+                    .ok_or(SettingsError::Menus)?;
+            }
+            Ok(Some(updated))
+        }
+    }
+}
+
 /// `export.pdb` with the device panel's changes applied.
 ///
 /// The colour comments and the device name live in both databases.
@@ -524,6 +560,10 @@ fn write_changes_locked(
 /// name beside the Device Library background colour [OBS 7.2.14]. A table
 /// that cannot be replaced is left as it was.
 fn updated_pdb(bytes: &[u8], library: Option<&StickSettings>, background: Option<u8>) -> Vec<u8> {
+    updated_pdb_fields(bytes, library, background, true)
+}
+
+fn updated_pdb_fields(bytes: &[u8], library: Option<&StickSettings>, background: Option<u8>, include_menus: bool) -> Vec<u8> {
     let mut next = bytes.to_vec();
     if let Some(library) = library {
         let colors: Vec<Vec<u8>> = library
@@ -531,8 +571,12 @@ fn updated_pdb(bytes: &[u8], library: Option<&StickSettings>, background: Option
             .iter()
             .map(|c| rbl_pdb::rows::color_row(u16::try_from(c.id).unwrap_or(0), &c.name))
             .collect();
-        let (categories, sorts) = rbl_export::menu_rows(library);
-        for (page_type, rows) in [(6, colors), (17, categories), (18, sorts)] {
+        let mut tables = vec![(6, colors)];
+        if include_menus {
+            let (categories, sorts) = rbl_export::menu_rows(library);
+            tables.extend([(17, categories), (18, sorts)]);
+        }
+        for (page_type, rows) in tables {
             if let Some(replaced) = rbl_pdb::build::replace_single_page_table(&next, page_type, &rows) {
                 next = replaced;
             }
@@ -747,6 +791,127 @@ mod tests {
         write_changes(stick.path(), &back, &blue).unwrap();
         assert_eq!(read(stick.path()).device_library_background, Some(7));
         assert_eq!(std::fs::read(&library_path).unwrap(), library_before);
+    }
+
+    // A valid menu can have more than one data page after another writer edits it.
+    fn split_sort_pages(bytes: &[u8]) -> Vec<u8> {
+        use rbl_pdb::build::{PageBuilder, PAGE_HEADER_LEN};
+        let pdb = rbl_pdb::Pdb::parse(bytes).unwrap();
+        let size = usize::try_from(pdb.page_size).unwrap();
+        let table = pdb.table(rbl_pdb::PageType::Sorts).unwrap();
+        let rows: Vec<_> = pdb.rows(table).iter().map(|row| bytes[row.offset..row.offset + 8].to_vec()).collect();
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let entry = (0..usize::try_from(word(8)).unwrap()).map(|i| 28 + i * 16).find(|at| word(*at) == 18).unwrap();
+        let first = usize::try_from(word(entry + 8)).unwrap();
+        let data = word(first * size + PAGE_HEADER_LEN + 4);
+        let extra = u32::try_from(bytes.len() / size).unwrap();
+        let candidate = extra + 1;
+        let sequence = word(0x14);
+        let mut out = bytes.to_vec();
+        for (index, next, entries) in [(data, extra, &rows[..8]), (extra, candidate, &rows[8..])] {
+            let mut page = PageBuilder::new(size, index, 18, next);
+            for row in entries { page.push_row(row); }
+            let at = usize::try_from(index).unwrap() * size;
+            out.resize(out.len().max(at + size), 0);
+            out[at..at + size].copy_from_slice(&page.finish_with(sequence));
+        }
+        for (at, value) in [(entry + 4, candidate), (entry + 12, extra), (0x0c, candidate + 1), (0x14, sequence + 1)] {
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(rbl_export::read_device_menus(&out).unwrap().is_some());
+        out
+    }
+
+    #[test]
+    fn dual_menu_edit_updates_valid_split_sort_pages() {
+        let stick = tempfile::tempdir().unwrap();
+        rbl_export::create_library(stick.path(), None, &[], None).unwrap();
+        let pdb_path = stick.path().join("PIONEER/rekordbox/export.pdb");
+        let original = std::fs::read(&pdb_path).unwrap();
+        let fragmented = split_sort_pages(&original);
+        assert!(rbl_pdb::build::replace_single_page_table(&fragmented, 18, &[]).is_none());
+        std::fs::write(&pdb_path, &fragmented).unwrap();
+        let current = read(stick.path());
+        let mut next = current.clone();
+        let library = next.library.as_mut().unwrap();
+        library.sub_column = Some(2);
+        let playlist = library.categories.iter_mut().find(|slot| slot.menu_item == 17).unwrap();
+        playlist.seq = 1;
+        library.categories.iter_mut().find(|slot| slot.menu_item == 2).unwrap().seq = 5;
+        write_changes(stick.path(), &current, &next).unwrap();
+        let written = std::fs::read(&pdb_path).unwrap();
+        let menus = rbl_export::read_device_menus(&written).unwrap().unwrap();
+        assert_eq!(menus.sub_column, Some(2));
+        let one = StickSettings::read(&stick.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        let by_id = |mut slots: Vec<rbl_onelibrary::settings::MenuSlot>| { slots.sort_by_key(|slot| slot.id); slots };
+        assert_eq!(by_id(menus.categories), by_id(one.categories));
+        assert_eq!(by_id(menus.sorts), by_id(one.sorts));
+        assert_eq!(one.sub_column, Some(2));
+        // No other table's pages may change.
+        let pdb = rbl_pdb::Pdb::parse(&fragmented).unwrap();
+        for table in &pdb.tables {
+            if matches!(table.page_type, rbl_pdb::PageType::Categories | rbl_pdb::PageType::Sorts) { continue; }
+            let size = usize::try_from(pdb.page_size).unwrap();
+            let pages: std::collections::BTreeSet<_> = pdb.rows(table).iter()
+                .map(|row| row.offset / size).chain([usize::try_from(table.first_page).unwrap()]).collect();
+            for page in pages {
+                let at = page * size;
+                assert_eq!(&written[at..at + size], &fragmented[at..at + size]);
+            }
+        }
+    }
+
+    #[test]
+    fn dual_menu_edit_distinguishes_absent_from_unreadable_or_unsupported_pdb() {
+        for kind in ["absent", "unreadable", "unsupported"] {
+            let stick = tempfile::tempdir().unwrap();
+            rbl_export::create_library(stick.path(), None, &[], None).unwrap();
+            let path = stick.path().join("PIONEER/rekordbox/export.pdb");
+            if kind == "unsupported" {
+                let mut bytes = std::fs::read(&path).unwrap();
+                let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                for i in 0..usize::try_from(count).unwrap() {
+                    let at = 28 + i * 16;
+                    if bytes[at..at + 4] == 18_u32.to_le_bytes() { bytes[at..at + 4].copy_from_slice(&99_u32.to_le_bytes()); }
+                }
+                std::fs::write(&path, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+                if kind == "unreadable" { std::fs::create_dir(&path).unwrap(); }
+            }
+            let current = read(stick.path());
+            let one_path = stick.path().join("PIONEER/rekordbox/exportLibrary.db");
+            let before_one = std::fs::read(&one_path).unwrap();
+            let before_pdb = std::fs::read(&path).ok();
+            let mut next = current.clone();
+            next.library.as_mut().unwrap().sub_column = Some(2);
+            let result = write_changes(stick.path(), &current, &next);
+            if kind == "absent" {
+                result.unwrap();
+                assert_eq!(read(stick.path()).library.unwrap().sub_column, Some(2));
+                assert!(!path.exists());
+            } else {
+                assert!(result.is_err(), "{kind} sibling must not falsely report a dual menu save");
+                assert_eq!(std::fs::read(&one_path).unwrap(), before_one);
+                assert_eq!(std::fs::read(&path).ok(), before_pdb);
+                // An unrelated display edit does not request a menu rewrite.
+                let mut display = current.clone();
+                display.dev.get_or_insert_with(DevSetting::default).position = WaveformPosition::Left;
+                write_changes(stick.path(), &current, &display).unwrap();
+                assert_eq!(std::fs::read(&one_path).unwrap(), before_one);
+                assert_eq!(std::fs::read(&path).ok(), before_pdb);
+                let displayed = read(stick.path());
+                let mut renamed = displayed.clone();
+                renamed.library.as_mut().unwrap().device_name = "Menu unchanged".into();
+                write_changes(stick.path(), &displayed, &renamed).unwrap();
+                assert_eq!(read(stick.path()).library.unwrap().device_name, "Menu unchanged");
+                if kind == "unsupported" {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+                    assert!(pdb.table(rbl_pdb::PageType::Sorts).is_none());
+                }
+            }
+        }
     }
 
     #[test]

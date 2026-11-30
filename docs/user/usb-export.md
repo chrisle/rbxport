@@ -104,6 +104,16 @@ rating import reads the old values as the same stars.
   updates when the library changes while the window is open; ticks on
   deleted playlists are removed.
 
+## USB browse settings
+
+**Preferences → DJ System → Category, Sort, and Column** supply defaults for
+new USB libraries. Sync preserves settings already saved on a USB. To change
+an existing USB, select it under **Devices** and use its corresponding tab.
+
+When a USB holds both Device Library and OneLibrary, a browse-settings edit
+updates both. If the existing Device Library menus cannot be updated safely,
+the edit is refused and both libraries keep their previous settings.
+
 ## Musical key notation on USB
 
 - **Preferences → View → Display Type → Key display format** controls how
