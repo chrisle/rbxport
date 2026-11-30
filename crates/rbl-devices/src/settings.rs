@@ -304,6 +304,8 @@ pub enum SettingsError {
     Io(#[from] std::io::Error),
     #[error("could not update exportLibrary.db: {0}")]
     Library(#[from] rbl_onelibrary::Error),
+    #[error(transparent)]
+    Root(#[from] rbl_export::ExportError),
     #[error("The Device Library menu settings could not be updated safely; its settings were left unchanged.")]
     Menus,
 }
@@ -336,7 +338,10 @@ fn plain_legacy(root: &Path) -> bool {
 }
 
 fn read_files(mount_point: &Path) -> DeviceSettings {
-    let root = export_root(mount_point);
+    read_root(&export_root(mount_point))
+}
+
+fn read_root(root: &Path) -> DeviceSettings {
     let dev = std::fs::read(root.join("DEVSETTING.DAT"))
         .ok()
         .and_then(|bytes| DevSetting::parse(&bytes));
@@ -359,7 +364,7 @@ fn read_files(mount_point: &Path) -> DeviceSettings {
     } else {
         None
     };
-    let legacy_menus = if plain_legacy(&root) && std::fs::symlink_metadata(&library_path)
+    let legacy_menus = if plain_legacy(root) && std::fs::symlink_metadata(&library_path)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
         std::fs::read(&pdb_path).ok().and_then(|bytes| rbl_export::read_device_menus(&bytes).ok().flatten())
     } else { None };
@@ -373,8 +378,9 @@ fn read_files(mount_point: &Path) -> DeviceSettings {
 /// stick has one — the tabs cannot invent a library.
 pub fn write(mount_point: &Path, settings: &DeviceSettings) -> Result<(), SettingsError> {
     recover(mount_point)?;
-    let current = read_files(mount_point);
-    write_changes_recovered(mount_point, &current, settings)
+    let root = export_root(mount_point);
+    let current = read_root(&root);
+    write_changes_recovered(mount_point, &root, &current, settings)
 }
 
 /// Writes only the settings groups that changed from a previously read stick.
@@ -389,11 +395,12 @@ pub fn write_changes(
     settings: &DeviceSettings,
 ) -> Result<(), SettingsError> {
     recover(mount_point)?;
-    write_changes_recovered(mount_point, current, settings)
+    write_changes_recovered(mount_point, &export_root(mount_point), current, settings)
 }
 
 fn write_changes_recovered(
     mount_point: &Path,
+    root: &Path,
     current: &DeviceSettings,
     settings: &DeviceSettings,
 ) -> Result<(), SettingsError> {
@@ -404,8 +411,14 @@ fn write_changes_recovered(
     {
         return Ok(());
     }
-    let publication = rbl_core::durable::Publication::new(mount_point, ".rbxport-publication")?;
-    write_changes_locked(mount_point, current, settings, &publication)
+    let publication = settings_publication(mount_point)?;
+    write_changes_locked(mount_point, root, current, settings, &publication)
+}
+
+fn settings_publication(mount_point: &Path) -> Result<rbl_core::durable::Publication, SettingsError> {
+    // An already-conflicted volume needs neither a staging directory nor a write lock.
+    rbl_export::export_root_name(mount_point)?;
+    Ok(rbl_core::durable::Publication::new(mount_point, ".rbxport-publication")?)
 }
 
 /// Applies a panel edit to the settings read after recovery and lock acquisition.
@@ -418,16 +431,17 @@ where
     E: From<SettingsError>,
 {
     recover(mount_point).map_err(SettingsError::from)?;
-    let publication = rbl_core::durable::Publication::new(mount_point, ".rbxport-publication")
-        .map_err(SettingsError::from)?;
-    let current = read_files(mount_point);
+    let publication = settings_publication(mount_point)?;
+    let root = mount_point.join(rbl_export::export_root_name(mount_point).map_err(SettingsError::from)?);
+    let current = read_root(&root);
     let next = change(&current)?;
-    write_changes_locked(mount_point, &current, &next, &publication)?;
-    Ok(read_files(mount_point))
+    write_changes_locked(mount_point, &root, &current, &next, &publication)?;
+    Ok(read_root(&root))
 }
 
 fn write_changes_locked(
     mount_point: &Path,
+    root: &Path,
     current: &DeviceSettings,
     settings: &DeviceSettings,
     publication: &rbl_core::durable::Publication,
@@ -444,7 +458,12 @@ fn write_changes_locked(
         return Ok(());
     }
 
-    let root = export_root(mount_point);
+    // The write must target the same root from which the settings were read.
+    if mount_point.join(rbl_export::export_root_name(mount_point)?) != root {
+        return Err(rbl_export::ExportError::Conflict(
+            "The device library changed while it was being edited. Nothing was changed; try again.".into(),
+        ).into());
+    }
     let relative = root.strip_prefix(mount_point).map_err(std::io::Error::other)?;
     let staged_root = publication.stage().join(relative);
     // Plan every requested legacy table before staging any settings group.
@@ -455,7 +474,7 @@ fn write_changes_locked(
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
             return Err(SettingsError::Menus);
         }
-        if !plain_legacy(&root) { return Err(SettingsError::Menus); }
+        if !plain_legacy(root) { return Err(SettingsError::Menus); }
         let mut bytes = std::fs::read(&path)?;
         let owned = rbl_export::read_device_menus(&bytes).map_err(|_| SettingsError::Menus)?;
         if owned != current.legacy_menus { return Err(SettingsError::Menus); }
@@ -480,7 +499,7 @@ fn write_changes_locked(
     // staging OneLibrary, so an unsupported sibling cannot leave a false save.
     let dual_menu_pdb = match current.library.as_ref().zip(settings.library.as_ref()) {
         Some((old, next)) if old.categories != next.categories || old.sorts != next.sorts || old.sub_column != next.sub_column => {
-            prepare_dual_menu_pdb(&root, next, settings.device_library_background)?
+            prepare_dual_menu_pdb(root, next, settings.device_library_background)?
         }
         _ => None,
     };

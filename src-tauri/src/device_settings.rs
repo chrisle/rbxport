@@ -307,12 +307,18 @@ pub async fn write_device_defaults(path: String, defaults: StickDefaultsDto) -> 
         if !mount.is_dir() {
             return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
         }
-        if rbl_devices::inspect(mount).is_some() {
-            write_dev_defaults(mount, &defaults)?;
-        }
-        Ok(to_dto(&rbl_devices::settings::read(mount)))
+        initialize_device_defaults(mount, &defaults)
     })
     .await
+}
+
+fn initialize_device_defaults(mount: &Path, defaults: &StickDefaultsDto) -> AppResult<DeviceSettingsDto> {
+    // The Devices tree reports competing roots. General can still show the
+    // settings it read while the optional initialization skips that device.
+    if rbl_export::export_root_name(mount).is_ok() && rbl_devices::inspect(mount).is_some() {
+        write_dev_defaults(mount, defaults)?;
+    }
+    Ok(to_dto(&rbl_devices::settings::read(mount)))
 }
 
 /// Gives a stick that has no `DEVSETTING.DAT` the defaults. A stick that
@@ -323,15 +329,15 @@ pub fn write_dev_defaults(mount: &Path, dto: &StickDefaultsDto) -> AppResult<()>
     // If absent here, recheck under the publication lock before creating it.
     rbl_devices::settings::recover(mount)
         .map_err(|error| AppError::new(ErrorKind::Internal, error.to_string()))?;
-    let path = rbl_devices::settings::export_root(mount).join("DEVSETTING.DAT");
-    match std::fs::symlink_metadata(path) {
+    let root = rbl_export::export_root_name(mount).map_err(|error| crate::device_library::device_error(&error))?;
+    match std::fs::symlink_metadata(mount.join(root).join("DEVSETTING.DAT")) {
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => return Err(AppError::new(ErrorKind::Internal, error.to_string())),
     }
     rbl_devices::settings::edit(mount, |current| -> AppResult<DeviceSettings> {
-        let path = rbl_devices::settings::export_root(mount).join("DEVSETTING.DAT");
-        match std::fs::symlink_metadata(path) {
+        let root = rbl_export::export_root_name(mount).map_err(|error| crate::device_library::device_error(&error))?;
+        match std::fs::symlink_metadata(mount.join(root).join("DEVSETTING.DAT")) {
             Ok(_) => return Ok(current.clone()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
             Err(error) => return Err(AppError::new(ErrorKind::Internal, error.to_string())),
@@ -437,7 +443,10 @@ pub async fn save_device_settings(
 
 impl From<rbl_devices::settings::SettingsError> for AppError {
     fn from(error: rbl_devices::settings::SettingsError) -> Self {
-        Self::new(ErrorKind::Internal, error.to_string())
+        match error {
+            rbl_devices::settings::SettingsError::Root(error) => crate::device_library::device_error(&error),
+            error => Self::new(ErrorKind::Internal, error.to_string()),
+        }
     }
 }
 
@@ -557,6 +566,88 @@ mod tests {
             categories: None,
             sorts: None,
             sub_column: Some(5),
+        }
+    }
+
+    fn write_catalog(stick: &Path, name: &str) -> (std::path::PathBuf, Vec<u8>) {
+        let catalog_dir = stick.join(name).join("rekordbox");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        let mut builder = rbl_pdb::build::FileBuilder::new(4096);
+        let property = rbl_pdb::rows::PdbProperty {
+            created_date: "2026-11-30".to_owned(),
+            background_color: 3,
+            ..Default::default()
+        };
+        builder.add_table(19, &[rbl_pdb::rows::property_row(&property).unwrap()]);
+        let catalog = catalog_dir.join("export.pdb");
+        let bytes = builder.finish();
+        std::fs::write(&catalog, &bytes).unwrap();
+        (catalog, bytes)
+    }
+
+    #[test]
+    fn ambiguous_roots_refuse_automatic_device_defaults() {
+        let stick = tempfile::tempdir().unwrap();
+        let catalogs = ["PIONEER", ".PIONEER"].map(|name| write_catalog(stick.path(), name));
+        assert!(rbl_devices::inspect(stick.path()).is_some());
+        assert!(rbl_devices::settings::read(stick.path()).dev.is_none());
+
+        let displayed = initialize_device_defaults(stick.path(), &defaults()).unwrap();
+        assert!(displayed.has_device_library);
+        assert_eq!(displayed.device_library_background_color_type, Some(3));
+        assert!(!displayed.has_dev_setting);
+
+        let error = write_dev_defaults(stick.path(), &defaults()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Malformed);
+        assert!(error.message.contains("Both PIONEER and .PIONEER"));
+        for (catalog, bytes) in catalogs {
+            assert_eq!(std::fs::read(catalog).unwrap(), bytes);
+        }
+        for name in ["PIONEER", ".PIONEER"] {
+            assert!(!stick.path().join(name).join("DEVSETTING.DAT").exists());
+        }
+        assert!(!stick.path().join(".rbxport-publication").exists());
+        assert!(!stick.path().join(".rbxport-write.lock").exists());
+    }
+
+    #[test]
+    fn ambiguous_roots_refuse_manual_device_settings_edits() {
+        let stick = tempfile::tempdir().unwrap();
+        let catalogs = ["PIONEER", ".PIONEER"].map(|name| write_catalog(stick.path(), name));
+        let setting = stick.path().join("PIONEER/DEVSETTING.DAT");
+        let original = DevSetting::default().encode();
+        std::fs::write(&setting, &original).unwrap();
+        let shown = rbl_devices::settings::read(stick.path());
+        assert_eq!(shown.device_library_background, Some(3));
+        assert_eq!(shown.dev.as_ref().unwrap().color, WaveformColor::Blue);
+        let mut next = to_dto(&shown);
+        next.waveform_color = "rgb".to_owned();
+
+        let result = rbl_devices::settings::edit(stick.path(), |current| apply(current, &next));
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Malformed);
+        assert!(error.message.contains("Both PIONEER and .PIONEER"));
+        assert_eq!(std::fs::read(setting).unwrap(), original);
+        for (catalog, bytes) in catalogs {
+            assert_eq!(std::fs::read(catalog).unwrap(), bytes);
+        }
+        assert!(!stick.path().join(".PIONEER/DEVSETTING.DAT").exists());
+        assert!(!stick.path().join(".rbxport-publication").exists());
+        assert!(!stick.path().join(".rbxport-write.lock").exists());
+    }
+
+    #[test]
+    fn defaults_are_written_to_the_only_catalog_root() {
+        for (name, other) in [("PIONEER", ".PIONEER"), (".PIONEER", "PIONEER")] {
+            let stick = tempfile::tempdir().unwrap();
+            let (catalog, bytes) = write_catalog(stick.path(), name);
+            let displayed = initialize_device_defaults(stick.path(), &defaults()).unwrap();
+
+            assert!(displayed.has_dev_setting);
+            assert_eq!(displayed.waveform_color, "rgb");
+            assert!(stick.path().join(name).join("DEVSETTING.DAT").is_file());
+            assert!(!stick.path().join(other).exists());
+            assert_eq!(std::fs::read(catalog).unwrap(), bytes);
         }
     }
 
