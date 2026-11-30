@@ -175,9 +175,9 @@ struct Parsed {
     row: rbl_index::Row,
     track: u64,
     path: PathBuf,
-    dat: Option<Anlz>,
-    ext: Option<Anlz>,
-    two_ex: Option<Anlz>,
+    dat: Option<Arc<Anlz>>,
+    ext: Option<Arc<Anlz>>,
+    two_ex: Option<Arc<Anlz>>,
 }
 
 /// A set of tracks players have added to history with the `0x3001`
@@ -1113,8 +1113,13 @@ impl IndexCatalog {
     }
 
     /// The parsed analysis files of a track, from the cache or the disk.
-    fn parsed(&self, library: &Arc<Library>, row: rbl_index::Row) -> Option<Arc<Parsed>> {
-        self.parsed_with_reader(library, row, |path| {
+    fn parsed(
+        &self,
+        library: &Arc<Library>,
+        row: rbl_index::Row,
+        require_dat: bool,
+    ) -> Option<Arc<Parsed>> {
+        self.parsed_with_reader(library, row, require_dat, |path| {
             std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok())
         })
     }
@@ -1123,12 +1128,15 @@ impl IndexCatalog {
         &self,
         library: &Arc<Library>,
         row: rbl_index::Row,
+        require_dat: bool,
         read: impl Fn(&std::path::Path) -> Option<Anlz>,
     ) -> Option<Arc<Parsed>> {
         let owner = Arc::downgrade(library);
         let epoch = {
             let mut cache = self.analysis.lock();
-            if let Some(at) = cache.entries.iter().position(|p| p.row == row && p.library.ptr_eq(&owner)) {
+            if let Some(at) = cache.entries.iter().position(|p| {
+                p.row == row && p.library.ptr_eq(&owner) && (!require_dat || p.dat.is_some())
+            }) {
                 let hit = cache.entries.remove(at);
                 cache.entries.push(Arc::clone(&hit));
                 return Some(hit);
@@ -1137,24 +1145,45 @@ impl IndexCatalog {
         };
         let dat_path = self.source.analysis_file(library, row)?;
         let track = *library.ids.get(row as usize)?;
-        let parsed = Arc::new(Parsed {
+        let dat = read(&dat_path);
+        if require_dat && dat.is_none() {
+            // A player browsing the playlist again must be able to recover
+            // from a temporarily unavailable DAT without a library reload.
+            // This reply has no use for the other files without its DAT.
+            return None;
+        }
+        let mut parsed = Parsed {
             library: owner,
             row,
-            dat: read(&dat_path),
-            ext: read(&rbl_anlz::sibling(&dat_path, "EXT")),
-            two_ex: read(&rbl_anlz::sibling(&dat_path, "2EX")),
+            dat: dat.map(Arc::new),
+            ext: read(&rbl_anlz::sibling(&dat_path, "EXT")).map(Arc::new),
+            two_ex: read(&rbl_anlz::sibling(&dat_path, "2EX")).map(Arc::new),
             track,
             path: dat_path,
-        });
+        };
         let mut cache = self.analysis.lock();
         // A read already in flight may finish, but a reload or analysis
         // invalidation must prevent it from repopulating the cleared cache.
-        if cache.epoch == epoch {
-            if cache.entries.len() >= ANALYSIS_CACHE {
-                cache.entries.remove(0);
-            }
-            cache.entries.push(Arc::clone(&parsed));
+        if cache.epoch != epoch {
+            return Some(Arc::new(parsed));
         }
+        // A retry or concurrent miss may complete with only some of the files.
+        // Keep existing parses and fill gaps without creating duplicate entries.
+        if let Some(at) = cache.entries.iter().position(|p| {
+            p.row == row && p.library.ptr_eq(&parsed.library)
+        }) {
+            let cached = cache.entries.remove(at);
+            if cached.path == parsed.path {
+                parsed.dat = cached.dat.clone().or(parsed.dat);
+                parsed.ext = cached.ext.clone().or(parsed.ext);
+                parsed.two_ex = cached.two_ex.clone().or(parsed.two_ex);
+            }
+        }
+        if cache.entries.len() >= ANALYSIS_CACHE {
+            cache.entries.remove(0);
+        }
+        let parsed = Arc::new(parsed);
+        cache.entries.push(Arc::clone(&parsed));
         Some(parsed)
     }
 
@@ -1492,11 +1521,11 @@ impl Catalog for IndexCatalog {
                 Some(blobs::extended_cues_blob(&cues).0)
             }
             _ => {
-                let parsed = self.parsed(&library, row)?;
+                let parsed = self.parsed(&library, row, *what == Wanted::WaveformPreview)?;
                 let analysis = Analysis {
-                    dat: parsed.dat.as_ref(),
-                    ext: parsed.ext.as_ref(),
-                    two_ex: parsed.two_ex.as_ref(),
+                    dat: parsed.dat.as_deref(),
+                    ext: parsed.ext.as_deref(),
+                    two_ex: parsed.two_ex.as_deref(),
                 };
                 match what {
                     Wanted::BeatGrid => analysis.beat_grid(),
@@ -1556,7 +1585,7 @@ impl Catalog for IndexCatalog {
     fn grid_offset(&self, track: u32) -> i16 {
         let offset = || {
             let library = self.source.library()?;
-            let parsed = self.parsed(&library, Self::row_of(&library, track)?)?;
+            let parsed = self.parsed(&library, Self::row_of(&library, track)?, false)?;
             parsed.dat.as_ref()?.grid_offset()
         };
         offset().unwrap_or(0)
@@ -2927,6 +2956,171 @@ mod tests {
     }
 
     #[test]
+    fn playlist_preview_recovers_when_the_indexed_dat_becomes_readable() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        let root = tempfile::tempdir().unwrap();
+        let dat = root.path().join("track.DAT");
+        let aside = root.path().join("track.unavailable");
+        write_preview(root.path(), "/track.DAT", 9);
+        std::fs::rename(&dat, &aside).unwrap();
+
+        let source = AnalysisSource {
+            library: Mutex::new(analysis_library("/track.DAT")),
+            root: root.path().into(),
+        };
+        let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(IndexCatalog::new(
+            Arc::new(source),
+            Played::default(),
+        ))).open();
+        session.handle(&setup_request(1));
+        let preview = |transaction| Message::new(
+            transaction,
+            kind::WAVEFORM_PREVIEW,
+            [0x0c03_0401, 0, 10, 0].into_iter().map(Argument::Number).collect(),
+        );
+        let missing = session.handle(&preview(2));
+        assert_eq!(missing[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        assert_eq!(missing[0].arguments[1], Argument::Number(0x32));
+        // Another analysis request can have cached the missing DAT too.
+        session.handle(&Message::new(
+            3,
+            kind::BEAT_GRID,
+            [0x0c03_0401, 10].into_iter().map(Argument::Number).collect(),
+        ));
+
+        std::fs::rename(&aside, &dat).unwrap();
+        let restored = session.handle(&preview(4));
+        assert_eq!(restored[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        assert_eq!(restored[0].arguments[1], Argument::Number(0));
+        assert_eq!(restored[0].arguments[3], Argument::Blob(blobs::waveform_preview_blob(&[9], &[])));
+
+        // Successful parses still use the cache on subsequent requests.
+        std::fs::remove_file(dat).unwrap();
+        let retained = session.handle(&preview(5));
+        assert_eq!(retained[0].arguments, restored[0].arguments);
+    }
+
+    #[test]
+    fn a_concurrent_read_without_dat_cannot_displace_a_recovered_preview() {
+        use std::{sync::mpsc, time::Duration};
+
+        let root = tempfile::tempdir().unwrap();
+        let library = analysis_library("/track.DAT");
+        let source = AnalysisSource {
+            library: Mutex::new(Arc::clone(&library)),
+            root: root.path().into(),
+        };
+        let catalog = Arc::new(IndexCatalog::new(Arc::new(source), Played::default()));
+        let reader = Arc::clone(&catalog);
+        let (missed, waited) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            reader.parsed_with_reader(&library, 0, false, |path| {
+                if path.extension().is_some_and(|ext| ext == "DAT") {
+                    assert!(!path.exists());
+                    missed.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                None
+            }).unwrap()
+        });
+        waited.recv_timeout(Duration::from_secs(5)).unwrap();
+        write_preview(root.path(), "/track.DAT", 9);
+        let expected = Some(blobs::waveform_preview_blob(&[9], &[]));
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), expected);
+        resume.send(()).unwrap();
+        assert!(worker.join().unwrap().dat.is_some());
+        assert_eq!(catalog.analysis.lock().entries.len(), 1);
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), expected);
+    }
+
+    #[test]
+    fn preview_recovery_preserves_cached_companions() {
+        let root = tempfile::tempdir().unwrap();
+        let ext = root.path().join("track.EXT");
+        let two_ex = root.path().join("track.2EX");
+        std::fs::write(&ext, rbl_anlz::AnlzBuilder::new().path("/ext.mp3").finish()).unwrap();
+        std::fs::write(&two_ex, rbl_anlz::AnlzBuilder::new().path("/2ex.mp3").finish()).unwrap();
+        let source = AnalysisSource {
+            library: Mutex::new(analysis_library("/track.DAT")),
+            root: root.path().into(),
+        };
+        let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+        let tag = |extension| Wanted::Tag { fourcc: *b"PPTH", extension };
+        let ext_payload = catalog.analysis(10, &tag(*b"EXT")).unwrap();
+        let two_ex_payload = catalog.analysis(10, &tag(*b"2EX")).unwrap();
+        assert_ne!(ext_payload, two_ex_payload);
+
+        std::fs::remove_file(ext).unwrap();
+        std::fs::remove_file(two_ex).unwrap();
+        write_preview(root.path(), "/track.DAT", 9);
+        assert_eq!(
+            catalog.analysis(10, &Wanted::WaveformPreview),
+            Some(blobs::waveform_preview_blob(&[9], &[])),
+        );
+        assert_eq!(catalog.analysis(10, &tag(*b"EXT")), Some(ext_payload));
+        assert_eq!(catalog.analysis(10, &tag(*b"2EX")), Some(two_ex_payload));
+    }
+
+    #[test]
+    fn preview_recovery_does_not_mix_different_analysis_paths() {
+        struct PublishedAnalysis {
+            library: Arc<Library>,
+            dat: Mutex<PathBuf>,
+        }
+
+        impl Source for PublishedAnalysis {
+            fn library(&self) -> Option<Arc<Library>> { Some(Arc::clone(&self.library)) }
+            fn analysis_file(&self, _: &Arc<Library>, _: rbl_index::Row) -> Option<PathBuf> {
+                Some(self.dat.lock().clone())
+            }
+            fn share_root(&self) -> PathBuf { self.dat.lock().parent().unwrap().to_owned() }
+            fn details(&self, _: &str) -> Option<rbl_db::details::TrackDetails> { None }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("old.EXT"),
+            rbl_anlz::AnlzBuilder::new().path("/old.mp3").finish(),
+        ).unwrap();
+        let source = Arc::new(PublishedAnalysis {
+            library: analysis_library(""),
+            dat: Mutex::new(root.path().join("old.DAT")),
+        });
+        let catalog = IndexCatalog::new(source.clone(), Played::default());
+        let ext = Wanted::Tag { fourcc: *b"PPTH", extension: *b"EXT" };
+        assert!(catalog.analysis(10, &ext).is_some());
+
+        // The current path becomes visible just before cache invalidation.
+        write_preview(root.path(), "/new.DAT", 9);
+        *source.dat.lock() = root.path().join("new.DAT");
+        assert!(catalog.analysis(10, &Wanted::WaveformPreview).is_some());
+        assert_eq!(catalog.analysis(10, &ext), None);
+    }
+
+    #[test]
+    fn parsed_dat_without_preview_stays_cached() {
+        let root = tempfile::tempdir().unwrap();
+        let path = "/track.DAT";
+        std::fs::write(
+            rbl_anlz::resolve(root.path(), path),
+            rbl_anlz::AnlzBuilder::new().path("/track.mp3").finish(),
+        ).unwrap();
+        let source = AnalysisSource {
+            library: Mutex::new(analysis_library(path)),
+            root: root.path().into(),
+        };
+        let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), None);
+        write_preview(root.path(), path, 9);
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), None);
+        catalog.forget_analysis();
+        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), Some(blobs::waveform_preview_blob(&[9], &[])));
+    }
+
+    #[test]
     fn analysis_cache_binds_a_row_to_its_library_without_retaining_the_library() {
         let root = tempfile::tempdir().unwrap();
         write_preview(root.path(), "/old.DAT", 2);
@@ -2957,7 +3151,7 @@ mod tests {
         let (entered, waiting) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            reader.parsed_with_reader(&old, 0, |path| {
+            reader.parsed_with_reader(&old, 0, false, |path| {
                 let result = std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok());
                 if path.extension().is_some_and(|ext| ext == "DAT") {
                     entered.send(()).unwrap();
@@ -3043,13 +3237,13 @@ mod tests {
             if path.extension().is_some_and(|ext| ext == "DAT") { reads.fetch_add(1, Ordering::Relaxed); }
             None
         };
-        for row in 0..ANALYSIS_CACHE { catalog.parsed_with_reader(&library, u32::try_from(row).unwrap(), read); }
+        for row in 0..ANALYSIS_CACHE { catalog.parsed_with_reader(&library, u32::try_from(row).unwrap(), false, read); }
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE);
-        catalog.parsed_with_reader(&library, 0, read);
-        catalog.parsed_with_reader(&library, u32::try_from(ANALYSIS_CACHE).unwrap(), read);
-        catalog.parsed_with_reader(&library, 0, read);
+        catalog.parsed_with_reader(&library, 0, false, read);
+        catalog.parsed_with_reader(&library, u32::try_from(ANALYSIS_CACHE).unwrap(), false, read);
+        catalog.parsed_with_reader(&library, 0, false, read);
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 1, "the touched row remains cached");
-        catalog.parsed_with_reader(&library, 1, read);
+        catalog.parsed_with_reader(&library, 1, false, read);
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 2, "the oldest untouched row was evicted");
     }
 
