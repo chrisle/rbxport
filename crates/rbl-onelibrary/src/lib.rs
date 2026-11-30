@@ -12,7 +12,7 @@ pub mod key;
 pub mod playlists;
 pub mod settings;
 
-use std::path::Path;
+use std::{collections::BTreeMap, fmt, path::Path};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -98,15 +98,7 @@ impl ExportLibrary {
 
     /// Table names, sorted.
     pub fn tables(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-             ORDER BY name",
-        )?;
-        let names = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .filter_map(std::result::Result::ok)
-            .collect();
-        Ok(names)
+        table_names(&self.conn)
     }
 
     /// The `CREATE TABLE` statement for one table.
@@ -126,9 +118,8 @@ impl ExportLibrary {
     /// RBXport writes ([`build::DB_VERSION`]); empty when they are identical.
     ///
     /// Each entry names one table that is missing or unexpected, or one
-    /// table whose column names or declared types differ. Table and column
-    /// order is not compared. A database with no differences loses nothing
-    /// when a sync rebuilds it.
+    /// table whose column names, declared types, or storage kinds differ.
+    /// Table and column order is ignored.
     pub fn schema_differences(&self) -> Result<Vec<String>> {
         let reference = Connection::open_in_memory()?;
         for statement in build::SCHEMA {
@@ -136,14 +127,15 @@ impl ExportLibrary {
         }
         let expected = table_columns(&reference)?;
         let found = table_columns(&self.conn)?;
+        let describe = |columns: &[Column]| columns.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
         let mut out = Vec::new();
         for (table, columns) in &expected {
             match found.get(table) {
                 None => out.push(format!("missing table {table}")),
                 Some(have) if have != columns => out.push(format!(
                     "table {table} has columns ({}) but expected ({})",
-                    have.join(", "),
-                    columns.join(", ")
+                    describe(have),
+                    describe(columns)
                 )),
                 Some(_) => {}
             }
@@ -161,17 +153,47 @@ impl ExportLibrary {
     }
 }
 
-/// Each table's `name type` columns, sorted, keyed by table name.
-fn table_columns(conn: &Connection) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+fn table_names(conn: &Connection) -> Result<Vec<String>> {
+    // GLOB treats the underscore literally, so sqliteExtras is a user table.
     let mut tables = conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        "SELECT name FROM main.sqlite_master
+         WHERE type = 'table' AND lower(name) NOT GLOB 'sqlite_*'
+         ORDER BY name",
     )?;
-    let names = tables.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut out = std::collections::BTreeMap::new();
-    for name in names {
-        let mut info = conn.prepare(&format!("PRAGMA table_info(\"{}\")", name.replace('"', "\"\"")))?;
+    let names = tables.query_map([], |row| row.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(names)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Column {
+    name: String,
+    declared_type: String,
+    hidden: i64,
+}
+
+impl fmt::Display for Column {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.name, self.declared_type)?;
+        match self.hidden {
+            0 => Ok(()),
+            1 => f.write_str(" (hidden)"),
+            2 => f.write_str(" (virtual generated)"),
+            3 => f.write_str(" (stored generated)"),
+            kind => write!(f, " (column kind {kind})"),
+        }
+    }
+}
+
+fn table_columns(conn: &Connection) -> Result<BTreeMap<String, Vec<Column>>> {
+    let mut info = conn.prepare("SELECT name, type, hidden FROM pragma_table_xinfo(?1, 'main')")?;
+    let mut out = BTreeMap::new();
+    for name in table_names(conn)? {
         let mut columns = info
-            .query_map([], |r| Ok(format!("{} {}", r.get::<_, String>(1)?, r.get::<_, String>(2)?.to_lowercase())))?
+            .query_map([&name], |row| Ok(Column {
+                name: row.get(0)?,
+                declared_type: row.get::<_, String>(1)?.to_lowercase(),
+                hidden: row.get(2)?,
+            }))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         columns.sort();
         out.insert(name, columns);
@@ -189,4 +211,72 @@ fn durable_writes(conn: &Connection) -> Result<()> {
         return Err(Error::Sqlite(rusqlite::Error::InvalidQuery));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod schema_guard_tests {
+    use super::*;
+
+    fn reference() -> ExportLibrary {
+        let conn = Connection::open_in_memory().unwrap();
+        for statement in build::SCHEMA {
+            conn.execute(statement, []).unwrap();
+        }
+        ExportLibrary { conn }
+    }
+
+    #[test]
+    fn schema_guard_flags_user_tables_with_sqlite_in_their_name() {
+        let db = reference();
+        db.conn.execute_batch("CREATE TABLE sqliteExtras(value TEXT);").unwrap();
+        assert_eq!(db.schema_differences().unwrap(), ["unexpected table sqliteExtras"]);
+        assert!(db.tables().unwrap().iter().any(|table| table == "sqliteExtras"));
+    }
+
+    #[test]
+    fn schema_guard_flags_added_generated_columns() {
+        let db = reference();
+        db.conn.execute_batch(
+            "DROP TABLE artist;
+             CREATE TABLE artist(
+                 artist_id INTEGER PRIMARY KEY,
+                 name VARCHAR,
+                 nameForSearch VARCHAR,
+                 virtualName VARCHAR GENERATED ALWAYS AS (name) VIRTUAL,
+                 storedName VARCHAR GENERATED ALWAYS AS (name) STORED
+             );",
+        ).unwrap();
+        let differences = db.schema_differences().unwrap();
+        assert!(matches!(differences.as_slice(), [difference] if difference.contains("table artist") &&
+            difference.contains("virtualName varchar (virtual generated)") &&
+            difference.contains("storedName varchar (stored generated)")), "{differences:?}");
+    }
+
+    #[test]
+    fn schema_guard_flags_a_generated_replacement_of_an_ordinary_column() {
+        let db = reference();
+        db.conn.execute_batch(
+            "DROP TABLE artist;
+             CREATE TABLE artist(
+                 artist_id INTEGER PRIMARY KEY,
+                 name VARCHAR,
+                 nameForSearch VARCHAR GENERATED ALWAYS AS (name) VIRTUAL
+             );",
+        ).unwrap();
+        let differences = db.schema_differences().unwrap();
+        assert!(matches!(differences.as_slice(), [difference] if difference.contains("table artist") &&
+            difference.contains("nameForSearch varchar (virtual generated)") &&
+            difference.ends_with("expected (artist_id integer, name varchar, nameForSearch varchar)")), "{differences:?}");
+    }
+
+    #[test]
+    fn schema_guard_accepts_known_layout_with_sqlite_internal_statistics() {
+        let db = reference();
+        assert!(db.schema_differences().unwrap().is_empty());
+        db.conn.execute_batch("CREATE INDEX artist_by_name ON artist(name); ANALYZE;").unwrap();
+        assert!(db.schema_of("sqlite_stat1").unwrap().is_some());
+        assert!(db.schema_differences().unwrap().is_empty());
+        assert!(!db.tables().unwrap().iter().any(|table| table == "sqlite_stat1"));
+    }
 }
