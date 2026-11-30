@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ExportProgressDetails } from "@/components/ExportProgressDetails";
 import type { ExportProgress } from "@/ipc/types";
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
@@ -23,7 +24,7 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
-async function mountDuringListenerRegistration() {
+async function mountDuringListenerRegistration(showDetails = false) {
   type Handler = (event: { payload: ExportProgress }) => void;
   let active: Handler | undefined;
   let register!: () => void;
@@ -42,7 +43,9 @@ async function mountDuringListenerRegistration() {
   const root = createRoot(host);
   function Probe() {
     const jobs = useExportProgress();
-    return <>{jobs.get(copying.path)?.state}</>;
+    const job = jobs.get(copying.path);
+    if (!job) return null;
+    return showDetails ? <ExportProgressDetails job={job} name="USB" /> : <>{job.state}</>;
   }
   await act(async () => {
     root.render(<Probe />);
@@ -119,5 +122,58 @@ it("reads the native snapshot when listener registration fails", async () => {
     expect(host.textContent).toBe("done");
   } finally {
     act(() => root.unmount());
+  }
+});
+
+it("keeps reading while the snapshot shows Copying 100% after the native listener fails", async () => {
+  let nativeJob = copying;
+  invoke.mockImplementation(() => Promise.resolve([nativeJob]));
+  const { host, root, failRegistration } = await mountDuringListenerRegistration(true);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      failRegistration(new Error("Listener unavailable"));
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Copying audio");
+    expect(host.querySelector("progress")?.value).toBe(100);
+
+    invoke.mockRejectedValueOnce(new Error("Snapshot unavailable"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(host.textContent).toContain("Copying audio");
+
+    nativeJob = { ...copying };
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(host.textContent).toContain("0:02 elapsed");
+
+    nativeJob = done;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(host.textContent).toContain("Export complete");
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(invoke).toHaveBeenCalledTimes(4);
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it("clears a pending fallback refresh when the view unmounts", async () => {
+  invoke.mockResolvedValue([copying]);
+  const { root, failRegistration } = await mountDuringListenerRegistration();
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      failRegistration(new Error("Listener unavailable"));
+      await Promise.resolve();
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
   }
 });
