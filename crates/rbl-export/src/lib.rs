@@ -3316,6 +3316,143 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     #[test]
+    fn spotify_source_skips_only_new_audio_and_keeps_a_previous_copy() {
+        use super::{
+            ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, export_with_options,
+            under, verify,
+        };
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let audio = [7_u8; 128];
+        let local_path = source.path().join("local.mp3");
+        let previous_path = source.path().join("previous.mp3");
+        std::fs::write(&local_path, audio).unwrap();
+        std::fs::write(&previous_path, audio).unwrap();
+        let local = SourceTrack {
+            id: 1,
+            title: "Local".into(),
+            source_path: local_path,
+            ..Default::default()
+        };
+        let mut previous = SourceTrack {
+            id: 2,
+            title: "Previous".into(),
+            source_path: previous_path,
+            ..Default::default()
+        };
+        let new_spotify = SourceTrack {
+            id: 3,
+            title: "Spotify".into(),
+            source_path: "spotify:track:6rqhFgbbKwnb9MLmUQDhG6".into(),
+            ..Default::default()
+        };
+        let options = ExportOptions {
+            sync: Some(&SyncSource {
+                db_id: 123,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let export = |root: &std::path::Path, tracks: &[SourceTrack]| {
+            let playlist = SourcePlaylist {
+                id: 1,
+                name: "Set".into(),
+                track_indices: (0..tracks.len()).collect(),
+                ..Default::default()
+            };
+            export_with_options(root, tracks, &[playlist], &[], &options, &mut |_| {})
+        };
+
+        let initial = export(
+            root,
+            &[local.clone(), new_spotify.clone(), previous.clone()],
+        )
+        .unwrap();
+        assert!(initial.verified && initial.failed.is_empty());
+        assert_eq!(initial.skipped, ["Spotify"]);
+        assert_eq!(
+            (initial.tracks, verify(root).unwrap().playlist_entries),
+            (2, 2)
+        );
+        let manifest = Manifest::load(root).unwrap();
+        let retained = manifest
+            .tracks
+            .iter()
+            .find(|track| track.library_id == previous.id)
+            .unwrap();
+        let retained_path = under(root, &retained.audio);
+        assert_eq!(std::fs::read(&retained_path).unwrap(), audio);
+
+        previous.source_path = "spotify:track:7a3LWj5xSFhFRYmztS8wgK".into();
+        let report = export(root, &[local, new_spotify, previous]).unwrap();
+        assert!(report.verified && report.failed.is_empty());
+        assert_eq!(report.skipped, ["Spotify"]);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.track_id == 2 && warning.reason == "source-unavailable")
+        );
+        let verification = verify(root).unwrap();
+        assert!(verification.is_ok());
+        assert_eq!((verification.tracks, verification.playlist_entries), (2, 2));
+        let manifest = Manifest::load(root).unwrap();
+        let after = manifest
+            .tracks
+            .iter()
+            .find(|track| track.library_id == 2)
+            .unwrap();
+        assert_eq!(
+            (after.export_id, &after.audio),
+            (retained.export_id, &retained.audio)
+        );
+        assert_eq!(std::fs::read(retained_path).unwrap(), audio);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spotify_source_does_not_mask_other_windows_invalid_name_errors() {
+        use super::{SourceTrack, incremental};
+        use std::path::Path;
+
+        let spotify = Path::new("spotify:track:6rqhFgbbKwnb9MLmUQDhG6");
+        let invalid_path = Path::new("missing|local.mp3");
+        assert_eq!(
+            std::fs::metadata(spotify).unwrap_err().raw_os_error(),
+            Some(123)
+        );
+        assert_eq!(
+            std::fs::metadata(invalid_path).unwrap_err().raw_os_error(),
+            Some(123)
+        );
+        let track = |path: &Path| SourceTrack {
+            source_path: path.into(),
+            ..Default::default()
+        };
+        assert!(incremental::inputs(&[track(spotify)]).is_ok());
+        assert_eq!(
+            incremental::inputs(&[track(invalid_path)])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(123)
+        );
+        let mut invalid_asset = track(spotify);
+        invalid_asset.artwork = Some(spotify.into());
+        assert_eq!(
+            incremental::inputs(&[invalid_asset])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(123)
+        );
+        assert_eq!(
+            incremental::revision(spotify).unwrap_err().raw_os_error(),
+            Some(123)
+        );
+    }
+
+    #[test]
     fn checkpointed_one_library_wal_does_not_conflict_with_export() {
         check_one_library_wal_during_export(WalChange::ReaderOpens);
     }

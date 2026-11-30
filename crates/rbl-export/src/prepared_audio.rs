@@ -157,6 +157,15 @@ pub(super) fn prepare(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(AudioPreparation::Missing);
         }
+        // Reconciliation has already looked for a verified on-device copy.
+        // If an older row still exists, keep its current error protection.
+        Err(e)
+            if previous.is_none()
+                && track.device.is_none()
+                && incremental::unavailable_spotify_audio(&track.source_path, &e) =>
+        {
+            return Ok(AudioPreparation::Missing);
+        }
         Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
         Err(e) => return Err(e.into()),
     };

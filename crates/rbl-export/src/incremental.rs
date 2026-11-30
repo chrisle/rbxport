@@ -175,13 +175,41 @@ pub fn request(tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[Sou
     if options.xdj_r1_support { digest(&("xdj-r1-v3", normal)) } else { digest(&normal) }
 }
 
+/// Windows rejects a Spotify track URI stored in FolderPath as an invalid
+/// filesystem name. Treat that specific source as unavailable after preflight.
+pub(super) fn unavailable_spotify_audio(path: &Path, error: &std::io::Error) -> bool {
+    const ERROR_INVALID_NAME: i32 = 123;
+    cfg!(windows)
+        && error.raw_os_error() == Some(ERROR_INVALID_NAME)
+        && path
+            .to_str()
+            .and_then(|path| path.strip_prefix("spotify:track:"))
+            .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
 pub fn inputs(tracks: &[SourceTrack]) -> std::io::Result<BTreeMap<String, Option<FileRevision>>> {
     let mut out = BTreeMap::new();
+    // Analyse asset paths first so a missing virtual audio source cannot
+    // suppress an error on an analysis or artwork path with the same text.
     for track in tracks {
-        for path in input_paths(track) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = out.entry(path.to_string_lossy().into_owned()) {
+        for path in asset_paths(track) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                out.entry(path.to_string_lossy().into_owned())
+            {
                 entry.insert(revision(&path)?);
             }
+        }
+    }
+    for track in tracks {
+        let path = &track.source_path;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            out.entry(path.to_string_lossy().into_owned())
+        {
+            let stamp = match revision(path) {
+                Err(error) if unavailable_spotify_audio(path, &error) => None,
+                result => result?,
+            };
+            entry.insert(stamp);
         }
     }
     Ok(out)
@@ -193,8 +221,8 @@ pub(crate) fn analysis_paths(base: &Path) -> [(&'static str, PathBuf); 3] {
     [("DAT", base.to_owned()), ("EXT", base.with_extension("EXT")), ("2EX", base.with_extension("2EX"))]
 }
 
-fn input_paths(track: &SourceTrack) -> Vec<PathBuf> {
-    let mut paths = vec![track.source_path.clone()];
+fn asset_paths(track: &SourceTrack) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     if let Some(base) = &track.analysis_source {
         paths.extend(analysis_paths(base).map(|(_, path)| path));
     }
