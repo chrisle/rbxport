@@ -621,8 +621,11 @@ export interface Backend {
   /** Persist the default folder used for future backups. Existing files stay where they are. */
   setBackupDirectory(directory: string): Promise<string>;
   deleteBackup(path: string): Promise<void>;
-  /** Called after each track of an export, while one runs. Returns its own unsubscribe. */
-  onExportProgress(listener: (progress: ExportProgress) => void): () => void;
+  /**
+   * Reports progress while an export runs and returns its own unsubscribe.
+   * Native registration can finish asynchronously. Synchronous backends omit readiness.
+   */
+  onExportProgress(listener: (progress: ExportProgress) => void): (() => void) & { ready?: Promise<void> };
   exportProgress(): Promise<ExportProgress[]>;
   /** Called per track while an XML collection is being imported (done of total). */
   onImportProgress(listener: (progress: ExportProgress) => void): () => void;

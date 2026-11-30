@@ -167,18 +167,19 @@ export async function setHistoryMenu(undo: string | null, redo: string | null): 
  * import lands; that case has to be handled or the listener outlives its
  * component.
  */
-function subscribe<T>(event: string, listener: (payload: T) => void): () => void {
+function subscribe<T>(event: string, listener: (payload: T) => void): (() => void) & { ready: Promise<void> } {
   let live = true;
   let stop: (() => void) | undefined;
-  void import("@tauri-apps/api/event").then(async ({ listen }) => {
+  const ready = import("@tauri-apps/api/event").then(async ({ listen }) => {
     const unlisten = await listen<T>(event, (e) => listener(e.payload));
     if (live) stop = unlisten;
     else unlisten();
   });
-  return () => {
+  const unsubscribe = () => {
     live = false;
     stop?.();
   };
+  return Object.assign(unsubscribe, { ready });
 }
 
 async function realBackend(): Promise<Backend> {

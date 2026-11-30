@@ -15,10 +15,10 @@ export function useExportProgress() {
     let live = true;
     let batchStarted = false;
     let stop: (() => void) | undefined;
-    void getBackend().then(backend => {
+    void getBackend().then(async backend => {
       if (!live) return;
       const updated = new Set<string>();
-      stop = backend.onExportProgress(progress => {
+      const subscription = backend.onExportProgress(progress => {
         updated.add(progress.path);
         if (progress.state === "preparing") batchStarted = true;
         if (live) setJobs(current => {
@@ -32,18 +32,22 @@ export function useExportProgress() {
           return next.set(progress.path, progress);
         });
       });
-      void backend.exportProgress().then(jobs => {
-        if (live) setJobs(current => {
-          // A preparing event is newer than this startup snapshot. Merging
-          // the snapshot would resurrect terminal jobs from the prior batch
-          // and make one selected stick read as two in the aggregate meter.
-          if (batchStarted) return current;
-          const next = new Map(current);
-          for (const job of jobs) if (!updated.has(job.path)) next.set(job.path, job);
-          return next;
-        });
-      }).catch(() => {});
-    });
+      stop = subscription;
+      // Wait for native listening to begin so an export that completes
+      // during registration appears in the snapshot or delivers its event.
+      if (subscription.ready) await subscription.ready.catch(() => {});
+      if (!live) return;
+      const snapshot = await backend.exportProgress();
+      if (live) setJobs(current => {
+        // A preparing event is newer than this startup snapshot. Merging
+        // the snapshot would resurrect terminal jobs from the prior batch
+        // and make one selected stick read as two in the aggregate meter.
+        if (batchStarted) return current;
+        const next = new Map(current);
+        for (const job of snapshot) if (!updated.has(job.path)) next.set(job.path, job);
+        return next;
+      });
+    }).catch(() => {});
     return () => { live = false; stop?.(); };
   }, []);
   return jobs;
