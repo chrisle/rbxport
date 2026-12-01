@@ -73,6 +73,44 @@ fn manifest_matches(track: &Track, content: u64, entry: &ManifestTrack) -> bool 
         && analysis
 }
 
+pub(super) fn matches_manifest_source(live: &str, saved: &str) -> bool {
+    if live == saved {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+        use unicode_normalization::UnicodeNormalization;
+
+        // The exact receipt still works for offline audio. A Unicode alias
+        // needs proof from the local filesystem, outside the cloud namespace.
+        if !Path::new(live).is_absolute()
+            || !Path::new(saved).is_absolute()
+            || live.starts_with("/contents_")
+            || saved.starts_with("/contents_")
+            || !live.nfc().eq(saved.nfc())
+        {
+            return false;
+        }
+        let Ok(live) = std::fs::metadata(live) else {
+            return false;
+        };
+        let Ok(saved) = std::fs::metadata(saved) else {
+            return false;
+        };
+        live.is_file()
+            && saved.is_file()
+            && live.ino() != 0
+            && live.ino() == saved.ino()
+            && live.dev() == saved.dev()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub(super) fn match_tracks<E>(
     catalogs: &Snapshot,
     sessions: &[HistoryImport],

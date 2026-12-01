@@ -516,7 +516,11 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 Ok::<_, rbl_db::DbError>(match source {
                     None => row.is_some(),
                     Some(source) => row.flatten().is_some_and(|path| {
-                        mapping.as_ref().map_or(std::borrow::Cow::Borrowed(path.as_str()), |map| map.apply(&path)) == source
+                        let resolved = mapping.as_ref().map_or(
+                            std::borrow::Cow::Borrowed(path.as_str()),
+                            |map| map.apply(&path),
+                        );
+                        history::matches_manifest_source(&resolved, source)
                     }),
                 })
             })
@@ -1719,6 +1723,67 @@ mod tests {
         assert_eq!((report.histories, report.skipped), (0, 1));
         assert!(imported_history_rows(&state, "Changed catalog path").is_empty());
         assert_eq!(std::fs::read(legacy).unwrap(), changed);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn history_import_matches_manifest_unicode_aliases_for_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[]);
+        let wanted = rbl_db::fixture::track_id(1);
+        let native = dir.path().join("Café.mp3");
+        let alias = dir.path().join("Cafe\u{301}.mp3");
+        let other_name = dir.path().join("Other.mp3");
+        std::fs::write(&native, b"fixture audio").unwrap();
+        // Also exercise the real metadata check on normalization-sensitive
+        // filesystems, where both names have to be created explicitly.
+        if !alias.try_exists().unwrap() {
+            std::fs::hard_link(&native, &alias).unwrap();
+        }
+        std::fs::hard_link(&native, &other_name).unwrap();
+
+        let directory = dir.path().join("Café");
+        let directory_alias = dir.path().join("Cafe\u{301}");
+        std::fs::create_dir(&directory).unwrap();
+        if !directory_alias.try_exists().unwrap() {
+            std::os::unix::fs::symlink(&directory, &directory_alias).unwrap();
+        }
+
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        for (name, desktop_path, receipt_path, expected) in [
+            ("Unicode alias", native.clone(), alias, 1),
+            ("Unrelated name", native, other_name, 0),
+            ("Missing file", dir.path().join("Résumé.mp3"), dir.path().join("Re\u{301}sume\u{301}.mp3"), 0),
+            ("Directory alias", directory, directory_alias, 0),
+        ] {
+            let writable = rbl_db::Library::open(state.location().unwrap(), rbl_db::OpenMode::ReadWrite).unwrap();
+            assert_eq!(writable.connection().execute(
+                "UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2",
+                [desktop_path.to_str().unwrap(), &wanted],
+            ).unwrap(), 1);
+            drop(writable);
+            let legacy = legacy_history_catalog(&one, 0, 0, name, "/Contents/legacy-B.mp3");
+            let manifest: rbl_export::Manifest = serde_json::from_value(serde_json::json!({
+                "version": 2, "db_id": 0, "written": "generated", "tracks": [{
+                    "export_id": 1, "library_id": wanted.parse::<u64>().unwrap(), "source": receipt_path,
+                    "audio": "Contents/legacy-B.mp3", "anlz_dir": "", "size": 0, "modified": 0, "analysis": 0
+                }]
+            })).unwrap();
+            manifest.save(&usb).unwrap();
+            let legacy_bytes = std::fs::read(&legacy).unwrap();
+            let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
+            assert_eq!((report.histories, report.skipped), (expected, 1 - expected),
+                "{name}: {:?}", report.warnings);
+            let rows = imported_history_rows(&state, name);
+            assert_eq!(rows.len(), expected);
+            assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+            if expected == 1 {
+                assert_eq!(rows[0].1, wanted);
+                assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 0);
+                assert_eq!(imported_history_rows(&state, name), rows);
+            }
+        }
     }
 
     /// Connection lifetime must not scale with the number of history sessions.
