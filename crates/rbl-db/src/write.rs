@@ -4920,7 +4920,7 @@ impl Writer {
         let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?
             .query_map([&session], |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
         if !tracks.starts_with(&previous_tracks) {
-            return Err(DbError::Conflict("This USB history changed since its last import.".into()));
+            return Err(DbError::Conflict("This USB history changed since its last import; it was left unchanged.".into()));
         }
         if previous_tracks.len() == tracks.len() { return Ok(0); }
         let mut count = 0;
