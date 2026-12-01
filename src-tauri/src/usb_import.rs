@@ -355,7 +355,15 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
             let bpm_changed = bpm > 0 && bpm != previous_bpm;
             let relative = state.read_db(|db| rbl_db::write::analysis_data_path(db.connection(), id)).map_err(write_error)?;
             let target = rbl_anlz::resolve(&location.share_root, &relative);
-            if grid_only && !target.with_extension("DAT").exists() { report.skipped += 1; continue; }
+            let target_ext = target.with_extension("EXT");
+            // The collection already names its DAT. Changing its spelling
+            // can select a different file on a case-sensitive filesystem.
+            let target_dat = if target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("DAT")) {
+                target
+            } else {
+                target.with_extension("DAT")
+            };
+            if grid_only && !target_dat.exists() { report.skipped += 1; continue; }
             let mut files = Vec::new();
             let mut identities = Vec::new();
             // A stick that carries the cues and grid the library already has
@@ -366,8 +374,7 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
             let mut grid_changed = false;
             let mut grid_order_changed = false;
             let mut cues_changed = false;
-            for extension in ["DAT", "EXT"] {
-                let target = target.with_extension(extension);
+            for (extension, target) in [("DAT", target_dat), ("EXT", target_ext)] {
                 if !target.exists() { continue; }
                 let (mut dest, identity) = read_import_anlz_identified(&target, "local library", extension, id)?;
                 let src = if extension == "DAT" { &source_dat } else { source_cues };
@@ -2188,6 +2195,50 @@ mod tests {
         }
         builder.finish("Playlist 1 HFS+", "2026-10-09", 0).unwrap();
         (state, location, usb, tracks)
+    }
+
+    #[test]
+    fn cue_import_preserves_the_stored_local_dat_spelling() {
+        check_stored_local_dat_spelling(false);
+    }
+
+    #[test]
+    fn legacy_grid_import_preserves_the_stored_local_dat_spelling() {
+        check_stored_local_dat_spelling(true);
+    }
+
+    fn check_stored_local_dat_spelling(legacy: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, usb, _) = library_and_stick(dir.path());
+        let id = rbl_db::fixture::track_id(0);
+        let relative = state.write(|writer| writer.analysis_data_path_for(&id)).unwrap();
+        let relative = Path::new(&relative).with_extension("dat");
+        let relative = relative.to_str().unwrap();
+        state.write(|writer| writer.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
+            bpm_x100: 12000, key: None, analysis_data_path: relative,
+        })).unwrap();
+        let target = rbl_anlz::resolve(&location.share_root, relative);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let mut dat = rbl_anlz::AnlzBuilder::new();
+        dat.path("/local.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 100 }]).cue_lists(false);
+        std::fs::write(&target, dat.finish()).unwrap();
+        let decoy = target.with_extension("DAT");
+        let distinct_spelling = !decoy.exists();
+        let bad = b"separate file without a PMAI header";
+        if distinct_spelling { std::fs::write(&decoy, bad).unwrap(); }
+
+        let source = usb.join("PIONEER/USBANLZ/P000/00000001/ANLZ0000.DAT");
+        if legacy { std::fs::remove_file(source.with_extension("EXT")).unwrap(); }
+        let source_bytes = std::fs::read(&source).unwrap();
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!(report.tracks, 1, "legacy={legacy}");
+        let updated = rbl_anlz::Anlz::read(&target).unwrap();
+        assert_eq!(updated.beat_grid().unwrap()[0].time_ms, 250);
+        assert_eq!(updated.path().as_deref(), Some("/local.mp3"));
+        assert_eq!(updated.legacy_cue_entries().is_empty(), legacy);
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        if distinct_spelling { assert_eq!(std::fs::read(&decoy).unwrap(), bad); }
     }
 
     #[test]
