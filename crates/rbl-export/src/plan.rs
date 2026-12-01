@@ -31,9 +31,11 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     crate::r1::protect(destination, previous.as_ref())?;
     let signatures = incremental::databases(destination)?;
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
-        g.request == incremental::request(tracks, playlists, tags, options).unwrap_or_default()
-            && !g.needs_source_analysis_recovery()
-            && g.databases == signatures && incremental::inputs(tracks).is_ok_and(|inputs| inputs == g.inputs)
+        !g.needs_source_analysis_recovery() && g.databases == signatures
+            && incremental::inputs(tracks).is_ok_and(|inputs| {
+                inputs == g.inputs && incremental::request_for_sources(tracks, playlists, tags, options, &inputs)
+                    .is_ok_and(|request| request == g.request)
+            })
             && incremental::receipts_match(destination, g).unwrap_or(false)
     }) && options.settings_files.is_empty()) {
         return Ok(SyncPlan { tracks: tracks.to_vec(), playlists: playlists.to_vec(),

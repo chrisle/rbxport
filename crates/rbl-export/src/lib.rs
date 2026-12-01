@@ -1500,8 +1500,9 @@ fn export_cancellable_inner(
         let _ = loose_preview::apply(destination, &mut corrected, &preview_repairs);
         repaired_request = Some(corrected);
     }
-    let request = incremental::request(repaired_request.as_deref().unwrap_or(tracks), playlists, my_tags, options)?;
     let source_revisions = incremental::inputs(tracks)?;
+    let request_tracks = repaired_request.as_deref().unwrap_or(tracks);
+    let request = incremental::request_for_sources(request_tracks, playlists, my_tags, options, &source_revisions)?;
     if let Some(old) = previous.as_ref().filter(|_| generation_matches) {
         if old.generation.as_ref().is_some_and(|g| g.request == request && g.inputs == source_revisions
             && !g.needs_source_analysis_recovery())
@@ -2172,6 +2173,11 @@ fn export_cancellable_inner(
         if conversion.is_some() { metadata.bit_depth = 16; }
         let library_id = track.device.as_ref().map_or(track.id, |d| d.master_content_id);
         let master_db_id = track.device.as_ref().map_or(db_id, |d| d.master_db_id);
+        // Rekordbox uses the collection size when matching a direct export
+        // back to its source. Keep actual bytes in the separate copy receipt.
+        let catalog_size = if conversion.is_some() { output_size }
+            else if track.file_size > 0 { track.file_size }
+            else { size };
         one_library_tracks.push(OneLibraryTrack {
             metadata,
             cues: track.cues.clone(),
@@ -2181,7 +2187,7 @@ fn export_cancellable_inner(
             export_id,
             library_id,
             master_db_id,
-            file_size: output_size,
+            file_size: catalog_size,
             title: track.title.clone(),
             artist: track.artist.clone(),
             album: track.album.clone(),
@@ -2218,12 +2224,7 @@ fn export_cancellable_inner(
             year: track.year,
             bitrate: conversion.map_or(track.bitrate, rbl_audio::compatibility::Format::bitrate),
             sample_rate: if conversion.is_some() { rbl_audio::compatibility::RATE } else { track.sample_rate },
-            // The library's figure when it has one, as rekordbox writes it,
-            // even where the file has since changed by a few bytes of tags.
-            file_size: u32::try_from(
-                (if conversion.is_some() { output_size } else if track.file_size > 0 { track.file_size } else { size }).min(u64::from(u32::MAX)),
-            )
-            .unwrap_or(0),
+            file_size: u32::try_from(catalog_size).unwrap_or(u32::MAX),
             track_number: track.metadata.track_number,
             disc_number: track.metadata.disc_number,
             sample_depth: conversion.map_or(track.metadata.bit_depth, |_| 16),
@@ -3439,6 +3440,61 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn direct_copies_write_the_source_catalog_size_to_both_libraries() {
+        use super::{ExportOptions, Manifest, SourceTrack, SyncSource, export_with_options};
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let copied_bytes = b"audio plus new metadata";
+        let tracks = [(1, 5), (2, 0)].map(|(id, file_size)| {
+            let title = format!("Track {id}");
+            let source_path = source.path().join(format!("{title}.mp3"));
+            std::fs::write(&source_path, copied_bytes).unwrap();
+            SourceTrack { id, source_path, title, file_size, ..Default::default() }
+        });
+        let sync = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        let root = destination.path();
+        let publish = || export_with_options(root, &tracks, &[], &[], &options, &mut |_| {}).unwrap();
+        let report = publish();
+        assert!(report.verified);
+        assert_eq!(report.bytes_copied, 2 * copied_bytes.len() as u64);
+        for entry in Manifest::load(root).unwrap().tracks {
+            let media = root.join(entry.audio.trim_start_matches('/'));
+            assert_eq!(std::fs::read(media).unwrap(), copied_bytes);
+        }
+
+        let catalog = root.join("PIONEER/rekordbox");
+        let bytes = std::fs::read(catalog.join("export.pdb")).unwrap();
+        let classic = rbl_pdb::Pdb::parse(&bytes).unwrap();
+        let rows = classic.track_rows(classic.table(rbl_pdb::PageType::Tracks).unwrap());
+        let one = rbl_onelibrary::ExportLibrary::open_read_only(&catalog.join("exportLibrary.db")).unwrap();
+        for (id, expected) in [(1, 5), (2, u32::try_from(copied_bytes.len()).unwrap())] {
+            let row = rows.iter().find(|row| row.master_content_id == id).unwrap();
+            assert_eq!(row.file_size, expected);
+            let one_size: u32 = one.connection().query_row(
+                "SELECT fileSize FROM content WHERE masterDbId = 123 AND masterContentId = ?",
+                [id],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(one_size, expected);
+        }
+        drop(one);
+
+        // Model the request digest on a pre-fix receipt with the same inputs.
+        let mut old = Manifest::load(root).unwrap();
+        old.generation.as_mut().unwrap().request = super::incremental::request(&tracks, &[], &[], &options).unwrap();
+        old.save(root).unwrap();
+        let preview = || super::plan::preview(root, &tracks, &[], &[], &options).unwrap();
+        assert!(preview().database_bytes > 0);
+        let rebuilt = publish();
+        assert!(rebuilt.verified && !rebuilt.up_to_date);
+        assert_eq!((rebuilt.bytes_copied, rebuilt.reused), (0, 2));
+        assert_eq!(preview().peak_bytes, 0);
+        assert!(publish().up_to_date);
+    }
+
     #[test]
     fn history_epoch_is_sealed_for_a_blank_export_and_never_recreated_on_strip() {
         use super::{ExportOptions, Manifest, SourceTrack, SyncSource, export_with_options};

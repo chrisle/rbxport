@@ -182,6 +182,18 @@ pub fn request(tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[Sou
     if options.xdj_r1_support { digest(&("xdj-r1-v3", normal)) } else { digest(&normal) }
 }
 
+pub(crate) fn request_for_sources(tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[SourceMyTag], options: &ExportOptions<'_>, source_revisions: &BTreeMap<String, Option<FileRevision>>) -> Result<String> {
+    let request = request(tracks, playlists, tags, options)?;
+    // Rebuild an old OneLibrary receipt when a known collection size may
+    // differ from the copied bytes. Audio receipts still govern file reuse.
+    let size_differs = tracks.iter().any(|track| {
+        track.file_size != 0 && !track.source_unavailable
+            && source_revisions.get(track.source_path.to_string_lossy().as_ref())
+                .and_then(Option::as_ref).is_some_and(|revision| revision.size != track.file_size)
+    });
+    if size_differs { digest(&("catalog-source-size-v1", request)) } else { Ok(request) }
+}
+
 /// Whether a collection path is a canonical Spotify track URI.
 pub fn is_spotify_track_uri(path: &str) -> bool {
     path.strip_prefix("spotify:track:")
