@@ -1987,6 +1987,29 @@ fn export_cancellable_inner(
             } else { loaded?.files }
         };
         let track = &hydrated;
+        // The DAT is required for a verified analysis reference. Clearing a
+        // carried reference with an unusable DAT would delete its remaining
+        // files. Keep the existing generation instead.
+        if let Some(dat) = track.analysis_source.as_ref().filter(|path| {
+            preserved && path.starts_with(destination) && track.analysis.iter().all(|(extension, _)| extension != "DAT")
+        }) {
+            let refusal = |reason| ExportError::Conflict(format!(
+                "USB track '{}' {reason}. Restore its analysis files or re-analyze the track in rekordbox before retrying. The USB was left unchanged.",
+                track.title,
+            ));
+            match std::fs::symlink_metadata(dat) {
+                Ok(_) => return Err(refusal("has analysis files that could not be read safely")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            for extension in ["EXT", "2EX"] {
+                match std::fs::symlink_metadata(dat.with_extension(extension)) {
+                    Ok(_) => return Err(refusal("is missing its analysis DAT but still has companion files")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         let exported_analysis = if analysis_reused.is_some() || track.device.as_ref().is_some_and(|d| d.preserve) { None } else {
             Some(track.analysis.iter().map(|(extension, bytes)| {
                 render_export_analysis(track, &place.audio, conversion.is_some(), extension, bytes)
@@ -3350,6 +3373,93 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn usb_only_add_preserves_numbered_analysis_on_an_incomplete_device() {
+        use super::{DeviceTrack, ExportError, Manifest, SourcePlaylist, SourceTrack, add_in_place_to_playlist,
+            analysis_directory, device_library::Format, export, snapshot::Snapshot, staged_files, under};
+
+        let cases = [
+            ("missing DAT", &["DAT"][..], false),
+            ("malformed DAT", &[][..], false),
+            #[cfg(unix)]
+            ("dangling DAT", &["DAT"][..], false),
+            ("missing EXT", &["EXT"][..], true),
+            ("DAT only", &["EXT", "2EX"][..], true),
+        ];
+        for (case, missing, expected_to_publish) in cases {
+            let destination = tempfile::tempdir().unwrap();
+            let root = destination.path();
+            let audio = "/Music/existing.mp3";
+            let new_audio = "/Music/new.mp3";
+            std::fs::create_dir(root.join("Music")).unwrap();
+            std::fs::write(under(root, audio), [1; 2048]).unwrap();
+            std::fs::write(under(root, new_audio), [2; 2048]).unwrap();
+            let directory = analysis_directory(audio, "PIONEER");
+            let indexed = format!("{directory}/ANLZ0001.DAT");
+            let dat = under(root, &indexed);
+            std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+            let image = rbl_anlz::AnlzBuilder::new().path(audio).finish();
+            let extensions = ["DAT", "EXT", "2EX"];
+            for extension in extensions { std::fs::write(dat.with_extension(extension), &image).unwrap(); }
+            let existing = SourceTrack {
+                id: 5, title: "Existing".into(), source_path: under(root, audio), analysis_source: Some(dat.clone()),
+                device: Some(DeviceTrack { id: 5, audio: audio.into(), analysis_dir: directory, preserve: true, ..Default::default() }),
+                ..Default::default()
+            };
+            let playlist = SourcePlaylist { id: 1, name: "Set".into(), track_indices: vec![0], ..Default::default() };
+            assert!(export(root, &[existing], &[playlist]).unwrap().verified);
+            let before = Snapshot::read(root).unwrap();
+            let playlist_id = before.legacy.as_ref().unwrap().playlists[0].id;
+            std::fs::remove_file(Manifest::path(root)).unwrap();
+            for extension in missing { std::fs::remove_file(dat.with_extension(extension)).unwrap(); }
+            if case == "malformed DAT" { std::fs::write(&dat, b"not a valid analysis file").unwrap(); }
+            #[cfg(unix)]
+            if case == "dangling DAT" { std::os::unix::fs::symlink(dat.with_extension("absent"), &dat).unwrap(); }
+            let final_files = || staged_files(root, &[]).unwrap().into_iter().map(|path| {
+                let file = root.join(&path);
+                let hash = if file.is_symlink() {
+                    blake3::hash(std::fs::read_link(file).unwrap().as_os_str().as_encoded_bytes())
+                } else {
+                    blake3::hash(&std::fs::read(file).unwrap())
+                };
+                (path, hash)
+            }).collect::<Vec<_>>();
+            let before_files = final_files();
+            let added = SourceTrack {
+                title: "New".into(), source_path: under(root, new_audio),
+                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path(new_audio).finish())],
+                ..Default::default()
+            };
+            let result = add_in_place_to_playlist(root, Format::DeviceLibrary, playlist_id, &[added]);
+            let after = Snapshot::read(root).unwrap();
+            if expected_to_publish {
+                let report = result.unwrap();
+                assert!(report.verified);
+                assert_eq!(report.bytes_copied, 0);
+            } else {
+                let reason = if case == "missing DAT" { "is missing its analysis DAT" }
+                    else { "has analysis files that could not be read safely" };
+                assert!(matches!(result, Err(ExportError::Conflict(message)) if message.contains(reason)), "{case}");
+                assert_eq!(after, before);
+                assert_eq!(final_files(), before_files);
+                assert!(!super::recovery_pending(root));
+            }
+            for library in [after.legacy.unwrap(), after.one.unwrap()] {
+                assert_eq!(library.playlists[0].tracks.len(), 1 + usize::from(expected_to_publish));
+                assert_eq!(library.tracks.iter().find(|track| track.path == audio).unwrap().analysis, indexed);
+            }
+            for extension in extensions {
+                if !expected_to_publish && extension == "DAT" { continue; }
+                let path = dat.with_extension(extension);
+                if missing.contains(&extension) {
+                    assert!(!path.exists());
+                } else {
+                    assert_eq!(std::fs::read(path).unwrap(), image);
+                }
+            }
+        }
+    }
+
     #[test]
     fn spotify_source_skips_only_new_audio_and_keeps_a_previous_copy() {
         use super::{
