@@ -62,6 +62,10 @@ export interface SyncManagerProps {
 /** Ticked, not ticked, or a folder with some of its playlists ticked. */
 type Tick = "on" | "off" | "some";
 
+interface MountedVolume {
+  volumeId: Device["volumeId"];
+}
+
 /** What Import can bring back from a stick, in the order it does them. */
 type ImportKind = "cues" | "history" | "settings" | "ratings";
 /** How many left-out tracks the sync-finished dialog lists before pointing at the log. */
@@ -133,6 +137,45 @@ function TickBox({
   );
 }
 
+type UpdatePlaylistSet = (update: (current: ReadonlySet<string>) => ReadonlySet<string>) => void;
+
+function playlistRows(
+  visible: readonly TreeNode[], nodes: readonly TreeNode[], byId: ReadonlyMap<string, TreeNode>,
+  selected: ReadonlySet<string>, collapsed: ReadonlySet<string>,
+  setSelected: UpdatePlaylistSet, setCollapsed: UpdatePlaylistSet,
+  busy: boolean, view: "itunes" | "tree" | "search",
+) {
+  return visible.map(node => {
+    const folder = node.kind === "folder";
+    const open = folder && !collapsed.has(node.id);
+    const ids = folder ? playlistsUnder(nodes, node, byId) : [node.id];
+    const checked = ids.filter(id => selected.has(id)).length;
+    const state: Tick = checked === 0 ? "off" : checked === ids.length ? "on" : "some";
+    const depth = view === "search" ? 0 : node.depth - (view === "itunes" ? 1 : 0);
+    const Icon = folder ? FolderIcon : view !== "itunes" && node.kind === "smartPlaylist" ? SmartListIcon : ListIcon;
+    return (
+      <div key={node.id} className={styles.row} role="treeitem" aria-expanded={folder ? open : undefined}
+        aria-selected={state === "on"} style={{ paddingLeft: `${8 + depth * 18}px` }}>
+        <button type="button" className={styles.twisty} data-open={open ? "" : undefined}
+          data-leaf={folder ? undefined : ""} aria-label={folder ? `${open ? "Collapse" : "Expand"} ${node.name}` : undefined}
+          tabIndex={folder ? 0 : -1} onClick={() => folder && setCollapsed(current => toggle(current, node.id))} />
+        <label className={styles.rowSelection}>
+          <Icon className={styles.icon} />
+          <span className={styles.name}>{node.name}</span>
+          <TickBox state={state} label={node.name} disabled={busy} onChange={on => setSelected(current => {
+            const next = new Set(current);
+            for (const id of ids) {
+              if (on) next.add(id);
+              else next.delete(id);
+            }
+            return next;
+          })} />
+        </label>
+      </div>
+    );
+  });
+}
+
 export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOpenPreferences, onOpenMissingFiles }: SyncManagerProps) {
   const t = useTranslation();
   const exportJobs = useExportProgress();
@@ -149,8 +192,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // holds is still read as soon as it is listed (#178). These are the ones
   // opened by hand.
   const [expandedDevices, setExpandedDevices] = useState<ReadonlySet<string>>(new Set());
-  const [deviceErrors, setDeviceErrors] = useState<ReadonlyMap<string, string>>(new Map());
-  const [states, setStates] = useState<ReadonlyMap<string, DeviceSyncState>>(new Map());
+  const choosePending = useRef<readonly Device[] | null>(null);
+  const [deviceReads, setDeviceReads] = useState<ReadonlyMap<string, { state?: DeviceSyncState; error?: string }>>(new Map());
   const [estimates, setEstimates] = useState<ReadonlyMap<string, { estimate: SyncEstimate; volumeId: string | undefined }>>(new Map());
   const [estimatesLoading, setEstimatesLoading] = useState(false);
   const [estimateRefresh, setEstimateRefresh] = useState(0);
@@ -369,11 +412,37 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     };
   }, []);
 
-  const deviceScan = useRef({ generation: 0, retryEstimate: false });
+  const deviceScan = useRef({ generation: 0, retryEstimate: false, mounts: new Map<string, MountedVolume>() });
+  const invalidateDeviceRead = (path: string) => {
+    deviceScan.current.mounts.delete(path);
+    setDeviceReads(current => new Map([...current].filter(([name]) => name !== path)));
+    setTickedDevices(current => new Set([...current].filter(name => name !== path)));
+  };
   useEffect(() => () => {
     deviceScan.current.generation++;
     deviceScan.current.retryEstimate = false;
+    deviceScan.current.mounts.clear();
   }, []);
+  /** Reads a particular mount's contents, optionally restoring its selection. */
+  const readDevice = useCallback(async (path: string, onRead?: (state: DeviceSyncState) => void, showError = true) => {
+    const owner = deviceScan.current.mounts.get(path);
+    if (!owner) return;
+    const isCurrent = () => deviceScan.current.mounts.get(path) === owner;
+    try {
+      const backend = await getBackend();
+      if (!isCurrent()) return;
+      const read = await backend.deviceSyncState(path);
+      if (!isCurrent()) return;
+      setDeviceReads(current => new Map(current).set(path, { state: read }));
+      onRead?.(read);
+    } catch (error) {
+      if (isCurrent() && showError) {
+        const message = error instanceof Error ? error.message : t("Could not read this USB device.");
+        setDeviceReads(current => new Map(current).set(path, { ...current.get(path), error: message }));
+      }
+    }
+  }, [t]);
+
   const refreshDevices = useCallback(async ({ retryEstimate = false, background = false } = {}) => {
     const scan = deviceScan.current;
     const generation = ++scan.generation;
@@ -384,14 +453,30 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       const backend = await getBackend();
       const found = await backend.listDevices();
       if (generation !== scan.generation) return found;
+      // Retain the exact owner only while that volume is continuously listed.
+      // A replacement at this path and a known disconnect both retire it.
+      const previous = scan.mounts;
+      const next = new Map(found.map(({ path, volumeId }) => {
+        const owner = previous.get(path);
+        return [path, owner && owner.volumeId === volumeId ? owner : { volumeId }] as const;
+      }));
+      scan.mounts = next;
+      setDeviceReads(current => new Map([...current].filter(([path]) => previous.get(path) === next.get(path))));
       setDevices(found);
+      // A chooser can consume only the accepted list its render sees.
+      if (choosePending.current) choosePending.current = found;
+      // Read newly listed mounts even if their path belonged to another device.
+      for (const [path, owner] of next) {
+        if (previous.get(path) === owner) continue;
+        choosePending.current = found;
+        void readDevice(path);
+      }
       // A newer device notification may take over a manual refresh. Keep its
       // estimate retry paired with the winning device snapshot.
       if (scan.retryEstimate) setEstimateRefresh(revision => revision + 1);
       scan.retryEstimate = false;
       // A stick that was pulled is not a destination any more.
-      const present = new Set(found.map((d) => d.path));
-      setTickedDevices((current) => new Set([...current].filter((path) => present.has(path))));
+      setTickedDevices(current => new Set([...current].filter(path => next.has(path))));
       return found;
     } catch (e) {
       if (generation === scan.generation) {
@@ -402,7 +487,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     } finally {
       if (generation === scan.generation) setLoadingDevices(false);
     }
-  }, []);
+  }, [readDevice]);
   useEffect(() => {
     let live = true;
     let stop: (() => void) | undefined;
@@ -449,15 +534,6 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     });
   }, [byId]);
 
-  /** Reads what a stick holds and was last given, and ticks that back on. */
-  const readDevice = useCallback(async (path: string, restore: boolean) => {
-    const backend = await getBackend();
-    const read = await backend.deviceSyncState(path);
-    setDeviceErrors(current => { const next = new Map(current); next.delete(path); return next; });
-    setStates((current) => new Map(current).set(path, read));
-    if (restore) restoreSelection(read);
-  }, [restoreSelection]);
-
   const tickDevice = useCallback((path: string, on: boolean) => {
     setTickedDevices((current) => {
       const next = new Set(current);
@@ -468,37 +544,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     // Ticking a stick brings its last selection back: the union across
     // ticked sticks, so a second stick adds to the first's rather than
     // replacing it. Unticking takes nothing away.
-    if (on) {
-      void readDevice(path, true).catch(e => {
-        setDeviceErrors(current => new Map(current).set(path, e instanceof Error ? e.message : "Could not read this USB device."));
-      });
-    }
-  }, [readDevice]);
-
-  // Each stick is read as soon as it is listed, so what it holds shows
-  // without ticking or opening it (#178). A stick is read once per
-  // appearance, not on every re-scan; one pulled and plugged back is new.
-  const listed = useRef(new Set<string>());
-  // A stick has appeared since one was last chosen for the window.
-  const [choosePending, setChoosePending] = useState(false);
-  useEffect(() => {
-    const present = new Set(devices.map((d) => d.path));
-    for (const path of listed.current) if (!present.has(path)) listed.current.delete(path);
-    const fresh = devices.filter((d) => !listed.current.has(d.path)).map((d) => d.path);
-    if (fresh.length === 0) return;
-    for (const path of fresh) listed.current.add(path);
-    // What was read from a path before it was pulled is not this stick's.
-    setStates((current) => {
-      if (!fresh.some((path) => current.has(path))) return current;
-      const next = new Map(current);
-      for (const path of fresh) next.delete(path);
-      return next;
-    });
-    setChoosePending(true);
-    for (const path of fresh) {
-      void readDevice(path, false).catch(e => setDeviceErrors(current => new Map(current).set(path, e instanceof Error ? e.message : t("Could not read this USB device."))));
-    }
-  }, [devices, readDevice, t]);
+    if (on) void readDevice(path, restoreSelection);
+  }, [readDevice, restoreSelection]);
 
   // rekordbox's Sync Manager opens on a device, choosing the first one whose
   // sync record it finds, and shows that record's selection ticked
@@ -509,36 +556,18 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // ticking it would only make it a destination. Nothing is chosen once a
   // stick is already ticked.
   useEffect(() => {
-    if (!choosePending || loadingTree || loadingDevices || busy) return;
-    if (devices.some((d) => !states.has(d.path) && !deviceErrors.has(d.path))) return;
-    setChoosePending(false);
+    if (choosePending.current !== devices || loadingTree || loadingDevices || busy) return;
+    if (devices.some((d) => !deviceReads.has(d.path))) return;
+    choosePending.current = null;
     if (tickedDevices.size > 0) return;
-    const recorded = devices.find((d) => (states.get(d.path)?.selected ?? []).some((p) => byId.has(p.libraryId)));
-    const read = recorded ? states.get(recorded.path) : undefined;
-    if (!recorded || !read) return;
-    setTickedDevices(new Set([recorded.path]));
-    restoreSelection(read);
-  }, [choosePending, loadingTree, loadingDevices, busy, devices, states, deviceErrors, tickedDevices, byId, restoreSelection]);
-
-  const tickState = useCallback((node: TreeNode): Tick => {
-    if (node.kind !== "folder") return ticked.has(node.id) ? "on" : "off";
-    const under = playlistsUnder(nodes, node, byId);
-    if (under.length === 0) return "off";
-    const on = under.filter((id) => ticked.has(id)).length;
-    return on === 0 ? "off" : on === under.length ? "on" : "some";
-  }, [ticked, nodes, byId]);
-
-  const tickNode = useCallback((node: TreeNode, on: boolean) => {
-    const ids = node.kind === "folder" ? playlistsUnder(nodes, node, byId) : [node.id];
-    setTicked((current) => {
-      const next = new Set(current);
-      for (const id of ids) {
-        if (on) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }, [nodes, byId]);
+    for (const { path } of devices) {
+      const read = deviceReads.get(path)?.state;
+      if (!read?.selected.some(p => byId.has(p.libraryId))) continue;
+      setTickedDevices(new Set([path]));
+      restoreSelection(read);
+      break;
+    }
+  }, [loadingTree, loadingDevices, busy, devices, deviceReads, tickedDevices, byId, restoreSelection]);
 
   // The iTunes column: the same tree machinery as the rekordbox column, over
   // its own flat list of folders and playlists.
@@ -547,26 +576,6 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const itunesPlaylists = useMemo(() => itunesNodes.filter((n) => n.kind === "playlist"), [itunesNodes]);
   const itunesVisible = useMemo(() => visibleNodes(itunesNodes, itunesCollapsed), [itunesNodes, itunesCollapsed]);
   const itunesSelectedCount = itunesPlaylists.filter((n) => itunesTicked.has(n.id)).length;
-
-  const itunesTickState = useCallback((node: TreeNode): Tick => {
-    if (node.kind !== "folder") return itunesTicked.has(node.id) ? "on" : "off";
-    const under = playlistsUnder(itunesNodes, node, itunesById);
-    if (under.length === 0) return "off";
-    const on = under.filter((id) => itunesTicked.has(id)).length;
-    return on === 0 ? "off" : on === under.length ? "on" : "some";
-  }, [itunesTicked, itunesNodes, itunesById]);
-
-  const itunesTickNode = useCallback((node: TreeNode, on: boolean) => {
-    const ids = node.kind === "folder" ? playlistsUnder(itunesNodes, node, itunesById) : [node.id];
-    setItunesTicked((current) => {
-      const next = new Set(current);
-      for (const id of ids) {
-        if (on) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }, [itunesNodes, itunesById]);
 
   // A library's folders open one level deep, as the rekordbox column's do.
   const seedItunesCollapsed = (tree: readonly TreeNode[]) =>
@@ -671,12 +680,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       // what was read from the old path is gone either way.
       const forget = <T,>(current: ReadonlyMap<string, T>) => { const next = new Map(current); next.delete(device.path); return next; };
       // It stays open, as it was to reach Format, so what it holds now shows.
-      setTickedDevices(current => new Set([...current].filter(path => path !== device.path)));
-      setStates(forget);
-      setDeviceErrors(forget);
+      // Read again when it is listed, even if the format keeps its path.
+      invalidateDeviceRead(device.path);
       setCompletedReports(forget);
-      // Read again when it is listed, wherever it mounts.
-      listed.current.delete(device.path);
       await refreshDevices().catch(() => {});
       setStatus([t("{device}: Formatted.", { device: device.name })]);
       onSynced?.();
@@ -697,10 +703,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       const backend = await getBackend();
       await backend.ejectDevice(device.path);
       setDevices(current => current.filter(d => d.path !== device.path));
-      setTickedDevices(current => new Set([...current].filter(path => path !== device.path)));
       setExpandedDevices(current => new Set([...current].filter(path => path !== device.path)));
-      setStates(current => { const next = new Map(current); next.delete(device.path); return next; });
-      setDeviceErrors(current => { const next = new Map(current); next.delete(device.path); return next; });
+      invalidateDeviceRead(device.path);
       setStatus([`${device.name}: Safely ejected.`]);
       onSynced?.();
     } catch (e) {
@@ -824,7 +828,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         setOperation("sync-refresh");
         // What the sticks hold now, without touching the ticks.
         await refreshDevices().catch(() => {});
-        await Promise.all(reports.filter(r => !r.ejected).map(({ path }) => readDevice(path, false).catch(() => {})));
+        await Promise.all(reports.filter(r => !r.ejected).map(({ path }) => readDevice(path, undefined, false)));
         onSynced?.();
       } catch (e) {
         setStatus([e instanceof Error || (e && typeof e === "object" && "message" in e) || typeof e === "string" ? errorMessage(e) : t("The sync could not be written.")]);
@@ -920,6 +924,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       .then(opened => { if (!opened) onOpenPreferences?.(target); });
   };
 
+  const stoppableExports = [...exportJobs.values()].filter(job => isExportActive(job) && canStopExport(job));
   const body = (
     <div
       ref={window_}
@@ -959,36 +964,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             </button>
           </div>
           <div className={styles.list} role="tree" aria-label="iTunes playlists">
-            {itunesVisible.map((node) => {
-              const folder = node.kind === "folder";
-              const open = !itunesCollapsed.has(node.id);
-              const state = itunesTickState(node);
-              return (
-                <div
-                  key={node.id}
-                  className={styles.row}
-                  role="treeitem"
-                  aria-expanded={folder ? open : undefined}
-                  aria-selected={state === "on"}
-                  style={{ paddingLeft: `${8 + (node.depth - 1) * 18}px` }}
-                >
-                  <button
-                    type="button"
-                    className={styles.twisty}
-                    data-open={folder && open ? "" : undefined}
-                    data-leaf={folder ? undefined : ""}
-                    aria-label={folder ? (open ? `Collapse ${node.name}` : `Expand ${node.name}`) : undefined}
-                    tabIndex={folder ? 0 : -1}
-                    onClick={() => folder && setItunesCollapsed((current) => toggle(current, node.id))}
-                  />
-                  <label className={styles.rowSelection}>
-                    {folder ? <FolderIcon className={styles.icon} /> : <ListIcon className={styles.icon} />}
-                    <span className={styles.name}>{node.name}</span>
-                    <TickBox state={state} label={node.name} disabled={busy} onChange={(on) => itunesTickNode(node, on)} />
-                  </label>
-                </div>
-              );
-            })}
+            {playlistRows(itunesVisible, itunesNodes, itunesById, itunesTicked, itunesCollapsed,
+              setItunesTicked, setItunesCollapsed, busy, "itunes")}
             {itunesLoading ? <p className={styles.empty}>Reading iTunes library…</p>
               : itunesError ? <p className={styles.empty} role="alert">{itunesError}</p>
               : !itunes ? <p className={styles.empty}>No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.</p>
@@ -1049,38 +1026,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                 </label>
               </div>
             ) : null}
-            {visible.map((node) => {
-              const folder = node.kind === "folder";
-              const open = !collapsed.has(node.id);
-              const state = tickState(node);
-              return (
-                <div
-                  key={node.id}
-                  className={styles.row}
-                  role="treeitem"
-                  aria-expanded={folder ? open : undefined}
-                  aria-selected={state === "on"}
-                  style={{ paddingLeft: `${8 + (search ? 0 : node.depth) * 18}px` }}
-                >
-                  <button
-                    type="button"
-                    className={styles.twisty}
-                    data-open={folder && open ? "" : undefined}
-                    data-leaf={folder ? undefined : ""}
-                    aria-label={folder ? (open ? `Collapse ${node.name}` : `Expand ${node.name}`) : undefined}
-                    tabIndex={folder ? 0 : -1}
-                    onClick={() => folder && setCollapsed((current) => toggle(current, node.id))}
-                  />
-                  <label className={styles.rowSelection}>
-                  {folder ? <FolderIcon className={styles.icon} />
-                    : node.kind === "smartPlaylist" ? <SmartListIcon className={styles.icon} />
-                    : <ListIcon className={styles.icon} />}
-                  <span className={styles.name}>{node.name}</span>
-                  <TickBox state={state} label={node.name} disabled={busy} onChange={(on) => tickNode(node, on)} />
-                  </label>
-                </div>
-              );
-            })}
+            {playlistRows(visible, nodes, byId, ticked, collapsed, setTicked, setCollapsed, busy, search ? "search" : "tree")}
             {libraryLoading ? <p className={styles.empty} role="status">{t("Please wait (loading database)…")}</p>
               : loadingTree ? <p className={styles.empty}>Loading playlists…</p>
               : treeError ? <p className={styles.empty} role="alert">{treeError}</p>
@@ -1157,8 +1103,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             {devices.map((device) => {
               const on = tickedDevices.has(device.path);
               const expanded = expandedDevices.has(device.path);
-              const read = states.get(device.path);
+              const { state: read, error: readError } = deviceReads.get(device.path) ?? {};
               const job = exportJobs.get(device.path);
+              const report = completedReports.get(device.path);
+              const readAlert = readError === undefined ? null : <p className={expanded ? undefined : styles.capacity} role="alert">{readError}</p>;
               const fileSystem = device.fileSystem?.toUpperCase().replace(/^VFAT$|^MSDOS$/, "FAT") || "Unknown filesystem";
               const free = device.totalBytes > 0 ? `${device.freeBytes === 0 ? "0.0 GB" : formatSpace(device.freeBytes)} free (${Math.round(device.freeBytes / device.totalBytes * 100)}%)` : "Space unknown";
               const freePercent = device.totalBytes > 0 ? Math.max(0, Math.min(100, device.freeBytes / device.totalBytes * 100)) : null;
@@ -1168,6 +1116,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               // takes off: the stick's own copies are already in "used".
               const measured = on ? estimates.get(device.path) : undefined;
               const estimate = measured?.volumeId === device.volumeId ? measured?.estimate : undefined;
+              const calculating = on && estimatesLoading;
               const knownSize = estimate !== undefined && !estimate.unknownSize;
               const net = knownSize ? (estimate.netAdditionalBytes ?? estimate.copyBytes - estimate.freeBytes) : 0;
               const adding = Math.max(0, net);
@@ -1177,6 +1126,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               const addPercent = usedPercent !== null && device.totalBytes > 0 ? Math.min(100 - usedPercent, adding / device.totalBytes * 100) : 0;
               const overBy = adding - device.freeBytes;
               const approx = estimate?.approximate ? "~" : "";
+              const spaceAfterSync = knownSize ? `${approx}${formatSpace(projectedFree) || "0 MB"}` : "";
               const estimateTitle = knownSize ? [
                 t("{count} tracks to copy ({size})", { count: estimate.tracksNew + estimate.tracksChanged, size: formatSpace(estimate.copyBytes) || "0 MB" }),
                 t("{count} already on the stick ({size})", { count: estimate.tracksKept, size: formatSpace(estimate.reuseBytes) || "0 MB" }),
@@ -1187,7 +1137,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                   <button type="button" className={styles.twisty} data-open={expanded ? "" : undefined}
                     aria-label={`${expanded ? "Collapse" : "Expand"} ${device.name}`} disabled={busy} onClick={() => {
                       setExpandedDevices(current => toggle(current, device.path));
-                      if (!expanded) void readDevice(device.path, false).catch(e => setDeviceErrors(current => new Map(current).set(device.path, e instanceof Error ? e.message : "Could not read this USB device.")));
+                      if (!expanded) void readDevice(device.path);
                     }} />
                   <label className={styles.rowSelection}>
                   <span className={styles.name} title={device.path}>{device.name}</span>
@@ -1207,7 +1157,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                   <div className={styles.spaceBar} role={freePercent === null ? "img" : "meter"}
                     aria-label={`${device.name} storage used`} aria-valuemin={usedPercent === null ? undefined : 0}
                     aria-valuemax={usedPercent === null ? undefined : 100} aria-valuenow={retainedPercent === null ? undefined : Math.min(100, retainedPercent + addPercent)}
-                    aria-valuetext={usedPercent === null ? t("Space unknown") : knownSize ? t("{used} used now; {free} left after sync", { used, free: `${approx}${formatSpace(projectedFree) || "0 MB"}` }) : t("{used} used; {free}", { used, free })} title={estimateTitle ? `${free}\n${estimateTitle}` : free}>
+                    aria-valuetext={usedPercent === null ? t("Space unknown") : knownSize ? t("{used} used now; {free} left after sync", { used, free: spaceAfterSync }) : t("{used} used; {free}", { used, free })} title={estimateTitle ? `${free}\n${estimateTitle}` : free}>
                     {retainedPercent !== null ? <span style={{ width: `${retainedPercent}%` }} /> : null}
                     {addPercent > 0 ? <span className={styles.pending} data-over={overBy > 0 || undefined} style={{ width: `${addPercent}%` }} /> : null}
                   </div>
@@ -1219,11 +1169,13 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                     {adding === 0 && freeing > 0 ? <span>{t("Frees {size}", { size: formatSpace(freeing) })}</span> : null}
                     <span>{free}</span>
                   </div>
-                  {on && estimatesLoading ? <p className={styles.estimate} aria-live="polite">{t("Calculating space…")}</p> : estimate?.error ? <p className={styles.estimate} aria-live="polite">{estimate.error}</p> : estimate ? <p className={styles.estimate} aria-live="polite">
-                    {estimate.unknownSize ? t("Space estimate is incomplete") : t("{space} left after sync", { space: `${approx}${formatSpace(projectedFree) || "0 MB"}` })}
-                    {knownSize && estimate.peakBytes !== undefined ? ` · ${t("Needs {space} free while syncing", { space: `${approx}${formatSpace(estimate.peakBytes) || "0 MB"}` })}` : ""}
-                    {knownSize && estimate.enoughSpace === false ? <span role="alert"> · {t("Not enough temporary space to sync safely")}</span> : null}
-                    {(estimate.keptExisting ?? 0) > 0 ? ` · ${t("{count} existing tracks kept because their sources are unavailable", { count: estimate.keptExisting ?? 0 })}` : ""}
+                  {calculating || estimate ? <p className={styles.estimate} aria-live="polite">
+                    {calculating ? t("Calculating space…") : estimate?.error || (estimate && <>
+                      {estimate.unknownSize ? t("Space estimate is incomplete") : t("{space} left after sync", { space: spaceAfterSync })}
+                      {knownSize && estimate.peakBytes !== undefined ? ` · ${t("Needs {space} free while syncing", { space: `${approx}${formatSpace(estimate.peakBytes) || "0 MB"}` })}` : ""}
+                      {knownSize && estimate.enoughSpace === false ? <span role="alert"> · {t("Not enough temporary space to sync safely")}</span> : null}
+                      {(estimate.keptExisting ?? 0) > 0 ? ` · ${t("{count} existing tracks kept because their sources are unavailable", { count: estimate.keptExisting ?? 0 })}` : ""}
+                    </>)}
                   </p> : null}
                   {job ? <div className={styles.exportProgress} data-state={job.state}>
                     <ExportProgressDetails job={job} name={device.name} buttonClass={styles.button} />
@@ -1231,9 +1183,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                       {job.title || "The export failed before the device could be verified. Check that it is connected, writable, and has enough free space."}
                     </span> : null}
                   </div> : null}
-                  {completedReports.has(device.path) ? (() => {
-                    const report = completedReports.get(device.path)!;
-                    return <div className={styles.exportReport} aria-label={`${device.name} export report`}>
+                  {report ? <div className={styles.exportReport} aria-label={`${device.name} export report`}>
                       <span><strong>{report.tracksAdded}</strong> tracks added</span>
                       <span><strong>{report.removed}</strong> tracks removed</span>
                       <span><strong>{report.tracksUpdated}</strong> tracks updated</span>
@@ -1242,16 +1192,14 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                       {(report.keptExisting ?? 0) > 0 ? <span className={styles.exportWarning}>{t("{count} existing versions kept", { count: report.keptExisting ?? 0 })}</span> : null}
                       {(report.converted ?? 0) > 0 ? <span>{t("{count} tracks converted", { count: report.converted ?? 0 })}</span> : null}
                       {report.upToDate ? <span>{t("Already up to date")}</span> : null}
-                    </div>;
-                  })() : null}
+                  </div> : null}
                 </div>
-                {!expanded && deviceErrors.has(device.path) ? <p className={styles.capacity} role="alert">{deviceErrors.get(device.path)}</p> : null}
                 {expanded ? <div className={styles.library} role="group" aria-label={`${device.name} library`}>
-                  {deviceErrors.has(device.path) ? <p role="alert">{deviceErrors.get(device.path)}</p> : read === undefined ? <div className={styles.libraryNote}>Reading…</div>
-                    : <DeviceLibraries libraries={read.libraries ?? [{ name: "Device Library", nodes: read.onDevice.map((name, i) => ({ id: String(i+1), parentId: "0", name, folder: false })) }]} />}
+                  {readAlert ?? (read === undefined ? <div className={styles.libraryNote}>Reading…</div>
+                    : <DeviceLibraries libraries={read.libraries ?? [{ name: "Device Library", nodes: read.onDevice.map((name, i) => ({ id: String(i+1), parentId: "0", name, folder: false })) }]} />)}
                   {canFormat ? <button type="button" className={`${styles.button} ${styles.formatButton}`} disabled={busy}
                     onClick={() => setFormatTarget(device)}>{t("Format USB…")}</button> : null}
-                </div> : null}
+                </div> : readAlert}
               </div>;
             })}
             {devices.length === 0 ? <p className={styles.empty}>{loadingDevices ? "Looking for USB devices…" : "Connect a USB device, then click Refresh."}</p> : null}
@@ -1273,8 +1221,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           </button> : null}
         </div>
         {status.length > 0 ? <span id="sync-selection-hint" hidden>{syncHint}</span> : null}
-        {[...exportJobs.values()].filter(job => isExportActive(job) && canStopExport(job)).length > 1 ? <button type="button" className={styles.button}
-          onClick={() => void getBackend().then(backend => Promise.all([...exportJobs.values()].filter(job => isExportActive(job) && canStopExport(job)).map(job => backend.cancelExport(job.path))))
+        {stoppableExports.length > 1 ? <button type="button" className={styles.button}
+          onClick={() => void getBackend().then(backend => Promise.all(stoppableExports.map(job => backend.cancelExport(job.path))))
             .catch(() => setStatus([t("Could not stop the export. Try again.")]))}>
           {t("Stop all exports")}
         </button> : null}

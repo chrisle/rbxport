@@ -1802,6 +1802,70 @@ describe("post-sync device refresh ownership", () => {
 });
 
 
+describe("mounted-volume catalog identity", () => {
+  const first = stick("USB A");
+  const original = stick("USB B");
+  const path = original.path;
+  const replacement = { ...original, volumeId: "dev:replacement", totalBytes: 10 ** 12, fileSystem: "exFAT", removable: false };
+  const state = (name: string, selected: DeviceSyncState["selected"] = []): DeviceSyncState => ({ selected, onDevice: [name], automatic: false });
+  const rescan = async (devices: Device[]) => {
+    listDevices.mockResolvedValue(devices);
+    act(() => devicesChanged?.());
+    await settle();
+  };
+
+  it.each(["contents", "error"] as const)("retires the prior volume's %s and reads the replacement at the same path", async (before) => {
+    const backend = await getBackend();
+    const read = vi.spyOn(backend, "deviceSyncState");
+    if (before === "contents") read.mockResolvedValueOnce(state("Previous USB contents"));
+    else read.mockRejectedValueOnce(new Error("Previous USB read error"));
+    await expand("USB B");
+    expect(host.textContent).toContain(before === "contents" ? "Previous USB contents" : "Previous USB read error");
+
+    let finish: ((value: DeviceSyncState) => void) | undefined;
+    read.mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await rescan([first, replacement]);
+    expect(host.querySelector('button[aria-label="Collapse USB B"]')).not.toBeNull();
+    expect(host.textContent).not.toContain("Previous USB");
+    expect(host.textContent).toContain("Reading…");
+    expect(read).toHaveBeenCalledExactlyOnceWith(path);
+    act(() => finish?.(state("SanDisk replacement contents")));
+    await settle();
+    expect(host.textContent).toContain("SanDisk replacement contents");
+  });
+
+  it.each([
+    ["replacement", "success"],
+    ["replacement", "error"],
+    ["reconnected volume", "success"],
+    ["reconnected volume", "error"],
+  ] as const)("ignores an old read's late %s %s", async (change, outcome) => {
+    const backend = await getBackend();
+    const read = vi.spyOn(backend, "deviceSyncState");
+    let finish!: (value: DeviceSyncState) => void;
+    let fail!: (error: Error) => void;
+    read.mockImplementationOnce(() => new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+    click(box("USB B")); // This read would restore selection from the old volume.
+    await settle();
+    expect(read).toHaveBeenCalledWith(path);
+
+    STATES[path] = state("Current USB contents");
+    if (change === "reconnected volume") await rescan([first]);
+    await rescan([first, change === "replacement" ? replacement : original]);
+    act(() => {
+      if (outcome === "error") fail(new Error("Retired USB read error"));
+      else finish(state("Retired USB contents", [{ libraryId: "p2", name: "Main Set" }]));
+    });
+    await settle();
+    expect(box("USB B")?.checked).toBe(change === "replacement");
+    expect(box("Main Set")?.checked).toBe(false);
+    expect(host.textContent).not.toContain("Retired USB");
+    expect(read).toHaveBeenCalledTimes(2);
+    await expand("USB B");
+    expect(host.textContent).toContain("Current USB contents");
+  });
+});
+
 describe("mounted-volume estimate identity", () => {
   const path = "/Volumes/USB B";
   const replaced = DEVICES.map(device => ({ ...device, volumeId: device.path === path ? "dev:replacement" : device.volumeId }));
