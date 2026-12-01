@@ -8,6 +8,13 @@ export function exportPercent(progress: ExportProgress): number {
     ? Math.min(99, Math.max(0, Math.floor(progress.done / progress.total * 100))) : 0;
 }
 
+function progressOrder(incoming: ExportProgress, previous: ExportProgress): number | undefined {
+  if (!incoming.jobId || !previous.jobId) return undefined;
+  return incoming.jobId === previous.jobId
+    ? (incoming.sequence ?? 0) - (previous.sequence ?? 0)
+    : Number(incoming.jobId) - Number(previous.jobId);
+}
+
 /** All windows follow the backend job, independently of the initiating view. */
 export function useExportProgress() {
   const [jobs, setJobs] = useState<ReadonlyMap<string, ExportProgress>>(new Map());
@@ -24,10 +31,7 @@ export function useExportProgress() {
         if (progress.state === "preparing") batchStarted = true;
         if (live) setJobs(current => {
           const previous = current.get(progress.path);
-          if (previous?.jobId && progress.jobId) {
-            if (Number(previous.jobId) > Number(progress.jobId)) return current;
-            if (previous.jobId === progress.jobId && (previous.sequence ?? 0) >= (progress.sequence ?? 0)) return current;
-          }
+          if (previous && (progressOrder(progress, previous) ?? 1) <= 0) return current;
           const active = [...current.values()].some(isExportActive);
           const next = progress.state === "preparing" && !active ? new Map<string, ExportProgress>() : new Map(current);
           return next.set(progress.path, progress);
@@ -65,12 +69,16 @@ export function useExportProgress() {
       }
       const snapshot = await backend.exportProgress();
       if (live) setJobs(current => {
-        // A preparing event is newer than this startup snapshot. Merging
-        // the snapshot would resurrect terminal jobs from the prior batch
-        // and make one selected stick read as two in the aggregate meter.
-        if (batchStarted) return current;
         const next = new Map(current);
-        for (const job of snapshot) if (!updated.has(job.path)) next.set(job.path, job);
+        for (const job of snapshot) {
+          const previous = current.get(job.path);
+          // Once a batch starts, do not bring back unseen jobs from a prior
+          // batch. A newer snapshot for a known job can still complete it.
+          if ((!batchStarted && !updated.has(job.path)) ||
+              (previous && (progressOrder(job, previous) ?? 0) > 0)) {
+            next.set(job.path, job);
+          }
+        }
         return next;
       });
     }).catch(() => {});

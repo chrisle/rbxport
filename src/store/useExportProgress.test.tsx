@@ -96,6 +96,51 @@ it("keeps a received completion when the snapshot and an older event arrive late
   }
 });
 
+it("replaces Copying 100% with the newer completion from the native snapshot", async () => {
+  let snapshot!: (value: ExportProgress[]) => void;
+  invoke.mockImplementation(() => new Promise<ExportProgress[]>(resolve => { snapshot = resolve; }));
+  const { host, root, register, emit } = await mountDuringListenerRegistration(true);
+  try {
+    await act(async () => {
+      register();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    });
+    act(() => emit(copying));
+    expect(host.textContent).toContain("Copying audio");
+    expect(host.querySelector("progress")?.value).toBe(100);
+
+    await act(async () => {
+      snapshot([done]);
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Export complete");
+    expect(host.textContent).not.toContain("Copying audio");
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
+it("uses the newer completion even after receiving a preparing event", async () => {
+  let snapshot!: (value: ExportProgress[]) => void;
+  invoke.mockImplementation(() => new Promise<ExportProgress[]>(resolve => { snapshot = resolve; }));
+  const { host, root, register, emit } = await mountDuringListenerRegistration();
+  try {
+    await act(async () => {
+      register();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    });
+    act(() => emit({ ...copying, state: "preparing", sequence: 1 }));
+    expect(host.textContent).toBe("preparing");
+    await act(async () => {
+      snapshot([done]);
+      await Promise.resolve();
+    });
+    expect(host.textContent).toBe("done");
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 it("unregisters a native listener that became ready after its view unmounted", async () => {
   invoke.mockResolvedValue([done]);
   const { host, root, register, unlisten, emit } = await mountDuringListenerRegistration();
