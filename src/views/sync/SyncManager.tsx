@@ -64,6 +64,8 @@ type Tick = "on" | "off" | "some";
 
 interface MountedVolume {
   volumeId: Device["volumeId"];
+  /** The latest read token, or true if it failed. */
+  read?: object | true;
 }
 
 /** What Import can bring back from a stick, in the order it does them. */
@@ -427,19 +429,24 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const readDevice = useCallback(async (path: string, onRead?: (state: DeviceSyncState) => void, showError = true) => {
     const owner = deviceScan.current.mounts.get(path);
     if (!owner) return;
+    const request = {};
+    owner.read = request;
     const isCurrent = () => deviceScan.current.mounts.get(path) === owner;
     try {
       const backend = await getBackend();
       if (!isCurrent()) return;
       const read = await backend.deviceSyncState(path);
       if (!isCurrent()) return;
-      setDeviceReads(current => new Map(current).set(path, { state: read }));
+      if (owner.read === request) {
+        setDeviceReads(current => new Map(current).set(path, { state: read }));
+      }
       onRead?.(read);
     } catch (error) {
-      if (isCurrent() && showError) {
-        const message = error instanceof Error ? error.message : t("Could not read this USB device.");
-        setDeviceReads(current => new Map(current).set(path, { ...current.get(path), error: message }));
-      }
+      if (!isCurrent() || owner.read !== request) return;
+      owner.read = true;
+      if (!showError) return;
+      const message = error instanceof Error ? error.message : t("Could not read this USB device.");
+      setDeviceReads(current => new Map(current).set(path, { ...current.get(path), error: message }));
     }
   }, [t]);
 
@@ -465,10 +472,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       setDevices(found);
       // A chooser can consume only the accepted list its render sees.
       if (choosePending.current) choosePending.current = found;
-      // Read newly listed mounts even if their path belonged to another device.
+      // Manual Refresh also retries failed catalog reads of unchanged mounts.
       for (const [path, owner] of next) {
-        if (previous.get(path) === owner) continue;
-        choosePending.current = found;
+        if (previous.get(path) === owner) {
+          if (!scan.retryEstimate || owner.read !== true) continue;
+        } else choosePending.current = found;
         void readDevice(path);
       }
       // A newer device notification may take over a manual refresh. Keep its

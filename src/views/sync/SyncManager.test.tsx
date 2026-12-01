@@ -1813,6 +1813,70 @@ describe("mounted-volume catalog identity", () => {
     act(() => devicesChanged?.());
     await settle();
   };
+  const refresh = async () => {
+    click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh"));
+    await settle();
+  };
+
+  it("retries only failed catalog reads on Refresh without duplicating a pending retry", async () => {
+    const backend = await getBackend();
+    const read = vi.spyOn(backend, "deviceSyncState");
+    let finish!: (value: DeviceSyncState) => void;
+    read.mockRejectedValueOnce(new Error("USB temporarily unreadable"))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await expand("USB B");
+    expect(host.textContent).toContain("USB temporarily unreadable");
+
+    await refresh();
+    expect(read.mock.calls).toEqual([[path], [path]]);
+    await refresh();
+    expect(read.mock.calls).toEqual([[path], [path]]);
+    act(() => finish(state("Recovered USB contents")));
+    await settle();
+    expect(host.textContent).toContain("Recovered USB contents");
+    expect(host.textContent).not.toContain("USB temporarily unreadable");
+
+    await refresh();
+    expect(read.mock.calls).toEqual([[path], [path]]);
+  });
+
+  it("keeps a newer read of the same volume when a Refresh retry finishes late", async () => {
+    const backend = await getBackend();
+    const read = vi.spyOn(backend, "deviceSyncState");
+    let finish!: (value: DeviceSyncState) => void;
+    read.mockRejectedValueOnce(new Error("USB temporarily unreadable"))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(state("Newer USB contents", [{ libraryId: "p2", name: "Main Set" }]));
+    await expand("USB B");
+
+    await refresh();
+    expect(read).toHaveBeenCalledTimes(2);
+    click(box("USB B"));
+    await settle();
+    expect(box("Main Set")?.checked).toBe(true);
+    act(() => finish(state("Older USB contents")));
+    await settle();
+    expect(host.textContent).toContain("Newer USB contents");
+    expect(host.textContent).not.toContain("Older USB contents");
+  });
+
+  it("keeps the explicit tick action separate from later catalog reads on the same volume", async () => {
+    const backend = await getBackend();
+    const read = vi.spyOn(backend, "deviceSyncState");
+    let finish!: (value: DeviceSyncState) => void;
+    read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(state("Newer USB contents"));
+    click(box("USB B"));
+    await settle();
+
+    await expand("USB B");
+    expect(box("Main Set")?.checked).toBe(false);
+    act(() => finish(state("Older USB contents", [{ libraryId: "p2", name: "Main Set" }])));
+    await settle();
+    expect(box("Main Set")?.checked).toBe(true);
+    expect(host.textContent).toContain("Newer USB contents");
+    expect(host.textContent).not.toContain("Older USB contents");
+  });
 
   it.each(["contents", "error"] as const)("retires the prior volume's %s and reads the replacement at the same path", async (before) => {
     const backend = await getBackend();
