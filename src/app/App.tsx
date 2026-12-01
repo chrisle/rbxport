@@ -3016,25 +3016,56 @@ function AppBody() {
     plan: DevicePlaylistImportPlan;
     /** The folder picked with Change…, or null for the default. */
     chosen: string | null;
+    checkingDestination: boolean;
     ref: { path: string; format: DeviceFormat; id: string };
     settle: (destination: string | null | false) => void;
   } | null>(null);
+  const askImportActive = useRef(false);
+  const pendingCopyCheck = useRef<NonNullable<typeof copyPrompt>["settle"] | null>(null);
+  const changeCopyDestination = async ({ ref: { path, format, id }, settle }: NonNullable<typeof copyPrompt>) => {
+    if (pendingCopyCheck.current === settle) return;
+    pendingCopyCheck.current = settle;
+    setCopyPrompt((open) => open?.settle === settle ? { ...open, checkingDestination: true } : open);
+    let updated: { plan: DevicePlaylistImportPlan; chosen: string } | undefined;
+    try {
+      const backend = await getBackend();
+      if (pendingCopyCheck.current !== settle) return;
+      const picked = await backend.pickFolder(t("Music file copy destination:"));
+      if (!picked || pendingCopyCheck.current !== settle) return;
+      const plan = await backend.devicePlaylistImportPlan(path, format, id, picked);
+      updated = { plan, chosen: picked };
+    } catch (e) {
+      if (pendingCopyCheck.current === settle) {
+        refuse(e instanceof Error ? t(e.message) : t("That folder could not be found."));
+      }
+    } finally {
+      if (pendingCopyCheck.current === settle) {
+        pendingCopyCheck.current = null;
+        setCopyPrompt((open) => open?.settle === settle
+          ? { ...open, ...updated, checkingDestination: false }
+          : open);
+      }
+    }
+  };
   const importFromDevice = useCallback(
     (node: TreeNode) => {
       const ref = parseDeviceNodeId(node.id);
       if (!ref) return;
+      const preference = advancedPrefs.deviceImportMissing;
+      const ask = preference === "ask";
+      // The first plan can be pending before a dialog blocks another click.
+      if (ask && askImportActive.current) return;
+      if (ask) askImportActive.current = true;
       void (async () => {
-        const backend = await getBackend();
         try {
-          const preference = advancedPrefs.deviceImportMissing;
-          const missing: DeviceImportMissing = preference === "ask" ? "copy" : preference;
+          const backend = await getBackend();
+          const missing: DeviceImportMissing = ask ? "copy" : preference;
           let destination: string | null = null;
-          if (preference === "ask") {
+          if (ask) {
             const plan = await backend.devicePlaylistImportPlan(ref.path, ref.format, ref.id);
             if (plan.files > 0) {
               const answer = await new Promise<string | null | false>((settle) =>
-                setCopyPrompt({ plan, chosen: null, ref: { path: ref.path, format: ref.format, id: ref.id }, settle }));
-              setCopyPrompt(null);
+                setCopyPrompt({ plan, chosen: null, checkingDestination: false, ref: { path: ref.path, format: ref.format, id: ref.id }, settle }));
               if (answer === false) return;
               destination = answer;
             }
@@ -3076,6 +3107,8 @@ function AppBody() {
           await afterWrite(said.join(" "));
         } catch (e) {
           refuse(e instanceof Error ? t(e.message) : t("The playlist could not be imported."));
+        } finally {
+          if (ask) askImportActive.current = false;
         }
       })();
     },
@@ -3803,21 +3836,16 @@ function AppBody() {
       {copyPrompt ? (
         <DeviceImportCopyDialog
           plan={copyPrompt.plan}
-          onAnswer={(copy) => copyPrompt.settle(copy ? copyPrompt.chosen : false)}
-          onChange={() => {
-            void (async () => {
-              const backend = await getBackend();
-              const picked = await backend.pickFolder(t("Music file copy destination:"));
-              if (!picked) return;
-              try {
-                const { path, format, id } = copyPrompt.ref;
-                const plan = await backend.devicePlaylistImportPlan(path, format, id, picked);
-                setCopyPrompt((open) => (open === null ? open : { ...open, plan, chosen: picked }));
-              } catch (e) {
-                refuse(e instanceof Error ? t(e.message) : t("That folder could not be found."));
-              }
-            })();
+          checkingDestination={copyPrompt.checkingDestination}
+          onAnswer={(copy) => {
+            const { settle, chosen } = copyPrompt;
+            const checking = pendingCopyCheck.current === settle;
+            if (copy && (checking || copyPrompt.checkingDestination)) return;
+            if (checking) pendingCopyCheck.current = null;
+            setCopyPrompt((open) => open?.settle === settle ? null : open);
+            settle(copy ? chosen : false);
           }}
+          onChange={() => { void changeCopyDestination(copyPrompt); }}
         />
       ) : null}
       {missingLibrary !== null ? (
