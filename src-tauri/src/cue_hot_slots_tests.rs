@@ -339,3 +339,64 @@ fn existing_duplicate_hot_rows_keep_the_generic_exact_id_clear_contract() {
         changes
     );
 }
+
+#[test]
+fn clearing_a_duplicate_imported_hot_slot_is_atomic_and_undoable() {
+    let mut fixture = Fixture::new();
+    let track = track_id(0);
+    let other = track_id(1);
+    let entry = |hot_cue, time_ms, loop_time_ms, comment: &str| rbl_anlz::CueEntry {
+        hot_cue,
+        active_loop: false,
+        kind: if loop_time_ms > 0 { 2 } else { 1 },
+        time_ms,
+        loop_time_ms,
+        color_id: 0,
+        comment: Some(comment.to_owned()),
+        color_code: Some(15),
+        rgb: None,
+    };
+    fixture.writer.import_usb_cues(&track, &[
+        entry(5, 1_000, 0, "first E"),
+        entry(5, 2_000, 3_000, "second E, a loop"),
+        entry(6, 4_000, 0, "another slot"),
+        entry(0, 5_000, 0, "memory"),
+    ], 0).unwrap();
+    apply(&mut fixture.writer, addition(&other, 'E', false)).unwrap();
+    let slot = |writer: &Writer| -> Vec<String> {
+        writer.library().connection().prepare(
+            "SELECT ID FROM djmdCue WHERE ContentID = ?1 AND Kind = 6 AND rb_local_deleted = 0 ORDER BY InMsec",
+        ).unwrap().query_map([&track], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let expected = slot(&fixture.writer);
+    assert_eq!(expected.len(), 2);
+    let before = fixture.writer.cue_rows(&track).unwrap();
+    let other_before = fixture.writer.cue_rows(&other).unwrap();
+    let clear = |expected| CueEdit::ClearDuplicateHot { track: track.clone(), letter: 'E', expected };
+    let changes = fixture.writer.library().connection().total_changes();
+    let stale = vec![expected[0].clone(), "not-the-second-cue".into()];
+    assert_eq!(apply_recorded(&mut fixture.writer, clear(stale)).unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(fixture.writer.library().connection().total_changes(), changes);
+    assert_eq!(fixture.writer.cue_rows(&track).unwrap(), before);
+
+    let (_, revision) = apply_recorded(&mut fixture.writer, clear(expected.clone())).unwrap();
+    assert!(slot(&fixture.writer).is_empty());
+    let after = fixture.writer.cue_rows(&track).unwrap();
+    assert_eq!(after.iter().zip(&before).filter(|(row, old)| row != old).count(), 2);
+    assert_eq!(fixture.writer.cue_rows(&other).unwrap(), other_before);
+    fixture.writer.undo_cue_revision(&revision).unwrap();
+    assert_eq!(slot(&fixture.writer), expected);
+    assert_eq!(fixture.writer.cue_rows(&track).unwrap(), before);
+    fixture.writer.redo_cue_revision(&revision).unwrap();
+    assert_eq!(fixture.writer.cue_rows(&track).unwrap(), after);
+
+    let replacement = apply(&mut fixture.writer, addition(&track, 'E', false)).unwrap();
+    // A legacy numeric Kind can also occupy E in the index and must stop Undo.
+    fixture.writer.library().connection().execute(
+        "UPDATE djmdCue SET Kind = 6.75 WHERE ID = ?1", [&replacement.cue],
+    ).unwrap();
+    let with_replacement = fixture.writer.cue_rows(&track).unwrap();
+    let refused = fixture.writer.undo_cue_revision(&revision).unwrap_err();
+    assert!(matches!(refused, rbl_db::DbError::Conflict(ref reason) if reason == "Hot Cue E has been set since"));
+    assert_eq!(fixture.writer.cue_rows(&track).unwrap(), with_replacement);
+}

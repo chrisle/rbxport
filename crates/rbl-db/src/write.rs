@@ -3572,6 +3572,41 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
+    /// Clears all the displayed rows in a duplicated hot cue slot as one edit.
+    pub fn clear_duplicate_hot_cue(&mut self, content: &str, kind: u8, mut expected: Vec<String>) -> Result<CueRevision> {
+        self.prepare()?;
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0)",
+            [content], |row| row.get(0),
+        )?;
+        if !live {
+            return Err(DbError::WriteRefused(format!("{content} is not a live track")));
+        }
+        let before = cue_rows_where(&tx, "ContentID = ?1", content)?;
+        let mut slot: Vec<_> = before.iter().filter(|row| row.hot_kind() == Some(kind))
+            .map(|row| row.id.as_str()).collect();
+        slot.sort_unstable();
+        expected.sort_unstable();
+        if slot.len() < 2 || slot.iter().copied().ne(expected.iter().map(String::as_str)) {
+            return Err(DbError::Conflict("the track's cues have changed since".into()));
+        }
+        let usn = next_usn(&tx)?;
+        let stamp = time::now();
+        for cue in slot {
+            tx.execute(
+                "UPDATE djmdCue SET rb_local_deleted = 1, rb_local_usn = ?1, updated_at = ?2
+                 WHERE ID = ?3 AND rb_local_deleted = 0",
+                params![usn, stamp, cue],
+            )?;
+        }
+        set_counter(&tx, usn)?;
+        let after = cue_rows_where(&tx, "ContentID = ?1", content)?;
+        let revision = CueRevision::between(content, &before, &after);
+        tx.commit()?;
+        Ok(revision)
+    }
+
     /// Sets or clears a memory loop as its track's Active Loop, the loop a
     /// player engages by itself when playback reaches it.
     ///
@@ -7331,8 +7366,12 @@ fn cue_conflict(conn: &Connection, revision: &CueRevision, undo: bool) -> Result
     let live = cue_rows_where(conn, "ContentID = ?1 AND rb_local_deleted = 0", &revision.content)?;
     for (before, after) in &revision.steps {
         let target = if undo { before } else { after };
-        let Some(kind) = target.kind().filter(|kind| *kind > 0 && target.live()) else { continue };
-        let taken = live.iter().any(|row| !named.contains(&row.id.as_str()) && row.kind() == Some(kind));
+        let hot_kind = target.hot_kind();
+        let Some(kind) = hot_kind.map(i64::from).or_else(|| target.kind().filter(|kind| *kind > 0 && target.live())) else { continue };
+        let taken = live.iter().any(|row| !named.contains(&row.id.as_str()) && match hot_kind {
+            Some(hot) => row.hot_kind() == Some(hot),
+            None => row.kind() == Some(kind),
+        });
         if taken {
             return Ok(Some(match HOT_CUE_SLOTS.iter().position(|slot| *slot == kind) {
                 Some(slot) => format!("Hot Cue {} has been set since", char::from(b'A' + u8::try_from(slot).unwrap_or(0))),

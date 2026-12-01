@@ -202,10 +202,15 @@ export function useHotCues(deck: HotCueDeck): HotCueActions {
       const cue = hotCue(cues, letter);
       // An empty id is a cue the backend cannot address; the row shows it
       // without a ✕, and a key press finds nothing to do.
-      if (!cue || !canEdit || cue.id === "") return;
-      write((edits) => edits.deleteCue(cue.id));
+      if (!cue || !canEdit || trackId === null || cue.id === "") return;
+      const slot = cues.filter((item) => !item.memory && item.letter === letter);
+      if (slot.length > 1 && slot.every((item) => item.id !== "")) {
+        write((edits) => edits.clearDuplicateHotCue(trackId, letter, slot.map((item) => item.id)));
+      } else {
+        write((edits) => edits.deleteCue(cue.id));
+      }
     },
-    [cues, canEdit, write],
+    [cues, canEdit, trackId, write],
   );
 
   const move = useCallback(

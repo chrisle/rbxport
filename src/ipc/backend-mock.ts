@@ -1673,6 +1673,17 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       found.cue.letter = letter;
       return cuesChanged(found.track, undefined);
     },
+    clearDuplicateHotCue: (track, letter, expected) => {
+      const list = cuesOf(track);
+      const slot = list.filter((cue) => !cue.memory && cue.letter === letter);
+      const ids = slot.map((cue) => cue.id).sort();
+      const requested = [...expected].sort();
+      if (ids.length < 2 || ids.length !== requested.length || ids.some((id, index) => id !== requested[index])) {
+        return failed("conflict", "the track's cues have changed since");
+      }
+      for (const cue of slot) list.splice(list.indexOf(cue), 1);
+      return cuesChanged(track, undefined);
+    },
     deleteCue: (cue) => {
       const found = findCue(cue);
       if (!found) return notFound(`no cue ${cue}`);

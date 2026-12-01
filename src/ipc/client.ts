@@ -700,6 +700,7 @@ async function realBackend(): Promise<Backend> {
       setCueColour: (cue, colour) => invoke<void>("set_cue_colour", { cue, colour }),
       setCueComment: (cue, comment) => invoke<void>("set_cue_comment", { cue, comment }),
       setActiveLoop: (cue, on) => invoke<void>("set_active_loop", { cue, on }),
+      clearDuplicateHotCue: (track, letter, expected) => invoke<void>("clear_duplicate_hot_cue", { track, letter, expected }),
       deleteCue: (cue) => invoke<void>("delete_cue", { cue }),
       gridEdit: (track, edit, options) =>
         invoke<GridState>("grid_edit", {

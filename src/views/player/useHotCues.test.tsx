@@ -59,6 +59,10 @@ function stubBackend(): Backend {
         sent.push(`delete:${cue}`);
         return Promise.resolve();
       },
+      clearDuplicateHotCue: (track: string, letter: string, expected: string[]) => {
+        sent.push(`clear:${track}:${letter}:${expected.join(",")}`);
+        return Promise.resolve();
+      },
       moveHotCue: (cue: string, letter: string) => {
         sent.push(`slot:${cue}:${letter}`);
         return Promise.resolve();
@@ -348,6 +352,21 @@ describe("clearing a pad", () => {
     expect(sent).toEqual(["delete:cue-a"]);
     // A clear is not a call: the deck neither moves nor starts.
     expect(transport).toEqual([]);
+  });
+
+  it("clears both rows in one action when an imported slot contains duplicates", async () => {
+    mount({ cues: [hot("old-a", "A", 20_000), hot("extra-a", "A", 30_000), hot("cue-b", "B", 40_000)] });
+    act(() => pads.clear("A"));
+    await settle();
+    expect(sent).toEqual(["clear:track-1:A:old-a,extra-a"]);
+    expect(transport).toEqual([]);
+  });
+
+  it("keeps exact deletion when a later duplicate row cannot be addressed", async () => {
+    mount({ cues: [hot("old-a", "A", 20_000), hot("", "A", 30_000)] });
+    act(() => pads.clear("A"));
+    await settle();
+    expect(sent).toEqual(["delete:old-a"]);
   });
 
   it("does nothing for an empty pad", async () => {

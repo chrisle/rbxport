@@ -2160,6 +2160,7 @@ export interface Edits {
    * track's previous Active Loop. rekordbox's MEMORY row loop button.
    */
   setActiveLoop(cue: string, on: boolean): Promise<void>;
+  clearDuplicateHotCue(track: string, letter: string, expected: string[]): Promise<void>;
   deleteCue(cue: string): Promise<void>;
   /**
    * Convert Memory Cues to Hot Cues: each memory cue, by position, into the
