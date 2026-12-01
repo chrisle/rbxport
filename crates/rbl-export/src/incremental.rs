@@ -109,6 +109,9 @@ pub fn copy_revision_fresh(path: &Path) -> std::io::Result<Option<FileRevision>>
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Generation {
+    /// An epoch first admitted after a verified export to an empty device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_epoch: Option<String>,
     /// Exact ownership/profile for Cbm databases and their dependent assets.
     #[serde(default)]
     pub r1_files: BTreeMap<String, String>,
@@ -161,8 +164,12 @@ pub fn digest(value: &impl Serialize) -> Result<String> {
 pub fn manifest_structure(manifest: &Manifest) -> Result<String> {
     let normal = digest(&(manifest.db_id, &manifest.tracks, &manifest.playlists, &manifest.loose, &manifest.baseline,
         manifest.generation.as_ref().map(|g| &g.device_sources)))?;
-    match manifest.generation.as_ref().map(|g| &g.r1_files).filter(|files| !files.is_empty()) {
+    let normal = match manifest.generation.as_ref().map(|g| &g.r1_files).filter(|files| !files.is_empty()) {
         Some(files) => digest(&("xdj-r1-v1", normal, files)),
+        None => Ok(normal),
+    }?;
+    match manifest.generation.as_ref().and_then(|generation| generation.history_epoch.as_ref()) {
+        Some(epoch) => digest(&("usb-history-epoch-v1", normal, epoch)),
         None => Ok(normal),
     }
 }

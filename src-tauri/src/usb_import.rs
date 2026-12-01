@@ -207,6 +207,7 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
     // it (#284). An export never asks for the gate while it holds the stick.
     rbl_devices::settings::recover(root)
         .map_err(|e| err(format!("Could not recover an interrupted export before importing: {e}")))?;
+    let history_root = history.then(|| rbl_core::durable::VolumeIdentity::capture(root)).transpose().map_err(err)?;
     let _device_read = rbl_core::durable::read_lock(root).map_err(err)?;
     let history_only = history && !cues && !ratings && !settings;
     let name = rbl_export::export_root_name(root).map_err(|e| {
@@ -515,8 +516,10 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
         use rusqlite::OptionalExtension;
         let volume = rbl_devices::volume_id(root);
         let persistent_volume = if db_id != 0 { volume_probe(root) } else { None };
-        let store = persistent_volume.as_ref().map(|stable| {
-            mount_receipt::Store::new(state.backup_dir(), &location.master_db, db_id, stable, volume.clone())
+        let epoch = manifest.as_ref().and_then(|manifest| manifest.history_epoch(db_id));
+        let store = epoch.map(|epoch| {
+            mount_receipt::Store::new(state.backup_dir(), &location.master_db, db_id,
+                persistent_volume.as_deref(), epoch, volume.clone())
         });
         let (catalogs, histories) = rbl_export::snapshot::Snapshot::read_history_import_with_snapshot(root)
             .map_err(|e| err(format!("Could not read play history: {e}")))?;
@@ -538,6 +541,9 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
                 })
             })
         }).map_err(write_error)?;
+        if let Some(original) = &history_root {
+            original.check(root).map_err(|_| err("Device is no longer connected"))?;
+        }
         if persistent_volume.is_some()
             && (rbl_devices::volume_id(root) != volume || volume_probe(root) != persistent_volume)
         {
@@ -589,7 +595,7 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
                     } else {
                         let tracks: Vec<_> = matched.iter().flatten().cloned().collect();
                         mount_receipt::import_legacy(w, state.backup_dir(), &location.master_db,
-                            db_id, &volume, &session, &tracks)
+                            db_id, &volume, persistent_volume.as_deref(), &session, &source, &tracks)
                     };
                     match result {
                         Ok(count) => imported += count,
@@ -1592,6 +1598,11 @@ mod tests {
     fn history_import_fills_an_unmatched_middle_play_and_keeps_removals() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let sync = rbl_export::SyncSource { db_id, ..Default::default() };
+        let options = rbl_export::ExportOptions { sync: Some(&sync), ..Default::default() };
+        assert!(rbl_export::export_with_options(&usb, &[], &[], &[], &options, &mut |_| {}).unwrap().verified);
+        assert!(rbl_export::Manifest::load(&usb).unwrap().history_epoch(db_id).is_some());
         let one = write_history_sessions(&state, &usb, &[(7, "Partial", &[1, 2, 1])]);
         let original_usb = std::fs::read(&one).unwrap();
         let middle = rbl_db::fixture::track_id(1);
@@ -1630,6 +1641,33 @@ mod tests {
         assert_eq!(run().histories, 0, "a previously issued play cannot be backfilled after purge");
         assert_eq!(imported_history_rows(&state, "Partial"), edited);
         assert_eq!(std::fs::read(one).unwrap(), original_usb);
+    }
+
+    #[test]
+    fn unadmitted_history_keeps_an_old_mount_deletion_when_a_play_is_unmatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[(7, "Legacy", &[1, 2, 1])]);
+        let original = std::fs::read(&one).unwrap();
+        let a = rbl_db::fixture::track_id(0);
+        let b = rbl_db::fixture::track_id(1);
+        let prior_uuid = "00000000-0000-4000-8000-000000000468";
+        state.write(|writer| {
+            assert_eq!(writer.import_usb_history("Legacy (USB earlier)", prior_uuid, &[a.clone(), b.clone(), a])?, 3);
+            writer.library().connection().execute("UPDATE djmdHistory SET rb_local_deleted=1 WHERE UUID=?1", [prior_uuid])?;
+            writer.library().connection().execute("UPDATE djmdContent SET rb_local_deleted=1 WHERE ID=?1", [&b])?;
+            Ok(())
+        }).unwrap();
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let report = import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
+            MAX_IMPORT_STAGE_BYTES, |_| Some("same verified host volume".to_owned())).unwrap();
+        assert_eq!((report.histories, report.skipped), (0, 1));
+        let only = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COUNT(*), SUM(rb_local_deleted) FROM djmdHistory WHERE Attribute=0", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?)).unwrap();
+        assert_eq!(only, (1, 1));
+        assert_eq!(std::fs::read(one).unwrap(), original);
     }
 
     fn legacy_history_catalog(one: &Path, owner: u32, content: u32, name: &str, audio: &str) -> PathBuf {

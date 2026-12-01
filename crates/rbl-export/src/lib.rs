@@ -1395,6 +1395,27 @@ fn render_export_analysis(
     Ok(parsed.to_bytes())
 }
 
+fn empty_history_export_tree(destination: &Path) -> std::io::Result<bool> {
+    let mut roots: Vec<_> = ["PIONEER", ".PIONEER", "Contents"].into_iter()
+        .map(|name| destination.join(name)).collect();
+    while let Some(root) = roots.pop() {
+        match std::fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.is_dir() => (),
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                return Ok(false);
+            }
+            roots.push(entry.path());
+        }
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_lines, reason = "ordered export publication pipeline")]
 fn export_cancellable_inner(
     destination: &Path,
@@ -1431,6 +1452,12 @@ fn export_cancellable_inner(
     let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let mut previous = Manifest::load(destination);
+    let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
+    let managed_owner = sync.is_some_and(|source| db_id != 0 && source.db_id == db_id);
+    let history_epoch = previous.as_ref()
+        .and_then(|manifest| manifest.history_epoch(db_id)).map(str::to_owned);
+    let seed_history = managed_owner && previous.is_none()
+        && empty_history_export_tree(destination).unwrap_or(false);
     if let Some(previous) = &previous {
         reject_aliased_managed_audio(destination, previous)?;
     }
@@ -1501,7 +1528,6 @@ fn export_cancellable_inner(
     } else if previous.is_none() { snapshot::Snapshot::read_for_first_sync(destination)? }
     else { snapshot::Snapshot::read(destination)? };
     let trusted = incremental::trusted_paths(destination, previous.as_ref())?;
-    let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
     if let Some(old) = &mut previous {
         old.verify_legacy_owner(destination, db_id);
     }
@@ -2403,6 +2429,7 @@ fn export_cancellable_inner(
     }
     let mut manifest = Manifest {
         generation: Some(incremental::Generation {
+            history_epoch,
             structure: String::new(),
             r1_files,
             device_sources: reconcile::capture_sources(publication.stage(), &after)?,
@@ -2546,6 +2573,8 @@ fn export_cancellable_inner(
     }
     if cancelled() { return Err(ExportError::Cancelled); }
     progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
+    let seed_history = seed_history && before.history.is_empty() && before.legacy_history.is_empty()
+        && empty_history_export_tree(destination).unwrap_or(false);
     if let Err(error) = save_phase("publication", || publication.commit_retained_with_absent(&files, &new_ordinary_audio)) {
         if rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) {
             if let Err(rollback) = publication.rollback() {
@@ -2571,7 +2600,17 @@ fn export_cancellable_inner(
             Ok(())
         })?;
         save_phase("receipt_seal", || -> Result<()> {
+            let seed_history = seed_history.then(|| rbl_core::ids::Rng::from_entropy().uuid4());
+            let structure = if let Some(epoch) = seed_history {
+                if let Some(generation) = &mut manifest.generation {
+                    generation.history_epoch = Some(epoch);
+                }
+                Some(incremental::manifest_structure(&manifest)?)
+            } else {
+                None
+            };
             if let Some(g) = &mut manifest.generation {
+                if let Some(structure) = structure { g.structure = structure; }
                 g.outputs = incremental::output_revisions(destination, &manifest.tracks)?;
                 g.databases = incremental::databases(destination)?;
             }
@@ -3394,6 +3433,79 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn history_epoch_is_sealed_for_a_blank_export_and_never_recreated_on_strip() {
+        use super::{ExportOptions, Manifest, SourceTrack, SyncSource, export_with_options};
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let track = SourceTrack {
+            id: 1, title: "Song".into(), source_path: source.path().join("song.mp3"),
+            ..Default::default()
+        };
+        std::fs::write(&track.source_path, b"test track").unwrap();
+        std::fs::create_dir_all(root.join("PIONEER/rekordbox")).unwrap();
+        std::fs::create_dir_all(root.join(".PIONEER/USBANLZ")).unwrap();
+        let sync = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        let run = || export_with_options(root, std::slice::from_ref(&track), &[], &[], &options, &mut |_| {});
+
+        assert!(run().unwrap().verified);
+        let manifest = Manifest::load(root).unwrap();
+        let epoch = manifest.history_epoch(sync.db_id).unwrap().to_owned();
+        assert!(manifest.history_epoch(0).is_none());
+        assert!(manifest.history_epoch(124).is_none());
+        assert!(run().unwrap().verified);
+        assert_eq!(Manifest::load(root).unwrap().history_epoch(sync.db_id), Some(epoch.as_str()));
+
+        let mut updated = track.clone();
+        updated.title.push_str(" after rewrite");
+        let owner_only = ExportOptions { db_id_override: Some(sync.db_id), ..Default::default() };
+        let rewritten = export_with_options(root, &[updated], &[], &[], &owner_only, &mut |_| {}).unwrap();
+        assert!(rewritten.verified && !rewritten.up_to_date);
+        let mut stripped = Manifest::load(root).unwrap();
+        assert_eq!(stripped.history_epoch(sync.db_id), Some(epoch.as_str()));
+        stripped.generation.as_mut().unwrap().history_epoch = None;
+        stripped.save(root).unwrap();
+        let invalid = Manifest::load(root).unwrap();
+        assert!(invalid.generation.is_none());
+        assert!(invalid.history_epoch(sync.db_id).is_none());
+        assert!(run().unwrap().verified);
+        assert!(Manifest::load(root).unwrap().history_epoch(sync.db_id).is_none());
+    }
+
+    #[test]
+    fn history_epoch_stays_unadmitted_when_recovery_finishes_an_unsealed_export() {
+        use super::{ExportOptions, Manifest, SourceTrack, SyncSource, export_with_options, recover, recovery_pending};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let track = SourceTrack {
+            id: 1, title: "Song".into(), source_path: source.path().join("song.mp3"),
+            ..Default::default()
+        };
+        std::fs::write(&track.source_path, b"test track").unwrap();
+        let sync = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        let cut = catch_unwind(AssertUnwindSafe(|| {
+            export_with_options(root, std::slice::from_ref(&track), &[], &[], &options, &mut |progress| {
+                assert_ne!(progress.stage, "finalizing", "simulated interruption before seal");
+            })
+        }));
+        assert!(cut.is_err());
+        assert!(recovery_pending(root));
+        assert!(Manifest::load(root).unwrap().history_epoch(sync.db_id).is_none());
+
+        recover(root).unwrap();
+        assert!(!recovery_pending(root));
+        assert!(Manifest::load(root).unwrap().history_epoch(sync.db_id).is_none());
+        assert!(export_with_options(root, &[track], &[], &[], &options, &mut |_| {}).unwrap().verified);
+        assert!(Manifest::load(root).unwrap().history_epoch(sync.db_id).is_none());
+    }
+
     #[test]
     fn independently_numbered_catalogs_keep_the_same_recordings_on_first_sync() {
         use super::{ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, export_with_options, snapshot::Snapshot};

@@ -12,7 +12,8 @@ use super::history::Recording;
 pub(super) struct Store {
     folder: PathBuf,
     collection_folder: PathBuf,
-    volume: String,
+    volume: Option<String>,
+    epoch: String,
     scope: String,
     legacy_mount: String,
 }
@@ -20,7 +21,8 @@ pub(super) struct Store {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Receipt {
     mount: String,
-    source: (u8, i64, String),
+    volume: Option<String>,
+    source: (u8, i64),
     display_name: String,
     uuid: String,
     observed: Vec<(Option<i64>, u32, Option<Recording>)>,
@@ -56,18 +58,21 @@ impl Store {
         root: &Path,
         library: &Path,
         db_id: u64,
-        volume: &str,
+        volume: Option<&str>,
+        epoch: &str,
         legacy_mount: String,
     ) -> Self {
         let collection = blake3::hash(library.as_os_str().as_encoded_bytes()).to_hex();
-        let volume = blake3::hash(volume.as_bytes()).to_hex();
-        let scope = format!("{collection}:{db_id}:{volume}");
+        let volume = volume.map(|id| blake3::hash(id.as_bytes()).to_hex().to_string());
+        let epoch = blake3::hash(epoch.as_bytes()).to_hex().to_string();
+        let scope = format!("{collection}:{db_id}:{epoch}");
         let collection_folder = collection_folder(root, library, db_id);
-        let folder = collection_folder.join(volume.as_str());
+        let folder = collection_folder.join("epochs").join(&epoch);
         Self {
             folder,
             collection_folder,
-            volume: volume.to_string(),
+            volume,
+            epoch,
             scope,
             legacy_mount,
         }
@@ -81,13 +86,8 @@ impl Store {
         recordings: &HashMap<u32, Recording>,
         tracks: &[Option<String>],
     ) -> Result<usize> {
-        let format = match source.format {
-            HistoryFormat::OneLibrary => 1,
-            HistoryFormat::DeviceLibrary => 2,
-        };
-        let key = (format, source.session_id, session.name.clone());
-        let encoded = serde_json::to_vec(&key).map_err(io::Error::other)?;
-        let source_digest = blake3::hash(&encoded).to_hex();
+        let key = source_key(source);
+        let source_digest = history_source_digest(key);
         let path = self.folder.join(format!("{source_digest}.json"));
         let (legacy_name, legacy_uuid) = legacy_key(&self.legacy_mount, session);
         let digest = blake3::hash(format!("{}:{source_digest}", self.scope).as_bytes()).to_hex();
@@ -126,6 +126,7 @@ impl Store {
         }
         let mut proposed = Receipt {
             mount: self.legacy_mount.clone(),
+            volume: self.volume.clone(),
             source: key,
             display_name,
             uuid,
@@ -134,7 +135,11 @@ impl Store {
         };
 
         let _lease = lock_collection(&self.collection_folder)?;
-        let marker = legacy_guard(&self.collection_folder, &legacy_uuid).join(&self.volume);
+        let seen = self
+            .volume
+            .as_ref()
+            .map(|volume| seen_source(&self.collection_folder, volume, key));
+        let marker = legacy_guard(&self.collection_folder, &legacy_uuid).join(&self.epoch);
         match std::fs::read_to_string(&marker) {
             Ok(uuid) if uuid != proposed.uuid => return Err(conflict()),
             Ok(_) => (),
@@ -144,14 +149,13 @@ impl Store {
         if let Some(receipt) = recover_attempt(writer, &path, &proposed.uuid)? {
             if receipt.source != proposed.source
                 || receipt.uuid != proposed.uuid
-                || receipt.display_name != proposed.display_name
                 || receipt.observed.is_empty()
                 || !proposed.observed.starts_with(&receipt.observed)
             {
                 return Err(conflict());
             }
-            if receipt.mount != proposed.mount && receipt.observed.len() != proposed.observed.len()
-            {
+            let same_mount = receipt.mount == proposed.mount && receipt.volume == proposed.volume;
+            if !same_mount && receipt.observed.len() != proposed.observed.len() {
                 // A changed source after remount cannot append based on a
                 // prefix alone. An already-imported repeat can still be read.
                 let complete = complete_tracks(tracks)?;
@@ -161,7 +165,10 @@ impl Store {
                 return Ok(result);
             }
             guard_legacy(&marker, &receipt.uuid)?;
+            guard_seen(seen.as_deref(), &receipt.uuid)?;
             proposed.mount.clone_from(&receipt.mount);
+            proposed.volume.clone_from(&receipt.volume);
+            proposed.display_name.clone_from(&receipt.display_name);
             proposed.issued.clone_from(&receipt.issued);
             return import_with_receipt(writer, &path, proposed, &legacy_uuid, &mut slots, false);
         }
@@ -181,14 +188,11 @@ impl Store {
             let result =
                 writer.verify_usb_history_repeat(&proposed.uuid, &legacy_uuid, &complete)?;
             guard_legacy(&marker, &proposed.uuid)?;
+            guard_seen(seen.as_deref(), &proposed.uuid)?;
             return Ok(result);
         }
         if known(&legacy_uuid)? {
-            return writer.import_usb_history(
-                &legacy_name,
-                &legacy_uuid,
-                &complete_tracks(tracks)?,
-            );
+            return Err(conflict());
         }
         let ambiguous: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE Name=?1 AND ParentID='root' AND Attribute=0)",
@@ -200,15 +204,21 @@ impl Store {
         // A crash after the native commit must leave the route to its UUID
         // recoverable before considering a previous import on any mount.
         let new_marker = guard_legacy(&marker, &proposed.uuid)?;
+        let new_seen = guard_seen(seen.as_deref(), &proposed.uuid)?;
         crate::durable::create_dir_all(&self.folder)?;
         let result = import_with_receipt(writer, &path, proposed, &legacy_uuid, &mut slots, true);
         if matches!(&result, Err(DbError::Conflict(_))) {
             // The immediate transaction refused before writing any rows.
             // Preserve the intent for other errors with an uncertain outcome.
-            if new_marker {
-                std::fs::remove_file(&marker)?;
-                if let Some(parent) = marker.parent() {
-                    crate::durable::sync_dir(parent)?;
+            for (created, path) in [
+                (new_marker, Some(marker.as_path())),
+                (new_seen, seen.as_deref()),
+            ] {
+                if let Some(path) = path.filter(|_| created) {
+                    std::fs::remove_file(path)?;
+                    if let Some(parent) = path.parent() {
+                        crate::durable::sync_dir(parent)?;
+                    }
                 }
             }
         }
@@ -376,6 +386,29 @@ fn complete_tracks(tracks: &[Option<String>]) -> Result<Vec<String>> {
         .ok_or_else(conflict)
 }
 
+fn source_key(source: &HistorySource) -> (u8, i64) {
+    let format = match source.format {
+        HistoryFormat::OneLibrary => 1,
+        HistoryFormat::DeviceLibrary => 2,
+    };
+    (format, source.session_id)
+}
+
+fn history_source_digest((format, id): (u8, i64)) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"RBXport history source v1");
+    hash.update(&[format]);
+    hash.update(&id.to_le_bytes());
+    hash.finalize()
+}
+
+fn seen_source(collection: &Path, volume: &str, key: (u8, i64)) -> PathBuf {
+    collection
+        .join("verified-sources")
+        .join(volume)
+        .join(history_source_digest(key).to_hex().as_str())
+}
+
 fn collection_folder(root: &Path, library: &Path, db_id: u64) -> PathBuf {
     let collection = blake3::hash(library.as_os_str().as_encoded_bytes()).to_hex();
     root.join("usb-history-v1")
@@ -399,6 +432,10 @@ fn lock_collection(collection: &Path) -> io::Result<std::fs::File> {
     Ok(lease)
 }
 
+fn guard_seen(marker: Option<&Path>, uuid: &str) -> io::Result<bool> {
+    marker.map_or(Ok(false), |path| guard_legacy(path, uuid))
+}
+
 fn guard_legacy(marker: &Path, uuid: &str) -> io::Result<bool> {
     if marker.try_exists()? {
         return Ok(false);
@@ -411,13 +448,19 @@ fn guard_legacy(marker: &Path, uuid: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "preserve the scope of the device and native collection"
+)]
 pub(super) fn import_legacy(
     writer: &mut Writer,
     root: &Path,
     library: &Path,
     db_id: u64,
     mount: &str,
+    volume: Option<&str>,
     session: &History,
+    source: &HistorySource,
     tracks: &[String],
 ) -> Result<usize> {
     let (name, uuid) = legacy_key(mount, session);
@@ -426,6 +469,12 @@ pub(super) fn import_legacy(
     }
     let collection = collection_folder(root, library, db_id);
     let _lease = lock_collection(&collection)?;
+    if let Some(volume) = volume {
+        let volume = blake3::hash(volume.as_bytes()).to_hex();
+        if seen_source(&collection, volume.as_str(), source_key(source)).try_exists()? {
+            return Err(conflict());
+        }
+    }
     match std::fs::read_dir(legacy_guard(&collection, &uuid)) {
         Ok(mut markers) => {
             if markers.next().transpose()?.is_some() {
@@ -487,7 +536,8 @@ mod tests {
         let tracks = [(slot.to_owned(), Some(rbl_db::fixture::track_id(0)), true)];
         let receipt = Receipt {
             mount: "mount".into(),
-            source: (1, 7, "Partial".into()),
+            volume: None,
+            source: (1, 7),
             display_name: "Partial (USB fixture)".into(),
             uuid: uuid.into(),
             observed: vec![(Some(1), 1, None)],
@@ -654,14 +704,16 @@ mod tests {
             &root,
             &location.master_db,
             db_id,
-            "same volume",
+            Some("same volume"),
+            "verified epoch",
             "old mount".into(),
         );
         let after = Store::new(
             &root,
             &location.master_db,
             db_id,
-            "same volume",
+            Some("same volume"),
+            "verified epoch",
             "new mount".into(),
         );
         let session = History {
@@ -770,6 +822,45 @@ mod tests {
             0
         );
         assert_eq!(plays(&writer), filled);
+        let unknown = Store::new(
+            &root,
+            &location.master_db,
+            db_id,
+            None,
+            "verified epoch",
+            "mount without platform id".into(),
+        );
+        assert_eq!(
+            unknown
+                .import(&mut writer, &session, &source, &recordings, &complete)
+                .unwrap(),
+            0
+        );
+        assert_eq!(plays(&writer), filled);
+
+        let mut renamed = session.clone();
+        renamed.name = "Renamed history".into();
+        assert_eq!(
+            after
+                .import(&mut writer, &renamed, &source, &recordings, &complete)
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            import_legacy(
+                &mut writer,
+                &root,
+                &location.master_db,
+                db_id,
+                "an unseen mount",
+                Some("same volume"),
+                &renamed,
+                &source,
+                &tracks
+            ),
+            Err(DbError::Conflict(_))
+        ));
+        assert_eq!(plays(&writer), filled);
 
         let old_uuid: String = writer
             .library()
@@ -802,7 +893,9 @@ mod tests {
                     &location.master_db,
                     db_id,
                     transient,
+                    Some("same volume"),
                     &session,
+                    &source,
                     &tracks
                 ),
                 Err(DbError::Conflict(_))
@@ -864,7 +957,8 @@ mod tests {
             &root,
             &location.master_db,
             db_id,
-            "other volume",
+            Some("other volume"),
+            "different individually verified export",
             "old mount".into(),
         );
         assert_eq!(
@@ -873,5 +967,30 @@ mod tests {
                 .unwrap(),
             3
         );
+
+        let (legacy_name, legacy_uuid) = legacy_key("reused mount", &session);
+        assert_eq!(
+            writer
+                .import_usb_history(&legacy_name, &legacy_uuid, &tracks[..1])
+                .unwrap(),
+            1
+        );
+        let fresh = Store::new(
+            &root,
+            &location.master_db,
+            db_id,
+            None,
+            "another fresh epoch",
+            "reused mount".into(),
+        );
+        assert!(matches!(
+            fresh.import(&mut writer, &session, &source, &recordings, &complete),
+            Err(DbError::Conflict(_))
+        ));
+        let count: i64 = writer.library().connection().query_row(
+            "SELECT COUNT(*) FROM djmdSongHistory AS play JOIN djmdHistory AS history ON history.ID=play.HistoryID WHERE history.UUID=?1",
+            [&legacy_uuid], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 }

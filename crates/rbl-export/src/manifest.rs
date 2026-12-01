@@ -164,6 +164,18 @@ impl Manifest {
         (matches!(manifest.version, 1 | MANIFEST_VERSION)).then_some(manifest)
     }
 
+    /// The verified history epoch for this export's owning library.
+    #[must_use]
+    pub fn history_epoch(&self, db_id: u64) -> Option<&str> {
+        if db_id == 0 || self.db_id != db_id || self.version != MANIFEST_VERSION || self.baseline.is_none() {
+            return None;
+        }
+        let generation = self.generation.as_ref()?;
+        let epoch = generation.history_epoch.as_deref()?;
+        (!epoch.is_empty() && crate::incremental::manifest_structure(self).ok()? == generation.structure)
+            .then_some(epoch)
+    }
+
     /// Resolves a manifest without a DBID in memory when the USB's readable
     /// sync records agree on the selected master library. Callers must still
     /// compare the resulting DBID against the selected master.
