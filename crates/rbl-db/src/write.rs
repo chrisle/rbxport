@@ -4925,6 +4925,7 @@ impl Writer {
     /// Imports the matched occurrences of a session whose source identity
     /// the caller verified. An unmatched slot retains any prior desktop row.
     /// A slot may add a row only when the caller permits its first insertion.
+    /// Each new row and its track play count are written in the same transaction.
     /// Before changing any rows, the callback receives the current registry
     /// counter, the reserved play USN, and the actual (slot UUID, content ID)
     /// pairs this transaction will add. For an existing session it also
@@ -5072,6 +5073,14 @@ impl Writer {
         for (content, uuid, position) in additions {
             let id = self.rng.uuid4();
             insert_usb_history_play(&tx, &session, content, position, (&id, uuid), usn, &stamp)?;
+            // Match the USB history count limit while retaining any higher
+            // count already in the desktop collection.
+            tx.execute(
+                "UPDATE djmdContent SET DJPlayCount = COALESCE(DJPlayCount, 0) + 1,
+                    rb_local_usn = ?1, updated_at = ?2
+                 WHERE ID = ?3 AND rb_local_deleted = 0 AND COALESCE(DJPlayCount, 0) < 65535",
+                params![usn, stamp, content],
+            )?;
         }
         set_counter(&tx, usn)?;
         tx.commit()?;

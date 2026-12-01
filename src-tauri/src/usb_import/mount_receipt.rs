@@ -1024,6 +1024,22 @@ mod tests {
             rbl_db::fixture::track_id(1),
             rbl_db::fixture::track_id(0),
         ];
+        let conn = writer.library().connection();
+        conn.execute("UPDATE djmdContent SET DJPlayCount=65534 WHERE ID=?1", [&tracks[0]])
+            .unwrap();
+        conn.execute("UPDATE djmdContent SET DJPlayCount=65536 WHERE ID=?1", [&tracks[1]])
+            .unwrap();
+        let counts = |writer: &Writer| {
+            [&tracks[0], &tracks[1]].map(|id| {
+                writer
+                    .library()
+                    .connection()
+                    .query_row("SELECT DJPlayCount FROM djmdContent WHERE ID=?1", [id], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap()
+            })
+        };
         let complete = tracks.each_ref().map(|track| Some(track.clone()));
         let partial = [complete[0].clone(), None, complete[2].clone()];
         assert_eq!(
@@ -1032,6 +1048,7 @@ mod tests {
                 .unwrap(),
             2
         );
+        assert_eq!(counts(&writer), [65535, 65536]);
         let plays = |writer: &Writer| {
             let mut query = writer.library().connection().prepare(
                 "SELECT ID, UUID, ContentID, TrackNo, rb_local_deleted FROM djmdSongHistory ORDER BY TrackNo, ID",
@@ -1186,6 +1203,7 @@ mod tests {
         };
         assert_eq!(alias_repeat(&mut writer, &recordings).unwrap(), 0);
         assert_eq!(plays(&writer), filled);
+        assert_eq!(counts(&writer), [65535, 65536]);
         assert!(matches!(
             alias_repeat(&mut writer, &reassigned),
             Err(DbError::Conflict(_))

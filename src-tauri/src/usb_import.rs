@@ -1613,6 +1613,7 @@ mod tests {
         assert!(rbl_export::Manifest::load(&usb).unwrap().history_epoch(db_id).is_some());
         let one = write_history_sessions(&state, &usb, &[(7, "Partial", &[1, 2, 1])]);
         let original_usb = std::fs::read(&one).unwrap();
+        let first = rbl_db::fixture::track_id(0);
         let middle = rbl_db::fixture::track_id(1);
         let set_available = |value: i64| state.write(|writer| {
             writer.library().connection().execute(
@@ -1621,6 +1622,13 @@ mod tests {
             ).map_err(Into::into)
         }).unwrap();
         assert_eq!(set_available(1), 1);
+        let play_count = |content: &str| state.read_db(|db| {
+            Ok(db.connection().query_row(
+                "SELECT DJPlayCount FROM djmdContent WHERE ID=?1", [content], |row| row.get::<_, Option<i64>>(0),
+            )?.unwrap_or(0))
+        }).unwrap();
+        let initial_first_count = play_count(&first);
+        let initial_middle_count = play_count(&middle);
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
             MAX_IMPORT_STAGE_BYTES, |_| Some("host fixture volume".to_owned())).unwrap();
@@ -1628,9 +1636,13 @@ mod tests {
         assert_eq!((partial.histories, partial.skipped, partial.warnings.len()), (2, 1, 1));
         let initial = imported_history_rows(&state, "Partial");
         assert_eq!(initial.len(), 2);
+        assert_eq!(play_count(&first), initial_first_count + 2);
+        assert_eq!(play_count(&middle), initial_middle_count);
 
         assert_eq!(set_available(0), 1);
         assert_eq!(run().histories, 1);
+        assert_eq!(play_count(&first), initial_first_count + 2);
+        assert_eq!(play_count(&middle), initial_middle_count + 1);
         let filled = imported_history_rows(&state, "Partial");
         assert_eq!(filled.iter().map(|row| (&row.1, row.2)).collect::<Vec<_>>(),
             [(&initial[0].1, 1), (&middle, 2), (&initial[1].1, 3)]);
@@ -1648,6 +1660,8 @@ mod tests {
         )?)).unwrap(), 1);
         assert_eq!(run().histories, 0, "a previously issued play cannot be backfilled after purge");
         assert_eq!(imported_history_rows(&state, "Partial"), edited);
+        assert_eq!(play_count(&first), initial_first_count + 2);
+        assert_eq!(play_count(&middle), initial_middle_count + 1);
         assert_eq!(std::fs::read(one).unwrap(), original_usb);
     }
 
