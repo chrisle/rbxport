@@ -43,6 +43,62 @@ mod tests {
     }
 
     #[test]
+    fn old_mp3_probes_are_refreshed_without_discarding_other_probe_hits() {
+        use rbl_audio::compatibility::{Format, convert, inspect};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        std::fs::create_dir(&cache_root).unwrap();
+        let flac = dir.path().join("source.flac");
+        let gapless = dir.path().join("gapless.MP3");
+        let nongapless = dir.path().join("without-info.mp3");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac"), &flac).unwrap();
+        convert(&flac, &gapless, Format::Mp3).unwrap();
+        let audio = std::fs::read(&gapless).unwrap();
+        // The converter writes a 320 kbps, 44.1 kHz MPEG-1 Info frame.
+        let first_frame = 144 * 320_000 / 44_100 + usize::from((audio[2] >> 1) & 1);
+        assert!(audio[..first_frame].windows(4).any(|tag| tag == b"Info"));
+        std::fs::write(&nongapless, &audio[first_frame..]).unwrap();
+        assert_eq!(inspect(&nongapless).unwrap().mp3_gapless, Some(false));
+
+        let seed_v3 = |source: &Path| {
+            let (key, revision) = PreparationCache::key(source, "probe-v3").unwrap();
+            let mut properties = inspect(source).unwrap();
+            properties.mp3_gapless = None;
+            let checksum = incremental::digest(&(&revision, &properties)).unwrap();
+            let legacy = serde_json::to_string(&ProbeReceipt { source: revision, properties, checksum }).unwrap();
+            assert!(!legacy.contains("mp3_gapless"));
+            let path = cache_root.join(format!("{key}.probe"));
+            std::fs::write(&path, legacy).unwrap();
+            path
+        };
+        let old_mp3 = seed_v3(&gapless);
+        let old_flac = seed_v3(&flac);
+        let legacy_flac = std::fs::read(&old_flac).unwrap();
+
+        let cache = PreparationCache::new(cache_root.clone());
+        incremental::reset_metrics();
+        assert_eq!(cache.properties(&gapless).unwrap().mp3_gapless, Some(true));
+        assert_eq!(cache.properties(&flac).unwrap().mp3_gapless, None);
+        assert_eq!(incremental::metrics().probes, 1);
+        assert_eq!(std::fs::read(old_flac).unwrap(), legacy_flac);
+        assert_eq!(cache.properties(&nongapless).unwrap().mp3_gapless, Some(false));
+        assert_eq!(incremental::metrics().probes, 2);
+
+        let reopened = PreparationCache::new(cache_root.clone());
+        assert_eq!(reopened.properties(&gapless).unwrap().mp3_gapless, Some(true));
+        assert_eq!(reopened.properties(&nongapless).unwrap().mp3_gapless, Some(false));
+        assert_eq!(incremental::metrics().probes, 2);
+        let (key, _) = PreparationCache::key(&gapless, "probe-v4").unwrap();
+        let refreshed_mp3 = cache_root.join(format!("{key}.probe"));
+        assert!(refreshed_mp3.is_file());
+        reopened.invalidate(&gapless).unwrap();
+        assert!(!refreshed_mp3.exists() && !old_mp3.exists());
+        assert_eq!(reopened.properties(&gapless).unwrap().mp3_gapless, Some(true));
+        assert_eq!(incremental::metrics().probes, 3);
+    }
+
+    #[test]
     fn conversion_is_reused_without_reencoding() {
         let dir = tempfile::tempdir().unwrap();
         let cache = PreparationCache::new(dir.path().join("cache"));
@@ -243,7 +299,7 @@ impl PreparationCache {
     /// Discard receipts after an explicit content check detects a revision
     /// that file information cannot distinguish. Keep files open consumers use.
     pub fn invalidate(&self, source: &Path) -> Result<()> {
-        for profile in ["original-v1", "probe-v2", "probe-v3", "source-hash-v1", "pcm16-44100-stereo-v1", "pcm16be-44100-stereo-v1", "mp3-320-44100-stereo-v1"] {
+        for profile in ["original-v1", "probe-v2", "probe-v3", "probe-v4", "source-hash-v1", "pcm16-44100-stereo-v1", "pcm16be-44100-stereo-v1", "mp3-320-44100-stereo-v1"] {
             let (key, _) = Self::key(source, profile)?;
             let gate = self.gates.lock().map_err(|e| std::io::Error::other(e.to_string()))?
                 .entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
@@ -269,7 +325,9 @@ impl PreparationCache {
     }
 
     pub fn properties(&self, source: &Path) -> Result<rbl_audio::compatibility::AudioProperties> {
-        let (key, revision) = Self::key(source, "probe-v3")?;
+        // Old MP3 probes did not record whether their frame count was gapless.
+        let mp3 = source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"));
+        let (key, revision) = Self::key(source, if mp3 { "probe-v4" } else { "probe-v3" })?;
         let mut probes = self.probes.lock().map_err(|e| std::io::Error::other(e.to_string()))?;
         if let Some(value) = probes.get(&key) { return Ok(value.clone()); }
         let path = self.root.join(format!("{key}.probe"));
