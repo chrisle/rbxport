@@ -8,8 +8,17 @@ let root: Root;
 let host: HTMLDivElement;
 let drawn: number | null;
 let drawnHeight: number | null;
+let letters: string[];
+let memoryMarkers: number;
 let renderedHeights: number[];
 let showHeights: (heights: readonly number[]) => void;
+interface MarkerFixture {
+  device?: boolean;
+  enabled?: boolean;
+  duration?: number;
+  startupCache?: boolean;
+}
+let showMarkers: (id: string, letter: string, fixture?: MarkerFixture) => void;
 let changed: (id: string) => void;
 let show: (
   palette: "3band" | "blue", id?: string, height?: number, startupCache?: boolean,
@@ -28,6 +37,8 @@ beforeEach(async () => {
   vi.useFakeTimers(); vi.resetModules();
   drawn = null;
   drawnHeight = null;
+  letters = [];
+  memoryMarkers = 0;
   renderedHeights = [];
   read.mockReset().mockImplementation((_id, kind) => Promise.resolve(new Uint8Array([kind === "bands" ? 11 : 22])));
   const bitmaps = new WeakMap<HTMLCanvasElement, number>();
@@ -42,11 +53,18 @@ beforeEach(async () => {
     },
   }));
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-    clearRect: () => { drawn = null; },
+    clearRect: () => { drawn = null; letters = []; memoryMarkers = 0; },
     drawImage: (bitmap: HTMLCanvasElement) => {
       drawn = bitmaps.get(bitmap)!;
       drawnHeight = heights.get(bitmap)!;
     },
+    fillRect: vi.fn(),
+    fillText: (letter: string) => { letters.push(letter); },
+    beginPath: vi.fn(),
+    moveTo: vi.fn(),
+    lineTo: vi.fn(),
+    closePath: vi.fn(),
+    fill: () => { memoryMarkers++; },
   } as unknown as CanvasRenderingContext2D);
   const { __setBackend } = await import("@/ipc/client");
   __setBackend({ trackWaveform: read, onAnalysisChanged: (listener: (id: string) => void) => { changed = listener; return () => {}; } } as unknown as Backend);
@@ -63,6 +81,13 @@ beforeEach(async () => {
   showHeights = sizes => act(() => root.render(
     <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: vi.fn(), reset: vi.fn() }}>
       {sizes.map((height, i) => <WaveformPreview key={i} trackId="same-source" width={120} height={height} hotCues={[]} durationSec={300} />)}
+    </PreferencesProvider>,
+  ));
+  showMarkers = (id, letter, { device = true, enabled = true, duration = 300, startupCache = false } = {}) => act(() => root.render(
+    <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES,
+      view: { ...DEFAULT_PREFERENCES.view, waveformColor: "rgb" } }, update: vi.fn(), reset: vi.fn() }}>
+      <WaveformPreview trackId={id} width={120} height={20} device={device} durationSec={duration} startupCache={startupCache}
+        hotCues={enabled ? [[letter, 3_000, null]] : []} memoryCues={enabled ? [4_000] : []} />
     </PreferencesProvider>,
   ));
 });
@@ -85,6 +110,45 @@ it.each([false, true])("an old palette result cannot erase or redraw the current
   show("blue"); await drain(); expect(drawn).toBe(22);
   old.resolve(empty ? new Uint8Array() : new Uint8Array([11])); await drain();
   expect(drawn).toBe(22);
+});
+
+it.each(["empty", "rejected"] as const)("draws device cue markers without a bitmap after an RGB preview is %s", async result => {
+  show("3band", "device-track"); await drain(); expect(drawn).toBe(11);
+  const pending = deferred(); read.mockReturnValueOnce(pending.promise);
+  showMarkers("device-track", "A"); expect(drawn).toBeNull(); await drain();
+  expect(read).toHaveBeenLastCalledWith("device-track", "colour");
+  if (result === "empty") pending.resolve(new Uint8Array());
+  else pending.reject(new Error("missing RGB preview"));
+  await drain();
+  expect(drawn).toBeNull();
+  expect(letters).toEqual(["A"]);
+  expect(memoryMarkers).toBe(1);
+});
+
+it("preserves only the current device row's markers and respects the preference and duration", async () => {
+  const pending = deferred(); read.mockReturnValueOnce(pending.promise);
+  showMarkers("first-device", "A"); await drain();
+  expect(letters).toEqual(["A"]);
+  read.mockResolvedValueOnce(new Uint8Array());
+  showMarkers("next-device", "B");
+  expect(letters).toEqual(["B"]);
+  await drain();
+  pending.resolve(new Uint8Array()); await drain();
+  expect(letters).toEqual(["B"]);
+  expect(memoryMarkers).toBe(1);
+
+  read.mockResolvedValueOnce(new Uint8Array());
+  showMarkers("next-device", "B", { enabled: false }); await drain();
+  expect(letters).toEqual([]);
+  expect(memoryMarkers).toBe(0);
+
+  for (const [id, fixture] of [["collection", { device: false }], ["unknown-length", { duration: 0 }],
+    ["restored-device", { startupCache: true }]] as const) {
+    read.mockResolvedValueOnce(new Uint8Array());
+    showMarkers(id, "C", fixture); await drain();
+    expect(letters).toEqual([]);
+    expect(memoryMarkers).toBe(0);
+  }
 });
 
 it("clears a completed same-format miss and can reuse the unaffected palette", async () => {

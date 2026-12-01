@@ -740,6 +740,7 @@ const TrackRow = memo(function TrackRow({
               {row.analysed ? (
                 <WaveformPreview
                   trackId={row.id}
+                  device={!!row.deviceSource}
                   width={col.width - 6}
                   height={previewHeight}
                   hotCues={previewCues ? row.hotCues : NO_CUES}

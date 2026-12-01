@@ -166,6 +166,8 @@ export interface WaveformPreviewProps {
   /** Each memory cue's `djmdCue.Color`, in `memoryCues` order; 255 for none. */
   memoryCueColours?: readonly number[] | undefined;
   durationSec: number;
+  /** A Devices row can carry cues independently of its waveform. */
+  device?: boolean;
   /** Separates cold-start placeholder media from the live library rendering. */
   startupCache?: boolean;
 }
@@ -178,6 +180,7 @@ export const WaveformPreview = memo(function WaveformPreview({
   memoryCues,
   memoryCueColours,
   durationSec,
+  device,
   startupCache = false,
 }: WaveformPreviewProps) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -194,20 +197,17 @@ export const WaveformPreview = memo(function WaveformPreview({
     const dpr = window.devicePixelRatio || 1;
     const key = `${startupCache ? "startup" : "live"}:${palette}:${half ? "half" : "full"}:${WaveformCache.key(trackId, width, height, dpr)}`;
 
-    const clear = () => {
+    const deviceMarkers = device && !startupCache && durationSec > 0 && (hotCues.length || memoryCues?.length);
+    const paint = (entry: { bitmap: CanvasImageSource } | null) => {
       const canvas = ref.current;
-      if (!canvas || cancelled || !painted.current) return;
-      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-      painted.current = null;
-    };
-    const paint = (entry: { bitmap: CanvasImageSource }) => {
-      const canvas = ref.current;
-      if (!canvas || cancelled) return;
+      const showMarkers = entry || deviceMarkers;
+      if (!canvas || cancelled || (!showMarkers && !painted.current)) return;
       const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(entry.bitmap, 0, 0, canvas.width, canvas.height);
-      painted.current = key;
+      if (!ctx && showMarkers) return;
+      painted.current = showMarkers ? key : null;
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      if (!ctx || !showMarkers) return;
+      if (entry) ctx.drawImage(entry.bitmap, 0, 0, canvas.width, canvas.height);
       // A cue without a colour of its own takes its slot's HOT CUE color
       // default, as rekordbox's row preview does.
       const badges = hotCues.map(([letter, at, colour, loop]) =>
@@ -230,8 +230,7 @@ export const WaveformPreview = memo(function WaveformPreview({
       timer = window.setTimeout(() => {
         void load(trackId, key, width, height, dpr, palette, half).then((rendered) => {
           if (current !== revision) return;
-          if (rendered) paint(rendered);
-          else clear();
+          paint(rendered);
         });
       }, SETTLE_MS);
     };
@@ -240,7 +239,7 @@ export const WaveformPreview = memo(function WaveformPreview({
     visibleRows.set(trackId, listeners);
     // The canvas survives palette/track changes. Its previous pixels must
     // not stand in for a different format while that request is unavailable.
-    if (painted.current !== key) clear();
+    if (painted.current !== key) paint(null);
     refresh();
 
     return () => {
@@ -249,7 +248,7 @@ export const WaveformPreview = memo(function WaveformPreview({
       listeners.delete(refresh);
       if (listeners.size === 0) visibleRows.delete(trackId);
     };
-  }, [trackId, width, height, hotCues, memoryCues, memoryCueColours, durationSec, palette, half, hotCueColor, startupCache]);
+  }, [trackId, width, height, hotCues, memoryCues, memoryCueColours, durationSec, palette, half, hotCueColor, startupCache, device]);
 
   const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
   return (
