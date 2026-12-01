@@ -1754,6 +1754,7 @@ pub async fn device_sync_state(state: State<'_, Arc<AppState>>, path: String) ->
         if !mount.is_dir() {
             return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
         }
+        let libraries = crate::usb_import::library_trees(mount)?;
         let record = rbl_export::sync_record::read(mount);
         // Only read when there is a record to match it against.
         let db_id = if record.is_some() {
@@ -1794,7 +1795,7 @@ pub async fn device_sync_state(state: State<'_, Arc<AppState>>, path: String) ->
         Ok(DeviceSyncStateDto {
             selected,
             on_device: playlists_on_device(mount),
-            libraries: crate::usb_import::library_trees(mount)?,
+            libraries,
             automatic: ours.is_some_and(|r| r.automatic),
         })
     })

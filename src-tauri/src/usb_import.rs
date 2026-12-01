@@ -105,7 +105,8 @@ fn within_usb_path(root: &Path, path: &Path) -> AppResult<PathBuf> {
 }
 
 pub fn library_trees(root: &Path) -> AppResult<Vec<DeviceLibraryTreeDto>> {
-    let export = rbl_devices::settings::export_root(root);
+    let name = rbl_export::export_root_name(root).map_err(|e| crate::device_library::device_error(&e))?;
+    let export = root.join(name);
     let mut libraries = Vec::new();
     let pdb = export.join("rekordbox/export.pdb");
     if pdb.exists() {
@@ -200,15 +201,22 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
     rbl_devices::settings::recover(root)
         .map_err(|e| err(format!("Could not recover an interrupted export before importing: {e}")))?;
     let _device_read = rbl_core::durable::read_lock(root).map_err(err)?;
+    let history_only = history && !cues && !ratings && !settings;
+    let name = rbl_export::export_root_name(root).map_err(|e| {
+        if history_only {
+            err(format!("Could not read play history: {e}"))
+        } else {
+            crate::device_library::device_error(&e)
+        }
+    })?;
+    let export = root.join(name);
     let _gate = state.edit_gate.lock();
     let _files = state.analysis_write.lock();
     let mut report = ImportReport::default();
     let location = state.location()?;
     crate::file_journal::recover(state.backup_dir(), &location)?;
     recover_stale_stages(state.backup_dir())?;
-    let export = rbl_devices::settings::export_root(root);
     let one_path = export.join("rekordbox/exportLibrary.db");
-    let history_only = history && !cues && !ratings && !settings;
     let one = if !history_only && one_path.exists() { Some(rbl_onelibrary::ExportLibrary::open_read_only(&one_path).map_err(err)?) } else { None };
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
     // USB id -> master id, analysis path. masterDbId prevents importing another library's ids.
@@ -1873,6 +1881,65 @@ mod tests {
         }
         builder.finish("Playlist 1 HFS+", "2026-10-09", 0).unwrap();
         (state, location, usb, tracks)
+    }
+
+    #[test]
+    fn cue_import_refuses_two_populated_roots_before_opening_the_library_writer() {
+        use rusqlite::OptionalExtension;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let location = state.location().unwrap();
+        let target = local_analysis_for(&state, &location, 1).remove(0);
+        let id = rbl_db::fixture::track_id(0);
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        std::fs::create_dir(&usb).unwrap();
+        assert!(library_trees(&usb).unwrap().is_empty());
+        for (name, cue_ms, grid_ms) in [("PIONEER", 2000, 250_u32), (".PIONEER", 3000, 750)] {
+            let catalog = usb.join(name).join("rekordbox/exportLibrary.db");
+            let analysis = format!("/{name}/USBANLZ/P000/00000001/ANLZ0000.DAT");
+            let dat = usb.join(analysis.trim_start_matches('/'));
+            std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+            write_stick(dat.parent().unwrap(), &[stick_cue(1, cue_ms, None, 22, "")]);
+            let mut file = rbl_anlz::Anlz::read(&dat).unwrap();
+            let grid = file.sections.iter_mut().find(|section| section.tag.0 == *b"PQTZ").unwrap();
+            grid.payload[4..8].copy_from_slice(&grid_ms.to_be_bytes());
+            std::fs::write(dat, file.to_bytes()).unwrap();
+            let mut builder = rbl_onelibrary::build::Builder::create(&catalog).unwrap();
+            builder.add_track(&rbl_onelibrary::build::Track {
+                content_id: 1, master_db_id: i64::try_from(db_id).unwrap(), master_content_id: id.parse().unwrap(),
+                title: "Same track".into(), path: "/Contents/a.mp3".into(), analysis_path: analysis,
+                ..Default::default()
+            }).unwrap();
+            builder.finish(name, "2026-11-30", 0).unwrap();
+        }
+
+        let read_cue = || state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT InMsec FROM djmdCue WHERE ContentID=?1 AND Kind=1 AND rb_local_deleted=0",
+            [&id], |row| row.get::<_, i64>(0),
+        ).optional()?)).unwrap();
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let before = (read_cue(), std::fs::read(&target).unwrap(), state.writer_opens());
+        let refused = import(&state, &editor, &usb, true, false, false, false);
+        let after = (read_cue(), std::fs::read(&target).unwrap(), state.writer_opens());
+        let after_grid = rbl_anlz::Anlz::read(&target).unwrap().beat_grid().unwrap()[0].time_ms;
+        assert!(refused.is_err() && after == before,
+            "two populated roots must refuse before writing; success={}, cue={:?}, grid={after_grid}, writer opens {} -> {}",
+            refused.is_ok(), after.0, before.2, after.2);
+        let error = refused.err().unwrap();
+        assert!(error.message.contains("Both PIONEER and .PIONEER contain libraries"), "{error}");
+        let history_error = import(&state, &editor, &usb, false, true, false, false).err().unwrap();
+        assert!(history_error.message.contains("Could not read play history")
+            && history_error.message.contains("Both PIONEER and .PIONEER contain libraries"), "{history_error}");
+        let tree_error = library_trees(&usb).err().unwrap();
+        assert!(tree_error.message.contains("Both PIONEER and .PIONEER contain libraries"), "{tree_error}");
+
+        std::fs::rename(usb.join("PIONEER"), usb.join("separate-standard")).unwrap();
+        assert_eq!(library_trees(&usb).unwrap().len(), 1);
+        let imported = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!((imported.tracks, read_cue()), (1, Some(3000)));
+        assert_eq!(rbl_anlz::Anlz::read(&target).unwrap().beat_grid().unwrap()[0].time_ms, 750);
     }
 
     #[test]
