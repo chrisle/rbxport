@@ -1325,6 +1325,19 @@ pub async fn export_playlist<R: tauri::Runtime>(
         reservation.xdj_r1_support = xdj_r1_support.unwrap_or(false);
         let selection = playlist_export_selection(&state, &library, &share, destination, &playlist, delete_unlisted_music.unwrap_or(false))?;
         write_export_registered(&progress_app, destination, &selection, defaults.as_ref(), compatibility_format, &reservation)
+            .inspect_err(|error| {
+                if matches!(error.kind, ErrorKind::Cancelled) {
+                    return;
+                }
+                let disk = rbl_devices::survey::disk_holding(destination);
+                tracing::warn!(
+                    observed_mount = disk.as_ref().map_or("unknown", |d| d.mount_point.as_str()),
+                    observed_file_system = disk.as_ref().map_or("unknown", |d| d.file_system.as_str()),
+                    error = %error,
+                    detail = error.detail.as_deref().unwrap_or(""),
+                    "direct playlist export failed"
+                );
+            })
     })
     .await?;
 
