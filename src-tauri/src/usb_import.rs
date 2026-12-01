@@ -305,14 +305,26 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                     }
                 }
             };
-            let source_ext = companion
-                .map(|path| read_import_anlz(&within_usb_path(root, &path)?, "USB", "EXT", id))
+            let source_ext = companion.as_ref()
+                .map(|path| read_import_anlz(&within_usb_path(root, path)?, "USB", "EXT", id))
                 .transpose()?;
             let has_source_ext = source_ext.is_some();
             let source_cues = source_ext.as_ref().unwrap_or(&source_dat);
             let grid_only = source_cues.section(b"PCO2").is_none();
             if grid_only {
-                if has_source_ext { report.skipped += 1; continue; }
+                if let (Some(ext), Some(path)) = (&source_ext, &companion) {
+                    // A known legacy EXT allows only a grid update. Keep
+                    // refusing blank and malformed companions.
+                    if ext.section(b"PCOB").is_none()
+                        || crate::device_library::legacy_device_cues(&source_dat, ext).is_none()
+                    {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    if !std::fs::symlink_metadata(path).map_err(err)?.file_type().is_file() {
+                        return Err(err("Legacy grid import requires a plain EXT file"));
+                    }
+                }
                 if !std::fs::symlink_metadata(&source_path).map_err(err)?.file_type().is_file() {
                     return Err(err("Legacy grid import requires a plain DAT file"));
                 }
@@ -458,7 +470,7 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
             report.warnings.push(format!("Skipped {unavailable_grid_identity} DAT-only grid import(s) because local file identity could not be established."));
         }
         if grid_only_tracks > 0 {
-            report.warnings.push(format!("USB EXT is missing for {grid_only_tracks} track(s); their DAT beat grids were considered without importing legacy cue data."));
+            report.warnings.push(format!("Considered DAT beat grids for {grid_only_tracks} track(s) without complete USB cue data. Local cues were kept."));
         }
         // All tracks passed preflight before the first write. Reload only a
         // bounded batch of staged output, sharing its database writer (#794).
@@ -2359,7 +2371,7 @@ mod tests {
 
     // A valid legacy DAT is independent grid authority, not authority to
     // delete or reconstruct richer local cues omitted from that projection.
-    fn legacy_dat_grid_only_case(raw_tempo: u16) {
+    fn legacy_dat_grid_only_case(raw_tempo: u16, legacy_companion: bool) {
         let dir = tempfile::tempdir().unwrap();
         let (state, location, usb, tracks) = library_and_stick(dir.path());
         let id = rbl_db::fixture::track_id(0);
@@ -2393,7 +2405,18 @@ mod tests {
             "SELECT BPM, COALESCE(rb_local_usn,0), CAST(COALESCE(AnalysisUpdated,'') AS TEXT) FROM djmdContent WHERE ID=?1",
             [&id], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))?)).unwrap();
         let row_before = snapshot();
-        std::fs::remove_file(source.with_extension("EXT")).unwrap();
+        let companion = source.with_extension("EXT");
+        let legacy_ext = if legacy_companion {
+            let mut ext = rbl_anlz::Anlz::read(&companion).unwrap();
+            ext.sections.retain(|section| section.tag.0 != *b"PCO2");
+            assert_eq!(ext.legacy_cue_entries().iter().map(|entry| entry.hot_cue).collect::<Vec<_>>(), [5]);
+            let bytes = ext.to_bytes();
+            std::fs::write(&companion, &bytes).unwrap();
+            Some(bytes)
+        } else {
+            std::fs::remove_file(&companion).unwrap();
+            None
+        };
         let mut legacy = rbl_anlz::Anlz::read(&source).unwrap();
         let grid = legacy.sections.iter_mut().find(|section| section.tag.0 == *b"PQTZ").unwrap();
         grid.payload[2..4].copy_from_slice(&raw_tempo.to_be_bytes());
@@ -2409,7 +2432,7 @@ mod tests {
         let imported = import(&state, &editor, &usb, true, false, false, false).unwrap();
         assert_eq!(cue_rows(), cues_before, "every local cue ID/value must survive grid-only import");
         assert_eq!((imported.tracks, imported.skipped), (1, tracks - 1),
-            "valid legacy DAT grid must not be skipped merely because EXT is absent");
+            "valid legacy DAT grid must not be skipped without modern cues");
         let after = rbl_anlz::Anlz::read(&target).unwrap();
         assert_eq!(after.section(b"PQTZ"), legacy.section(b"PQTZ"), "copy the exact grid including its signed offset");
         assert_eq!(after.sections.iter().filter(|s| s.is_cue_list()).collect::<Vec<_>>(),
@@ -2430,17 +2453,26 @@ mod tests {
         assert_eq!(std::fs::read(target.with_extension("EXT")).unwrap(), ext_before);
         assert_eq!(std::fs::read(&source).unwrap(), legacy_bytes);
         assert_eq!(std::fs::read(&usb_database).unwrap(), database_before);
-        assert!(!source.with_extension("EXT").exists(), "import never creates files on USB");
+        if let Some(bytes) = legacy_ext {
+            assert_eq!(std::fs::read(companion).unwrap(), bytes);
+        } else {
+            assert!(!companion.exists(), "import never creates files on USB");
+        }
     }
 
     #[test]
     fn legacy_dat_grid_only_preserves_all_cue_identity_and_offset() {
-        legacy_dat_grid_only_case(13000);
+        legacy_dat_grid_only_case(13000, false);
     }
 
     #[test]
     fn legacy_dat_grid_only_preserves_zero_tempo_and_noop() {
-        legacy_dat_grid_only_case(0);
+        legacy_dat_grid_only_case(0, false);
+    }
+
+    #[test]
+    fn legacy_dat_grid_only_accepts_present_legacy_cue_lists() {
+        legacy_dat_grid_only_case(13000, true);
     }
 
     #[allow(clippy::too_many_lines, reason = "one generated import checks framing, ordered publication, repair and repeat on the same library")]
@@ -2679,9 +2711,22 @@ mod tests {
         }
     }
 
+    fn legacy_ext_fixture(malformed_count: bool) -> Vec<u8> {
+        let mut ext = rbl_anlz::AnlzBuilder::new();
+        ext.path("/usb.mp3");
+        for mut section in rbl_anlz::cues::sections(&[stick_cue(6, 500, None, 0, "")], true) {
+            if section.tag.0 != *b"PCOB" { continue; }
+            if malformed_count && !section.payload.is_empty() {
+                section.header[6..8].copy_from_slice(&2_u16.to_be_bytes());
+            }
+            ext.copy_section(&section);
+        }
+        ext.finish()
+    }
+
     #[test]
-    fn legacy_dat_grid_only_does_not_fallback_for_present_companions() {
-        for companion in ["empty", "corrupt", "directory", "mixed_case", "ambiguous"] {
+    fn legacy_dat_grid_only_does_not_fallback_for_unrecognized_or_invalid_companions() {
+        for companion in ["empty", "corrupt", "directory", "mixed_case", "ambiguous", "bad_legacy_count"] {
             let dir = tempfile::tempdir().unwrap();
             let (state, _location, usb, local, source) = legacy_grid_control_fixture(dir.path());
             let before = std::fs::read(&local).unwrap();
@@ -2692,6 +2737,7 @@ mod tests {
             match companion {
                 "empty" => std::fs::write(source.with_extension("EXT"), &empty).unwrap(),
                 "corrupt" => std::fs::write(source.with_extension("EXT"), b"invalid").unwrap(),
+                "bad_legacy_count" => std::fs::write(source.with_extension("EXT"), legacy_ext_fixture(true)).unwrap(),
                 "directory" => std::fs::create_dir(source.with_extension("EXT")).unwrap(),
                 "mixed_case" => std::fs::write(source.with_extension("eXt"), &empty).unwrap(),
                 "ambiguous" => {
@@ -2710,12 +2756,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn legacy_dat_grid_only_refuses_named_dat_alias_and_dangling_ext() {
-        for alias in [false, true] {
+    fn legacy_dat_grid_only_refuses_dat_and_ext_aliases() {
+        for alias in ["dat", "missing_ext", "legacy_ext"] {
             let dir = tempfile::tempdir().unwrap();
             let (state, _location, usb, local, source) = legacy_grid_control_fixture(dir.path());
             let before = std::fs::read(&local).unwrap();
-            if alias {
+            if alias == "legacy_ext" {
+                let actual = source.with_file_name("actual.EXT");
+                std::fs::write(&actual, legacy_ext_fixture(false)).unwrap();
+                std::os::unix::fs::symlink(&actual, source.with_extension("EXT")).unwrap();
+            } else if alias == "dat" {
                 let actual = source.with_file_name("actual.DAT");
                 std::fs::rename(&source, &actual).unwrap();
                 std::os::unix::fs::symlink(&actual, &source).unwrap();

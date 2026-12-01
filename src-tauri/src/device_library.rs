@@ -955,7 +955,7 @@ fn prepare_stick_analysis(
         cues = match ext.as_ref() {
             None => dat.legacy_cue_entries(),
             Some(ext) if ext.section(b"PCO2").is_some() => ext.cue_entries(),
-            Some(ext) => legacy_first_copy_cues(&dat, ext).unwrap_or_default(),
+            Some(ext) => legacy_device_cues(&dat, ext).unwrap_or_default(),
         };
         let ppth = rbl_anlz::share_tree_ppth(&copy.to_string_lossy());
         files.push(("DAT", dat.with_path(&ppth)));
@@ -980,7 +980,7 @@ fn prepare_stick_analysis(
 /// empty PCO2. Stock first-copy loading reads these two legacy layers before
 /// looking up optional extended cue details (`load_exported_info` @0x101620b50,
 /// @0x101620bd8 and @0x1016216e0, rekordbox 7.2.19 macOS arm64).
-fn legacy_first_copy_cues(
+pub(crate) fn legacy_device_cues(
     dat: &rbl_anlz::Anlz,
     ext: &rbl_anlz::Anlz,
 ) -> Option<Vec<rbl_anlz::CueEntry>> {
