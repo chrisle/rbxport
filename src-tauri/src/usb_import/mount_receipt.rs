@@ -3,7 +3,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rbl_db::{write::Writer, DbError, Result};
+use rbl_db::{
+    write::{UsbHistoryWrite, Writer},
+    DbError, Result,
+};
 use rbl_export::snapshot::{History, HistoryFormat, HistorySource};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +32,8 @@ struct Receipt {
     uuid: String,
     observed: Vec<Observation>,
     issued: BTreeSet<String>,
+    #[serde(default)]
+    original_legacy_uuid: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,6 +118,10 @@ impl Store {
             uuid,
             observed,
             issued: BTreeSet::new(),
+            original_legacy_uuid: slots
+                .iter()
+                .all(|(_, matched, _)| matched.is_some())
+                .then(|| legacy_uuid.clone()),
         };
 
         let _lease = lock_collection(&self.collection_folder)?;
@@ -142,9 +151,10 @@ impl Store {
             {
                 return Err(conflict());
             }
-            if receipt.observed != proposed.observed {
-                // A longer source can also be a different session that
-                // reused the same raw ID. A matching prefix cannot add rows.
+            let extending = receipt.observed != proposed.observed;
+            if extending && !legacy_append(&receipt, &proposed) {
+                // A matching prefix alone is insufficient to extend a
+                // partial receipt or one seen under another legacy identity.
                 let complete = complete_tracks(tracks)?;
                 let result =
                     writer.verify_usb_history_repeat(&receipt.uuid, &legacy_uuid, &complete)?;
@@ -156,7 +166,17 @@ impl Store {
             self.remember_aliases(writer, &proposed, aliases)?;
             proposed.display_name.clone_from(&receipt.display_name);
             proposed.issued.clone_from(&receipt.issued);
-            return import_with_receipt(writer, &path, &proposed, &legacy_uuid, &mut slots, false);
+            proposed
+                .original_legacy_uuid
+                .clone_from(&receipt.original_legacy_uuid);
+            let mode = if extending {
+                UsbHistoryWrite::Append {
+                    existing_prefix: receipt.observed.len(),
+                }
+            } else {
+                UsbHistoryWrite::Existing
+            };
+            return import_with_receipt(writer, &path, &proposed, &legacy_uuid, &mut slots, mode);
         }
 
         if let Some(alias) = self.existing_alias_target(writer, &proposed, aliases)? {
@@ -184,7 +204,10 @@ impl Store {
             return Ok(result);
         }
         if native_history_exists(writer, &legacy_uuid)? {
-            return Err(conflict());
+            // Keep the established path for a fully matched old receipt,
+            // without adopting it as a stable identity across mounts.
+            let complete = complete_tracks(tracks)?;
+            return writer.import_usb_history(&legacy_name, &legacy_uuid, &complete);
         }
         let ambiguous: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE Name=?1 AND ParentID='root' AND Attribute=0)",
@@ -199,7 +222,14 @@ impl Store {
         let new_alias_markers = self.remember_aliases(writer, &proposed, aliases)?;
         let new_marker = guard_legacy(&marker, &proposed.uuid)?;
         let new_seen = guard_seen(seen.as_deref(), &proposed.uuid)?;
-        let result = import_with_receipt(writer, &path, &proposed, &legacy_uuid, &mut slots, true);
+        let result = import_with_receipt(
+            writer,
+            &path,
+            &proposed,
+            &legacy_uuid,
+            &mut slots,
+            UsbHistoryWrite::Create,
+        );
         if matches!(&result, Err(DbError::Conflict(_))) {
             // The immediate transaction refused before writing any rows.
             // Preserve the intent for other errors with an uncertain outcome.
@@ -249,18 +279,14 @@ impl Store {
         legacy_uuid: &str,
         marker: &Path,
     ) -> Result<usize> {
-        if alias.primary == proposed.source || alias.observed != proposed.observed {
+        if alias.primary == proposed.source {
             return Err(conflict());
         }
         let (primary_uuid, _) = self.source_identity(alias.primary);
         check_legacy_guard(marker, &primary_uuid)?;
         let primary_path = self.receipt_path(alias.primary);
-        let receipt = recover_attempt(writer, &primary_path, &primary_uuid)?
-            .filter(|receipt| {
-                receipt.source == alias.primary
-                    && receipt.uuid == primary_uuid
-                    && receipt.observed == alias.primary_observed
-            })
+        let mut receipt = recover_attempt(writer, &primary_path, &primary_uuid)?
+            .filter(|receipt| receipt.source == alias.primary && receipt.uuid == primary_uuid)
             .ok_or_else(conflict)?;
         let seen = self
             .volume
@@ -268,12 +294,25 @@ impl Store {
             .map(|volume| seen_source(&self.collection_folder, volume, proposed.source));
         guard_legacy(marker, &primary_uuid)?;
         guard_seen(seen.as_deref(), &primary_uuid)?;
-        if siblings.iter().any(|&(source, recordings)| {
-            source_key(source) == alias.primary
-                && observations(source, recordings) == receipt.observed
-        }) {
-            // A dual read can backfill the original slots through their own
-            // source. An alias observed alone can only verify an exact repeat.
+        if let Some((source, recordings)) = siblings
+            .iter()
+            .find(|(source, _)| source_key(source) == alias.primary)
+        {
+            let current = observations(source, recordings);
+            let mode = if current == receipt.observed {
+                UsbHistoryWrite::Existing
+            } else if current.starts_with(&receipt.observed)
+                && legacy_append(&receipt, proposed)
+                && current.iter().all(|entry| entry.2.is_some())
+            {
+                UsbHistoryWrite::Append {
+                    existing_prefix: receipt.observed.len(),
+                }
+            } else {
+                return Err(conflict());
+            };
+            // Only a co-observed original can supply the slot identities.
+            receipt.observed = current;
             let mut slots = observed_slots(&receipt.uuid, &receipt.observed, tracks)?;
             return import_with_receipt(
                 writer,
@@ -281,10 +320,13 @@ impl Store {
                 &receipt,
                 legacy_uuid,
                 &mut slots,
-                false,
+                mode,
             );
         }
-        if proposed.observed.iter().any(|entry| entry.2.is_none()) {
+        if !proposed.observed.starts_with(&alias.observed)
+            || !receipt.observed.starts_with(&alias.primary_observed)
+            || proposed.observed.iter().any(|entry| entry.2.is_none())
+        {
             return Err(conflict());
         }
         let complete = complete_tracks(tracks)?;
@@ -377,6 +419,11 @@ impl Store {
     }
 }
 
+fn legacy_append(previous: &Receipt, current: &Receipt) -> bool {
+    previous.original_legacy_uuid.is_some()
+        && previous.original_legacy_uuid == current.original_legacy_uuid
+}
+
 fn native_history_exists(writer: &Writer, uuid: &str) -> rusqlite::Result<bool> {
     writer.library().connection().query_row(
         "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE UUID=?1)",
@@ -429,7 +476,7 @@ fn import_with_receipt(
     receipt: &Receipt,
     alternate_uuid: &str,
     slots: &mut [(String, Option<String>, bool)],
-    allow_create: bool,
+    mode: UsbHistoryWrite,
 ) -> Result<usize> {
     for (uuid, _, may_insert) in slots.iter_mut() {
         *may_insert = !receipt.issued.contains(uuid);
@@ -441,7 +488,7 @@ fn import_with_receipt(
         &receipt.uuid,
         alternate_uuid,
         slots,
-        allow_create,
+        mode,
         |before, written, additions, prior_parent| {
             let mut receipt = receipt.clone();
             receipt
@@ -746,6 +793,7 @@ mod tests {
             uuid: uuid.into(),
             observed: vec![(Some(1), 1, None)],
             issued: BTreeSet::from([slot.to_owned()]),
+            original_legacy_uuid: None,
         };
         let record = |before,
                       written,
@@ -769,7 +817,7 @@ mod tests {
             uuid,
             "legacy",
             &tracks,
-            true,
+            UsbHistoryWrite::Create,
             |before, written, additions, parent| {
                 record(before, written, additions, parent)?;
                 Err(io::Error::other("interrupted before native commit").into())
@@ -798,7 +846,7 @@ mod tests {
                     uuid,
                     "legacy",
                     &tracks,
-                    true,
+                    UsbHistoryWrite::Create,
                     |before, written, additions, parent| record(before, written, additions, parent)
                         .map_err(Into::into),
                 )
@@ -818,7 +866,7 @@ mod tests {
                     uuid,
                     "legacy",
                     &tracks,
-                    false,
+                    UsbHistoryWrite::Existing,
                     |_, _, _, _| panic!("unchanged retry must not start a second native commit"),
                 )
                 .unwrap(),
@@ -865,7 +913,7 @@ mod tests {
             uuid,
             "legacy",
             &more,
-            false,
+            UsbHistoryWrite::Existing,
             |before, written, additions, parent| {
                 save(
                     &attempt_path(&path),
@@ -1289,6 +1337,144 @@ mod tests {
         );
         assert_eq!(plays(&writer).len(), count_before_switch);
 
+        let continuing = Store::new(
+            &root,
+            &location.master_db,
+            db_id,
+            None,
+            "continuing epoch",
+            "continuing mount".into(),
+        );
+        assert_eq!(
+            continuing
+                .import(&mut writer, &session, &source, &recordings, &[], &complete)
+                .unwrap(),
+            3,
+        );
+        let initial = plays(&writer);
+        let detached = Store::new(
+            &root,
+            &location.master_db,
+            db_id,
+            None,
+            "continuing epoch",
+            "another mount".into(),
+        );
+        assert!(matches!(
+            detached.import(
+                &mut writer,
+                &session,
+                &changed_source,
+                &recordings,
+                &[],
+                &longer
+            ),
+            Err(DbError::Conflict(_))
+        ));
+        assert_eq!(plays(&writer), initial);
+        assert_eq!(
+            continuing
+                .import(
+                    &mut writer,
+                    &session,
+                    &changed_source,
+                    &recordings,
+                    &[],
+                    &longer
+                )
+                .unwrap(),
+            1,
+        );
+        assert_eq!(
+            continuing
+                .import(
+                    &mut writer,
+                    &session,
+                    &changed_source,
+                    &recordings,
+                    &[],
+                    &longer
+                )
+                .unwrap(),
+            0,
+        );
+        assert_eq!(plays(&writer).len(), initial.len() + 1);
+
+        let legacy_first = Store::new(
+            &root,
+            &location.master_db,
+            db_id,
+            None,
+            "dual continuing epoch",
+            "dual mount".into(),
+        );
+        let mut original_legacy = HistorySource {
+            format: HistoryFormat::DeviceLibrary,
+            session_id: source.session_id,
+            plays: source.plays.clone(),
+        };
+        assert_eq!(
+            legacy_first
+                .import(
+                    &mut writer,
+                    &session,
+                    &original_legacy,
+                    &recordings,
+                    &[],
+                    &complete
+                )
+                .unwrap(),
+            3,
+        );
+        let legacy_receipt = source_key(&original_legacy);
+        original_legacy.plays.clone_from(&changed_source.plays);
+        let dual_extended = [(&original_legacy, &recordings)];
+        assert_eq!(
+            legacy_first
+                .import(
+                    &mut writer,
+                    &session,
+                    &changed_source,
+                    &recordings,
+                    &dual_extended,
+                    &longer
+                )
+                .unwrap(),
+            1,
+        );
+        let (uuid, _) = legacy_first.source_identity(legacy_receipt);
+        let id: String = writer
+            .library()
+            .connection()
+            .query_row("SELECT ID FROM djmdHistory WHERE UUID=?1", [&uuid], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            writer.remove_from_history(&id, &tracks[1..2]).unwrap().rows,
+            1
+        );
+        let edited = plays(&writer);
+        original_legacy.plays.push(HistoryPlay {
+            ordinal: Some(5),
+            content_id: 3,
+        });
+        changed_source.plays.clone_from(&original_legacy.plays);
+        longer.push(Some(rbl_db::fixture::track_id(2)));
+        let dual_grown = [(&original_legacy, &recordings)];
+        assert!(matches!(
+            legacy_first.import(
+                &mut writer,
+                &session,
+                &changed_source,
+                &recordings,
+                &dual_grown,
+                &longer
+            ),
+            Err(DbError::Conflict(_))
+        ));
+        assert_eq!(plays(&writer), edited);
+
         let (legacy_name, legacy_uuid) = legacy_key("reused mount", &session);
         assert_eq!(
             writer
@@ -1305,13 +1491,20 @@ mod tests {
             "reused mount".into(),
         );
         assert!(matches!(
-            fresh.import(&mut writer, &session, &source, &recordings, &[], &complete),
+            fresh.import(&mut writer, &session, &source, &recordings, &[], &partial),
             Err(DbError::Conflict(_))
         ));
+        assert_eq!(
+            fresh
+                .import(&mut writer, &session, &source, &recordings, &[], &complete)
+                .unwrap(),
+            2,
+        );
+        assert!(!fresh.receipt_path(source_key(&source)).exists());
         let count: i64 = writer.library().connection().query_row(
             "SELECT COUNT(*) FROM djmdSongHistory AS play JOIN djmdHistory AS history ON history.ID=play.HistoryID WHERE history.UUID=?1",
             [&legacy_uuid], |row| row.get(0),
         ).unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 3);
     }
 }

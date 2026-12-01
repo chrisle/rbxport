@@ -350,6 +350,13 @@ pub fn analysis_data_path(conn: &Connection, content: &str) -> Result<String> {
     }
 }
 
+/// Admission for a play-history write bound to a specific USB receipt.
+pub enum UsbHistoryWrite {
+    Create,
+    Existing,
+    Append { existing_prefix: usize },
+}
+
 /// A guarded write session.
 ///
 /// Holds the library open read-write. Every action is one immediate
@@ -4928,7 +4935,7 @@ impl Writer {
         source_uuid: &str,
         alternate_uuid: &str,
         slots: &[(String, Option<String>, bool)],
-        allow_create: bool,
+        mode: UsbHistoryWrite,
         before_commit: impl FnOnce(i64, i64, &[(String, String)], Option<(&str, Option<i64>)>) -> Result<()>,
     ) -> Result<usize> {
         let positions: std::collections::HashMap<_, _> = slots.iter()
@@ -4947,7 +4954,7 @@ impl Writer {
         let session = match find_usb_history_receipt(&tx, source_uuid, alternate_uuid)? {
             Some((_, true)) => return Ok(0),
             Some((id, false)) => Some(id),
-            None if allow_create => None,
+            None if matches!(mode, UsbHistoryWrite::Create) => None,
             None => return Err(usb_history_conflict()),
         };
 
@@ -4986,6 +4993,14 @@ impl Writer {
                 existing[index] = Some((row.get::<_, String>(0)?, position, deleted != 0));
                 let Some(next) = rows.next()? else { break; };
                 row = next;
+            }
+        }
+
+        if let UsbHistoryWrite::Append { existing_prefix } = mode {
+            if !existing.get(..existing_prefix).is_some_and(|rows| {
+                rows.iter().all(|row| matches!(row, Some((_, _, false))))
+            }) {
+                return Err(usb_history_conflict());
             }
         }
 
