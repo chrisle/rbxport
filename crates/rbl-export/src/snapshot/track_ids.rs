@@ -48,6 +48,64 @@ fn unique_audio_files(library: &Library, root: &Path) -> HashMap<FileIdentity, O
     files
 }
 
+fn owners_conflict(snapshot: &Snapshot, legacy_id: u32, one_id: u32) -> bool {
+    let legacy = snapshot
+        .legacy_identity
+        .get(&legacy_id)
+        .copied()
+        .unwrap_or_default();
+    let one = snapshot.identity.get(&one_id).copied().unwrap_or_default();
+    conflicting_owners(legacy, one)
+}
+
+// The existing Windows file identity may be nonunique on ReFS.
+#[cfg(unix)]
+fn pair_same_file_aliases(
+    snapshot: &Snapshot,
+    root: &Path,
+    legacy: &Library,
+    one: &Library,
+    one_tracks: &BTreeMap<u32, &super::Track>,
+    pairs: &mut BTreeMap<u32, u32>,
+    claimed: &mut BTreeSet<u32>,
+) {
+    let collisions: BTreeSet<_> = legacy
+        .tracks
+        .iter()
+        .filter(|track| {
+            !pairs.contains_key(&track.id)
+                && !claimed.contains(&track.id)
+                && one_tracks.get(&track.id).is_some_and(|other| {
+                    snapshot
+                        .track_identity_conflict(track, other, Some(root))
+                        .is_some()
+                })
+        })
+        .map(|track| track.id)
+        .collect();
+    // Probe file identities only if an unresolved ID collision would stop
+    // this first sync. Count both catalogs so an already paired row can
+    // still make another row's physical identity ambiguous.
+    if !collisions.is_empty() {
+        let classic_files = unique_audio_files(legacy, root);
+        for (file, one_id) in unique_audio_files(one, root) {
+            let Some(one_id) = one_id.filter(|id| collisions.contains(id)) else {
+                continue;
+            };
+            let Some(legacy_id) = classic_files.get(&file).copied().flatten() else {
+                continue;
+            };
+            if legacy_id != one_id
+                && !pairs.contains_key(&legacy_id)
+                && !owners_conflict(snapshot, legacy_id, one_id)
+            {
+                pairs.insert(legacy_id, one_id);
+                claimed.insert(one_id);
+            }
+        }
+    }
+}
+
 fn catalog_ids(library: &Library) -> Result<BTreeSet<u32>> {
     let ids: BTreeSet<_> = library.tracks.iter().map(|track| track.id).collect();
     if ids.len() != library.tracks.len() {
@@ -97,15 +155,6 @@ pub(super) fn align(
     };
     let legacy_owners = owners(&snapshot.legacy_identity, &legacy_ids);
     let one_owners = owners(&snapshot.identity, &one_ids);
-    let owners_conflict = |legacy_id, one_id| {
-        let legacy = snapshot
-            .legacy_identity
-            .get(&legacy_id)
-            .copied()
-            .unwrap_or_default();
-        let one = snapshot.identity.get(&one_id).copied().unwrap_or_default();
-        conflicting_owners(legacy, one)
-    };
     let mut pairs: BTreeMap<u32, u32> = legacy_owners
         .into_iter()
         .filter_map(|(owner, legacy)| Some((legacy?, one_owners.get(&owner).copied().flatten()?)))
@@ -128,7 +177,7 @@ pub(super) fn align(
         if pairs.contains_key(&legacy_id) || claimed.contains(&one_id) {
             continue;
         }
-        if owners_conflict(legacy_id, one_id) {
+        if owners_conflict(snapshot, legacy_id, one_id) {
             // The existing first-sync check diagnoses the aligned-ID case.
             if legacy_id == one_id {
                 continue;
@@ -140,45 +189,8 @@ pub(super) fn align(
     }
 
     let one_tracks: BTreeMap<_, _> = one.tracks.iter().map(|track| (track.id, track)).collect();
-    // The existing Windows file identity may be nonunique on ReFS.
     #[cfg(unix)]
-    {
-        let collisions: BTreeSet<_> = legacy
-            .tracks
-            .iter()
-            .filter(|track| {
-                !pairs.contains_key(&track.id)
-                    && !claimed.contains(&track.id)
-                    && one_tracks.get(&track.id).is_some_and(|other| {
-                        snapshot
-                            .track_identity_conflict(track, other, Some(root))
-                            .is_some()
-                    })
-            })
-            .map(|track| track.id)
-            .collect();
-        // Probe file identities only if an unresolved ID collision would stop
-        // this first sync. Count both catalogs so an already paired row can
-        // still make another row's physical identity ambiguous.
-        if !collisions.is_empty() {
-            let classic_files = unique_audio_files(legacy, root);
-            for (file, one_id) in unique_audio_files(one, root) {
-                let Some(one_id) = one_id.filter(|id| collisions.contains(id)) else {
-                    continue;
-                };
-                let Some(legacy_id) = classic_files.get(&file).copied().flatten() else {
-                    continue;
-                };
-                if legacy_id != one_id
-                    && !pairs.contains_key(&legacy_id)
-                    && !owners_conflict(legacy_id, one_id)
-                {
-                    pairs.insert(legacy_id, one_id);
-                    claimed.insert(one_id);
-                }
-            }
-        }
-    }
+    pair_same_file_aliases(snapshot, root, legacy, one, &one_tracks, &mut pairs, &mut claimed);
 
     let mut next = legacy_ids
         .iter()
