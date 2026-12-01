@@ -45,6 +45,7 @@ it("retires a failed read when its hook unmounts and keeps the new session usabl
   expect(latest.nodes.some(item => item.name === "New session playlist")).toBe(true);
   await act(async () => { rejectOld(new Error("Retired session read")); await Promise.resolve(); });
   expect(report).not.toHaveBeenCalled();
+  expect(latest.errors.size).toBe(0);
   expect(latest.nodes.some(item => item.name === "New session playlist")).toBe(true);
 });
 
@@ -127,4 +128,23 @@ it("reports a current read error and permits a later explicit refresh", async ()
   await act(async () => { await latest.refresh(device.path); });
   expect(latest.nodes.some(item => item.name === "Recovered playlist")).toBe(true);
   expect(latest.revision).toBe(1);
+});
+
+it("does not retain a device's error after another medium takes its mount path", async () => {
+  const read = vi.fn().mockRejectedValueOnce(new Error("Original medium read failed"))
+    .mockResolvedValue([]);
+  __setBackend({ deviceLibraries: read } as unknown as Backend);
+  render([device]); await settle();
+  act(() => latest.expand(node)); await settle();
+  expect(latest.errors.get(node.id)).toBe("Original medium read failed");
+
+  let finish!: (rows: DeviceLibrary[]) => void;
+  read.mockImplementationOnce(() => new Promise<DeviceLibrary[]>(resolve => { finish = resolve; }));
+  render([{ ...device, volumeId: "replacement-medium" }]); await settle();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(latest.errors.size).toBe(0);
+
+  await act(async () => { finish(libraries("Replacement playlist")); await Promise.resolve(); });
+  expect(latest.nodes.some(item => item.name === "Replacement playlist")).toBe(true);
+  expect(latest.errors.size).toBe(0);
 });

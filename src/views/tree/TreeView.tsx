@@ -26,6 +26,7 @@ import { runCommand } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
 import { publishTreeMenuState } from "@/lib/menuBar";
 import { deviceDropPath } from "@/lib/deviceLibrary";
+import { useTranslation } from "@/i18n";
 
 /**
  * The drag type a playlist or folder carries its id in while it is picked up,
@@ -85,6 +86,7 @@ const Row = memo(function Row({
   renaming, onRename, onRenameEnd, onRenameStart, doubleClickToEdit,
   movable, moveEdge, onMoveStart, onMoveOver, onMoveDrop, onMoveEnd,
   onEjectDevice, ejecting, deviceBusy, tracksToDevice, onDropTracksOnDevice, playlistToDevice, onDropNodeOnDevice,
+  libraryError,
 }: {
   node: TreeNode;
   selected: boolean;
@@ -134,6 +136,7 @@ const Row = memo(function Row({
   /** The stick a playlist or folder dropped here would be exported to. */
   playlistToDevice: string | null;
   onDropNodeOnDevice: ((nodeId: string, path: string) => void) | undefined;
+  libraryError: string | undefined;
 }) {
   // A history node is a session, or the year or month one is filed under —
   // one kind, told apart by whether anything sits beneath it. A month whose
@@ -214,7 +217,7 @@ const Row = memo(function Row({
     e.dataTransfer.dropEffect = "copy";
     setOver(true);
   };
-  return (
+  const item = (
     <div
       className={styles.node}
       data-selected={selected || undefined}
@@ -366,6 +369,16 @@ const Row = memo(function Row({
       ) : null}
     </div>
   );
+  return (
+    <>
+      {item}
+      {libraryError === undefined ? null : (
+        <p className={styles.libraryError} role="alert" style={{ paddingLeft: `${34 + node.depth * 20}px` }}>
+          {libraryError}
+        </p>
+      )}
+    </>
+  );
 });
 
 /** The tree kinds a right-click opens a menu over. */
@@ -383,6 +396,8 @@ const TREE_ROW_H = 25;
 
 export interface TreeViewProps {
   nodes: readonly TreeNode[];
+  /** Failures to read the current device library, keyed by device tree node ID. */
+  deviceLibraryErrors?: ReadonlyMap<string, string>;
   selectedId: string | null;
   /** The main browser's tree or the sub-browser's: whose commands it registers. */
   side?: "main" | "sub";
@@ -485,8 +500,9 @@ export const TreeView = memo(function TreeView({
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
   onEjectDevice, ejectingDeviceId, deviceBusy = false,
-  onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport,
+  onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport, deviceLibraryErrors,
 }: TreeViewProps) {
+  const t = useTranslation();
   const { advanced: { doubleClickToEdit }, view } = usePreferences();
   // Browse › FontSize and Line Space apply to the tree as they do the list.
   const listVars = browseListVars(view, TREE_ROW_H);
@@ -756,8 +772,9 @@ export const TreeView = memo(function TreeView({
       <SearchField className={styles.search} value={query} onChange={setQuery} scope={scope} onScopeChange={setScope}
         options={TREE_SEARCH_OPTIONS} menuWidth={154} label="Search library tree" scopeLabel="Tree search scope" />
       <div className={styles.nodes} role="tree" ref={list} style={listVars}>
-        {visible.map((node) => (
-          <Row
+        {visible.map((node) => {
+          const libraryError = expansion.expanded.has(node.id) ? deviceLibraryErrors?.get(node.id) : undefined;
+          return <Row
             key={node.id}
             node={node}
             selected={node.id === selectedId}
@@ -796,8 +813,9 @@ export const TreeView = memo(function TreeView({
             onDropTracksOnDevice={onDropTracksOnDevice}
             playlistToDevice={!deviceBusy && onExport ? deviceDropPath(node, "playlist") : null}
             onDropNodeOnDevice={exportDropped}
-          />
-        ))}
+            libraryError={libraryError === undefined ? undefined : t(libraryError)}
+          />;
+        })}
         {visible.length === 0 ? (
           <p className={styles.emptyNote}>Nothing here yet.</p>
         ) : null}

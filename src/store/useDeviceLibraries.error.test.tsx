@@ -39,7 +39,8 @@ it.each([
   function Probe() {
     const libraries = useDeviceLibraries(devices, report);
     return <TreeView nodes={libraries.nodes} selectedId="device:/fixture" onSelect={() => {}}
-      onExpand={libraries.expand} initialExpansion={{ collapsed: [], expanded: ["device:/fixture"] }} />;
+      onExpand={libraries.expand} deviceLibraryErrors={libraries.errors}
+      initialExpansion={{ collapsed: [], expanded: ["device:/fixture"] }} />;
   }
   const host = document.createElement("div");
   const root = createRoot(host);
@@ -51,14 +52,26 @@ it.each([
       return Promise.resolve();
     });
   };
+  vi.useFakeTimers();
   try {
     await act(() => { root.render(<Probe />); return Promise.resolve(); });
     expect(report).toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(11_000));
+    const readError = () => host.querySelector('[role="alert"]');
+    expect(readError()?.textContent).toBe("The device library could not be read or written.");
+    expect(host.querySelectorAll('[role="treeitem"]')).toHaveLength(1);
     const initialCalls = backend.deviceLibraries.mock.calls.length;
-    backend.deviceLibraries.mockResolvedValue(result);
+    let finish!: (value: DeviceLibrary[]) => void;
+    backend.deviceLibraries.mockImplementation(() => new Promise<DeviceLibrary[]>(resolve => { finish = resolve; }));
 
     await click("Collapse");
+    expect(readError()).toBeNull();
     await click("Expand");
+    expect(readError()?.textContent).toBe("The device library could not be read or written.");
+    await act(async () => {
+      finish(result);
+      await Promise.resolve();
+    });
     expect(backend.deviceLibraries).toHaveBeenCalledTimes(initialCalls + 1);
     expect(host.querySelectorAll('[data-kind="deviceLibrary"]')).toHaveLength(result.length);
 
@@ -67,5 +80,9 @@ it.each([
     expect(backend.deviceLibraries).toHaveBeenCalledTimes(initialCalls + 1);
     expect(initialCalls).toBe(1);
     expect(report).toHaveBeenCalledTimes(1);
-  } finally { act(() => root.unmount()); }
+    expect(readError()).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  }
 });

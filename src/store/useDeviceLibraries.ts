@@ -12,11 +12,13 @@ import { getBackend } from "@/ipc/client";
 import type { Device, DeviceFormat, DeviceLibrary, DevicePlaylistEdit, DevicePlaylistEditResult, TreeNode } from "@/ipc/types";
 import { withDeviceLibraries } from "@/lib/deviceLibrary";
 import { errorMessage } from "@/lib/errorMessage";
-import { deviceNodes, devicePath } from "@/lib/devices";
+import { deviceId, deviceNodes, devicePath } from "@/lib/devices";
 
 export interface DeviceLibraries {
   /** The Devices section: each stick, and under an opened one its libraries. */
   nodes: TreeNode[];
+  /** Current library-read failures, by device tree node ID. */
+  errors: ReadonlyMap<string, string>;
   /** Read the stick once, retrying a failure when the user opens it again. */
   expand: (node: TreeNode, retryFailed?: boolean) => void;
   /**
@@ -31,7 +33,11 @@ export interface DeviceLibraries {
 
 interface DeviceOwner { volumeId: string }
 interface LibraryRead { owner: DeviceOwner }
-interface LoadedLibraries { owner: DeviceOwner; libraries: readonly DeviceLibrary[] | null }
+interface LoadedLibraries {
+  owner: DeviceOwner;
+  libraries: readonly DeviceLibrary[] | null;
+  error?: string;
+}
 
 export function useDeviceLibraries(devices: readonly Device[], onError: (message: string) => void): DeviceLibraries {
   const [loaded, setLoaded] = useState<ReadonlyMap<string, LoadedLibraries>>(() => new Map());
@@ -72,17 +78,23 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
     pending.current.set(path, request);
     const isCurrent = () => current.current?.get(path) === owner && pending.current.get(path) === request;
     let found: readonly DeviceLibrary[] | null = null;
+    let failure: string | undefined;
     let published = false;
     try {
       const backend = await getBackend();
       if (!isCurrent()) return false;
       found = await backend.deviceLibraries(path);
     } catch (error) {
-      if (isCurrent()) onError(errorMessage(error));
+      if (isCurrent()) {
+        failure = errorMessage(error);
+        onError(failure);
+      }
     } finally {
       if (isCurrent()) {
         pending.current.delete(path);
-        setLoaded(previous => new Map(previous).set(path, { owner, libraries: found }));
+        setLoaded(previous => new Map(previous).set(path, {
+          owner, libraries: found, ...(failure === undefined ? {} : { error: failure }),
+        }));
         published = true;
       }
     }
@@ -137,16 +149,17 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
     if (await read(path)) setRevision((revision) => revision + 1);
   }, [read]);
 
-  const nodes = useMemo(() => {
+  const { nodes, errors } = useMemo(() => {
     const visible = new Map<string, readonly DeviceLibrary[]>();
+    const errors = new Map<string, string>();
     for (const device of devices) {
       const found = loaded.get(device.path);
-      if (found?.libraries && found.owner === owners.get(device.path) && found.owner.volumeId === device.volumeId) {
-        visible.set(device.path, found.libraries);
-      }
+      if (!found || found.owner !== owners.get(device.path) || found.owner.volumeId !== device.volumeId) continue;
+      if (found.libraries !== null) visible.set(device.path, found.libraries);
+      if (found.error !== undefined) errors.set(deviceId(device), found.error);
     }
-    return withDeviceLibraries(deviceNodes(devices), visible);
+    return { nodes: withDeviceLibraries(deviceNodes(devices), visible), errors };
   }, [devices, loaded, owners]);
 
-  return useMemo(() => ({ nodes, expand, edit, refresh, revision }), [nodes, expand, edit, refresh, revision]);
+  return useMemo(() => ({ nodes, errors, expand, edit, refresh, revision }), [nodes, errors, expand, edit, refresh, revision]);
 }

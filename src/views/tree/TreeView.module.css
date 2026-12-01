@@ -148,6 +148,14 @@
   font-size: var(--f-size-sm);
 }
 
+.libraryError {
+  margin: 0;
+  padding: 4px 8px 4px 0;
+  color: var(--c-error);
+  font-size: var(--f-size-sm);
+  overflow-wrap: anywhere;
+}
+
 /* While tracks are being dragged, only the playlist under the pointer says
    it would take them — the way the selection does. [ASSUME] the colour: no
    capture holds a drag in progress, and the selection blue is what rekordbox
