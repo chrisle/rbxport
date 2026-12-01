@@ -30,7 +30,8 @@ import { detectPlatform } from "@/lib/shortcuts";
 import { askToReplaceLists } from "@/lib/xmlImport";
 import { nodesForSource, subtreeIds, toggle, visibleNodes } from "@/lib/tree";
 import { startWindowDrag, toggleWindowMaximise } from "@/lib/windowDrag";
-import { usePreferences } from "@/store/usePreferences";
+import { PreferencesProvider, usePreferences, usePreferencesStore } from "@/store/usePreferences";
+import { useShowWindowWhenReady } from "@/lib/windowReady";
 import { useExportProgress } from "@/store/useExportProgress";
 import { canStopExport, isExportActive } from "@/lib/exportProgress";
 import { ExportProgressDetails } from "@/components/ExportProgressDetails";
@@ -1287,4 +1288,20 @@ function DeviceLibraries({ libraries }: { libraries: NonNullable<DeviceSyncState
       </details></div>
     </details>;
   })}</>;
+}
+
+/** The standalone webview mounts the same manager with shared preferences. */
+export function SyncWindow() {
+  const [ready, setReady] = useState(false);
+  useShowWindowWhenReady(ready);
+  const markReady = useCallback(() => setReady(true), []);
+  const store = usePreferencesStore();
+  const close = useCallback(() => {
+    void getBackend().then((backend) => backend.closeWindow());
+  }, []);
+  return (
+    <PreferencesProvider value={store}>
+      <SyncManager windowed onClose={close} onReady={markReady} />
+    </PreferencesProvider>
+  );
 }

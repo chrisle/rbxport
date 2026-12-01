@@ -47,7 +47,7 @@ function mount(view: ReactNode) {
 // few milliseconds.
 function secondaryWindow(): Promise<ReactNode> | null {
   if (preferences) return import("./views/settings/PreferencesWindow").then(({ PreferencesWindow }) => <PreferencesWindow />);
-  if (sync) return import("./views/sync/SyncWindow").then(({ SyncWindow }) => <SyncWindow />);
+  if (sync) return import("./views/sync/SyncManager").then(({ SyncWindow }) => <SyncWindow />);
   if (report) return import("./views/report/ReportBug").then(({ ReportWindow }) => <ReportWindow />);
   if (log) return import("./views/log/LogView").then(({ LogWindow }) => <LogWindow />);
   return null;
