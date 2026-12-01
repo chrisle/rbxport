@@ -1495,9 +1495,9 @@ export interface DevicePlaylistImportResult {
   missing: number;
   /** Files copied to the computer and added to the collection. */
   copied: number;
-  /** Of those, the tracks given the stick's BPM, key, analysis files and cues. */
+  /** Tracks given the stick's BPM, key, analysis files and cues on this attempt. */
   analysed: number;
-  /** Of those, the tracks the stick's analysis could not be given to. */
+  /** Tracks whose analysis import failed on this attempt. */
   analysisFailed: number;
   /** Nothing was imported because a track was missing and the choice was to cancel. */
   cancelled: boolean;

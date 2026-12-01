@@ -3063,10 +3063,15 @@ function AppBody() {
             said.push(result.copied === 1
               ? t("Copied {count} music file to PioneerDJ/Imported from Device.", { count: result.copied })
               : t("Copied {count} music files to PioneerDJ/Imported from Device.", { count: result.copied }));
-          } else if (result.missing > 0) {
+          } else if (missing === "matched" && result.missing > 0) {
             said.push(result.missing === 1
               ? t("{count} track is not in the collection and was left out.", { count: result.missing })
               : t("{count} tracks are not in the collection and were left out.", { count: result.missing }));
+          }
+          if (result.analysisFailed > 0) {
+            said.push(result.analysisFailed === 1
+              ? t("Could not import analysis for {count} track.", { count: result.analysisFailed })
+              : t("Could not import analysis for {count} tracks.", { count: result.analysisFailed }));
           }
           await afterWrite(said.join(" "));
         } catch (e) {

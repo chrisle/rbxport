@@ -21,6 +21,9 @@ use crate::dto::{cue_colour_css, CueDto, DeviceTrackSourceDto, RowCueDto, RowDto
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::{sort_from_wire, AppState};
 
+#[path = "device_import_retry.rs"]
+mod import_retry;
+
 // The USB browser is opened on a blocking thread. Keep companion reads bounded
 // even when a stick has corrupt file lengths or a very large playlist.
 const MAX_BROWSER_EXT_BYTES: u64 = 8 * 1024 * 1024;
@@ -540,12 +543,13 @@ pub async fn device_playlist_import_plan(
         let plan = read_plan(&reading, &path, &format, &id)?;
         let destination = copy_destination(destination.as_deref())?;
         let copies = plan.copies();
+        let (_, pending) = copy_candidates(&plan, &copies, &destination)?;
         Ok(DeviceImportPlanDto {
             name: plan.name.clone(),
             listed: count(plan.entries.len()),
             missing: count(plan.missing()),
             files: count(copies.len()),
-            bytes: copies.iter().map(|c| c.bytes).sum(),
+            bytes: pending_bytes(&pending),
             free_bytes: rbl_export::device_import::free_space(&destination).ok(),
             destination: destination.to_string_lossy().into_owned(),
         })
@@ -604,67 +608,97 @@ pub async fn device_playlist_import<R: tauri::Runtime>(
         cancelled,
     };
     let to_copy = plan.copies();
-    let (entries, copies, carried) = match missing {
-        _ if to_copy.is_empty() => (plan.matched_entries(), None, Vec::new()),
+    let (entries, copies, carried, proofs) = match missing {
+        _ if to_copy.is_empty() => (plan.matched_entries(), None, Vec::new(), HashMap::new()),
         MissingTracks::Cancel => return Ok(none(true)),
         MissingTracks::Matched => {
             let entries = plan.matched_entries();
             if entries.is_empty() {
                 return Ok(none(false));
             }
-            (entries, None, Vec::new())
+            (entries, None, Vec::new(), HashMap::new())
         }
         MissingTracks::Copy => {
             let location = state.location()?;
             if location.is_real_install && rbl_db::is_rekordbox_running() {
                 return Err(AppError::new(ErrorKind::ReadOnly, "rekordbox is running. Quit it before making changes."));
             }
-            let (entries, copies, carried) = blocking("device_playlist_import_copy", {
+            let (entries, copies, carried, proofs) = blocking("device_playlist_import_copy", {
                 let plan = plan.clone();
-                move || copy_missing(&plan, &to_copy, &copy_destination(destination.as_deref())?)
+                move || {
+                    let destination = copy_destination(destination.as_deref())?;
+                    let destination_owner = Arc::new(CopyDestination::capture(&destination).map_err(|error| {
+                        AppError::new(ErrorKind::NotFound, "That folder could not be found.").with_detail(error.to_string())
+                    })?);
+                    let (entries, copies, carried) = copy_missing_at(&plan, &to_copy, &destination, &destination_owner)?;
+                    let proofs = device_analysis_proofs(&plan, &carried);
+                    let still_connected = check_import_volume(&plan.owner, &plan.mount).and_then(|()| {
+                        destination_owner.check().map_err(|error| {
+                            AppError::new(ErrorKind::NotFound, "That folder could not be found.").with_detail(error.to_string())
+                        })
+                    });
+                    if let Err(error) = still_connected {
+                        if let Err(left) = destination_owner.roll_back(copies) {
+                            tracing::warn!(error = %left, "could not remove the copies of a failed device import");
+                        }
+                        return Err(error);
+                    }
+                    Ok((entries, (copies, destination_owner), carried, proofs))
+                }
             })
             .await?;
-            (entries, Some(copies), carried)
+            (entries, Some(copies), carried, proofs)
         }
     };
 
     let made: Arc<parking_lot::Mutex<Option<rbl_db::write::ImportedPlaylist>>> = Arc::default();
     let slot = Arc::clone(&made);
     let name = plan.name.clone();
+    let backups = state.backup_dir().to_owned();
+    let destination = copies.as_ref().map(|(_, owner)| Arc::clone(owner));
     let written = crate::commands::edit(app.clone(), state.clone(), "device_playlist_import", crate::commands::Touched::Playlists, move |w| {
-        *slot.lock() = Some(w.import_device_playlist_entries(&name, &entries)?);
+        if let Some(destination) = destination {
+            destination.check()?;
+        }
+        *slot.lock() = Some(write_device_playlist(w, &backups, &name, &entries, proofs)?);
         Ok(())
     })
     .await;
-    let made = written.and_then(|_| {
-        made.lock().take().ok_or_else(|| AppError::new(ErrorKind::Internal, "The playlist could not be imported."))
-    });
-    let made = match made {
-        Ok(made) => made,
-        Err(error) => {
-            if let Some(copies) = copies {
-                let rolled_back = blocking("device_playlist_import_roll_back", move || {
-                    copies.roll_back().map_err(|e| AppError::new(ErrorKind::Internal, "The music files could not be copied.").with_detail(e.to_string()))
-                })
-                .await;
-                if let Err(left) = rolled_back {
-                    tracing::warn!(error = %left, "could not remove the copies of a failed device import");
-                }
+    let committed = made.lock().take();
+    let made = if let Some(made) = committed {
+        // A later index refresh can fail after the playlist committed.
+        // Its tracks and pending analysis must keep their audio copies.
+        written?;
+        made
+    } else {
+        let error = written.err().unwrap_or_else(|| AppError::new(ErrorKind::Internal, "The playlist could not be imported."));
+        if let Some((copies, owner)) = copies {
+            let rolled_back = blocking("device_playlist_import_roll_back", move || {
+                owner.roll_back(copies)
+                    .map_err(|e| AppError::new(ErrorKind::Internal, "The music files could not be copied.").with_detail(e.to_string()))
+            })
+            .await;
+            if let Err(left) = rolled_back {
+                tracing::warn!(error = %left, "could not remove the copies of a failed device import");
             }
-            return Err(error);
         }
+        return Err(error);
     };
     let (mut analysed, mut analysis_failed) = (0_usize, 0_usize);
-    if !made.added.is_empty() {
+    if !carried.is_empty() {
         let added = made.added.clone();
+        let reused = made.reused.clone();
         let mount = plan.mount.clone();
+        let owner = Arc::clone(&plan.owner);
         let writing = Arc::clone(&state);
         (analysed, analysis_failed) = blocking("device_playlist_import_analysis", move || {
-            Ok(carry_all(&writing, &mount, &added, &carried))
+            Ok(carry_imported_analysis(&writing, &mount, &added, &reused, &carried, Some(&owner)))
         })
         .await?;
-        // New tracks: the collection changed as well as the tree.
-        crate::commands::reload(app, Arc::clone(&state)).await?;
+        if !made.added.is_empty() || analysed > 0 {
+            // Newly added tracks or a repaired analysis also change the collection.
+            crate::commands::reload(app, Arc::clone(&state)).await?;
+        }
     }
     tracing::info!(tracks = made.tracks, missing = plan.missing(), copied = made.added.len(), analysed, analysis_failed, "imported a device playlist");
     Ok(DeviceImportResultDto {
@@ -677,6 +711,74 @@ pub async fn device_playlist_import<R: tauri::Runtime>(
         analysed: count(analysed),
         analysis_failed: count(analysis_failed),
         cancelled: false,
+    })
+}
+
+fn device_analysis_proofs(plan: &ImportPlan, carried: &[(PathBuf, MissingFile)]) -> HashMap<PathBuf, import_retry::Source> {
+    carried.iter().filter_map(|(copy, stick)| {
+        let proof = check_import_volume(&plan.owner, &plan.mount)
+            .and_then(|()| prepare_stick_analysis(&plan.mount, "", copy, stick))
+            .and_then(|analysis| check_copy_proof(stick, copy, &analysis));
+        match proof {
+            Ok(source) => Some((copy.clone(), source)),
+            Err(error) => {
+                tracing::warn!(track = %stick.device_id, %error, "could not record the device track's original analysis");
+                None
+            }
+        }
+    }).collect()
+}
+
+fn check_copy_proof(stick: &MissingFile, copy: &Path, analysis: &PreparedDeviceAnalysis) -> AppResult<import_retry::Source> {
+    import_retry::Source::read(stick, copy, analysis)
+        .map_err(|error| AppError::new(ErrorKind::Malformed, "The device import's files could not be checked.").with_detail(error.to_string()))
+}
+
+fn check_import_volume(owner: &rbl_core::durable::VolumeIdentity, mount: &Path) -> AppResult<()> {
+    owner.check(mount).map_err(|error| {
+        AppError::new(ErrorKind::NotFound, "That device is no longer connected.").with_detail(error.to_string())
+    })
+}
+
+struct CopyDestination {
+    anchor: PathBuf,
+    owner: rbl_core::durable::VolumeIdentity,
+}
+
+impl CopyDestination {
+    fn capture(destination: &Path) -> std::io::Result<Self> {
+        let anchor = destination.ancestors().find(|path| path.is_dir()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no parent folder for the imported audio")
+        })?.to_owned();
+        let owner = rbl_core::durable::VolumeIdentity::capture(&anchor)?;
+        Ok(Self { anchor, owner })
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        self.owner.check(&self.anchor)
+    }
+
+    fn roll_back(&self, copies: rbl_export::device_import::Copies) -> std::io::Result<()> {
+        self.check()?;
+        copies.roll_back()
+    }
+}
+
+fn write_device_playlist(
+    writer: &mut rbl_db::write::Writer,
+    backups: &Path,
+    name: &str,
+    entries: &[rbl_db::write::DeviceEntry],
+    mut proofs: HashMap<PathBuf, import_retry::Source>,
+) -> rbl_db::Result<rbl_db::write::ImportedPlaylist> {
+    let library = writer.library().location().master_db.clone();
+    writer.import_device_playlist_with(name, entries, |conn, added| {
+        for (content, copy) in added {
+            if let Some(source) = proofs.remove(copy) {
+                import_retry::Receipt::save(backups, &library, conn, content, copy, source)?;
+            }
+        }
+        Ok(())
     })
 }
 
@@ -724,44 +826,44 @@ fn read_plan(state: &AppState, path: &str, format: &str, id: &str) -> AppResult<
 /// Imported from Device`), and gives the plan's entries with each missing track replaced by
 /// its copy, and each copy with the stick file it came from. On any failure
 /// the copies made so far are removed.
-fn copy_missing(
+#[cfg(test)]
+fn copy_missing(plan: &ImportPlan, files: &[MissingFile], destination: &Path) -> AppResult<CopiedEntries> {
+    let owner = CopyDestination::capture(destination).map_err(|error| {
+        AppError::new(ErrorKind::NotFound, "That folder could not be found.").with_detail(error.to_string())
+    })?;
+    copy_missing_at(plan, files, destination, &owner)
+}
+
+fn copy_missing_at(
     plan: &ImportPlan,
     to_copy: &[MissingFile],
     destination: &Path,
+    owner: &CopyDestination,
 ) -> AppResult<CopiedEntries> {
-    let bytes: u64 = to_copy.iter().map(|c| c.bytes).sum();
-    if rbl_export::device_import::free_space(destination).is_ok_and(|free| free < bytes) {
+    owner.check().map_err(|error| AppError::new(ErrorKind::NotFound, "That folder could not be found.").with_detail(error.to_string()))?;
+    let (mut copy_of, pending) = copy_candidates(plan, to_copy, destination)?;
+    let bytes = pending_bytes(&pending);
+    if bytes > 0 && rbl_export::device_import::free_space(destination).is_ok_and(|free| free < bytes) {
         return Err(AppError::new(ErrorKind::ReadOnly, "There is not enough free space to copy the music files."));
     }
     let mut copies = rbl_export::device_import::Copies::new();
-    let mut copy_of: std::collections::HashMap<PathBuf, PathBuf> = std::collections::HashMap::new();
-    for file in to_copy {
-        // Only ever a file of the stick: a library path that climbs out of
-        // it (`..`), or a link on the stick that leads elsewhere, is not
-        // copied. Walked part by part rather than canonicalized, which fails
-        // on WinFsp-style mounts.
-        if !plainly_under(&plan.mount, &file.source) {
-            if let Err(left) = copies.roll_back() {
-                tracing::warn!(error = %left, "could not remove the copies of a failed device import");
+    for (file, wanted) in pending {
+        // Earlier files in this batch can have claimed the same name.
+        if !copies.files().is_empty() {
+            if let Ok(Some(copy)) = rbl_export::device_import::Copies::existing_copy_verified(&file.source, &wanted) {
+                copy_of.insert(file.source.clone(), copy);
+                continue;
             }
-            return Err(AppError::new(ErrorKind::NotFound, "The music files could not be copied.")
-                .with_detail(format!("{} is not a file on the device", file.source.display())));
         }
-        let wanted = rbl_export::device_import::candidate(destination, &file.artist, &file.album, &file.name);
-        // A copy an earlier import made of this very file is used again,
-        // rather than a second copy and a second collection track.
-        let earlier = rbl_export::device_import::Copies::existing_copy(&file.source, &wanted).ok().flatten();
-        if let Some(at) = earlier {
-            copy_of.insert(file.source.clone(), at);
-            continue;
-        }
-        match copies.copy(&file.source, &wanted) {
-            Ok(at) => {
-                copy_of.insert(file.source.clone(), at);
+        let transfer = owner.check().and_then(|()| plan.owner.check(&plan.mount))
+            .and_then(|()| copies.copy_verified(&file.source, &wanted));
+        match transfer {
+            Ok(copy) => {
+                copy_of.insert(file.source.clone(), copy);
             }
             Err(error) => {
                 let detail = format!("{}: {error}", file.source.display());
-                if let Err(left) = copies.roll_back() {
+                if let Err(left) = owner.roll_back(copies) {
                     tracing::warn!(error = %left, "could not remove the copies of a failed device import");
                 }
                 return Err(AppError::new(ErrorKind::Internal, "The music files could not be copied.").with_detail(detail));
@@ -773,11 +875,49 @@ fn copy_missing(
         .iter()
         .filter_map(|entry| match entry {
             PlanEntry::Matched(content) => Some(rbl_db::write::DeviceEntry::Track(content.clone())),
-            PlanEntry::Missing(file) => copy_of.get(&file.source).cloned().map(rbl_db::write::DeviceEntry::File),
+            PlanEntry::Missing(file) => copy_of.get(&file.source).map(|(copy, _)| rbl_db::write::DeviceEntry::File(copy.clone())),
         })
         .collect();
-    let carried = to_copy.iter().filter_map(|file| copy_of.get(&file.source).map(|copy| (copy.clone(), file.clone()))).collect();
+    let mut seen_copies = std::collections::HashSet::new();
+    let carried = to_copy.iter().filter_map(|file| {
+        let (copy, verified) = copy_of.get(&file.source)?;
+        if !seen_copies.insert(copy) {
+            return None;
+        }
+        let mut file = file.clone();
+        file.verified_copy = Some(Box::new(verified.clone()));
+        Some((copy.clone(), file))
+    }).collect();
     Ok((entries, copies, carried))
+}
+
+type CopyCandidates<'a> = (
+    HashMap<PathBuf, (PathBuf, rbl_export::device_import::VerifiedAudio)>,
+    Vec<(&'a MissingFile, PathBuf)>,
+);
+
+fn copy_candidates<'a>(plan: &ImportPlan, files: &'a [MissingFile], destination: &Path) -> AppResult<CopyCandidates<'a>> {
+    check_import_volume(&plan.owner, &plan.mount)?;
+    let mut existing = HashMap::new();
+    let mut pending = Vec::new();
+    for file in files {
+        // Walk path components instead of canonicalizing on WinFsp mounts.
+        if !plainly_under(&plan.mount, &file.source) {
+            return Err(AppError::new(ErrorKind::NotFound, "The music files could not be copied.")
+                .with_detail(format!("{} is not a file on the device", file.source.display())));
+        }
+        let wanted = rbl_export::device_import::candidate(destination, &file.artist, &file.album, &file.name);
+        if let Ok(Some(copy)) = rbl_export::device_import::Copies::existing_copy_verified(&file.source, &wanted) {
+            existing.insert(file.source.clone(), copy);
+        } else {
+            pending.push((file, wanted));
+        }
+    }
+    Ok((existing, pending))
+}
+
+fn pending_bytes(pending: &[(&MissingFile, PathBuf)]) -> u64 {
+    pending.iter().fold(0_u64, |bytes, (file, _)| bytes.saturating_add(file.bytes))
 }
 
 const DEVICE_IMPORT_BATCH_TRACKS: usize = 32;
@@ -825,16 +965,35 @@ struct PreparedDeviceAnalysis {
     files: Vec<(&'static str, Vec<u8>)>,
     cues: Vec<rbl_anlz::CueEntry>,
     source: Vec<SourceRevision>,
+    recovery: Option<DeviceAnalysisRecovery>,
 }
 
-fn import_analysis_path(mount: &Path, relative: &Path) -> Option<PathBuf> {
-    let at = audio_path(mount, &relative.to_string_lossy());
-    let at = if at.exists() {
-        at
-    } else {
-        device::StickFiles::new(mount).locate(&relative.to_string_lossy())
+struct DeviceAnalysisRecovery {
+    receipt: import_retry::Receipt,
+    copy: PathBuf,
+    verified: rbl_export::device_import::VerifiedAudio,
+}
+
+fn import_analysis_path(mount: &Path, relative: &Path) -> AppResult<Option<PathBuf>> {
+    let relative = relative.to_string_lossy();
+    let direct = audio_path(mount, &relative);
+    let read_error = |error: std::io::Error| {
+        AppError::new(ErrorKind::Malformed, "The device's analysis could not be read.")
+            .with_detail(format!("{}: {error}", direct.display()))
     };
-    (at.is_file() && plainly_under(mount, &at)).then_some(at)
+    let (at, metadata) = match direct.symlink_metadata() {
+        Ok(metadata) => (direct, metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let fallback = device::StickFiles::new(mount).locate(&relative);
+            match fallback.symlink_metadata() {
+                Ok(metadata) => (fallback, metadata),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(read_error(error)),
+            }
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+    Ok((metadata.is_file() && plainly_under(mount, &at)).then_some(at))
 }
 
 fn import_file_revision(file: &std::fs::File) -> AppResult<ImportFileRevision> {
@@ -864,7 +1023,7 @@ fn import_analysis_revision(
     mount: &Path,
     relative: &Path,
 ) -> AppResult<Option<(PathBuf, ImportFileRevision)>> {
-    let Some(at) = import_analysis_path(mount, relative) else {
+    let Some(at) = import_analysis_path(mount, relative)? else {
         return Ok(None);
     };
     let file = std::fs::File::open(&at).map_err(|e| {
@@ -909,7 +1068,7 @@ fn prepare_stick_analysis(
 ) -> AppResult<PreparedDeviceAnalysis> {
     let mut source = Vec::new();
     let mut read = |relative: &Path| -> AppResult<Option<rbl_anlz::Anlz>> {
-        let Some(at) = import_analysis_path(mount, relative) else {
+        let Some(at) = import_analysis_path(mount, relative)? else {
             source.push((relative.to_path_buf(), None));
             return Ok(None);
         };
@@ -971,6 +1130,7 @@ fn prepare_stick_analysis(
         files,
         cues,
         source,
+        recovery: None,
     })
 }
 
@@ -1075,6 +1235,16 @@ fn write_stick_analysis(
             )
         })
         .collect();
+    if item.recovery.is_some() {
+        // A DAT-only source must not associate the new row with a foreign companion.
+        for path in [&target, &rbl_anlz::sibling(&target, "EXT"), &rbl_anlz::sibling(&target, "2EX")] {
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err(AppError::new(ErrorKind::Conflict, "The track already has files at its analysis destination.")),
+                Err(error) => return Err(AppError::new(ErrorKind::Conflict, "The track's analysis destination could not be checked.").with_detail(error.to_string())),
+            }
+        }
+    }
     let bpm_after = if item.bpm > 0 {
         item.bpm
     } else {
@@ -1118,6 +1288,7 @@ fn write_stick_analysis(
 fn apply_stick_analysis_batch(
     state: &AppState,
     mount: &Path,
+    owner: Option<&rbl_core::durable::VolumeIdentity>,
     mut batch: Vec<PreparedDeviceAnalysis>,
     counts: &mut (usize, usize),
 ) {
@@ -1137,7 +1308,8 @@ fn apply_stick_analysis_batch(
                     let item = &mut batch[next];
                     // Only metadata/identity checks here; USB payload reads
                     // happened before opening the bounded batch's writer.
-                    let result = item
+                    let result = owner.map_or(Ok(()), |owner| check_import_volume(owner, mount))
+                        .and_then(|()| item
                         .source
                         .iter()
                         .try_for_each(|(relative, expected)| {
@@ -1152,9 +1324,26 @@ fn apply_stick_analysis_batch(
                                     "The device's analysis changed during import.",
                                 ))
                             }
-                        })
+                        }))
                         .and_then(|()| {
-                            write_stick_analysis(writer, state, &location, item, &mut reconcile)
+                            if let Some(recovery) = &item.recovery {
+                                let fresh = recovery.receipt.still_fresh(
+                                    writer.library().connection(), &location.master_db, &item.content,
+                                ).map_err(crate::commands::write_error)?;
+                                if !fresh {
+                                    return Ok(false);
+                                }
+                                if !recovery.verified.still_at(&recovery.copy).unwrap_or(false) {
+                                    return Err(AppError::new(ErrorKind::Malformed, "The copied audio changed during import."));
+                                }
+                            }
+                            write_stick_analysis(writer, state, &location, item, &mut reconcile)?;
+                            if item.recovery.is_some() {
+                                if let Err(error) = import_retry::Receipt::remove(state.backup_dir(), &location.master_db, &item.content) {
+                                    tracing::warn!(track = %item.content, %error, "could not retire a completed device import analysis receipt");
+                                }
+                            }
+                            Ok(true)
                         });
                     let failed = result.is_err();
                     outcomes.push(result);
@@ -1184,7 +1373,8 @@ fn apply_stick_analysis_batch(
         let first = next - outcomes.len();
         for (item, result) in batch[first..next].iter().zip(outcomes) {
             match result {
-                Ok(()) => counts.0 += 1,
+                Ok(true) => counts.0 += 1,
+                Ok(false) => {}
                 Err(error) => {
                     counts.1 += 1;
                     tracing::warn!(track = %item.content, error = %error, "could not give an imported device track its analysis");
@@ -1196,21 +1386,61 @@ fn apply_stick_analysis_batch(
 
 /// Source preparation is bounded independently of each track's transaction.
 /// Per-track failures preserve the successful prefix and continue in order.
+#[cfg(test)]
 fn carry_all(
     state: &AppState,
     mount: &Path,
     added: &[(String, PathBuf)],
     carried: &[(PathBuf, MissingFile)],
 ) -> (usize, usize) {
+    carry_imported_analysis(state, mount, added, &[], carried, None)
+}
+
+fn carry_imported_analysis(
+    state: &AppState,
+    mount: &Path,
+    added: &[(String, PathBuf)],
+    reused: &[(String, PathBuf)],
+    carried: &[(PathBuf, MissingFile)],
+    owner: Option<&rbl_core::durable::VolumeIdentity>,
+) -> (usize, usize) {
     let mut counts = (0, 0);
     let mut batch = Vec::new();
     let mut bytes = 0_usize;
-    for (content, file) in added {
+    let mut seen = std::collections::HashSet::new();
+    let location = state.location();
+    for ((content, file), is_new) in added.iter().map(|entry| (entry, true)).chain(reused.iter().map(|entry| (entry, false))) {
+        if !seen.insert(content) {
+            continue;
+        }
         let Some((_, stick)) = carried.iter().find(|(copy, _)| copy == file) else {
             continue;
         };
-        match prepare_stick_analysis(mount, content, file, stick) {
-            Ok(item) => {
+        let prepared = location.as_ref().map_err(Clone::clone).and_then(|location| {
+            let receipt = import_retry::Receipt::load(state.backup_dir(), &location.master_db, content)
+                .map_err(|error| AppError::new(ErrorKind::Malformed, "The device import's pending analysis could not be read.").with_detail(error.to_string()))?;
+            if !is_new && receipt.is_none() {
+                return Ok(None);
+            }
+            if let Some(owner) = owner {
+                check_import_volume(owner, mount)?;
+                if receipt.is_none() {
+                    return Err(AppError::new(ErrorKind::Malformed, "The device track's original analysis could not be verified."));
+                }
+            }
+            let mut item = prepare_stick_analysis(mount, content, file, stick)?;
+            if let Some(receipt) = receipt {
+                let source = check_copy_proof(stick, file, &item)?;
+                if !receipt.is_source(file, &source) {
+                    return Err(AppError::new(ErrorKind::Malformed, "The source or copied audio changed since the device import."));
+                }
+                let verified = stick.verified_copy.as_deref().cloned().ok_or_else(|| AppError::new(ErrorKind::Malformed, "The copied audio could not be verified."))?;
+                item.recovery = Some(DeviceAnalysisRecovery { receipt, copy: file.clone(), verified });
+            }
+            Ok(Some(item))
+        });
+        match prepared {
+            Ok(Some(item)) => {
                 let size = item
                     .files
                     .iter()
@@ -1220,6 +1450,7 @@ fn carry_all(
                     apply_stick_analysis_batch(
                         state,
                         mount,
+                        owner,
                         std::mem::take(&mut batch),
                         &mut counts,
                     );
@@ -1231,21 +1462,23 @@ fn carry_all(
                     apply_stick_analysis_batch(
                         state,
                         mount,
+                        owner,
                         std::mem::take(&mut batch),
                         &mut counts,
                     );
                     bytes = 0;
                 }
             }
+            Ok(None) => {}
             Err(error) => {
-                apply_stick_analysis_batch(state, mount, std::mem::take(&mut batch), &mut counts);
+                apply_stick_analysis_batch(state, mount, owner, std::mem::take(&mut batch), &mut counts);
                 bytes = 0;
                 counts.1 += 1;
                 tracing::warn!(track = %content, error = %error, "could not give an imported device track its analysis");
             }
         }
     }
-    apply_stick_analysis_batch(state, mount, batch, &mut counts);
+    apply_stick_analysis_batch(state, mount, owner, batch, &mut counts);
     counts
 }
 
@@ -1257,6 +1490,8 @@ type CopiedEntries = (Vec<rbl_db::write::DeviceEntry>, rbl_export::device_import
 /// collection's.
 struct StickTracks {
     mount: PathBuf,
+    owner: Arc<rbl_core::durable::VolumeIdentity>,
+    format: Format,
     library: device::Library,
     /// For a Device Library track whose row does not say which desktop
     /// track it is (one written before rows carried it): the stick's
@@ -1266,6 +1501,9 @@ struct StickTracks {
 
 impl StickTracks {
     fn read(mount: &Path, format: Format) -> AppResult<Self> {
+        let owner = Arc::new(rbl_core::durable::VolumeIdentity::capture(mount).map_err(|error| {
+            AppError::new(ErrorKind::NotFound, "That device is no longer connected.").with_detail(error.to_string())
+        })?);
         let library = device::read(mount, format).map_err(|e| device_error(&e))?;
         let mut masters_by_path = std::collections::HashMap::new();
         if format == Format::DeviceLibrary && device::formats(mount).contains(&Format::OneLibrary) {
@@ -1276,7 +1514,8 @@ impl StickTracks {
                 Err(error) => tracing::warn!(device = %mount.display(), %error, "the device's OneLibrary cannot be read; Device Library tracks are matched by their own rows"),
             }
         }
-        Ok(Self { mount: mount.to_path_buf(), library, masters_by_path })
+        check_import_volume(&owner, mount)?;
+        Ok(Self { mount: mount.to_path_buf(), owner, format, library, masters_by_path })
     }
 }
 
@@ -1285,6 +1524,10 @@ impl StickTracks {
 struct MissingFile {
     /// The file on the stick.
     source: PathBuf,
+    device_id: u32,
+    device_path: String,
+    format: &'static str,
+    verified_copy: Option<Box<rbl_export::device_import::VerifiedAudio>>,
     /// Its file name, artist and album, for where the copy goes.
     name: String,
     artist: String,
@@ -1306,10 +1549,11 @@ enum PlanEntry {
 }
 
 /// What Import Playlist will write for one of a stick's playlists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct ImportPlan {
     /// Where the stick is mounted.
     mount: PathBuf,
+    owner: Arc<rbl_core::durable::VolumeIdentity>,
     /// The playlist's name on the stick.
     name: String,
     /// Its entries, in the stick's order.
@@ -1411,6 +1655,10 @@ fn plan_import(db: &rbl_db::Library, stick: &StickTracks, node: &device::Node) -
             .unwrap_or_default();
         entries.push(PlanEntry::Missing(MissingFile {
             source,
+            device_id: track.id,
+            device_path: track.path.clone(),
+            format: format_name(stick.format),
+            verified_copy: None,
             name,
             artist: track.artist.clone(),
             album: track.album.clone(),
@@ -1420,7 +1668,7 @@ fn plan_import(db: &rbl_db::Library, stick: &StickTracks, node: &device::Node) -
             analysis: track.analysis_path.clone(),
         }));
     }
-    Ok(ImportPlan { mount: stick.mount.clone(), name: node.name.clone(), entries })
+    Ok(ImportPlan { mount: stick.mount.clone(), owner: Arc::clone(&stick.owner), name: node.name.clone(), entries })
 }
 
 /// Where a track of the stick plays from: its mount point and the library's
@@ -3165,6 +3413,172 @@ mod tests {
         for format in [Format::OneLibrary, Format::DeviceLibrary] {
             copied_track_brings_the_sticks_analysis(format);
         }
+    }
+
+    #[test]
+    fn issue_568_retry_recovers_valid_analysis_after_a_temporary_destination_failure() {
+        let mut observed = Vec::new();
+        for format in [Format::OneLibrary, Format::DeviceLibrary] {
+            let rig = rig_with(analysed_on_the_stick);
+            rig.came_from_elsewhere(0);
+            let state = state_over(&rig);
+            let music = tempfile::tempdir().unwrap();
+            let destination = rbl_export::device_import::destination(music.path());
+            let stick_before = contents_under(rig.stick.path());
+            let plan = rig.plan(format, "Friday");
+            let (entries, copies, carried) = copy_missing(&plan, &plan.copies(), &destination).unwrap();
+            let proofs = device_analysis_proofs(&plan, &carried);
+            let first = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, proofs)).unwrap();
+            let (content, copy) = &first.added[0];
+            assert_eq!(copies.files(), std::slice::from_ref(copy));
+            let relative = rig.writer().analysis_data_path_for(content).unwrap();
+            let dat = rbl_anlz::resolve(&rig.location.share_root, &relative);
+            std::fs::create_dir_all(&dat).unwrap();
+            assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &first.added, &first.reused, &carried, Some(&plan.owner)), (0, 1), "{format:?}: valid source could not publish to the local DAT leaf");
+            assert!(import_retry::Receipt::load(state.backup_dir(), &rig.location.master_db, content).unwrap().is_some());
+            std::fs::remove_dir(&dat).unwrap();
+            assert!(copy.is_file(), "{format:?}: the first import committed its copied audio");
+            assert!(rig.entries(&first.id).contains(content), "{format:?}: the first import committed its playlist row");
+
+            drop(state);
+            let state = state_over(&rig);
+            let plan = rig.plan(format, "Friday");
+            let (entries, copies, carried) = copy_missing(&plan, &plan.copies(), &destination).unwrap();
+            let proofs = device_analysis_proofs(&plan, &carried);
+            let second = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, proofs)).unwrap();
+            assert!(copies.files().is_empty(), "{format:?}: retry reuses the installed audio");
+            assert_eq!(rig.entries(&second.id), rig.entries(&first.id));
+            assert!(second.added.is_empty(), "{format:?}: retry leaves the earlier row ID alone");
+            assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &second.added, &second.reused, &carried, Some(&plan.owner)), (1, 0), "{format:?}: the publication conflict was removed");
+            assert!(import_retry::Receipt::load(state.backup_dir(), &rig.location.master_db, content).unwrap().is_none());
+            assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &second.added, &second.reused, &carried, Some(&plan.owner)), (0, 0), "{format:?}: a completed receipt never applies twice");
+            assert_eq!(contents_under(rig.stick.path()), stick_before, "{format:?}: valid source is untouched");
+            let db = rbl_db::Library::open(rig.location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            let (bpm, path): (Option<i64>, Option<String>) = db.connection().query_row(
+                "SELECT BPM, AnalysisDataPath FROM djmdContent WHERE ID = ?1",
+                [content],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            observed.push((format, second.added.len(), bpm, path, dat.is_file()));
+        }
+        assert!(
+            observed.iter().all(|(_, _, bpm, path, has_dat)| *bpm == Some(12_800) && path.as_deref().is_some_and(|p| !p.is_empty()) && *has_dat),
+            "a newly copied track should regain its original BPM and DAT on a retry after the temporary destination error: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn issue_568_retry_leaves_existing_tracks_and_new_user_cues_alone() {
+        for had_receipt in [false, true] {
+            let rig = rig_with(analysed_on_the_stick);
+            rig.came_from_elsewhere(0);
+            let state = state_over(&rig);
+            let music = tempfile::tempdir().unwrap();
+            let plan = rig.plan(Format::OneLibrary, "Friday");
+            let (entries, _, carried) = copy_missing(&plan, &plan.copies(), music.path()).unwrap();
+            let proofs = if had_receipt { device_analysis_proofs(&plan, &carried) } else { HashMap::new() };
+            let first = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, proofs)).unwrap();
+            let (content, _) = &first.added[0];
+            // An older same-audio track cannot be adopted for analysis. A
+            // newly added cue also invalidates a genuinely new track's receipt.
+            if had_receipt {
+                rig.writer().add_cue(content, 0, 125).unwrap();
+            }
+            let (entries, copies, carried) = copy_missing(&plan, &plan.copies(), music.path()).unwrap();
+            let proofs = device_analysis_proofs(&plan, &carried);
+            let second = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, proofs)).unwrap();
+            assert!(copies.files().is_empty());
+            assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &second.added, &second.reused, &carried, Some(&plan.owner)), (0, 0));
+            let db = rbl_db::Library::open(rig.location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            let (path, cue): (Option<String>, Option<i64>) = db.connection().query_row(
+                "SELECT AnalysisDataPath, (SELECT MAX(InMsec) FROM djmdCue WHERE ContentID=?1) FROM djmdContent WHERE ID=?1",
+                [content], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert!(path.as_deref().is_none_or(str::is_empty));
+            assert_eq!(cue, had_receipt.then_some(125));
+        }
+    }
+
+    #[test]
+    fn issue_568_retry_keeps_successful_analysis_and_requires_the_original_bundle() {
+        let rig = rig_with(|index, track| {
+            if index < 2 {
+                analysed_on_the_stick(0, track);
+            }
+        });
+        rig.came_from_elsewhere(0);
+        rig.came_from_elsewhere(1);
+        let state = state_over(&rig);
+        let music = tempfile::tempdir().unwrap();
+        let plan = rig.plan(Format::OneLibrary, "Friday");
+        let (entries, _, carried) = copy_missing(&plan, &plan.copies(), music.path()).unwrap();
+        let proofs = device_analysis_proofs(&plan, &carried);
+        assert_eq!(proofs.len(), 2);
+        let first = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, proofs)).unwrap();
+        let source_dat = audio_path(rig.stick.path(), &carried[0].1.analysis);
+        let before = std::fs::read(&source_dat).unwrap();
+        let mut modified = rbl_anlz::parse(&before).unwrap();
+        let waveform = modified.sections.iter_mut().find(|section| &section.tag.0 == b"PWAV").unwrap();
+        waveform.payload[0] ^= 1;
+        std::fs::write(&source_dat, modified.to_bytes()).unwrap();
+        assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &first.added, &first.reused, &carried, Some(&plan.owner)), (1, 1));
+
+        let (entries, copies, carried) = copy_missing(&plan, &plan.copies(), music.path()).unwrap();
+        assert!(copies.files().is_empty());
+        let retry = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, HashMap::new())).unwrap();
+        std::fs::remove_file(&source_dat).unwrap();
+        assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &retry.added, &retry.reused, &carried, Some(&plan.owner)), (0, 1));
+        std::fs::write(&source_dat, before).unwrap();
+        assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &retry.added, &retry.reused, &carried, Some(&plan.owner)), (1, 0));
+
+        let db = rbl_db::Library::open(rig.location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        for (content, _) in first.added {
+            let (bpm, cues): (i64, i64) = db.connection().query_row(
+                "SELECT BPM, (SELECT COUNT(*) FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0) FROM djmdContent WHERE ID=?1",
+                [&content], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!((bpm, cues), (12_800, 2), "each imported cue was applied once");
+        }
+    }
+
+    #[test]
+    fn issue_568_retry_does_not_require_space_for_verified_existing_audio() {
+        let rig = rig_with(analysed_on_the_stick);
+        rig.came_from_elsewhere(0);
+        let music = tempfile::tempdir().unwrap();
+        let no_room = tempfile::tempdir().unwrap();
+        let plan = rig.plan(Format::OneLibrary, "Friday");
+        let (_, first, _) = copy_missing(&plan, &plan.copies(), music.path()).unwrap();
+        assert_eq!(first.files().len(), 1);
+        let mut files = plan.copies();
+        files[0].bytes = u64::MAX;
+        let (_, pending) = copy_candidates(&plan, &files, music.path()).unwrap();
+        assert_eq!(pending_bytes(&pending), 0);
+        let (_, reused, _) = copy_missing(&plan, &files, music.path()).unwrap();
+        assert!(reused.files().is_empty());
+        assert!(copy_missing(&plan, &files, no_room.path()).is_err());
+        assert!(contents_under(no_room.path()).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn issue_568_rollback_preserves_a_replacement_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("destination");
+        let removed = root.path().join("removed");
+        let source = root.path().join("source.wav");
+        std::fs::write(&source, b"original audio").unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let owner = CopyDestination::capture(&destination).unwrap();
+        let mut copies = rbl_export::device_import::Copies::new();
+        let target = destination.join("song.wav");
+        copies.copy(&source, &target).unwrap();
+        std::fs::rename(&destination, &removed).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(&target, b"replacement volume audio").unwrap();
+        assert!(owner.roll_back(copies).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement volume audio");
+        assert_eq!(std::fs::read(removed.join("song.wav")).unwrap(), b"original audio");
     }
 
     #[test]

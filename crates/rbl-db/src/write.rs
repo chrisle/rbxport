@@ -426,6 +426,8 @@ pub struct ImportedPlaylist {
     /// The collection tracks the import made for the files it was given
     /// ([`DeviceEntry::File`]), each once, with its file.
     pub added: Vec<(String, PathBuf)>,
+    /// Collection tracks reused for file entries, with the resolved copy path.
+    pub reused: Vec<(String, PathBuf)>,
 }
 
 /// One entry of a playlist imported from a device: a track the collection
@@ -2444,6 +2446,17 @@ impl Writer {
     /// appears twice in the playlist; a file the collection already holds is
     /// used as it is.
     pub fn import_device_playlist_entries(&mut self, name: &str, entries: &[DeviceEntry]) -> Result<ImportedPlaylist> {
+        self.import_device_playlist_with(name, entries, |_, _| Ok(()))
+    }
+
+    /// Lets the caller persist analysis recovery intent for the new rows
+    /// before they become visible. A failed callback rolls back the import.
+    pub fn import_device_playlist_with(
+        &mut self,
+        name: &str,
+        entries: &[DeviceEntry],
+        before_commit: impl FnOnce(&Connection, &[(String, PathBuf)]) -> Result<()>,
+    ) -> Result<ImportedPlaylist> {
         let files: Vec<PathBuf> = entries
             .iter()
             .filter_map(|e| match e {
@@ -2466,6 +2479,7 @@ impl Writer {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (outcomes, _) = insert_files(&tx, &mut self.rng, &files, &stored_paths, tags, &stamp)?;
         let mut added: Vec<(String, PathBuf)> = Vec::new();
+        let mut reused = Vec::new();
         let mut made = outcomes.into_iter().zip(&files);
         let mut contents: Vec<String> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2476,7 +2490,10 @@ impl Writer {
                         added.push((content.clone(), file.clone()));
                         contents.push(content);
                     }
-                    Some((ImportOutcome::Existing(content), _)) => contents.push(content),
+                    Some((ImportOutcome::Existing(content), file)) => {
+                        reused.push((content.clone(), file.clone()));
+                        contents.push(content);
+                    }
                     Some((ImportOutcome::Refused(reason), file)) => {
                         return Err(DbError::WriteRefused(format!("{} could not be imported: {reason}", file.display())));
                     }
@@ -2530,9 +2547,10 @@ impl Writer {
             )?;
         }
         set_counter(&tx, usn)?;
+        before_commit(&tx, &added)?;
         tx.commit()?;
         self.import_covers(added.iter().map(|(content, _)| content.as_str()));
-        Ok(ImportedPlaylist { id, name, tracks: contents.len(), added })
+        Ok(ImportedPlaylist { id, name, tracks: contents.len(), added, reused })
     }
 
     /// Removes tracks from a playlist and closes the gaps in `TrackNo`.

@@ -93,6 +93,44 @@ pub struct Copies {
     dirs: Vec<PathBuf>,
 }
 
+/// Audio authenticated by the existing byte-for-byte comparison. The digest
+/// survives a restart; the live identity guards only the current attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedAudio {
+    digest: blake3::Hash,
+    identity: Option<rbl_core::durable::FileIdentity>,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    changed: Option<(i64, i64)>,
+}
+
+impl VerifiedAudio {
+    pub fn digest(&self) -> String { self.digest.to_hex().to_string() }
+
+    pub fn still_at(&self, path: &Path) -> std::io::Result<bool> {
+        if !path.symlink_metadata()?.file_type().is_file() {
+            return Ok(false);
+        }
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        Ok(metadata.is_file() && self.identity.is_some()
+            && self.identity == rbl_core::durable::file_identity(&file).ok()
+            && self.size == metadata.len()
+            && self.modified == metadata.modified().ok()
+            && self.changed == change_time(&metadata))
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps, reason = "the same verification stamp has no ctime on other platforms")]
+fn change_time(metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.ctime(), metadata.ctime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn change_time(_: &std::fs::Metadata) -> Option<(i64, i64)> { None }
+
 impl Copies {
     #[must_use]
     pub fn new() -> Self {
@@ -110,6 +148,10 @@ impl Copies {
     /// Returns where the copy went, once it has been checked against the
     /// source byte for byte.
     pub fn copy(&mut self, source: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
+        self.copy_verified(source, wanted).map(|(path, _)| path)
+    }
+
+    pub fn copy_verified(&mut self, source: &Path, wanted: &Path) -> std::io::Result<(PathBuf, VerifiedAudio)> {
         // Another writer taking the name between the check and the rename
         // costs a fresh copy; this many in a row is not worth chasing.
         for _ in 0..8 {
@@ -121,7 +163,7 @@ impl Copies {
         Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("no free name for {}", wanted.display())))
     }
 
-    fn copy_once(&mut self, source: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
+    fn copy_once(&mut self, source: &Path, wanted: &Path) -> std::io::Result<(PathBuf, VerifiedAudio)> {
         let parent = wanted
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -143,9 +185,9 @@ impl Copies {
         // The Music folder may be on an exFAT drive, where macOS has no
         // F_FULLFSYNC: `durable::flush` falls back to fsync there.
         rbl_core::durable::flush(temp.as_file())?;
-        if !same_bytes(source, temp.path())? {
+        let Some((mut verified, checked_file)) = verify_audio(source, temp.path())? else {
             return Err(std::io::Error::other(format!("the copy of {} did not match the device's file", source.display())));
-        }
+        };
         let target = (0..10_000_u32)
             .map(|n| if n == 0 { parent.join(&name) } else { parent.join(numbered(&name, n)) })
             .find(|target| target.symlink_metadata().is_err())
@@ -153,7 +195,13 @@ impl Copies {
         rbl_core::durable::persist_new(temp.into_temp_path(), &target)?;
         rbl_core::durable::sync_dir(parent)?;
         self.files.push(target.clone());
-        Ok(target)
+        // Read the post-persist stamp from the handle whose bytes were compared.
+        // A filesystem can change the file ID or ctime when publishing the name.
+        verified.identity = rbl_core::durable::file_identity(&checked_file).ok();
+        if let Ok(metadata) = checked_file.metadata() {
+            verified.changed = change_time(&metadata);
+        }
+        Ok((target, verified))
     }
 
     /// An earlier copy of `source` under `wanted`'s name or one of its
@@ -168,6 +216,10 @@ impl Copies {
     /// second import asked nothing and made no copy]. rbx leaves the stick
     /// unwritten and finds its own copy instead.
     pub fn existing_copy(source: &Path, wanted: &Path) -> std::io::Result<Option<PathBuf>> {
+        Self::existing_copy_verified(source, wanted).map(|match_| match_.map(|(path, _)| path))
+    }
+
+    pub fn existing_copy_verified(source: &Path, wanted: &Path) -> std::io::Result<Option<(PathBuf, VerifiedAudio)>> {
         let (Some(parent), Some(name)) = (wanted.parent(), wanted.file_name().and_then(|n| n.to_str())) else {
             return Ok(None);
         };
@@ -176,7 +228,11 @@ impl Copies {
             match std::fs::metadata(&at) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
-                Ok(meta) if meta.is_file() && same_bytes(source, &at)? => return Ok(Some(at)),
+                Ok(meta) if meta.is_file() => {
+                    if let Some((verified, _)) = verify_audio(source, &at)? {
+                        return Ok(Some((at, verified)));
+                    }
+                }
                 Ok(_) => {}
             }
         }
@@ -218,21 +274,35 @@ impl Copies {
 }
 
 /// Whether two files hold the same bytes.
-fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+fn verify_audio(a: &Path, b: &Path) -> std::io::Result<Option<(VerifiedAudio, std::fs::File)>> {
     let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
-    if a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
+    let before = b.metadata()?;
+    if a.metadata()?.len() != before.len() {
+        return Ok(None);
     }
+    let mut hash = blake3::Hasher::new();
     let (mut left, mut right) = (vec![0_u8; 1 << 16], vec![0_u8; 1 << 16]);
     loop {
         let n = read_full(&mut a, &mut left)?;
         let m = read_full(&mut b, &mut right)?;
         if n != m || left[..n] != right[..m] {
-            return Ok(false);
+            return Ok(None);
         }
         if n == 0 {
-            return Ok(true);
+            let after = b.metadata()?;
+            if before.len() != after.len()
+                || before.modified().ok() != after.modified().ok()
+                || change_time(&before) != change_time(&after)
+            {
+                return Ok(None);
+            }
+            let verified = VerifiedAudio {
+                digest: hash.finalize(), identity: rbl_core::durable::file_identity(&b).ok(),
+                size: after.len(), modified: after.modified().ok(), changed: change_time(&after),
+            };
+            return Ok(Some((verified, b)));
         }
+        hash.update(&right[..n]);
     }
 }
 

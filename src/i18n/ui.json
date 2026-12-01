@@ -336,6 +336,8 @@
   "Copied {count} music file to {folder}.",
   "Copied {count} music files to PioneerDJ/Imported from Device.",
   "Copied {count} music files to {folder}.",
+  "Could not import analysis for {count} track.",
+  "Could not import analysis for {count} tracks.",
   "Copy",
   "Copy from [Preferences]",
   "Copy missing tracks",

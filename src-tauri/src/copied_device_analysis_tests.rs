@@ -189,7 +189,7 @@ fn copied_import_primary_association_and_source_revalidation() {
             std::fs::write(dat, changed.finish()).unwrap();
         }
         let mut counts = (0, 0);
-        apply_stick_analysis_batch(&state, rig.stick.path(), vec![item], &mut counts);
+        apply_stick_analysis_batch(&state, rig.stick.path(), None, vec![item], &mut counts);
         if change_source {
             assert_eq!(counts, (0, 1));
             assert!(crate::commands::current_history(&state).can_redo);
@@ -253,6 +253,10 @@ fn copied_import_crosses_batch_boundary_and_ends_redo_only_after_writes() {
                 .unwrap();
             MissingFile {
                 source: rig.sticks_file(0),
+                device_id: t.id,
+                device_path: t.path.clone(),
+                format: format_name(Format::OneLibrary),
+                verified_copy: None,
                 name: "t0.wav".into(),
                 artist: "TRIODE".into(),
                 album: String::new(),
