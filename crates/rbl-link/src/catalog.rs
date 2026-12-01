@@ -3022,16 +3022,21 @@ mod tests {
         let mut library = library_from(&[
             TestTrack { id: 10, ..TestTrack::default() },
             TestTrack { id: 11, ..TestTrack::default() },
+            TestTrack { id: 12, ..TestTrack::default() },
         ]);
-        let playlist = add_playlist(&mut library, "Restored previews", &[0, 1]);
+        let playlist = add_playlist(&mut library, "Restored previews", &[0, 1, 2]);
         let playlist = u32::try_from(library.playlists().ids[playlist]).unwrap();
-        let paths = ["/missing-preview.DAT", "/empty-preview.DAT"];
+        let paths = ["/missing-preview.DAT", "/tiny-preview-only.DAT", "/empty-preview.DAT"];
+        let tiny_preview = [8; 100];
         let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 500 }];
-        let write_dat = |path: &str, preview: Option<&[u8]>| {
+        let write_dat = |path: &str, preview: Option<&[u8]>, tiny: &[u8]| {
             let mut builder = rbl_anlz::AnlzBuilder::new();
             builder.beat_grid(&beats);
             if let Some(preview) = preview {
                 builder.waveform_preview(b"PWAV", preview);
+            }
+            if !tiny.is_empty() {
+                builder.waveform_preview(b"PWV2", tiny);
             }
             std::fs::write(rbl_anlz::resolve(root.path(), path), builder.finish()).unwrap();
         };
@@ -3039,8 +3044,9 @@ mod tests {
         for path in paths {
             library.analysis_path.push(path);
         }
-        write_dat(paths[0], None);
-        write_dat(paths[1], Some(&[]));
+        write_dat(paths[0], None, &[]);
+        write_dat(paths[1], Some(&[]), &tiny_preview);
+        write_dat(paths[2], Some(&[]), &[]);
         let source = AnalysisSource {
             library: Mutex::new(Arc::new(library)),
             root: root.path().into(),
@@ -3048,7 +3054,7 @@ mod tests {
         let catalog = Arc::new(IndexCatalog::new(Arc::new(source), Played::default()));
         let query = Query::Tracks { scope: TrackScope::Playlist(playlist), sort: Sort::Default };
         let track_ids = ids(&catalog.list(&query));
-        assert_eq!(track_ids, [10, 11]);
+        assert_eq!(track_ids, [10, 11, 12]);
         let mut session = rbl_dbserver::session::CatalogHandler::new(catalog.clone()).open();
         session.handle(&setup_request(1));
         let request = |transaction, track| Message::new(
@@ -3057,16 +3063,26 @@ mod tests {
             [0x0c03_0401, 0, track, 0].into_iter().map(Argument::Number).collect(),
         );
         assert_eq!(catalog.analysis(10, &Wanted::BeatGrid), Some(blobs::beat_grid_blob(&beats)));
-        let missing = session.handle(&request(10, track_ids[0]));
-        assert_eq!(missing[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
-        assert_eq!(missing[0].arguments[1], Argument::Number(0x32));
-        let empty = session.handle(&request(11, track_ids[1]));
-        assert_eq!(empty[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
-        assert_eq!(empty[0].arguments[1], Argument::Number(0));
-        assert_eq!(empty[0].arguments[3], Argument::Blob(blobs::waveform_preview_blob(&[], &[])));
+        for (transaction, track) in (10..).zip(track_ids.iter().copied()) {
+            let replies = session.handle(&request(transaction, track));
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].transaction, transaction);
+            assert_eq!(replies[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+            assert_eq!(
+                replies[0].arguments,
+                [
+                    Argument::Number(u32::from(kind::WAVEFORM_PREVIEW)),
+                    Argument::Number(0x32),
+                    Argument::Number(0),
+                    Argument::Blob(Vec::new()),
+                ],
+                "track {track} must report an unavailable preview",
+            );
+        }
 
-        for (path, height) in paths.into_iter().zip([9, 7]) {
-            write_dat(path, Some(&[height]));
+        let repaired = [(9, tiny_preview.as_slice()), (7, &[][..]), (6, &[][..])];
+        for (path, (height, tiny)) in paths.into_iter().zip(repaired) {
+            write_dat(path, Some(&[height; 400]), tiny);
         }
         let restored: Vec<_> = ids(&catalog.list(&query)).into_iter()
             .map(|id| session.handle(&request(20 + id, id))).collect();
@@ -3074,9 +3090,12 @@ mod tests {
             assert_eq!(replies[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
         }
         let previews: Vec<_> = restored.iter().map(|replies| &replies[0].arguments[1..]).collect();
-        let expected = [9, 7].map(|height| {
-            let preview = blobs::waveform_preview_blob(&[height], &[]);
-            [Argument::Number(0), Argument::Number(u32::try_from(preview.len()).unwrap()), Argument::Blob(preview)]
+        let expected = repaired.map(|(height, tiny)| {
+            [
+                Argument::Number(0),
+                Argument::Number(if tiny.is_empty() { 804 } else { 904 }),
+                Argument::Blob(blobs::waveform_preview_blob(&[height; 400], tiny)),
+            ]
         });
         assert_eq!(previews, expected.each_ref(), "every row should recover");
         for path in paths {

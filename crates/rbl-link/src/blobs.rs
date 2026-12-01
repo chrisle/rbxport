@@ -250,6 +250,9 @@ impl Analysis<'_> {
     pub fn waveform_preview(&self) -> Option<Vec<u8>> {
         let dat = self.dat?;
         let (_, pwav) = dat.waveform(b"PWAV")?;
+        if pwav.is_empty() {
+            return None;
+        }
         let pwv2 = dat.waveform(b"PWV2").map_or(&[][..], |(_, bytes)| bytes);
         Some(waveform_preview_blob(pwav, pwv2))
     }
