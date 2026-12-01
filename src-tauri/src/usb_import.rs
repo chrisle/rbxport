@@ -95,7 +95,11 @@ fn strict_import_grid(anlz: &rbl_anlz::Anlz) -> AppResult<Option<&rbl_anlz::Sect
 }
 
 fn within(root: &Path, relative: &str) -> AppResult<PathBuf> {
-    let path = root.join(relative.trim_start_matches('/')).canonicalize().map_err(err)?;
+    within_usb_path(root, &root.join(relative.trim_start_matches('/')))
+}
+
+fn within_usb_path(root: &Path, path: &Path) -> AppResult<PathBuf> {
+    let path = path.canonicalize().map_err(err)?;
     if !path.starts_with(root.canonicalize().map_err(err)?) { return Err(err("File lies outside the USB device")); }
     Ok(path)
 }
@@ -273,30 +277,36 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 }
                 Err(e) => return Err(err(e)),
             }
-            let source = within(root, analysis)?;
+            let source = within_usb_path(root, &source_path)?;
             let source_dat = read_import_anlz(&source, "USB", "DAT", id)?;
             // DAT cue sections are copied to the library even when EXT is the
             // authoritative cue source. Validate their framing as well.
             source_dat.strict_cue_entries().map_err(|e| err(format!("USB DAT for track {id}: {e}")))?;
-            // `source` is canonical and `root` need not be (a symlinked mount),
-            // so the `.EXT` is found from the relative path, not by stripping.
-            let ext_relative = Path::new(analysis).with_extension("EXT");
-            let has_source_ext = source.with_extension("EXT").exists();
-            let source_cues = if has_source_ext {
-                read_import_anlz(&within(root, &ext_relative.to_string_lossy())?, "USB", "EXT", id)?
-            } else { source_dat.clone() };
+            // The indexed DAT path determines which EXT belongs to this track,
+            // even when the DAT resolves to a different leaf or mount path.
+            let exact_ext = source_path.with_extension("EXT");
+            let companion = if exact_ext.is_file() {
+                Some(exact_ext)
+            } else {
+                use crate::device_library::{browser_ext_sibling, BrowserExt};
+                match browser_ext_sibling(&source_path) {
+                    BrowserExt::Missing => None,
+                    BrowserExt::Present(path) => Some(path),
+                    BrowserExt::Refused => {
+                        return Err(err(format!("USB EXT for track {id}: companion is unavailable or ambiguous")));
+                    }
+                }
+            };
+            let source_ext = companion
+                .map(|path| read_import_anlz(&within_usb_path(root, &path)?, "USB", "EXT", id))
+                .transpose()?;
+            let has_source_ext = source_ext.is_some();
+            let source_cues = source_ext.as_ref().unwrap_or(&source_dat);
             let grid_only = source_cues.section(b"PCO2").is_none();
             if grid_only {
                 if has_source_ext { report.skipped += 1; continue; }
                 if !std::fs::symlink_metadata(&source_path).map_err(err)?.file_type().is_file() {
                     return Err(err("Legacy grid import requires a plain DAT file"));
-                }
-                // An unreadable, linked, mixed-case or ambiguous companion
-                // cannot authorize a fallback to the legacy projection.
-                match crate::device_library::browser_ext_sibling(&source) {
-                    crate::device_library::BrowserExt::Missing => {},
-                    crate::device_library::BrowserExt::Present(_) => { report.skipped += 1; continue; },
-                    crate::device_library::BrowserExt::Refused => return Err(err(format!("USB EXT for track {id}: companion is unavailable or ambiguous"))),
                 }
             }
             let source_grid = strict_import_grid(&source_dat)?;
@@ -332,7 +342,7 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 let target = target.with_extension(extension);
                 if !target.exists() { continue; }
                 let (mut dest, identity) = read_import_anlz_identified(&target, "local library", extension, id)?;
-                let src = if extension == "DAT" { &source_dat } else { &source_cues };
+                let src = if extension == "DAT" { &source_dat } else { source_cues };
                 if !grid_only {
                     let changed = !dest.sections.iter().filter(|s| s.is_cue_list()).eq(src.sections.iter().filter(|s| s.is_cue_list()));
                     cues_changed |= changed;
@@ -2654,6 +2664,51 @@ mod tests {
             assert!(result.is_err() || result.unwrap().tracks == 0);
             assert_eq!(std::fs::read(&local).unwrap(), before);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usb_cue_import_reads_the_indexed_ext_next_to_a_dat_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, usb, _) = library_and_stick(dir.path());
+        let local = local_analysis_for(&state, &location, 1).remove(0);
+        let source = usb.join("PIONEER/USBANLZ/P000/00000001/ANLZ0000.DAT");
+        let ext = source.with_extension("EXT");
+        let actual = source.with_file_name("actual.DAT");
+        std::fs::rename(&source, &actual).unwrap();
+        std::os::unix::fs::symlink(&actual, &source).unwrap();
+        let db = usb.join("PIONEER/rekordbox/exportLibrary.db");
+        let usb_before = (std::fs::read(&actual).unwrap(), std::fs::read(&ext).unwrap(), std::fs::read(&db).unwrap());
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+
+        let imported = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!(imported.tracks, 1);
+        assert_eq!(rbl_anlz::Anlz::read(&local).unwrap().beat_grid().unwrap()[0].time_ms, 250);
+        let id = rbl_db::fixture::track_id(0);
+        let count: u32 = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COUNT(*) FROM djmdCue WHERE ContentID=?1 AND InMsec=2000 AND Kind=1 AND rb_local_deleted=0",
+            [&id], |row| row.get(0))?)).unwrap();
+        assert_eq!(count, 1, "the indexed EXT supplied the cue");
+        let imported_local = std::fs::read(&local).unwrap();
+
+        // A case variant remains the companion and the target DAT's sibling
+        // must never supply cues for this catalog entry.
+        let variant = ext.with_file_name("anlz0000.ext");
+        std::fs::rename(&ext, &variant).unwrap();
+        std::fs::write(actual.with_extension("EXT"), b"not the indexed EXT").unwrap();
+        let repeat = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!((repeat.tracks, repeat.unchanged), (0, 1));
+        assert_eq!(std::fs::read(&local).unwrap(), imported_local);
+        assert_eq!((std::fs::read(&actual).unwrap(), std::fs::read(&variant).unwrap(), std::fs::read(&db).unwrap()), usb_before);
+
+        // The exact companion may resolve through a link, but it must stay
+        // on this USB even when its bytes would otherwise be valid.
+        let outside = dir.path().join("outside.EXT");
+        std::fs::rename(&variant, &outside).unwrap();
+        std::os::unix::fs::symlink(outside, &ext).unwrap();
+        let refused = import(&state, &editor, &usb, true, false, false, false).unwrap_err();
+        assert!(refused.message.contains("File lies outside the USB device"));
+        assert_eq!(std::fs::read(&local).unwrap(), imported_local);
     }
 
     #[test]
