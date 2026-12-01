@@ -2953,6 +2953,67 @@ mod tests {
         fn details(&self, _id: &str) -> Option<rbl_db::details::TrackDetails> { None }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn link_track_info_paths_are_readable_after_file_exports_refresh() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        // Keep the fixture shallow enough that Music and Downloads are
+        // distinct three-component file export roots.
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let audio = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rbl-deck/tests/fixtures/seek-noise.mp3");
+        let write_track = |relative: &str| -> &'static str {
+            let path = temp.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(&audio, &path).unwrap();
+            Box::leak(path.to_str().unwrap().to_owned().into_boxed_str())
+        };
+        let track = |id, path| TestTrack { id, path, ..TestTrack::default() };
+        let old = write_track("Music/original.mp3");
+        let initial = Arc::new(library_from(&[track(10, old)]));
+        let server = rbl_nfs::Server::new(crate::files::exports(&initial), 0, 0);
+        let source = Arc::new(AnalysisSource {
+            library: Mutex::new(initial),
+            root: temp.path().into(),
+        });
+        let catalog = Arc::new(IndexCatalog::new(source.clone(), Played::default()));
+        let mut session = rbl_dbserver::session::CatalogHandler::new(catalog).open();
+        session.handle(&setup_request(1));
+
+        let same_root = write_track("Music/imported.mp3");
+        let new_root = write_track("Downloads/imported.mp3");
+        let refreshed = Arc::new(library_from(&[
+            track(10, old), track(11, same_root), track(12, new_root),
+        ]));
+        *source.library.lock() = Arc::clone(&refreshed);
+
+        let request = |transaction, kind, args: &[u32]| {
+            Message::new(transaction, kind, args.iter().copied().map(Argument::Number).collect())
+        };
+        let context = 0x0101_0301;
+        let header = session.handle(&request(2, kind::TRACK_INFO, &[context, 12]));
+        assert_eq!(header[0].arguments[1], Argument::Number(7));
+        let rows = session.handle(&request(3, kind::RENDER, &[context, 0, 7, 0, 7, 0xc, 1, 0]));
+        assert_eq!(rows[5].arguments[3], Argument::String(new_root.to_owned()));
+
+        let lookup = |server: &rbl_nfs::Server, absolute: &str| -> Option<PathBuf> {
+            let (export, relative) = crate::files::split(absolute)?;
+            let exports = server.exports();
+            let tree = exports.get(&export)?;
+            tree.resolve(&relative).and_then(|node| tree.source(node))
+        };
+        assert_eq!(lookup(&server, old), Some(PathBuf::from(old)));
+        assert_eq!(lookup(&server, same_root), Some(PathBuf::from(same_root)));
+        assert_eq!(lookup(&server, new_root), None);
+
+        server.refresh_exports(crate::files::exports(&refreshed));
+        assert_eq!(lookup(&server, new_root), Some(PathBuf::from(new_root)));
+        assert_eq!(lookup(&server, old), Some(PathBuf::from(old)));
+        assert_eq!(lookup(&server, same_root), Some(PathBuf::from(same_root)));
+    }
+
     fn analysis_library(path: &str) -> Arc<Library> {
         let mut library = library_from(&[TestTrack { id: 10, ..TestTrack::default() }]);
         library.analysis_path = rbl_index::strings::StrColumn::default();

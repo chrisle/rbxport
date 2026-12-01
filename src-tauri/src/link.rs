@@ -600,6 +600,12 @@ impl Session {
         }
     }
 
+    pub fn refresh_file_exports(&self, library: &rbl_index::Library) {
+        if let Some(export) = &self.export {
+            export.refresh_file_exports(library);
+        }
+    }
+
     /// After an analysis run: the players get fresh files.
     pub fn analysis_changed(&self) {
         if let Some(export) = &self.export {

@@ -25,7 +25,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 pub use vfs::{Attributes, Exports, Handle, NodeKind, Vfs, HANDLE_LEN, MAX_READ};
 use xdr::{Reader, Writer};
@@ -174,7 +174,7 @@ pub const MAX_NAME: usize = 255;
 /// A read-only NFS server over a set of exports.
 #[derive(Debug)]
 pub struct Server {
-    exports: Exports,
+    exports: RwLock<Exports>,
     /// The port the NFS program is bound to, reported by portmap.
     nfs_port: u16,
     /// The port the mount program is bound to, reported by portmap.
@@ -230,7 +230,7 @@ const REPLY_KEY_LEN: usize = 24;
 impl Server {
     pub fn new(exports: Exports, nfs_port: u16, mount_port: u16) -> Self {
         Self {
-            exports,
+            exports: RwLock::new(exports),
             nfs_port,
             mount_port,
             export_host: None,
@@ -286,8 +286,18 @@ impl Server {
         self
     }
 
-    pub fn exports(&self) -> &Exports {
-        &self.exports
+    pub fn exports(&self) -> RwLockReadGuard<'_, Exports> {
+        self.exports.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publishes the current library's file exports without rebinding the server.
+    pub fn refresh_exports(&self, next: Exports) {
+        let mut exports = self.exports.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if exports.refresh(next) {
+            self.mounts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|name, _| exports.get(name).is_some());
+            self.replies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        }
     }
 
     /// Answers one request datagram from an unnamed peer: loopback, for the
@@ -309,6 +319,9 @@ impl Server {
 
     /// Handles a datagram on the explicitly identified receiving socket.
     pub fn handle_on(&self, datagram: &[u8], from: Ipv4Addr, port: u16, receiver: Receiver) -> Option<Vec<u8>> {
+        // Keep the policy fixed through replying and caching. A library
+        // refresh invalidates those replies while holding the write lock.
+        let exports = self.exports();
         let key = datagram
             .get(..REPLY_KEY_LEN)
             .map(|head| ReplyKey { receiver, from, port, head: head.to_vec() });
@@ -319,7 +332,7 @@ impl Server {
                 return Some(reply.clone());
             }
         }
-        let reply = self.answer(datagram, from)?;
+        let reply = self.answer(&exports, datagram, from)?;
         if let Some(key) = key {
             let mut replies = self.replies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if replies.len() >= REPLY_CACHE {
@@ -330,7 +343,7 @@ impl Server {
         Some(reply)
     }
 
-    fn answer(&self, datagram: &[u8], from: Ipv4Addr) -> Option<Vec<u8>> {
+    fn answer(&self, exports: &Exports, datagram: &[u8], from: Ipv4Addr) -> Option<Vec<u8>> {
         let call = match rpc::Call::decode(datagram) {
             Ok(call) => call,
             Err(rpc::RpcError::Version(version)) => {
@@ -359,8 +372,8 @@ impl Server {
 
         let reply = match call.program {
             PROGRAM_PORTMAP => self.portmap(&call, from),
-            PROGRAM_MOUNT => self.mount(&call, from),
-            PROGRAM_NFS => self.nfs(&call),
+            PROGRAM_MOUNT => self.mount(exports, &call, from),
+            PROGRAM_NFS => self.nfs(exports, &call),
             // The lock and status monitors: rekordbox says nothing at all
             // to these, and a client that asks stops asking.
             PROGRAM_NLM | PROGRAM_NSM => {
@@ -431,7 +444,7 @@ impl Server {
         }
     }
 
-    fn mount(&self, call: &rpc::Call<'_>, from: Ipv4Addr) -> Vec<u8> {
+    fn mount(&self, exports: &Exports, call: &rpc::Call<'_>, from: Ipv4Addr) -> Vec<u8> {
         if call.version != VERSION_MOUNT {
             return rpc::program_mismatch(call.xid, VERSION_MOUNT, VERSION_MOUNT);
         }
@@ -468,7 +481,7 @@ impl Server {
                 let mut writer = rpc::accepted(call.xid, rpc::accept::SUCCESS);
                 // Denied and unknown alike are `ACCES`, as libFilSiNE answers
                 // them; before the link is up there is no export to mount.
-                let export = self.is_up().then(|| self.exports.get(&path)).flatten();
+                let export = self.is_up().then(|| exports.get(&path)).flatten();
                 match export.and_then(|vfs| vfs.handle(vfs.root())) {
                     Some(handle) if self.allows(from) => {
                         let mut mounts = self.mounts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -485,7 +498,7 @@ impl Server {
                         writer.u32(nfs_status::ACCES);
                     }
                     None => {
-                        tracing::warn!(xid = call.xid, host = %from, %path, up = self.is_up(), exports = ?self.exports.names(), "mount of a path that is not exported");
+                        tracing::warn!(xid = call.xid, host = %from, %path, up = self.is_up(), exports = ?exports.names(), "mount of a path that is not exported");
                         writer.u32(nfs_status::ACCES);
                     }
                 }
@@ -494,13 +507,13 @@ impl Server {
             mount_proc::EXPORT | mount_proc::EXPORTALL => {
                 tracing::debug!(
                     xid = call.xid,
-                    exports = ?self.exports.names(),
+                    exports = ?exports.names(),
                     host = self.export_host.as_deref().unwrap_or("-"),
                     up = self.is_up(),
                     "export list asked for"
                 );
                 let mut writer = rpc::accepted(call.xid, rpc::accept::SUCCESS);
-                let names = if self.is_up() { self.exports.names() } else { Vec::new() };
+                let names = if self.is_up() { exports.names() } else { Vec::new() };
                 for name in names {
                     // Each entry is an optional-list link: present, the export
                     // name, then its group list. rekordbox 7.2.11 lists one
@@ -525,17 +538,17 @@ impl Server {
         }
     }
 
-    fn nfs(&self, call: &rpc::Call<'_>) -> Vec<u8> {
+    fn nfs(&self, exports: &Exports, call: &rpc::Call<'_>) -> Vec<u8> {
         if call.version != VERSION_NFS {
             return rpc::program_mismatch(call.xid, VERSION_NFS, VERSION_NFS);
         }
         match call.procedure {
             nfs_proc::NULL => rpc::accepted_empty(call.xid, rpc::accept::SUCCESS),
-            nfs_proc::GETATTR => self.getattr(call),
-            nfs_proc::LOOKUP => self.lookup(call),
-            nfs_proc::READ => self.read(call),
-            nfs_proc::READDIR => self.readdir(call),
-            nfs_proc::STATFS => self.statfs(call),
+            nfs_proc::GETATTR => Self::getattr(exports, call),
+            nfs_proc::LOOKUP => Self::lookup(exports, call),
+            nfs_proc::READ => self.read(exports, call),
+            nfs_proc::READDIR => Self::readdir(exports, call),
+            nfs_proc::STATFS => Self::statfs(exports, call),
             // Every mutating procedure, answered as libFilSiNE's stubs answer
             // it: STALE for the writes, ACCES for links and readlink — not
             // the ROFS a read-only server would say.
@@ -559,11 +572,11 @@ impl Server {
 
     /// Finds the export a handle belongs to. A handle carries no export id, so
     /// this asks each in turn — the tag check makes a wrong export reject it.
-    fn locate(&self, handle: &Handle) -> Option<(&Vfs, usize)> {
-        self.exports
+    fn locate<'a>(exports: &'a Exports, handle: &Handle) -> Option<(&'a Vfs, usize)> {
+        exports
             .names()
             .into_iter()
-            .filter_map(|name| self.exports.get(name))
+            .filter_map(|name| exports.get(name))
             .find_map(|vfs| vfs.node_of(handle).map(|index| (vfs, index)))
     }
 
@@ -571,12 +584,12 @@ impl Server {
         Handle::from_slice(reader.opaque_fixed(HANDLE_LEN).ok()?)
     }
 
-    fn getattr(&self, call: &rpc::Call<'_>) -> Vec<u8> {
+    fn getattr(exports: &Exports, call: &rpc::Call<'_>) -> Vec<u8> {
         let mut reader = call.reader();
         let Some(handle) = Self::read_handle(&mut reader) else {
             return rpc::accepted_empty(call.xid, rpc::accept::GARBAGE_ARGS);
         };
-        let Some((vfs, index)) = self.locate(&handle) else {
+        let Some((vfs, index)) = Self::locate(exports, &handle) else {
             tracing::warn!(xid = call.xid, handle = %handle, "getattr of a stale handle");
             return Self::status_only(call.xid, nfs_status::STALE);
         };
@@ -589,7 +602,7 @@ impl Server {
         writer.into_bytes()
     }
 
-    fn lookup(&self, call: &rpc::Call<'_>) -> Vec<u8> {
+    fn lookup(exports: &Exports, call: &rpc::Call<'_>) -> Vec<u8> {
         let mut reader = call.reader();
         let Some(handle) = Self::read_handle(&mut reader) else {
             return rpc::accepted_empty(call.xid, rpc::accept::GARBAGE_ARGS);
@@ -601,7 +614,7 @@ impl Server {
             tracing::warn!(xid = call.xid, len = name.len(), "lookup of a name too long");
             return Self::status_only(call.xid, nfs_status::NAMETOOLONG);
         }
-        let Some((vfs, parent)) = self.locate(&handle) else {
+        let Some((vfs, parent)) = Self::locate(exports, &handle) else {
             tracing::warn!(xid = call.xid, %name, handle = %handle, "lookup under a stale handle");
             return Self::status_only(call.xid, nfs_status::STALE);
         };
@@ -625,7 +638,7 @@ impl Server {
         writer.into_bytes()
     }
 
-    fn read(&self, call: &rpc::Call<'_>) -> Vec<u8> {
+    fn read(&self, exports: &Exports, call: &rpc::Call<'_>) -> Vec<u8> {
         let mut reader = call.reader();
         let Some(handle) = Self::read_handle(&mut reader) else {
             return rpc::accepted_empty(call.xid, rpc::accept::GARBAGE_ARGS);
@@ -633,7 +646,7 @@ impl Server {
         let (Ok(offset), Ok(count)) = (reader.u32(), reader.u32()) else {
             return rpc::accepted_empty(call.xid, rpc::accept::GARBAGE_ARGS);
         };
-        let Some((vfs, index)) = self.locate(&handle) else {
+        let Some((vfs, index)) = Self::locate(exports, &handle) else {
             tracing::warn!(xid = call.xid, offset, count, handle = %handle, "read through a stale handle");
             return Self::status_only(call.xid, nfs_status::STALE);
         };
@@ -690,7 +703,7 @@ impl Server {
         writer.into_bytes()
     }
 
-    fn readdir(&self, call: &rpc::Call<'_>) -> Vec<u8> {
+    fn readdir(exports: &Exports, call: &rpc::Call<'_>) -> Vec<u8> {
         let mut reader = call.reader();
         let Some(handle) = Self::read_handle(&mut reader) else {
             return rpc::accepted_empty(call.xid, rpc::accept::GARBAGE_ARGS);
@@ -698,7 +711,7 @@ impl Server {
         let (Ok(cookie), Ok(count)) = (reader.u32(), reader.u32()) else {
             return rpc::accepted_empty(call.xid, rpc::accept::GARBAGE_ARGS);
         };
-        let Some((vfs, index)) = self.locate(&handle) else {
+        let Some((vfs, index)) = Self::locate(exports, &handle) else {
             tracing::warn!(xid = call.xid, handle = %handle, "readdir of a stale handle");
             return Self::status_only(call.xid, nfs_status::STALE);
         };
@@ -752,12 +765,12 @@ impl Server {
         writer.into_bytes()
     }
 
-    fn statfs(&self, call: &rpc::Call<'_>) -> Vec<u8> {
+    fn statfs(exports: &Exports, call: &rpc::Call<'_>) -> Vec<u8> {
         let mut reader = call.reader();
         let Some(handle) = Self::read_handle(&mut reader) else {
             return rpc::accepted_empty(call.xid, rpc::accept::GARBAGE_ARGS);
         };
-        let Some((vfs, index)) = self.locate(&handle) else {
+        let Some((vfs, index)) = Self::locate(exports, &handle) else {
             tracing::warn!(xid = call.xid, handle = %handle, "statfs of a stale handle");
             return Self::status_only(call.xid, nfs_status::STALE);
         };

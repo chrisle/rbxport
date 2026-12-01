@@ -6,7 +6,7 @@
 //! what makes a full-column scan cache-friendly.
 
 /// Byte arena plus offsets. Indices are row order.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StrColumn {
     bytes: Vec<u8>,
     spans: Vec<(u32, u32)>,

@@ -1081,8 +1081,9 @@ fn a_handle_from_another_export_is_not_accepted() {
     exports.insert(a);
     exports.insert(b);
     let server = Server::new(exports, 2049, 0);
-    let a = server.exports().get("/A/").unwrap();
-    let b = server.exports().get("/B/").unwrap();
+    let exports = server.exports();
+    let a = exports.get("/A/").unwrap();
+    let b = exports.get("/B/").unwrap();
     assert_ne!(a.handle(1), b.handle(1), "the same index in two exports is two handles");
     assert_eq!(a.node_of(&b.handle(1).unwrap()), None);
     assert_eq!(b.node_of(&a.handle(1).unwrap()), None);
@@ -1136,6 +1137,71 @@ fn a_call_seen_before_gets_the_reply_it_got_then() {
     assert_eq!(first, again, "a retransmit is answered from the cache, not re-executed");
     // From another peer it is a new call.
     assert_eq!(server.handle_from(&bytes, std::net::Ipv4Addr::new(192, 168, 1, 152), 700).unwrap(), first);
+}
+
+#[test]
+fn refreshing_exports_keeps_live_handles_and_rechecks_retried_requests() {
+    use std::net::Ipv4Addr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("Music");
+    let downloads = dir.path().join("Downloads");
+    fs::create_dir(&music).unwrap();
+    fs::create_dir(&downloads).unwrap();
+    fs::write(music.join("original.mp3"), b"original track").unwrap();
+    fs::write(downloads.join("imported.mp3"), b"imported track").unwrap();
+
+    let mut retained = Vfs::new("/");
+    retained.allow_folder("Music", &music);
+    let mut initial = Exports::new();
+    initial.insert(retained);
+    initial.insert(Vfs::new("/E/"));
+    let server = Server::new(initial, NFS_PORT, MOUNT_PORT);
+    let root = mount_root(&server);
+    let original = lookup_path(&server, &root, "Music/original.mp3").unwrap();
+    assert_eq!(read_whole(&server, &original), b"original track");
+
+    let removed_host = Ipv4Addr::new(192, 168, 1, 25);
+    let mut args = Writer::new();
+    args.utf16("/E/");
+    let mount_request = call(PROGRAM_MOUNT, VERSION_MOUNT, mount_proc::MNT, args.into_bytes());
+    let reply = server.handle_from(&mount_request, removed_host, 700).unwrap();
+    let mut reader = ok_reader(&reply);
+    assert_eq!(reader.u32().unwrap(), nfs_status::OK);
+    let removed_root = Handle::from_slice(reader.opaque_fixed(HANDLE_LEN).unwrap()).unwrap();
+    assert_eq!(server.mounted_hosts(), [Ipv4Addr::LOCALHOST, removed_host]);
+
+    let mut args = Writer::new();
+    args.opaque_fixed(root.as_bytes()).utf16("Downloads");
+    let lookup_request = call(PROGRAM_NFS, VERSION_NFS, nfs_proc::LOOKUP, args.into_bytes());
+    assert_eq!(ok_reader(&server.handle(&lookup_request).unwrap()).u32().unwrap(), nfs_status::NOENT);
+
+    let mut updated = Vfs::new("/");
+    updated.allow_folder("Music", &music);
+    updated.allow_folder("Downloads", &downloads);
+    let mut next = Exports::new();
+    next.insert(Vfs::new("/F/"));
+    next.insert(updated);
+    server.refresh_exports(next);
+
+    assert_eq!(server.mounted_hosts(), [Ipv4Addr::LOCALHOST]);
+    assert_eq!(mount_root(&server), root);
+    assert_eq!(lookup_path(&server, &root, "Music/original.mp3"), Ok(original));
+    assert_eq!(read_whole(&server, &original), b"original track");
+
+    let reply = server.handle(&lookup_request).unwrap();
+    let mut reader = ok_reader(&reply);
+    assert_eq!(reader.u32().unwrap(), nfs_status::OK);
+    let downloads = Handle::from_slice(reader.opaque_fixed(HANDLE_LEN).unwrap()).unwrap();
+    let imported = lookup(&server, &downloads, "imported.mp3").unwrap();
+    assert_eq!(read_whole(&server, &imported), b"imported track");
+
+    let reply = server.handle_from(&mount_request, removed_host, 700).unwrap();
+    assert_eq!(ok_reader(&reply).u32().unwrap(), nfs_status::ACCES);
+    let mut args = Writer::new();
+    args.opaque_fixed(removed_root.as_bytes());
+    let reply = ask(&server, PROGRAM_NFS, VERSION_NFS, nfs_proc::GETATTR, args.into_bytes());
+    assert_eq!(ok_reader(&reply).u32().unwrap(), nfs_status::STALE);
 }
 
 #[test]

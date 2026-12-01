@@ -152,6 +152,11 @@ impl Bound {
         Ok(Self { stop, threads, portmap, mount, nfs, server })
     }
 
+    /// Refreshes the mounted file server's permitted paths.
+    pub fn refresh_exports(&self, next: crate::Exports) {
+        self.server.refresh_exports(next);
+    }
+
     /// Whether `host` has an export mounted.
     pub fn is_mounted(&self, host: std::net::Ipv4Addr) -> bool {
         self.server.is_mounted(host)

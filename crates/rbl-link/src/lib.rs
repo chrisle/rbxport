@@ -370,6 +370,11 @@ impl LinkExport {
         self.files.portmap_address()
     }
 
+    /// Refresh file paths from the same library snapshot used by the catalog.
+    pub fn refresh_file_exports(&self, library: &Library) {
+        self.files.refresh_exports(files::exports(library));
+    }
+
     /// After the library's analysis files change: the next request reads
     /// them again rather than serving what was parsed before.
     pub fn analysis_changed(&self) {

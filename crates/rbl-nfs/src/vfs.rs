@@ -25,7 +25,7 @@
 //! Nodes grow while the server runs, so the table is behind a lock; a node's
 //! index, and so its handle, never changes once issued.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -49,6 +49,7 @@ pub enum NodeKind {
 
 #[derive(Debug, Clone)]
 struct Node {
+    active: bool,
     name: String,
     kind: NodeKind,
     parent: usize,
@@ -77,6 +78,7 @@ struct Node {
 impl Node {
     fn new(name: &str, kind: NodeKind, parent: usize, source: Option<PathBuf>, stat: Option<Stat>, listed: bool) -> Self {
         Self {
+            active: true,
             name: name.to_owned(),
             kind,
             parent,
@@ -87,6 +89,10 @@ impl Node {
             stat,
         }
     }
+
+    fn retired() -> Self {
+        Self { active: false, ..Self::new("", NodeKind::Directory, 0, None, None, false) }
+    }
 }
 
 /// A name as the tree keys it: decomposed, so either form a player sends
@@ -96,7 +102,7 @@ fn key(name: &str) -> String {
 }
 
 /// A folder a player may reach everything under.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Root {
     /// Its path inside the export, one component per entry.
     parts: Vec<String>,
@@ -214,6 +220,9 @@ pub struct Vfs {
     /// The export name a player mounts, e.g. `/` on macOS or `/C/` on Windows.
     export: String,
     nodes: RwLock<Vec<Node>>,
+    root: usize,
+    /// Explicit registrations, independent of the lazily discovered host nodes.
+    registered: BTreeMap<Vec<String>, (NodeKind, Option<PathBuf>)>,
     /// The folders allowed as a whole.
     roots: Vec<Root>,
     /// The host paths of the library's tracks under the allowed folders, as
@@ -231,6 +240,8 @@ impl Clone for Vfs {
         Self {
             export: self.export.clone(),
             nodes: RwLock::new(self.read().clone()),
+            root: self.root,
+            registered: self.registered.clone(),
             roots: self.roots.clone(),
             tracks: self.tracks.clone(),
             id_base: self.id_base,
@@ -318,6 +329,8 @@ impl Vfs {
             id_base: 0,
             export,
             nodes: RwLock::new(vec![Node::new("", NodeKind::Directory, 0, None, Some(Stat::directory(0)), false)]),
+            root: 0,
+            registered: BTreeMap::new(),
             roots: Vec::new(),
             tracks: BTreeSet::new(),
         }
@@ -338,16 +351,16 @@ impl Vfs {
     }
 
     pub const fn root(&self) -> usize {
-        0
+        self.root
     }
 
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.read().iter().filter(|node| node.active).count()
     }
 
     pub fn is_empty(&self) -> bool {
         // The root always exists, so a fresh tree has exactly one node.
-        self.read().len() <= 1 && self.roots.is_empty()
+        self.len() <= 1 && self.roots.is_empty()
     }
 
     /// Allows everything under a folder: `path` is its slash-separated place
@@ -437,7 +450,7 @@ impl Vfs {
     fn add(&mut self, path: &str, file: Option<(PathBuf, Option<Stat>)>, dir_stat: Stat) -> usize {
         let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty() && *part != "." && *part != "..").collect();
         let nodes = self.nodes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut at = 0;
+        let mut at = self.root;
         let (last, directories) = match file {
             Some(_) => match parts.split_last() {
                 Some(split) => split,
@@ -448,10 +461,14 @@ impl Vfs {
         for part in directories {
             at = Self::insert(nodes, at, part, NodeKind::Directory, None, Some(dir_stat), false);
         }
-        match file {
+        let index = match file {
             Some((source, stat)) => Self::insert(nodes, at, last, NodeKind::File, Some(source), stat, true),
             None => at,
+        };
+        if let Some(node) = nodes.get(index).filter(|_| index != self.root) {
+            self.registered.insert(Self::path_of(nodes, index), (node.kind, node.source.clone()));
         }
+        index
     }
 
     /// The child of `parent` called `name`, made if it is not there.
@@ -481,7 +498,7 @@ impl Vfs {
     pub fn child(&self, parent: usize, name: &str) -> Option<usize> {
         {
             let nodes = self.read();
-            let node = nodes.get(parent)?;
+            let node = nodes.get(parent).filter(|node| node.active)?;
             if node.kind != NodeKind::Directory {
                 return None;
             }
@@ -504,7 +521,7 @@ impl Vfs {
         }
         // Not in the tree yet: what the allowed folders say, then the host.
         let mut nodes = self.write();
-        let node = nodes.get(parent)?;
+        let node = nodes.get(parent).filter(|node| node.active)?;
         if let Some(index) = node.by_name.get(&key(name)) {
             return Some(*index);
         }
@@ -545,13 +562,102 @@ impl Vfs {
     /// The names from the root down to `index`, decomposed.
     fn path_of(nodes: &[Node], mut index: usize) -> Vec<String> {
         let mut parts = Vec::new();
-        while index != 0 {
+        loop {
             let Some(node) = nodes.get(index) else { break };
+            if index == node.parent { break; }
             parts.push(key(&node.name));
             index = node.parent;
         }
         parts.reverse();
         parts
+    }
+
+    fn same_policy(&self, next: &Self) -> bool {
+        if self.tracks != next.tracks || self.registered != next.registered {
+            return false;
+        }
+        if self.roots == next.roots { return true; }
+
+        // Library row order can change without changing which roots are
+        // allowed. Only overlapping roots have lookup precedence.
+        let ordered = |roots: &[Root]| {
+            let mut roots: Vec<_> = roots.iter().cloned()
+                .map(|root| (root.parts.iter().map(|part| key(part)).collect::<Vec<_>>(), root))
+                .collect();
+            roots.sort_by(|(a, _), (b, _)| a.cmp(b));
+            roots
+        };
+        let roots = ordered(&self.roots);
+        roots == ordered(&next.roots)
+            && !roots.windows(2).any(|pair| pair[1].0.starts_with(&pair[0].0))
+    }
+
+    /// Replay cached lookups against the new policy. Never carry old sources
+    /// or directory listings across the change. A node keeps its wire ID
+    /// only when the newly authorized node and its ancestors still match.
+    fn refresh(&mut self, mut next: Self) {
+        let old = self.nodes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mounted = old.get(self.root).is_some_and(|node| node.active);
+        if mounted
+            && self.roots == next.roots
+            && self.registered == next.registered
+            && self.tracks.len() < next.tracks.len()
+            && self.tracks.is_subset(&next.tracks)
+        {
+            // Adding track paths can make previously hidden links reachable,
+            // but cannot revoke a cached node. Reopen directory listings
+            // without walking each materialized host path.
+            self.tracks = next.tracks;
+            for directory in old.iter_mut().filter(|node| node.active && node.kind == NodeKind::Directory) {
+                directory.listed = false;
+            }
+            return;
+        }
+        let mut prior_indices = vec![None; old.len()];
+        let mut retained = HashMap::new();
+        if mounted {
+            if let Some(index) = prior_indices.get_mut(self.root) { *index = Some(next.root); }
+            retained.insert(next.root, self.root);
+            for (index, node) in old.iter().enumerate() {
+                if !node.active || index == self.root { continue; }
+                let Some(parent) = prior_indices.get(node.parent).copied().flatten() else { continue };
+                let Some(found) = next.child(parent, &node.name) else { continue };
+                if next.kind(found) == Some(node.kind) && next.source(found) == node.source {
+                    if let Some(mapped) = prior_indices.get_mut(index) { *mapped = Some(found); }
+                    retained.insert(found, index);
+                }
+            }
+        }
+
+        let fresh = next.nodes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut high_water = old.len();
+        let new_indices: Vec<_> = (0..fresh.len()).map(|index| {
+            *retained.entry(index).or_insert_with(|| {
+                let new = high_water;
+                high_water += 1;
+                new
+            })
+        }).collect();
+        let mut nodes = vec![Node::retired(); high_water];
+        for (mut node, index) in fresh.drain(..).zip(new_indices.iter().copied()) {
+            let remap = |old| new_indices.get(old).copied().unwrap_or(index);
+            node.parent = remap(node.parent);
+            node.children.iter_mut().for_each(|child| *child = remap(*child));
+            node.by_name.values_mut().for_each(|child| *child = remap(*child));
+            if let Some(slot) = nodes.get_mut(index) { *slot = node; }
+        }
+        self.root = new_indices.get(next.root).copied().unwrap_or(0);
+        *old = nodes;
+        self.roots = next.roots;
+        self.tracks = next.tracks;
+        self.registered = next.registered;
+    }
+
+    fn retire(&mut self) {
+        self.nodes.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).fill_with(Node::retired);
+        self.roots.clear();
+        self.tracks.clear();
+        self.registered.clear();
     }
 
     /// The children of a directory, complete: a directory on the host is
@@ -560,13 +666,13 @@ impl Vfs {
     pub fn children(&self, index: usize) -> Vec<usize> {
         {
             let nodes = self.read();
-            let Some(node) = nodes.get(index) else { return Vec::new() };
+            let Some(node) = nodes.get(index).filter(|node| node.active) else { return Vec::new() };
             if node.listed || node.kind != NodeKind::Directory {
                 return node.children.clone();
             }
         }
         let mut nodes = self.write();
-        let Some(node) = nodes.get(index) else { return Vec::new() };
+        let Some(node) = nodes.get(index).filter(|node| node.active) else { return Vec::new() };
         if node.listed {
             return node.children.clone();
         }
@@ -646,22 +752,22 @@ impl Vfs {
     }
 
     pub fn kind(&self, index: usize) -> Option<NodeKind> {
-        self.read().get(index).map(|node| node.kind)
+        self.read().get(index).filter(|node| node.active).map(|node| node.kind)
     }
 
     pub fn name(&self, index: usize) -> Option<String> {
-        self.read().get(index).map(|node| node.name.clone())
+        self.read().get(index).filter(|node| node.active).map(|node| node.name.clone())
     }
 
     /// The host path behind a node: a file's bytes, or the directory a
     /// host-backed folder reads its names from.
     pub fn source(&self, index: usize) -> Option<PathBuf> {
-        self.read().get(index)?.source.clone()
+        self.read().get(index).filter(|node| node.active)?.source.clone()
     }
 
     pub fn attributes(&self, index: usize) -> Option<Attributes> {
         let nodes = self.read();
-        let node = nodes.get(index)?;
+        let node = nodes.get(index).filter(|node| node.active)?;
         let stat = node.source.as_deref().map_or_else(
             || node.stat.unwrap_or_else(|| Stat::directory(0)),
             stat_file,
@@ -685,7 +791,7 @@ impl Vfs {
     /// Builds the handle for a node.
     pub fn handle(&self, index: usize) -> Option<Handle> {
         let nodes = self.read();
-        let node = nodes.get(index)?;
+        let node = nodes.get(index).filter(|node| node.active)?;
         let mut out = [0_u8; HANDLE_LEN];
         out.get_mut(0..4)?.copy_from_slice(&self.fileid(index).to_be_bytes());
         out.get_mut(4..8)?.copy_from_slice(&self.fileid(node.parent).to_be_bytes());
@@ -709,7 +815,7 @@ impl Vfs {
         let (own, parent, root) = (word(0)?, word(4)?, word(8)?);
         let index = usize::try_from(own.checked_sub(self.id_base)?.checked_sub(1)?).ok()?;
         let nodes = self.read();
-        let node = nodes.get(index)?;
+        let node = nodes.get(index).filter(|node| node.active)?;
         if parent != self.fileid(node.parent) || root != self.fileid(self.root()) {
             return None;
         }
@@ -721,6 +827,8 @@ impl Vfs {
 #[derive(Debug, Default, Clone)]
 pub struct Exports {
     by_name: HashMap<String, Vfs>,
+    /// Reserve the old export ID range and node slots without serving it.
+    retired: HashSet<String>,
 }
 
 /// File ids per export: every export's nodes are numbered from one table,
@@ -736,22 +844,204 @@ impl Exports {
     /// Adds an export, numbering its nodes in a range after every export
     /// already in.
     pub fn insert(&mut self, mut vfs: Vfs) {
+        if let Some(prior) = self.by_name.get_mut(vfs.export_name()) {
+            self.retired.remove(vfs.export_name());
+            prior.refresh(vfs);
+            return;
+        }
         vfs.id_base = u32::try_from(self.by_name.len()).unwrap_or(u32::MAX).saturating_mul(IDS_PER_EXPORT);
         self.by_name.insert(vfs.export_name().to_owned(), vfs);
     }
 
+    /// Update authorization while preserving handles for retained nodes.
+    pub(crate) fn refresh(&mut self, mut next: Self) -> bool {
+        let mut changed = false;
+        for (name, current) in &mut self.by_name {
+            match next.by_name.remove(name).filter(|_| !next.retired.contains(name)) {
+                Some(next) => {
+                    if self.retired.remove(name) || !current.same_policy(&next) {
+                        current.refresh(next);
+                        changed = true;
+                    }
+                }
+                None if self.retired.insert(name.clone()) => {
+                    current.retire();
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        for (name, vfs) in next.by_name {
+            if !next.retired.contains(&name) {
+                self.insert(vfs);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn get(&self, name: &str) -> Option<&Vfs> {
-        self.by_name.get(name)
+        self.by_name.get(name).filter(|_| !self.retired.contains(name))
     }
 
     /// Export names, sorted so a listing is stable between calls.
     pub fn names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.by_name.keys().map(String::as_str).collect();
+        let mut names: Vec<&str> = self.by_name.keys().filter(|name| !self.retired.contains(*name)).map(String::as_str).collect();
         names.sort_unstable();
         names
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
+        self.by_name.len() == self.retired.len()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_keeps_retained_handles_and_never_reuses_removed_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept");
+        let other = dir.path().join("other");
+        for root in [&kept, &other] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("track.mp3"), b"audio").unwrap();
+        }
+        let policy = |second: Option<&str>| {
+            let mut exports = Exports::new();
+            let mut vfs = Vfs::new("/");
+            vfs.allow_folder("library/kept", &kept);
+            if let Some(name) = second { vfs.allow_folder(name, &other); }
+            exports.insert(vfs);
+            exports
+        };
+        let mut exports = policy(Some("library/removed"));
+        let vfs = exports.get("/").unwrap();
+        let library = vfs.resolve("library").unwrap();
+        assert_eq!(vfs.children(library).len(), 2);
+        let keep = vfs.handle(vfs.resolve("library/kept/track.mp3").unwrap()).unwrap();
+        let removed = vfs.handle(vfs.resolve("library/removed/track.mp3").unwrap()).unwrap();
+
+        assert!(exports.refresh(policy(Some("library/new"))));
+        let vfs = exports.get("/").unwrap();
+        assert_eq!(vfs.resolve("library"), Some(library));
+        assert_eq!(vfs.node_of(&keep), vfs.resolve("library/kept/track.mp3"));
+        assert!(vfs.node_of(&keep).is_some());
+        assert_eq!(vfs.node_of(&removed), None);
+        assert_eq!(vfs.resolve("library/removed"), None);
+        assert!(vfs.resolve("library/new/track.mp3").is_some());
+        assert_eq!(vfs.children(library).len(), 2);
+
+        assert!(exports.refresh(policy(Some("library/removed"))));
+        let vfs = exports.get("/").unwrap();
+        let reintroduced = vfs.handle(vfs.resolve("library/removed/track.mp3").unwrap()).unwrap();
+        assert_ne!(removed, reintroduced);
+        assert_eq!(vfs.node_of(&removed), None);
+        assert!(vfs.node_of(&keep).is_some());
+    }
+
+    #[test]
+    fn retired_export_reserves_its_range_without_reviving_old_handles() {
+        let policy = |names: &[&str]| {
+            let mut exports = Exports::new();
+            for name in names {
+                let mut vfs = Vfs::new(*name);
+                vfs.add_file_unsized("music/track.mp3", "test.mp3");
+                exports.insert(vfs);
+            }
+            exports
+        };
+        let mut exports = policy(&["/C/", "/D/"]);
+        let first = exports.get("/C/").unwrap();
+        let old_base = first.id_base;
+        let old_root = first.handle(first.root()).unwrap();
+        let old_track = first.handle(first.resolve("music/track.mp3").unwrap()).unwrap();
+        let second = exports.get("/D/").unwrap();
+        let second_index = second.root();
+        let second_root = second.handle(second_index).unwrap();
+
+        assert!(exports.refresh(policy(&["/D/", "/E/"])));
+        assert_eq!(exports.names(), ["/D/", "/E/"]);
+        assert!(exports.get("/C/").is_none());
+        assert_eq!(exports.get("/D/").unwrap().node_of(&second_root), Some(second_index));
+        assert_eq!(exports.get("/E/").unwrap().node_of(&old_root), None);
+
+        assert!(exports.refresh(policy(&["/E/", "/C/", "/D/"])));
+        let first = exports.get("/C/").unwrap();
+        assert_eq!(first.id_base, old_base);
+        assert_eq!(first.node_of(&old_root), None);
+        assert_eq!(first.node_of(&old_track), None);
+        assert!(first.resolve("music/track.mp3").is_some());
+        assert!(exports.refresh(Exports::new()));
+        assert!(exports.is_empty());
+        assert!(!exports.refresh(Exports::new()));
+    }
+
+    #[test]
+    fn unchanged_policy_preserves_cached_nodes_without_host_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("track.mp3");
+        std::fs::write(&file, b"audio").unwrap();
+        let policy = |names: &[&str]| {
+            let mut exports = Exports::new();
+            let mut vfs = Vfs::new("/");
+            for name in names { vfs.allow_folder(name, dir.path()); }
+            exports.insert(vfs);
+            exports
+        };
+        let mut exports = policy(&["library/first", "library/second"]);
+        let vfs = exports.get("/").unwrap();
+        let track = vfs.resolve("library/first/track.mp3").unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert!(!exports.refresh(policy(&["library/second", "library/first"])));
+        assert_eq!(exports.get("/").unwrap().resolve("library/first/track.mp3"), Some(track));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_revokes_a_cached_symlink_and_all_its_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        let linked = dir.path().join("linked");
+        for folder in [&music, &linked] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("track.mp3"), b"audio").unwrap();
+        }
+        std::os::unix::fs::symlink(&linked, music.join("link")).unwrap();
+        let policy = |grant_link| {
+            let mut vfs = Vfs::new("/");
+            vfs.allow_folder("library/music", &music);
+            vfs.allow_track(music.join("track.mp3"));
+            if grant_link { vfs.allow_track(music.join("link/track.mp3")); }
+            let mut exports = Exports::new();
+            exports.insert(vfs);
+            exports
+        };
+        let mut exports = policy(false);
+        let vfs = exports.get("/").unwrap();
+        let folder = vfs.resolve("library/music").unwrap();
+        let kept_index = vfs.resolve("library/music/track.mp3").unwrap();
+        let kept = vfs.handle(kept_index).unwrap();
+        assert_eq!(vfs.children(folder), [kept_index]);
+        assert_eq!(vfs.resolve("library/music/link"), None);
+
+        assert!(exports.refresh(policy(true)));
+        let vfs = exports.get("/").unwrap();
+        assert_eq!(vfs.node_of(&kept), Some(kept_index));
+        let link = vfs.resolve("library/music/link").unwrap();
+        assert!(vfs.children(folder).contains(&link));
+        let link_handle = vfs.handle(link).unwrap();
+        let track = vfs.resolve("library/music/link/track.mp3").unwrap();
+        let track_handle = vfs.handle(track).unwrap();
+        assert!(exports.refresh(policy(false)));
+        let vfs = exports.get("/").unwrap();
+        assert_eq!(vfs.resolve("library/music/link"), None);
+        assert_eq!(vfs.node_of(&link_handle), None);
+        assert_eq!(vfs.node_of(&track_handle), None);
+        assert_eq!(vfs.source(track), None);
+        assert!(vfs.node_of(&kept).is_some());
     }
 }

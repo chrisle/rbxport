@@ -629,6 +629,13 @@ impl AppState {
         if inner.location.as_ref().is_some_and(|old| old.master_db != location.master_db) {
             self.reset_played();
         }
+        if let Some(session) = inner.link.as_ref().filter(|_| {
+            inner.library.as_ref().is_none_or(|old| old.folder_path != library.folder_path)
+        }) {
+            // The catalog cannot see the new library until this lock is
+            // released, by which point its file paths must be available.
+            session.refresh_file_exports(&library);
+        }
         inner.library = Some(Arc::new(library));
         inner.library_problem = None;
         inner.location = Some(location);
@@ -762,7 +769,12 @@ impl AppState {
     /// any, so the caller can drop it — which unbinds its ports and joins
     /// its threads — outside the lock.
     pub fn set_link(&self, session: Option<crate::link::Session>) -> Option<crate::link::Session> {
-        std::mem::replace(&mut self.inner.write().link, session)
+        let mut inner = self.inner.write();
+        // Starting the servers can race a library reload before attachment.
+        if let (Some(session), Some(library)) = (&session, &inner.library) {
+            session.refresh_file_exports(library);
+        }
+        std::mem::replace(&mut inner.link, session)
     }
 
     pub fn link_running(&self) -> bool {
