@@ -4888,6 +4888,45 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
+    /// Recognizes an unchanged or deleted USB receipt after its mount changes.
+    /// This can only return a no-op. A prefix cannot authorize new plays.
+    pub fn verify_usb_history_repeat(
+        &mut self, source_uuid: &str, alternate_uuid: &str, tracks: &[String],
+    ) -> Result<usize> {
+        self.prepare()?;
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conflict = || DbError::Conflict("This USB history changed since its last import; it was left unchanged.".into());
+        let mut histories = tx.prepare(
+            "SELECT ID, Attribute, rb_local_deleted FROM djmdHistory WHERE UUID=?1",
+        )?;
+        let mut rows = histories.query([source_uuid])?;
+        let row = rows.next()?.ok_or_else(conflict)?;
+        let id: String = row.get(0)?;
+        let kind: i64 = row.get(1)?;
+        let deleted: i64 = row.get(2)?;
+        if kind != 0 || rows.next()?.is_some() {
+            return Err(conflict());
+        }
+        let alternate: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE UUID=?1 AND UUID<>?2)",
+            [alternate_uuid, source_uuid], |row| row.get(0),
+        )?;
+        if alternate {
+            return Err(conflict());
+        }
+        if deleted != 0 {
+            return Ok(0);
+        }
+        let previous: Vec<String> = tx.prepare(
+            "SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo",
+        )?.query_map([id], |row| row.get(0))?.collect::<std::result::Result<_,_>>()?;
+        if tracks == previous.as_slice() {
+            Ok(0)
+        } else {
+            Err(conflict())
+        }
+    }
+
     /// Imports a USB session once, preserving order and repeated plays.
     pub fn import_usb_history(&mut self, name: &str, source_uuid: &str, tracks: &[String]) -> Result<usize> {
         self.prepare()?;

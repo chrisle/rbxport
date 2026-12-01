@@ -162,6 +162,13 @@ pub fn volume_id(mount_point: &Path) -> String {
     format!("path:{}", mount_point.to_string_lossy())
 }
 
+/// A provider-qualified identifier for the mounted volume across remounts.
+/// Its scope is the current platform and host. Clones can share an identifier.
+#[must_use]
+pub fn persistent_volume_id(mount_point: &Path) -> Option<String> {
+    external::persistent_volume_id(mount_point)
+}
+
 /// The shared sync and diagnostic decision. A mounted path, file system
 /// label or removable flag alone does not establish physical media.
 fn offer_reason(mount_point: &Path, external: bool) -> Result<&'static str, &'static str> {

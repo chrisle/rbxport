@@ -9,6 +9,32 @@ use std::path::{Path, PathBuf};
 const BLOCK_DEVICES: &str = "/sys/dev/block";
 const DEVICES: &str = "/sys/devices";
 
+pub(super) fn persistent_volume_id(mount_point: &Path) -> Option<String> {
+    let mount_point = mount_point.canonicalize().ok()?;
+    let mountinfo = fs::read("/proc/self/mountinfo").ok()?;
+    let dev = fs::metadata(&mount_point).ok()?.dev();
+    let mounted = mount_device(&mountinfo, mount_point.as_os_str().as_bytes(), dev, block_source)?;
+    let links = fs::read_dir("/dev/disk/by-uuid").ok()?;
+    let targets = links.filter_map(|entry| {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_symlink() {
+            return None;
+        }
+        let device = block_source(entry.path().as_os_str().as_bytes())?;
+        Some((entry.file_name(), device))
+    });
+    filesystem_uuid(targets, mounted)
+}
+
+fn filesystem_uuid(
+    targets: impl Iterator<Item = (std::ffi::OsString, (u32, u32))>,
+    mounted: (u32, u32),
+) -> Option<String> {
+    let mut matches = targets.filter(|(_, device)| *device == mounted);
+    let uuid = matches.next()?.0.into_string().ok()?;
+    (!uuid.is_empty() && matches.next().is_none()).then(|| format!("linux:fs-uuid:{uuid}"))
+}
+
 pub(super) fn is_external(mount_point: &Path) -> bool {
     let Ok(mount_point) = mount_point.canonicalize() else {
         return false;
@@ -195,6 +221,19 @@ fn external_topology(disk: &Path, value: impl Fn(&Path, &str) -> Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filesystem_uuid_requires_one_link_to_the_mounted_partition() {
+        let other = (OsStr::new("other").to_owned(), (8, 16));
+        let current = (OsStr::new("A1B2-C3D4").to_owned(), (8, 17));
+        let second = (OsStr::new("second").to_owned(), (8, 17));
+        assert_eq!(
+            filesystem_uuid([other.clone(), current.clone()].into_iter(), (8, 17)),
+            Some("linux:fs-uuid:A1B2-C3D4".into()),
+        );
+        assert_eq!(filesystem_uuid([other].into_iter(), (8, 17)), None);
+        assert_eq!(filesystem_uuid([current, second].into_iter(), (8, 17)), None);
+    }
 
     #[test]
     fn mountinfo_decodes_paths_and_matches_only_the_live_block_device() {

@@ -18,3 +18,14 @@ pub(super) fn is_external(mount_point: &std::path::Path) -> bool { windows::is_e
 pub(super) fn is_external(_mount_point: &std::path::Path) -> bool {
     false
 }
+
+pub(super) fn persistent_volume_id(mount_point: &std::path::Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    { linux::persistent_volume_id(mount_point) }
+    #[cfg(target_os = "macos")]
+    { macos::persistent_volume_id(mount_point) }
+    #[cfg(target_os = "windows")]
+    { windows::persistent_volume_id(mount_point) }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    { let _ = mount_point; None }
+}

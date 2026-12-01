@@ -6,6 +6,7 @@ use crate::{commands::{announce_history, blocking, reload, write_error, wrote_ou
 
 mod ratings;
 mod history;
+mod mount_receipt;
 
 fn err(e: impl std::fmt::Display) -> AppError {
     let detail = format!("USB import: {e}");
@@ -506,6 +507,11 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
     }
     if history {
         use rusqlite::OptionalExtension;
+        let volume = rbl_devices::volume_id(root);
+        let persistent_volume = if db_id != 0 { rbl_devices::persistent_volume_id(root) } else { None };
+        let store = persistent_volume.as_ref().map(|stable| {
+            mount_receipt::Store::new(state.backup_dir(), &location.master_db, db_id, stable, volume.clone())
+        });
         let (catalogs, histories) = rbl_export::snapshot::Snapshot::read_history_import_with_snapshot(root)
             .map_err(|e| err(format!("Could not read play history: {e}")))?;
         let history_tracks = state.read_db(|db| {
@@ -525,6 +531,11 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 })
             })
         }).map_err(write_error)?;
+        if persistent_volume.is_some()
+            && (rbl_devices::volume_id(root) != volume || rbl_devices::persistent_volume_id(root) != persistent_volume)
+        {
+            return Err(err("Device is no longer connected"));
+        }
         // Resolve one session at a time; only an eligible nonempty session
         // opens a writer. Each import still owns its existing transaction.
         let mut sessions = histories.into_iter().filter_map(|entry| {
@@ -550,21 +561,21 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 return None;
             }
             if matched.is_empty() { return None; }
-            Some((session, matched))
+            Some((session, entry.source, matched))
         });
         if let Some(first) = sessions.next() {
             let (imported, skipped, warnings) = state.write(|w| {
                 let mut imported = 0;
                 let mut skipped = 0;
                 let mut warnings = Vec::new();
-                for (session, matched) in std::iter::once(first).chain(sessions) {
-                    // Keep existing import UUIDs readable. Raw on-media IDs
-                    // and positions alone cannot identify previously counted plays.
-                    let key = format!("{}:{}:{}", rbl_devices::volume_id(root), session.id, session.name);
-                    let hash = rbl_export::manifest::hash(key.as_bytes());
-                    let uuid = format!("00000000-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff);
-                    let name = format!("{} (USB {:06x})", session.name, hash & 0x00ff_ffff);
-                    match w.import_usb_history(&name, &uuid, &matched) {
+                for (session, source, matched) in std::iter::once(first).chain(sessions) {
+                    let result = if let Some(store) = &store {
+                        store.import(w, &session, &source, &matched)
+                    } else {
+                        mount_receipt::import_legacy(w, state.backup_dir(), &location.master_db,
+                            db_id, &volume, &session, &matched)
+                    };
+                    match result {
                         Ok(count) => imported += count,
                         Err(rbl_db::DbError::Conflict(reason)) => {
                             skipped += matched.len();

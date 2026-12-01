@@ -29,5 +29,5 @@ windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInst
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFURL", "CFDictionary", "CFNumber"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFURL", "CFDictionary", "CFNumber", "CFUUID"] }
 objc2-disk-arbitration = { version = "0.3", default-features = false, features = ["std", "DADisk", "DASession"] }

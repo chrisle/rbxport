@@ -46,6 +46,19 @@ pub(super) fn is_external(mount_point: &Path) -> bool {
     probe(mount_point).unwrap_or(false)
 }
 
+pub(super) fn persistent_volume_id(mount_point: &Path) -> Option<String> {
+    let mount = mount_path(mount_point)?;
+    let name = volume_name(&mount)?;
+    if !is_registered_mount(&name, &mount) {
+        return None;
+    }
+    let end = name.iter().position(|unit| *unit == 0)?;
+    let name = String::from_utf16(&name[..end]).ok()?.to_ascii_lowercase();
+    let guid = name.strip_prefix(r"\\?\volume{")?.strip_suffix("}\\")?;
+    (guid.len() == 36 && guid != "00000000-0000-0000-0000-000000000000")
+        .then(|| format!("windows:volume-guid:{guid}"))
+}
+
 fn probe(mount_point: &Path) -> Option<bool> {
     let mount = mount_path(mount_point)?;
     let name = volume_name(&mount)?;

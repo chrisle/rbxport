@@ -1,14 +1,30 @@
 use std::path::Path;
 
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFType, CFURL};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFType, CFURL, CFUUID};
 use objc2_disk_arbitration::{
     kDADiskDescriptionDeviceInternalKey, kDADiskDescriptionDevicePathKey,
     kDADiskDescriptionDeviceProtocolKey, kDADiskDescriptionMediaRemovableKey,
-    kDADiskDescriptionVolumeNetworkKey, kDADiskDescriptionVolumePathKey, DADisk, DASession,
+    kDADiskDescriptionVolumeNetworkKey, kDADiskDescriptionVolumePathKey,
+    kDADiskDescriptionVolumeUUIDKey, DADisk, DASession,
 };
 
 pub(super) fn is_external(mount_point: &Path) -> bool {
     read_mount(mount_point).unwrap_or(false)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Disk Arbitration provides a retained session and an immutable volume UUID key"
+)]
+pub(super) fn persistent_volume_id(mount_point: &Path) -> Option<String> {
+    // SAFETY: use the default allocator and retain the session through the lookup.
+    let session = unsafe { DASession::new(None) }?;
+    let description = mount_description(&session, mount_point)?;
+    // SAFETY: this is an immutable CFString constant exported by Disk Arbitration.
+    let key = unsafe { kDADiskDescriptionVolumeUUIDKey };
+    let uuid = description.get(key)?.downcast::<CFUUID>().ok()?;
+    let uuid = CFUUID::new_string(None, Some(&uuid))?.to_string().to_ascii_lowercase();
+    (uuid != "00000000-0000-0000-0000-000000000000").then(|| format!("macos:volume-uuid:{uuid}"))
 }
 
 #[allow(
