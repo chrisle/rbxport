@@ -163,7 +163,7 @@ impl Store {
             }
             guard_legacy(&marker, &receipt.uuid)?;
             guard_seen(seen.as_deref(), &receipt.uuid)?;
-            self.remember_aliases(writer, &proposed, aliases)?;
+            self.remember_aliases(writer, &receipt, aliases)?;
             proposed.display_name.clone_from(&receipt.display_name);
             proposed.issued.clone_from(&receipt.issued);
             proposed
@@ -349,16 +349,25 @@ impl Store {
             if key == proposed.source {
                 return Err(conflict());
             }
-            if recover_attempt(writer, &path, &uuid)?.is_some()
-                || native_history_exists(writer, &uuid)?
-            {
+            let receipt = recover_attempt(writer, &path, &uuid)?;
+            if receipt.is_some() || native_history_exists(writer, &uuid)? {
                 if target.is_some() || native_history_exists(writer, &proposed.uuid)? {
                     return Err(conflict());
                 }
+                let mut primary_observed = observations(source, recordings);
+                let mut observed = proposed.observed.clone();
+                if let Some(receipt) =
+                    receipt.filter(|receipt| primary_observed.starts_with(&receipt.observed))
+                {
+                    // Record the already-admitted prefix. If a suffix is
+                    // refused, the observed alias still identifies that prefix.
+                    primary_observed.truncate(receipt.observed.len());
+                    observed.truncate(receipt.observed.len());
+                }
                 target = Some(Alias {
                     primary: key,
-                    primary_observed: observations(source, recordings),
-                    observed: proposed.observed.clone(),
+                    primary_observed,
+                    observed,
                 });
             }
         }
@@ -396,7 +405,11 @@ impl Store {
                     Alias {
                         primary: primary.source,
                         primary_observed: primary.observed.clone(),
-                        observed: observations(source, recordings),
+                        observed: {
+                            let mut observed = observations(source, recordings);
+                            observed.truncate(primary.observed.len());
+                            observed
+                        },
                     },
                 ));
             }
@@ -1474,6 +1487,60 @@ mod tests {
             Err(DbError::Conflict(_))
         ));
         assert_eq!(plays(&writer), edited);
+
+        let mut old_legacy = HistorySource {
+            format: HistoryFormat::DeviceLibrary,
+            session_id: source.session_id,
+            plays: source.plays.clone(),
+        };
+        let first_catalog = Store::new(
+            &root,
+            &location.master_db,
+            db_id,
+            None,
+            "different mount epoch",
+            "first mount".into(),
+        );
+        assert_eq!(
+            first_catalog
+                .import(
+                    &mut writer,
+                    &session,
+                    &old_legacy,
+                    &recordings,
+                    &[],
+                    &complete
+                )
+                .unwrap(),
+            3,
+        );
+        let later_catalog = Store::new(
+            &root,
+            &location.master_db,
+            db_id,
+            None,
+            "different mount epoch",
+            "later mount".into(),
+        );
+        old_legacy.plays.clone_from(&changed_source.plays);
+        let later_both = [(&old_legacy, &recordings)];
+        assert!(matches!(
+            later_catalog.import(
+                &mut writer,
+                &session,
+                &changed_source,
+                &recordings,
+                &later_both,
+                &longer
+            ),
+            Err(DbError::Conflict(_))
+        ));
+        assert_eq!(
+            later_catalog
+                .import(&mut writer, &session, &source, &recordings, &[], &complete)
+                .unwrap(),
+            0,
+        );
 
         let (legacy_name, legacy_uuid) = legacy_key("reused mount", &session);
         assert_eq!(
