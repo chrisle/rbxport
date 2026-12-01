@@ -40,7 +40,7 @@ fn converted_audio_path(
     previous: Option<&ManifestTrack>,
     reservations: &BTreeMap<String, usize>,
     analysis_available: impl Fn(&str) -> Result<bool>,
-) -> Result<(String, String, bool)> {
+) -> Result<(String, String)> {
     let parent = place
         .audio
         .rsplit_once('/')
@@ -54,9 +54,7 @@ fn converted_audio_path(
     let marker = format!("-rbx-cdj-{export_id}");
     let suffix = format!("{marker}.{extension}");
     let name = fat_safe(&format!("{original_stem}{suffix}"));
-    if name.len() <= super::FILE_NAME_MAX {
-        return Ok((audio_path(&name), name, false));
-    }
+    let short_name = name.len() <= super::FILE_NAME_MAX;
 
     // Sanitize before shortening so a reserved-name escape counts toward
     // the byte limit. Cut only the stem, preserving the export ID.
@@ -70,9 +68,8 @@ fn converted_audio_path(
         }
     };
     let previous = previous.filter(|old| old.conversion == target.profile());
-    let available = |basename: &str| -> Result<bool> {
-        let audio = audio_path(basename);
-        if reservations.contains_key(&audio_reservation_key(&audio)) {
+    let available = |directory: &Path, basename: &str, audio: &str| -> Result<bool> {
+        if reservations.contains_key(&audio_reservation_key(audio)) {
             return Ok(false);
         }
         let audio_available = match std::fs::symlink_metadata(directory.join(basename)) {
@@ -86,30 +83,50 @@ fn converted_audio_path(
         if !audio_available {
             return Ok(false);
         }
-        analysis_available(&audio)
+        analysis_available(audio)
     };
     // Keep an owned copy at its exact old generated name, including a
     // numbered name from a previous collision, while that name is free.
-    if let Some(old) = previous
+    let equivalent = |old: &str, candidate: &str| {
+        old == candidate || short_name && path_key(old) == path_key(candidate)
+    };
+    if let Some((old_parent, old_name)) = previous
         .and_then(|old| old.audio.rsplit_once('/'))
-        .filter(|(directory, _)| *directory == parent)
-        .map(|(_, basename)| basename)
+        .filter(|(old_parent, _)| equivalent(old_parent, parent))
     {
-        let numbered = old
+        let numbered = old_name
             .rsplit_once(&format!("{marker}-"))
-            .and_then(|(_, serial)| serial.strip_suffix(&format!(".{extension}")))
-            .and_then(|serial| serial.parse::<usize>().ok())
-            .is_some_and(|serial| old == name_for(serial));
-        if (old == fat_file_name(&name) || numbered) && available(old)? {
-            return Ok((audio_path(old), old.to_owned(), true));
+            .and_then(|(_, suffix)| suffix.strip_suffix(&format!(".{extension}")))
+            .is_some_and(|suffix| {
+                if let Ok(serial) = suffix.parse::<usize>() {
+                    return equivalent(old_name, &name_for(serial));
+                }
+                // The old analysis collision loop appended the export ID
+                // again after the ordinary conversion marker.
+                short_name && suffix.strip_prefix(&format!("{export_id}-"))
+                    .and_then(|serial| serial.parse::<u32>().ok())
+                    .is_some_and(|serial| (1..=200_003).contains(&serial)
+                        && equivalent(old_name, &format!("{stem}{marker}-{export_id}-{serial}.{extension}")))
+            });
+        if equivalent(old_name, &fat_file_name(&name)) || numbered {
+            let old_audio = format!("{old_parent}/{old_name}");
+            let old_directory = if old_parent == parent {
+                directory.clone()
+            } else {
+                super::checked_under(destination, old_parent)?
+            };
+            if available(&old_directory, old_name, &old_audio)? {
+                return Ok((old_audio, old_name.to_owned()));
+            }
         }
     }
     // In addition to the known reservations, allow bounded retries around
     // uncataloged files and directories already on the device.
     for serial in 0..256 {
         let name = name_for(serial);
-        if available(&name)? {
-            return Ok((audio_path(&name), name, true));
+        let audio = audio_path(&name);
+        if available(&directory, &name, &audio)? {
+            return Ok((audio, name));
         }
     }
     Err(ExportError::Conflict("No free name for converted audio".into()))
@@ -193,7 +210,6 @@ pub(super) fn prepare(
         },
         None => None,
     };
-    let mut bounded_conversion = false;
     if let Some(target) = conversion {
         let managed = previous.filter(|old| {
             !old.in_place
@@ -202,7 +218,7 @@ pub(super) fn prepare(
                 && old.audio_hash != 0
                 && old.copy_stamp.is_some()
         });
-        let (audio, name, bounded) = converted_audio_path(
+        let (audio, name) = converted_audio_path(
             destination, &place, export_id, target, managed, audio_reservations,
             |audio| {
                 let directory = analysis_directory(audio, root_name);
@@ -219,9 +235,8 @@ pub(super) fn prepare(
         )?;
         place.audio = audio;
         place.file_name = name;
-        bounded_conversion = bounded;
     }
-    if let Some(old) = previous.filter(|old| !bounded_conversion && path_key(&old.audio) == path_key(&place.audio)) {
+    if let Some(old) = previous.filter(|old| conversion.is_none() && path_key(&old.audio) == path_key(&place.audio)) {
         place.audio.clone_from(&old.audio);
         place.file_name = Path::new(&old.audio)
             .file_name()
@@ -229,9 +244,9 @@ pub(super) fn prepare(
             .to_string_lossy()
             .into_owned();
     }
-    if bounded_conversion {
-        // The shortened audio candidate already checked its analysis
-        // slot. Assign it without another, unbounded filename rewrite.
+    if conversion.is_some() {
+        // The converted audio candidate already checked its analysis
+        // slot. Assign it without another filename rewrite.
         place.anlz_dir = analysis_directory(&place.audio, root_name);
         written_analysis_paths.insert(analysis_slot_key(&place.anlz_dir, &place.anlz_name));
     } else if !track.device.as_ref().is_some_and(|d| d.preserve) {
@@ -966,6 +981,91 @@ mod tests {
         assert!(ready[4].retained_audio);
         assert_eq!(std::fs::read(omitted).unwrap(), omitted_before);
         assert_eq!(std::fs::read(uncataloged).unwrap(), b"independent file");
+    }
+
+    #[test]
+    fn short_compatibility_name_avoids_carried_audio_and_reuses_verified_output() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let old = SourceTrack {
+            id: 10,
+            source_path: source.path().join("Après-rbx-cdj-2.wav"),
+            title: "Existing".into(),
+            artist: "Ànne / &".into(),
+            ..Default::default()
+        };
+        let selected = SourceTrack {
+            id: 20,
+            source_path: source.path().join("Après.wav"),
+            title: "New".into(),
+            artist: old.artist.clone(),
+            analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/original.wav").finish())],
+            ..Default::default()
+        };
+        generated_wave(&old.source_path, 44_100, 1);
+        generated_wave(&selected.source_path, 24_000, 1);
+        let publish = |track: &SourceTrack, list_id, compatibility| {
+            let playlist = crate::SourcePlaylist {
+                id: list_id,
+                name: track.title.clone(),
+                track_indices: vec![0],
+                ..Default::default()
+            };
+            crate::export_with_options(
+                root, std::slice::from_ref(track), &[playlist], &[],
+                &crate::ExportOptions { compatibility, keep_unlisted: true, ..Default::default() },
+                &mut |_| {},
+            )
+        };
+        assert!(publish(&old, 10, None).unwrap().verified);
+        let old_manifest = crate::Manifest::load(root).unwrap();
+        let old_audio = &old_manifest.tracks[0].audio;
+        assert_eq!(old_audio, "/Contents/Ànne _ &/UnknownAlbum/Après-rbx-cdj-2.wav");
+        let old_file = under(root, old_audio);
+        let old_bytes = std::fs::read(&old_file).unwrap();
+
+        let report = publish(&selected, 20, Some(CompatibilityFormat::Wav)).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.converted, 1);
+        let mut manifest = crate::Manifest::load(root).unwrap();
+        let new = manifest.tracks.iter().find(|track| track.export_id == 2).unwrap();
+        let new_audio = new.audio.clone();
+        assert_eq!(new_audio, "/Contents/Ànne _ &/UnknownAlbum/Après-rbx-cdj-2-1.wav");
+        assert_eq!(std::fs::read(&old_file).unwrap(), old_bytes);
+        let snapshot = crate::snapshot::Snapshot::read(root).unwrap();
+        for catalog in [snapshot.legacy.unwrap(), snapshot.one.unwrap()] {
+            assert_eq!(catalog.playlists.len(), 2);
+            assert!(catalog.tracks.iter().any(|track| track.id == 1 && &track.path == old_audio));
+            assert!(catalog.tracks.iter().any(|track| track.id == 2 && track.path == new_audio));
+        }
+        let dat = under(root, &new.anlz_dir).join("ANLZ0000.DAT");
+        assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().path().as_deref(), Some(new_audio.as_str()));
+
+        manifest.generation = None;
+        manifest.save(root).unwrap();
+        let renamed = SourceTrack { artist: "ànne / &".into(), ..selected };
+        let repeat = publish(&renamed, 20, Some(CompatibilityFormat::Wav)).unwrap();
+        assert!(repeat.verified);
+        assert_eq!((repeat.bytes_copied, repeat.converted), (0, 0));
+        let rebuilt = crate::Manifest::load(root).unwrap();
+        let rebuilt_track = rebuilt.tracks.iter().find(|track| track.export_id == 2).unwrap();
+        assert_eq!(rebuilt_track.audio, new_audio);
+        assert_eq!(std::fs::read(&old_file).unwrap(), old_bytes);
+
+        // A short conversion from an older build can carry two export ID
+        // markers after its separate analysis-collision suffix step.
+        let mut historical = rebuilt_track.clone();
+        historical.audio = "/Contents/Ànne _ &/UnknownAlbum/Après-rbx-cdj-2-2-1.wav".into();
+        let historical_file = under(root, &historical.audio);
+        std::fs::copy(under(root, &new_audio), &historical_file).unwrap();
+        historical.copy_stamp = copy_stamp(&historical_file).unwrap();
+        let reservations = BTreeMap::from([(audio_reservation_key(old_audio), 1)]);
+        let (resolved, _) = converted_audio_path(
+            root, &crate::layout(&renamed, 2), 2, rbl_audio::compatibility::Format::Wav,
+            Some(&historical), &reservations, |_| Ok(true),
+        ).unwrap();
+        assert_eq!(resolved, historical.audio);
     }
 
     #[test]
