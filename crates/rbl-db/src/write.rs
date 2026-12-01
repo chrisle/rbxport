@@ -4910,9 +4910,18 @@ impl Writer {
         }
     }
 
+    /// Reads the native local update counter for history recovery.
+    pub fn usb_history_update_count(&self) -> Result<i64> {
+        registry_counter(self.library.connection())
+    }
+
     /// Imports the matched occurrences of a session whose source identity
     /// the caller verified. An unmatched slot retains any prior desktop row.
     /// A slot may add a row only when the caller permits its first insertion.
+    /// Before changing any rows, the callback receives the current registry
+    /// counter, the reserved play USN, and the actual (slot UUID, content ID)
+    /// pairs this transaction will add. For an existing session it also
+    /// receives the parent ID and its prior local USN.
     pub fn import_matched_usb_history(
         &mut self,
         name: &str,
@@ -4920,6 +4929,7 @@ impl Writer {
         alternate_uuid: &str,
         slots: &[(String, Option<String>, bool)],
         allow_create: bool,
+        before_commit: impl FnOnce(i64, i64, &[(String, String)], Option<(&str, Option<i64>)>) -> Result<()>,
     ) -> Result<usize> {
         let positions: std::collections::HashMap<_, _> = slots.iter()
             .enumerate()
@@ -5004,15 +5014,39 @@ impl Writer {
         if additions.is_empty() {
             return Ok(0);
         }
+        if session.is_none() && find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
+            return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
+        }
+        let before = registry_counter(&tx)?;
+        // History rows are outside the USN scan, so creation of a new
+        // receipt and its first plays share this transaction's update number.
+        let mut usn = next_usn(&tx)?;
+        let planned: Vec<_> = additions.iter().map(|(content, uuid, _)| {
+            (uuid.as_str().to_owned(), content.as_str().to_owned())
+        }).collect();
+        let parent_before = if let Some(id) = session.as_deref() {
+            let parent_usn: Option<i64> = tx.query_row(
+                "SELECT rb_local_usn FROM djmdHistory WHERE ID=?1",
+                [id], |row| row.get(0),
+            )?;
+            Some((id, parent_usn))
+        } else {
+            None
+        };
+        if let Some((_, Some(previous))) = parent_before {
+            usn = usn.max(previous.checked_add(1)
+                .ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?);
+        }
+        before_commit(before, usn, &planned, parent_before)?;
         let session = if let Some(id) = session {
+            tx.execute(
+                "UPDATE djmdHistory SET rb_local_usn=?1, updated_at=?2 WHERE ID=?3",
+                params![usn, stamp, id],
+            )?;
             id
         } else {
-            if find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
-                return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
-            }
             insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
         };
-        let usn = next_usn(&tx)?;
         for (id, position) in updates {
             tx.execute(
                 "UPDATE djmdSongHistory SET TrackNo=?1, rb_local_usn=?2, updated_at=?3 WHERE ID=?4",

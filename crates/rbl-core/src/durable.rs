@@ -328,14 +328,18 @@ pub fn same_root(left: &Path, right: &Path) -> std::io::Result<bool> {
 
 /// An ephemeral grouping key for an already-open file. Not a durable receipt:
 /// IDs can change or be reused after replacement. No handle is retained.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity(u64, u64);
 
 #[cfg(unix)]
 pub fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    Ok(unix_file_identity(&file.metadata()?))
+}
+
+#[cfg(unix)]
+fn unix_file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
     use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata()?;
-    Ok(FileIdentity(metadata.dev(), metadata.ino()))
+    FileIdentity(metadata.dev(), metadata.ino())
 }
 
 #[cfg(windows)]
@@ -348,6 +352,25 @@ pub fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
 
 #[cfg(not(any(unix, windows)))]
 pub fn file_identity(_file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "file identity unavailable"))
+}
+
+/// Observe a file and its creation time together. On Unix this uses stat
+/// without opening another descriptor to a file SQLite may have locked.
+#[cfg(unix)]
+pub fn file_identity_and_creation(path: &Path) -> std::io::Result<(FileIdentity, std::time::SystemTime)> {
+    let metadata = std::fs::metadata(path)?;
+    Ok((unix_file_identity(&metadata), metadata.created()?))
+}
+
+#[cfg(windows)]
+pub fn file_identity_and_creation(path: &Path) -> std::io::Result<(FileIdentity, std::time::SystemTime)> {
+    let file = std::fs::File::open(path)?;
+    Ok((file_identity(&file)?, file.metadata()?.created()?))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn file_identity_and_creation(_path: &Path) -> std::io::Result<(FileIdentity, std::time::SystemTime)> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "file identity unavailable"))
 }
 

@@ -17,7 +17,7 @@ pub(super) struct Store {
     legacy_mount: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Receipt {
     mount: String,
     source: (u8, i64, String),
@@ -25,6 +25,30 @@ struct Receipt {
     uuid: String,
     observed: Vec<(Option<i64>, u32, Option<Recording>)>,
     issued: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Attempt {
+    before: i64,
+    written: i64,
+    database: Option<CollectionFile>,
+    prior_parent: Option<(String, Option<i64>)>,
+    additions: Vec<(String, String)>,
+    receipt: Receipt,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CollectionFile {
+    identity: rbl_core::durable::FileIdentity,
+    created: std::time::SystemTime,
+}
+
+fn collection_file(path: &Path) -> io::Result<Option<CollectionFile>> {
+    match rbl_core::durable::file_identity_and_creation(path) {
+        Ok((identity, created)) => Ok(Some(CollectionFile { identity, created })),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl Store {
@@ -117,7 +141,7 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
-        if let Some(receipt) = read(&path)? {
+        if let Some(receipt) = recover_attempt(writer, &path, &proposed.uuid)? {
             if receipt.source != proposed.source
                 || receipt.uuid != proposed.uuid
                 || receipt.display_name != proposed.display_name
@@ -139,22 +163,7 @@ impl Store {
             guard_legacy(&marker, &receipt.uuid)?;
             proposed.mount.clone_from(&receipt.mount);
             proposed.issued.clone_from(&receipt.issued);
-            issue_slots(&mut proposed, &mut slots);
-            let changed = proposed != receipt;
-            if changed {
-                save(&path, &proposed)?;
-            }
-            let result = writer.import_matched_usb_history(
-                &receipt.display_name,
-                &receipt.uuid,
-                &legacy_uuid,
-                &slots,
-                false,
-            );
-            if changed && matches!(&result, Ok(0) | Err(DbError::Conflict(_))) {
-                save(&path, &receipt)?;
-            }
-            return result;
+            return import_with_receipt(writer, &path, proposed, &legacy_uuid, &mut slots, false);
         }
 
         let conn = writer.library().connection();
@@ -192,20 +201,10 @@ impl Store {
         // recoverable before considering a previous import on any mount.
         let new_marker = guard_legacy(&marker, &proposed.uuid)?;
         crate::durable::create_dir_all(&self.folder)?;
-        issue_slots(&mut proposed, &mut slots);
-        save(&path, &proposed)?;
-        let result = writer.import_matched_usb_history(
-            &proposed.display_name,
-            &proposed.uuid,
-            &legacy_uuid,
-            &slots,
-            true,
-        );
+        let result = import_with_receipt(writer, &path, proposed, &legacy_uuid, &mut slots, true);
         if matches!(&result, Err(DbError::Conflict(_))) {
             // The immediate transaction refused before writing any rows.
             // Preserve the intent for other errors with an uncertain outcome.
-            std::fs::remove_file(&path)?;
-            crate::durable::sync_dir(&self.folder)?;
             if new_marker {
                 std::fs::remove_file(&marker)?;
                 if let Some(parent) = marker.parent() {
@@ -217,16 +216,144 @@ impl Store {
     }
 }
 
-// Record attempted additions before the native commit. A missing issued row
-// may be a desktop purge, even if the process stopped immediately after commit.
-fn issue_slots(receipt: &mut Receipt, slots: &mut [(String, Option<String>, bool)]) {
-    for (uuid, content, may_insert) in slots {
-        *may_insert = content.is_some() && receipt.issued.insert(uuid.clone());
+fn import_with_receipt(
+    writer: &mut Writer,
+    path: &Path,
+    receipt: Receipt,
+    alternate_uuid: &str,
+    slots: &mut [(String, Option<String>, bool)],
+    allow_create: bool,
+) -> Result<usize> {
+    for (uuid, _, may_insert) in slots.iter_mut() {
+        *may_insert = !receipt.issued.contains(uuid);
+    }
+    let mut attempt = None;
+    let database_path = writer.library().location().master_db.clone();
+    let count = writer.import_matched_usb_history(
+        &receipt.display_name,
+        &receipt.uuid,
+        alternate_uuid,
+        slots,
+        allow_create,
+        |before, written, additions, prior_parent| {
+            let mut receipt = receipt.clone();
+            receipt
+                .issued
+                .extend(additions.iter().map(|(uuid, _)| uuid.clone()));
+            let pending = Attempt {
+                before,
+                written,
+                database: collection_file(&database_path)?,
+                prior_parent: prior_parent.map(|(id, counter)| (id.to_owned(), counter)),
+                additions: additions.to_vec(),
+                receipt,
+            };
+            save(&attempt_path(path), &pending)?;
+            attempt = Some(pending);
+            Ok(())
+        },
+    )?;
+    if let Some(attempt) = attempt {
+        save(path, &attempt.receipt)?;
+        clear_attempt(path)?;
+    }
+    Ok(count)
+}
+
+fn attempt_path(path: &Path) -> PathBuf {
+    path.with_extension("pending")
+}
+
+fn recover_attempt(writer: &Writer, path: &Path, expected_uuid: &str) -> Result<Option<Receipt>> {
+    let receipt = read::<Receipt>(path)?;
+    let Some(pending) = read::<Attempt>(&attempt_path(path))? else {
+        return Ok(receipt);
+    };
+    if pending.receipt.uuid != expected_uuid
+        || pending.written <= pending.before
+        || pending.additions.is_empty()
+        || pending
+            .additions
+            .iter()
+            .any(|(uuid, _)| !pending.receipt.issued.contains(uuid))
+        || receipt.as_ref().is_some_and(|prior| {
+            prior.uuid != pending.receipt.uuid
+                || prior.source != pending.receipt.source
+                || !pending.receipt.issued.is_superset(&prior.issued)
+                || !pending.receipt.observed.starts_with(&prior.observed)
+        })
+    {
+        return Err(conflict());
+    }
+    if receipt.as_ref() == Some(&pending.receipt) {
+        clear_attempt(path)?;
+        return Ok(receipt);
+    }
+
+    let conn = writer.library().connection();
+    let tx = conn.unchecked_transaction()?;
+    let counter = writer.usb_history_update_count()?;
+    let mut histories =
+        tx.prepare("SELECT ID, Attribute, rb_local_usn FROM djmdHistory WHERE UUID=?1")?;
+    let mut rows = histories.query([expected_uuid])?;
+    let parent: Option<(String, Option<i64>)> = if let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let kind: i64 = row.get(1)?;
+        let revision = row.get(2)?;
+        if kind != 0 || rows.next()?.is_some() {
+            return Err(conflict());
+        }
+        Some((id, revision))
+    } else {
+        None
+    };
+    if counter >= pending.written {
+        if let Some((id, _)) = &parent {
+            let mut check = tx.prepare(
+                "SELECT COUNT(*) FROM djmdSongHistory
+                 WHERE HistoryID=?1 AND UUID=?2 AND ContentID=?3 AND rb_local_usn>=?4",
+            )?;
+            let mut complete = true;
+            for (uuid, content) in &pending.additions {
+                let count: i64 = check.query_row(
+                    rusqlite::params![id, uuid, content, pending.written],
+                    |row| row.get(0),
+                )?;
+                complete &= count == 1;
+            }
+            if complete {
+                save(path, &pending.receipt)?;
+                clear_attempt(path)?;
+                return Ok(Some(pending.receipt));
+            }
+        }
+    }
+
+    let same_database = pending.database.is_some()
+        && pending.database == collection_file(&writer.library().location().master_db)?;
+    let rolled_back = if pending.prior_parent.is_some() {
+        counter >= pending.before && pending.prior_parent == parent
+    } else {
+        parent.is_none() && counter == pending.before
+    };
+    if same_database && rolled_back {
+        clear_attempt(path)?;
+        Ok(receipt)
+    } else {
+        Err(conflict())
     }
 }
 
-fn save(path: &Path, receipt: &Receipt) -> io::Result<()> {
-    let bytes = serde_json::to_vec(receipt).map_err(io::Error::other)?;
+fn clear_attempt(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(attempt_path(path))?;
+    crate::durable::sync_dir(
+        path.parent()
+            .ok_or_else(|| io::Error::other("invalid USB history receipt path"))?,
+    )
+}
+
+fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     crate::durable::write(path, &bytes)
 }
 
@@ -326,7 +453,7 @@ fn conflict() -> DbError {
     )
 }
 
-fn read(path: &Path) -> Result<Option<Receipt>> {
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -340,6 +467,174 @@ fn read(path: &Path) -> Result<Option<Receipt>> {
 mod tests {
     use super::*;
     use rbl_export::snapshot::HistoryPlay;
+
+    #[test]
+    fn recovery_distinguishes_a_rolled_back_import_from_a_committed_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(
+            temp.path(),
+            rbl_db::fixture::Shape {
+                history_sessions: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let database = collection_file(&location.master_db).unwrap();
+        let mut writer = Writer::open(location, temp.path().join("backups")).unwrap();
+        let path = temp.path().join("receipt.json");
+        let uuid = "d840300f-3814-823f-8d3a-17384759c3d0";
+        let slot = "bd3b4487-d31c-8c63-8ec8-4a7f697eccb0";
+        let tracks = [(slot.to_owned(), Some(rbl_db::fixture::track_id(0)), true)];
+        let receipt = Receipt {
+            mount: "mount".into(),
+            source: (1, 7, "Partial".into()),
+            display_name: "Partial (USB fixture)".into(),
+            uuid: uuid.into(),
+            observed: vec![(Some(1), 1, None)],
+            issued: BTreeSet::from([slot.to_owned()]),
+        };
+        let record = |before,
+                      written,
+                      additions: &[(String, String)],
+                      parent: Option<(&str, Option<i64>)>| {
+            save(
+                &attempt_path(&path),
+                &Attempt {
+                    before,
+                    written,
+                    database: database.clone(),
+                    prior_parent: parent.map(|(id, counter)| (id.to_owned(), counter)),
+                    additions: additions.to_vec(),
+                    receipt: receipt.clone(),
+                },
+            )
+        };
+        let prior = writer.usb_history_update_count().unwrap();
+        let stopped = writer.import_matched_usb_history(
+            &receipt.display_name,
+            uuid,
+            "legacy",
+            &tracks,
+            true,
+            |before, written, additions, parent| {
+                record(before, written, additions, parent)?;
+                Err(io::Error::other("interrupted before native commit").into())
+            },
+        );
+        assert!(stopped.is_err());
+        assert_eq!(writer.usb_history_update_count().unwrap(), prior);
+        assert!(attempt_path(&path).is_file());
+        let mut replaced = read::<Attempt>(&attempt_path(&path)).unwrap().unwrap();
+        let other = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+        replaced.database = collection_file(other.path()).unwrap();
+        save(&attempt_path(&path), &replaced).unwrap();
+        assert!(matches!(
+            recover_attempt(&writer, &path, uuid),
+            Err(DbError::Conflict(_))
+        ));
+        replaced.database.clone_from(&database);
+        save(&attempt_path(&path), &replaced).unwrap();
+        assert!(recover_attempt(&writer, &path, uuid).unwrap().is_none());
+        assert!(!attempt_path(&path).exists());
+
+        assert_eq!(
+            writer
+                .import_matched_usb_history(
+                    &receipt.display_name,
+                    uuid,
+                    "legacy",
+                    &tracks,
+                    true,
+                    |before, written, additions, parent| record(before, written, additions, parent)
+                        .map_err(Into::into),
+                )
+                .unwrap(),
+            1
+        );
+        assert!(writer.usb_history_update_count().unwrap() > prior);
+        assert!(!path.exists());
+        assert!(recover_attempt(&writer, &path, uuid)
+            .unwrap()
+            .is_some_and(|found| found == receipt));
+        assert!(!attempt_path(&path).exists());
+        assert_eq!(
+            writer
+                .import_matched_usb_history(
+                    &receipt.display_name,
+                    uuid,
+                    "legacy",
+                    &tracks,
+                    false,
+                    |_, _, _, _| panic!("unchanged retry must not start a second native commit"),
+                )
+                .unwrap(),
+            0
+        );
+        let missing = "0ad46337-4157-83c6-8e49-7405adcc82fb".to_owned();
+        let mut unresolved = receipt.clone();
+        unresolved.issued.insert(missing.clone());
+        save(
+            &attempt_path(&path),
+            &Attempt {
+                before: prior,
+                written: writer.usb_history_update_count().unwrap(),
+                database: database.clone(),
+                prior_parent: None,
+                additions: vec![(missing, rbl_db::fixture::track_id(1))],
+                receipt: unresolved,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            recover_attempt(&writer, &path, uuid),
+            Err(DbError::Conflict(_))
+        ));
+        assert!(
+            attempt_path(&path).is_file(),
+            "an unrelated counter advance cannot settle the attempt"
+        );
+        assert!(read::<Receipt>(&path)
+            .unwrap()
+            .is_some_and(|found| found == receipt));
+        clear_attempt(&path).unwrap();
+
+        // An unrelated library edit advances the global counter, but an
+        // interrupted backfill leaves the existing history revision intact.
+        let another = "a65c271c-9d50-8f2c-8724-5a750a330d5a".to_owned();
+        let mut extended = receipt.clone();
+        extended.issued.insert(another.clone());
+        let mut more = tracks.to_vec();
+        more.push((another, Some(rbl_db::fixture::track_id(1)), true));
+        let current = writer.usb_history_update_count().unwrap();
+        let stopped = writer.import_matched_usb_history(
+            &receipt.display_name,
+            uuid,
+            "legacy",
+            &more,
+            false,
+            |before, written, additions, parent| {
+                save(
+                    &attempt_path(&path),
+                    &Attempt {
+                        before,
+                        written,
+                        database: database.clone(),
+                        prior_parent: parent.map(|(id, usn)| (id.to_owned(), usn)),
+                        additions: additions.to_vec(),
+                        receipt: extended.clone(),
+                    },
+                )?;
+                Err(io::Error::other("interrupted backfill before commit").into())
+            },
+        );
+        assert!(stopped.is_err());
+        writer.record_play(&rbl_db::fixture::track_id(2)).unwrap();
+        assert!(writer.usb_history_update_count().unwrap() > current);
+        assert!(recover_attempt(&writer, &path, uuid)
+            .unwrap()
+            .is_some_and(|found| found == receipt));
+        assert!(!attempt_path(&path).exists());
+    }
 
     #[test]
     fn remount_reuses_live_and_deleted_receipts() {
