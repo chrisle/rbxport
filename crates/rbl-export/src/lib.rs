@@ -2542,11 +2542,17 @@ fn export_cancellable_inner(
         }
     }
     // A completed checkpoint moves pages already visible at the start of
-    // sync into the main file. Only an exact replay of those bytes can
-    // account for this change; the rest of the signature still has to match.
-    let checkpoint = checkpoint.as_deref().filter(|expected| {
-        current_databases.get(&wal) == Some(&None)
-            && current_databases.get(&one_library).and_then(Option::as_deref) == Some(*expected)
+    // sync into the main file. The WAL may remain, but in that case every
+    // byte must still match the original signature as well.
+    let checkpoint = checkpoint.as_deref().and_then(|expected| {
+        let observed_main = current_databases.get(&one_library)?;
+        let observed_wal = current_databases.get(&wal)?;
+        if observed_wal.is_some() && (initial_databases.get(&wal) != Some(observed_wal)
+            || initial_databases.get(&one_library) == Some(observed_main))
+        {
+            return None;
+        }
+        (observed_main.as_deref() == Some(expected)).then(|| (expected, observed_wal.clone()))
     });
     if checkpoint.is_some() {
         for path in [&one_library, &wal] {
@@ -2560,8 +2566,8 @@ fn export_cancellable_inner(
         Some("analysis")
     } else if incremental::inputs(requested_tracks)? != source_revisions {
         Some("source")
-    } else if checkpoint.is_some_and(|expected| {
-        !incremental::checkpoint_still_matches(destination, &one_library, &wal, expected)
+    } else if checkpoint.is_some_and(|(expected, retained_wal)| {
+        !incremental::checkpoint_still_matches(destination, &one_library, &wal, expected, retained_wal.as_deref())
     }) {
         Some("databases")
     } else {
@@ -3861,6 +3867,16 @@ mod tests {
     }
 
     #[test]
+    fn completed_one_library_checkpoint_with_retained_wal_does_not_conflict() {
+        check_one_library_wal_during_export(WalChange::FullyBackfillsWithRetainedWal { later_commit: false });
+    }
+
+    #[test]
+    fn completed_one_library_checkpoint_with_changed_retained_wal_still_conflicts() {
+        check_one_library_wal_during_export(WalChange::FullyBackfillsWithRetainedWal { later_commit: true });
+    }
+
+    #[test]
     fn checkpoint_rechecks_the_live_main_after_sampling_the_wal() {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("exportLibrary.db");
@@ -3868,7 +3884,7 @@ mod tests {
         std::fs::write(&main, b"projected image").unwrap();
         let expected = super::incremental::content_digest(&main).unwrap().unwrap();
         let matches = || super::incremental::checkpoint_still_matches(
-            root.path(), "exportLibrary.db", "exportLibrary.db-wal", &expected,
+            root.path(), "exportLibrary.db", "exportLibrary.db-wal", &expected, None,
         );
         assert!(matches());
         std::fs::write(&wal, b"new frames").unwrap();
@@ -3883,6 +3899,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum WalChange {
         AlreadyCommittedWriterCloses { later_commit: bool },
+        FullyBackfillsWithRetainedWal { later_commit: bool },
         ReaderOpens,
         WriterCloses { commit: bool },
         WriterCommits,
@@ -3922,27 +3939,39 @@ mod tests {
         let database = root.join("PIONEER/rekordbox/exportLibrary.db");
         let wal = database.with_extension("db-wal");
         let shm = database.with_extension("db-shm");
-        let writer_closes = matches!(change, WalChange::WriterCloses { .. } | WalChange::AlreadyCommittedWriterCloses { .. });
+        let checkpoint = match change {
+            WalChange::AlreadyCommittedWriterCloses { later_commit } => Some((later_commit, false)),
+            WalChange::FullyBackfillsWithRetainedWal { later_commit } => Some((later_commit, true)),
+            _ => None,
+        };
+        let writer_closes = matches!(change, WalChange::WriterCloses { .. }) || checkpoint.is_some();
         let mut existing_writer = {
             let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
             let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
             assert_eq!(mode, "wal");
             writer.execute("UPDATE property SET deviceName='Checkpointed'", []).unwrap();
-            if !matches!(change, WalChange::AlreadyCommittedWriterCloses { .. }) {
+            if checkpoint.is_none() {
                 let busy: i64 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
                 assert_eq!(busy, 0);
             }
             writer_closes.then_some(writer)
         };
         if existing_writer.is_some() {
-            assert_eq!(std::fs::metadata(&wal).unwrap().len() == 0, !matches!(change, WalChange::AlreadyCommittedWriterCloses { .. }));
+            assert_eq!(std::fs::metadata(&wal).unwrap().len() == 0, checkpoint.is_none());
             assert!(shm.exists());
         } else {
             assert!(!wal.exists() && !shm.exists());
         }
         let initial = std::fs::read(&database).unwrap();
+        let projected = checkpoint.filter(|&(_, retains_wal)| retains_wal).map(|_| {
+            super::incremental::checkpointed_digest(root,
+                "PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/exportLibrary.db-wal",
+                &super::incremental::databases(root).unwrap(), &|| false,
+            ).unwrap()
+        });
         let mut concurrent_writer = None;
         let mut checkpointed_edit = None;
+        let mut retained_edit_wal = None;
         let mut staged = false;
         let mut publishing = false;
         let change_at = if writer_closes { "verifying" } else { "database" };
@@ -3955,16 +3984,41 @@ mod tests {
             }
             staged = true;
             assert_eq!(std::fs::read(&database).unwrap(), initial);
-            if let WalChange::AlreadyCommittedWriterCloses { later_commit } = change {
+            if let Some((later_commit, retains_wal)) = checkpoint {
                 assert!(std::fs::metadata(&wal).unwrap().len() > 0);
                 let writer = existing_writer.take().unwrap();
                 let name: String = writer.query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
                 assert_eq!(name, "Checkpointed");
+                let initial_wal = std::fs::read(&wal).unwrap();
                 if later_commit {
                     writer.execute("UPDATE property SET deviceName='Checkpointed concurrent edit'", []).unwrap();
                 }
-                drop(writer);
-                assert!(!wal.exists() && !shm.exists());
+                if retains_wal {
+                    let (busy, frames, backfilled): (i64, i64, i64) = writer.query_row(
+                        "PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ).unwrap();
+                    assert_eq!(busy, 0);
+                    assert!(frames > 0);
+                    assert_eq!(frames, backfilled);
+                    // A last read-only connection leaves the backfilled WAL
+                    // present without keeping any live writer for publication.
+                    let reader = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
+                    drop(writer);
+                    drop(reader);
+                    let retained_wal = std::fs::read(&wal).unwrap();
+                    let actual = super::incremental::content_digest(&database).unwrap();
+                    if later_commit {
+                        assert_ne!(retained_wal, initial_wal);
+                        assert_ne!(actual, projected);
+                        retained_edit_wal = Some(retained_wal);
+                    } else {
+                        assert_eq!(retained_wal, initial_wal);
+                        assert_eq!(actual, projected);
+                    }
+                } else {
+                    drop(writer);
+                    assert!(!wal.exists() && !shm.exists());
+                }
                 assert_ne!(std::fs::read(&database).unwrap(), initial);
                 let reader = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
                 let name: String = reader.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
@@ -4026,10 +4080,14 @@ mod tests {
             assert_eq!(std::fs::read(&database).unwrap(), main);
             // The read-only verification in the callback can create
             // empty sidecars again after the writer removed them.
-            assert!(std::fs::metadata(&wal).map_or_else(
-                |error| error.kind() == std::io::ErrorKind::NotFound,
-                |metadata| metadata.len() == 0,
-            ));
+            if let Some(bytes) = retained_edit_wal {
+                assert_eq!(std::fs::read(&wal).unwrap(), bytes);
+            } else {
+                assert!(std::fs::metadata(&wal).map_or_else(
+                    |error| error.kind() == std::io::ErrorKind::NotFound,
+                    |metadata| metadata.len() == 0,
+                ));
+            }
             let current = super::snapshot::Snapshot::read(root).unwrap();
             assert_eq!(current.legacy.unwrap().playlists[0].name, "Before");
             assert_eq!(current.one.unwrap().playlists[0].name, "Before");

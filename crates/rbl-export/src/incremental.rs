@@ -318,18 +318,59 @@ pub fn checkpointed_digest(
 /// The first digest scan reads the main file before its WAL. Recheck on the
 /// live paths so a commit checkpointed between those reads cannot be
 /// mistaken for the projected checkpoint.
-pub fn checkpoint_still_matches(root: &Path, database: &str, wal: &str, expected: &str) -> bool {
-    let database = root.join(database);
-    let wal = root.join(wal);
-    let Ok(Some(revision)) = revision_fresh(&database) else { return false };
-    let no_wal = || match std::fs::metadata(&wal) {
+pub fn checkpoint_still_matches(
+    root: &Path, database: &str, wal: &str, expected: &str, retained_wal: Option<&str>,
+) -> bool {
+    checkpoint_still_matches_with(&root.join(database), &root.join(wal), expected, retained_wal, content_digest)
+}
+
+fn checkpoint_still_matches_with(
+    database: &Path, wal: &Path, expected: &str, retained_wal: Option<&str>,
+    digest: impl Fn(&Path) -> std::io::Result<Option<String>>,
+) -> bool {
+    let Ok(Some(revision)) = revision_fresh(database) else { return false };
+    let main_matches = || digest(database).is_ok_and(|actual| actual.as_deref() == Some(expected));
+    let main_stable = || revision_fresh(database).is_ok_and(|after| after.as_ref() == Some(&revision));
+    if let Some(expected_wal) = retained_wal {
+        let Ok(Some(revision)) = revision_fresh(wal) else { return false };
+        return digest(wal).is_ok_and(|actual| actual.as_deref() == Some(expected_wal))
+            && main_matches()
+            && revision_fresh(wal).is_ok_and(|after| after.as_ref() == Some(&revision))
+            && main_stable();
+    }
+    let no_wal = || match std::fs::metadata(wal) {
         Ok(metadata) => metadata.is_file() && metadata.len() == 0,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     };
-    no_wal()
-        && content_digest(&database).is_ok_and(|digest| digest.as_deref() == Some(expected))
-        && no_wal()
-        && revision_fresh(&database).is_ok_and(|after| after.as_ref() == Some(&revision))
+    no_wal() && main_matches() && no_wal() && main_stable()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn retained_checkpoint_rejects_either_file_changing_after_its_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("exportLibrary.db");
+        let wal = database.with_extension("db-wal");
+        for path in [&database, &wal] {
+            std::fs::write(&database, b"projected database").unwrap();
+            std::fs::write(&wal, b"initial WAL").unwrap();
+            let main_digest = content_digest(&database).unwrap().unwrap();
+            let wal_digest = content_digest(&wal).unwrap().unwrap();
+            let check = |digest| checkpoint_still_matches_with(&database, &wal, &main_digest, Some(&wal_digest), digest);
+            assert!(check(content_digest));
+            assert!(!checkpoint_still_matches_with(&database, &wal, &main_digest, Some(&wal_digest), |reading| {
+                let observed = content_digest(reading)?;
+                if reading == database {
+                    std::fs::write(path, b"changed after hashing")?;
+                }
+                Ok(observed)
+            }));
+        }
+    }
 }
 
 pub fn output_paths(tracks: &[ManifestTrack]) -> BTreeSet<String> {
