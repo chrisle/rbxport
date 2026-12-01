@@ -1,5 +1,9 @@
 use super::{Library, ReadHistory, Snapshot};
 use crate::{ExportError, Result};
+#[cfg(unix)]
+use rbl_core::durable::{file_identity, FileIdentity};
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -18,6 +22,30 @@ fn unique_keys<K: Ord>(entries: impl IntoIterator<Item = (K, u32)>) -> BTreeMap<
             .or_insert(Some(id));
     }
     keys
+}
+
+#[cfg(unix)]
+fn unique_audio_files(library: &Library, root: &Path) -> HashMap<FileIdentity, Option<u32>> {
+    let mut files = HashMap::new();
+    for track in &library.tracks {
+        let Some(path) = crate::existing_audio_file(root, &track.path) else {
+            continue;
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            continue;
+        }
+        let Ok(identity) = file_identity(&file) else {
+            continue;
+        };
+        files
+            .entry(identity)
+            .and_modify(|prior| *prior = None)
+            .or_insert(Some(track.id));
+    }
+    files
 }
 
 fn catalog_ids(library: &Library) -> Result<BTreeSet<u32>> {
@@ -69,6 +97,15 @@ pub(super) fn align(
     };
     let legacy_owners = owners(&snapshot.legacy_identity, &legacy_ids);
     let one_owners = owners(&snapshot.identity, &one_ids);
+    let owners_conflict = |legacy_id, one_id| {
+        let legacy = snapshot
+            .legacy_identity
+            .get(&legacy_id)
+            .copied()
+            .unwrap_or_default();
+        let one = snapshot.identity.get(&one_id).copied().unwrap_or_default();
+        conflicting_owners(legacy, one)
+    };
     let mut pairs: BTreeMap<u32, u32> = legacy_owners
         .into_iter()
         .filter_map(|(owner, legacy)| Some((legacy?, one_owners.get(&owner).copied().flatten()?)))
@@ -91,13 +128,7 @@ pub(super) fn align(
         if pairs.contains_key(&legacy_id) || claimed.contains(&one_id) {
             continue;
         }
-        let legacy_owner = snapshot
-            .legacy_identity
-            .get(&legacy_id)
-            .copied()
-            .unwrap_or_default();
-        let one_owner = snapshot.identity.get(&one_id).copied().unwrap_or_default();
-        if conflicting_owners(legacy_owner, one_owner) {
+        if owners_conflict(legacy_id, one_id) {
             // The existing first-sync check diagnoses the aligned-ID case.
             if legacy_id == one_id {
                 continue;
@@ -108,13 +139,53 @@ pub(super) fn align(
         claimed.insert(one_id);
     }
 
+    let one_tracks: BTreeMap<_, _> = one.tracks.iter().map(|track| (track.id, track)).collect();
+    // The existing Windows file identity may be nonunique on ReFS.
+    #[cfg(unix)]
+    {
+        let collisions: BTreeSet<_> = legacy
+            .tracks
+            .iter()
+            .filter(|track| {
+                !pairs.contains_key(&track.id)
+                    && !claimed.contains(&track.id)
+                    && one_tracks.get(&track.id).is_some_and(|other| {
+                        snapshot
+                            .track_identity_conflict(track, other, Some(root))
+                            .is_some()
+                    })
+            })
+            .map(|track| track.id)
+            .collect();
+        // Probe file identities only if an unresolved ID collision would stop
+        // this first sync. Count both catalogs so an already paired row can
+        // still make another row's physical identity ambiguous.
+        if !collisions.is_empty() {
+            let classic_files = unique_audio_files(legacy, root);
+            for (file, one_id) in unique_audio_files(one, root) {
+                let Some(one_id) = one_id.filter(|id| collisions.contains(id)) else {
+                    continue;
+                };
+                let Some(legacy_id) = classic_files.get(&file).copied().flatten() else {
+                    continue;
+                };
+                if legacy_id != one_id
+                    && !pairs.contains_key(&legacy_id)
+                    && !owners_conflict(legacy_id, one_id)
+                {
+                    pairs.insert(legacy_id, one_id);
+                    claimed.insert(one_id);
+                }
+            }
+        }
+    }
+
     let mut next = legacy_ids
         .iter()
         .chain(&one_ids)
         .copied()
         .max()
         .unwrap_or(0);
-    let one_tracks: BTreeMap<_, _> = one.tracks.iter().map(|track| (track.id, track)).collect();
     for track in &legacy.tracks {
         if pairs.contains_key(&track.id) || !claimed.contains(&track.id) {
             continue;
@@ -221,6 +292,107 @@ mod tests {
         assert_eq!(merged.tracks, snapshot.one.as_ref().unwrap().tracks);
         assert_eq!(snapshot.legacy_track_id(1), 44);
         assert_eq!(snapshot.legacy_track_id(2), 95);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_sync_pairs_independently_numbered_same_file_aliases_before_id_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("Music");
+        std::fs::create_dir(&music).unwrap();
+        let canonical = music.join("Canonical.mp3");
+        let alias = music.join("Alias.mp3");
+        let other = music.join("Other.mp3");
+        std::fs::write(&canonical, b"same recording").unwrap();
+        std::fs::hard_link(&canonical, &alias).unwrap();
+        std::fs::write(&other, b"distinct recording").unwrap();
+        assert!(rbl_core::durable::same_root(&canonical, &alias).unwrap());
+        assert!(!rbl_core::durable::same_root(&canonical, &other).unwrap());
+
+        let mut snapshot = Snapshot {
+            legacy: Some(Library {
+                tracks: vec![track(1, "Other"), track(2, "Alias")],
+                playlists: vec![Playlist {
+                    id: 10,
+                    name: "Classic".into(),
+                    tracks: vec![2, 1, 2],
+                    ..Default::default()
+                }],
+            }),
+            one: Some(Library {
+                tracks: vec![track(1, "Canonical")],
+                playlists: vec![Playlist {
+                    id: 11,
+                    name: "One".into(),
+                    tracks: vec![1],
+                    ..Default::default()
+                }],
+            }),
+            identity: BTreeMap::from([(1, (42, 101))]),
+            ..Default::default()
+        };
+        let selected = [crate::SourceTrack {
+            id: 101,
+            ..Default::default()
+        }];
+        let verify_first_sync = |snapshot: &mut Snapshot| {
+            align(snapshot, root.path(), &mut [], &[])?;
+            let rewritten = crate::reconcile::rewritten(None, snapshot, None, &selected, &[], 42);
+            snapshot.check_baseline_except_at(None, 42, &rewritten, Some(root.path()))
+        };
+        let mut exact_path = snapshot.clone();
+        exact_path.legacy.as_mut().unwrap().tracks[1].path = "/Music/Canonical.mp3".into();
+        verify_first_sync(&mut exact_path).unwrap();
+        assert_eq!(exact_path.legacy_track_id(2), 1);
+        assert_eq!(exact_path.legacy_track_id(1), 3);
+
+        let mut ambiguous = snapshot.clone();
+        std::fs::hard_link(&canonical, music.join("SecondAlias.mp3")).unwrap();
+        ambiguous
+            .legacy
+            .as_mut()
+            .unwrap()
+            .tracks
+            .push(track(3, "SecondAlias"));
+        let mut conflicting_owner = snapshot.clone();
+        conflicting_owner.legacy_identity.insert(2, (42, 102));
+        for refused in [&mut ambiguous, &mut conflicting_owner] {
+            let error = verify_first_sync(refused).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("different audio paths for track ID 1")
+            );
+            assert_eq!(refused.legacy_track_id(2), 2);
+        }
+
+        let result = verify_first_sync(&mut snapshot);
+        assert!(
+            result.is_ok(),
+            "same-file alias failed first sync: {result:?}"
+        );
+        assert_eq!(snapshot.legacy_track_id(2), 1);
+        assert_eq!(snapshot.legacy_track_id(1), 3);
+        let merged = snapshot.merged_library().unwrap();
+        assert_eq!(merged.tracks.len(), 2);
+        assert_eq!(
+            merged
+                .playlists
+                .iter()
+                .find(|playlist| playlist.id == 10)
+                .unwrap()
+                .tracks,
+            [1, 3, 1]
+        );
+        assert_eq!(
+            merged
+                .playlists
+                .iter()
+                .find(|playlist| playlist.id == 11)
+                .unwrap()
+                .tracks,
+            [1]
+        );
     }
 
     #[test]
