@@ -1731,6 +1731,45 @@ mod tests {
     }
 
     #[test]
+    fn history_import_does_not_restore_a_removed_trailing_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        write_history_sessions(&state, &usb, &[(7, "Edited", &[1, 2])]);
+        assert_eq!(import(&state, &editor, &usb, false, true, false, false).unwrap().histories, 2);
+        let (session_id, receipt): (String, String) = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT ID, UUID FROM djmdHistory WHERE Name LIKE 'Edited (USB %'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)).unwrap();
+        assert_eq!(state.write(|writer| writer.remove_from_history(&session_id, &[rbl_db::fixture::track_id(1)])).unwrap().rows, 1);
+        let plays = || state.read_db(|db| {
+            let mut query = db.connection().prepare(
+                "SELECT ContentID, UUID, TrackNo, rb_local_deleted, rb_local_usn FROM djmdSongHistory
+                 WHERE HistoryID=?1 ORDER BY TrackNo, UUID",
+            )?;
+            let rows = query.query_map([&session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap();
+        let edited = plays();
+        assert_eq!(edited.len(), 2);
+        assert_eq!(edited[1].3, 1);
+
+        let one = write_history_sessions(&state, &usb, &[(7, "Edited", &[1, 2]), (8, "Independent", &[3])]);
+        let usb_before = std::fs::read(&one).unwrap();
+        let repeated = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!(plays(), edited, "repeat import wrote to edited receipt {receipt}");
+        assert_eq!(repeated.histories, 1);
+        assert_eq!(repeated.warnings.len(), 1);
+        assert!(repeated.warnings[0].starts_with("History 'Edited': "));
+        let independent = imported_history_rows(&state, "Independent");
+        assert_eq!(independent.len(), 1);
+        assert_eq!(independent[0].1, rbl_db::fixture::track_id(2));
+        assert_eq!(std::fs::read(one).unwrap(), usb_before);
+    }
+
+    #[test]
     fn history_import_refuses_disagreeing_catalog_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());

@@ -4916,16 +4916,21 @@ impl Writer {
                 insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
             }
         };
-        let previous: i64 = tx.query_row("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", [&session], |r| r.get(0))?;
         let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?
             .query_map([&session], |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
-        if !tracks.starts_with(&previous_tracks) {
+        if tracks == previous_tracks.as_slice() { return Ok(0); }
+        // Removing plays compacts live positions. A matching live prefix can
+        // therefore omit an earlier import the user deliberately removed.
+        let has_removed_plays: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted<>0)",
+            [&session], |row| row.get(0),
+        )?;
+        if has_removed_plays || !tracks.starts_with(&previous_tracks) {
             return Err(DbError::Conflict("This USB history changed since its last import; it was left unchanged.".into()));
         }
-        if previous_tracks.len() == tracks.len() { return Ok(0); }
         let mut count = 0;
         let usn = next_usn(&tx)?;
-        for (index, (content, (id, uuid))) in tracks.iter().zip(ids).enumerate().skip(usize::try_from(previous.max(0)).map_err(|_| DbError::WriteRefused("history length exceeds this platform".into()))?) {
+        for (index, (content, (id, uuid))) in tracks.iter().zip(ids).enumerate().skip(previous_tracks.len()) {
             if !content_exists(&tx, content)? { return Err(DbError::WriteRefused("USB history contains an unknown track".into())); }
             tx.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)", params![id, session, content, i64::try_from(index + 1).map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?, uuid, usn, stamp])?;
             count += 1;
