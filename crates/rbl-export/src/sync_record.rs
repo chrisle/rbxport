@@ -164,8 +164,25 @@ pub struct SyncRecord {
 /// rekordbox's. `None` when there is none or it is not one.
 #[must_use]
 pub fn read(mount: &Path) -> Option<SyncRecord> {
+    records(mount).next()
+}
+
+/// Uses the selected master only when at least one readable sync receipt
+/// identifies it and no other readable receipt names a different owner.
+/// Older devices may have only one receipt.
+#[must_use]
+pub fn read_for_owner(mount: &Path, db_id: u64) -> Option<SyncRecord> {
+    if db_id == 0 {
+        return None;
+    }
+    let mut records = records(mount);
+    let first = records.next()?;
+    (first.db_id == db_id && records.all(|record| record.db_id == db_id)).then_some(first)
+}
+
+fn records(mount: &Path) -> impl Iterator<Item = SyncRecord> {
     let root = crate::export_root(mount).join("rekordbox");
-    ["playlists3.sync", "playlists3Plus.sync"].into_iter().find_map(|name| std::fs::read(root.join(name)).ok().and_then(|b| parse(&b)))
+    ["playlists3.sync", "playlists3Plus.sync"].into_iter().filter_map(move |name| std::fs::read(root.join(name)).ok().and_then(|b| parse(&b)))
 }
 
 /// Parses a record's bytes. The file is small and regular enough that

@@ -1351,16 +1351,20 @@ pub async fn export_playlist<R: tauri::Runtime>(
 ///
 /// Only a manifest written from this library counts: another library's ids
 /// name other playlists. A manifest from before rbxport recorded the library
-/// counts when rekordbox's sync record names this library, as the export
+/// counts when the readable sync records agree on this library, as the export
 /// itself accepts it. Folders, playlists since deleted from the library, and
 /// the stick's own playlists (made on a player or by rekordbox) are left
 /// out: an export with `keep_unlisted` keeps them as the stick has them.
 fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> (Vec<String>, bool) {
     let Some(manifest) = rbl_export::Manifest::load(stick) else { return (Vec::new(), false) };
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap_or(0);
-    let record = rbl_export::sync_record::read(stick);
+    let record = if manifest.db_id == 0 {
+        rbl_export::sync_record::read_for_owner(stick, db_id)
+    } else {
+        rbl_export::sync_record::read(stick)
+    };
     let ours = manifest.db_id == db_id
-        || (manifest.db_id == 0 && db_id != 0 && record.as_ref().is_some_and(|r| r.db_id == db_id));
+        || (manifest.db_id == 0 && record.is_some());
     if !ours {
         return (Vec::new(), false);
     }
@@ -6045,13 +6049,24 @@ mod tests {
         let stick = stick_dir.path().to_path_buf();
         let (a, b) = (rbl_db::fixture::playlist_id(0), rbl_db::fixture::playlist_id(1));
         export_playlist_to(&state, &location, &stick, &a);
-        assert!(rbl_export::sync_record::read(&stick).is_some_and(|r| r.db_id != 0), "the export left rekordbox's record");
+        let owner = rbl_export::sync_record::read(&stick).unwrap().db_id;
+        assert_ne!(owner, 0, "the export left rekordbox's record");
         let mut manifest = rbl_export::Manifest::load(&stick).unwrap();
         manifest.db_id = 0;
         manifest.save(&stick).unwrap();
 
         let library = state.library().unwrap();
         assert_eq!(super::held_on_stick(&state, &library, &stick).0, std::slice::from_ref(&a));
+        let plus_record = stick.join("PIONEER/rekordbox/playlists3Plus.sync");
+        let saved = std::fs::read(&plus_record).unwrap();
+        let foreign = rbl_export::SyncSource { db_id: if owner == 1 { 2 } else { 1 }, ..Default::default() };
+        std::fs::write(
+            &plus_record,
+            rbl_export::sync_record::render(&foreign, &[], 0, &std::collections::BTreeMap::new()),
+        ).unwrap();
+        assert_eq!(super::held_on_stick(&state, &library, &stick), (Vec::new(), false));
+        std::fs::write(&plus_record, saved).unwrap();
+
         export_playlist_to(&state, &location, &stick, &b);
         assert_eq!(on_stick(&stick), [(a, false), (b, false)]);
     }

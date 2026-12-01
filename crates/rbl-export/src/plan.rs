@@ -339,6 +339,24 @@ mod tests {
         unverified(estimate(456).unwrap_err());
         assert_eq!([&catalog, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap()), before);
 
+        let classic_record = catalog.with_file_name("playlists3.sync");
+        std::fs::write(&classic_record, &before[1]).unwrap();
+        assert_eq!(estimate(123).unwrap().estimate.copy_bytes, 0);
+        let sync = crate::SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        for conflicting_record in [&classic_record, &record] {
+            let other_owner = b"<Sync DBID=\"456\" AutomaticSync=\"0\"></Sync>";
+            std::fs::write(conflicting_record, other_owner).unwrap();
+            let paths = [&catalog, &classic_record, &record, &receipt, &copy];
+            let after_edit = paths.map(|path| std::fs::read(path).unwrap());
+            unverified(estimate(123).unwrap_err());
+            unverified(estimate(456).unwrap_err());
+            unverified(crate::export_with_options(root.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap_err());
+            assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), after_edit);
+            std::fs::write(conflicting_record, &before[1]).unwrap();
+        }
+        std::fs::remove_file(&classic_record).unwrap();
+
         std::fs::remove_file(&record).unwrap();
         unverified(estimate(123).unwrap_err());
         assert!(!record.exists());
