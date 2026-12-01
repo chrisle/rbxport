@@ -76,7 +76,7 @@ export interface MockDeviceLibraries {
   libraries(path: string): DeviceLibrary[];
   collectionTracks(path: string, format: DeviceFormat, ids: string[], exportedIds?: readonly string[]): (string | null)[];
   edit(path: string, format: DeviceFormat, edit: DevicePlaylistEdit): DevicePlaylistEditResult;
-  addFiles(path: string, format: DeviceFormat, playlist: string, files: string[]): DevicePlaylistEditResult;
+  addFiles(path: string, format: DeviceFormat, playlist: string, files: readonly string[]): DevicePlaylistEditResult;
   /** The rows whose track `playlist` already holds, each once. */
   duplicates(path: string, format: DeviceFormat, playlist: string, tracks: string[]): string[];
   /** A playlist's rows in its order, or every track for `"0"`. */

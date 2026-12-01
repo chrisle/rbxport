@@ -314,7 +314,9 @@ pub async fn device_playlist_add_files(
     playlist: String,
     tracks: Vec<String>,
     xdj_r1_support: Option<bool>,
+    key_display: Option<crate::key_tag::KeyNotation>,
 ) -> AppResult<DeviceEditResultDto> {
+    let key_display = key_display.unwrap_or(crate::key_tag::KeyNotation::Classic);
     blocking("device_playlist_add_files", move || {
         if let Some(refused) = edit_refusal(rbl_db::is_rekordbox_app_running()) {
             return Err(refused);
@@ -362,7 +364,7 @@ pub async fn device_playlist_add_files(
                     ..rbl_export::SourceTrack::default()
                 }
             } else {
-                crate::analysis::usb_source(source)?
+                crate::analysis::usb_source(source, key_display)?
             });
         }
         volume.check(&mount).map_err(|error| AppError::new(ErrorKind::NotFound, error.to_string()))?;
@@ -2132,7 +2134,7 @@ mod tests {
         let path = root.to_str().unwrap().to_owned();
         let id = playlist.id.to_string();
         let row = rbl_index::folder::loose_id(&wav);
-        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()], None));
+        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()], None, None));
         assert_eq!(add().unwrap().changed, 1);
         let legacy = device::read(root, Format::DeviceLibrary).unwrap();
         let one = device::read(root, Format::OneLibrary).unwrap();
@@ -2192,7 +2194,7 @@ mod tests {
             let playlist = initial.nodes.iter().find(|node| node.name == "Friday").unwrap().id;
             let wav = root.join("historical.wav");
             write_test_wav(&wav);
-            let mut source = crate::analysis::usb_source(&wav).unwrap();
+            let mut source = crate::analysis::usb_source(&wav, crate::key_tag::KeyNotation::Classic).unwrap();
             // The historical production add route omitted this metadata only.
             source.metadata.content_link = initial_link;
             rbl_export::add_in_place_to_playlist(root, Format::DeviceLibrary, playlist, &[source]).unwrap();
@@ -2235,7 +2237,7 @@ mod tests {
             assert_eq!(catalog_links(), (initial_link, (initial_link != 0).then_some(initial_link)));
             let add = || tauri::async_runtime::block_on(device_playlist_add_files(
                 root.to_str().unwrap().into(), "deviceLibrary".into(), playlist.to_string(),
-                vec![rbl_index::folder::loose_id(&wav)], None,
+                vec![rbl_index::folder::loose_id(&wav)], None, None,
             ));
             assert_eq!(add().unwrap().changed, 0);
             assert_eq!(catalog_links(), if owned { (0xc0700, Some(0xc0700)) } else { (0, None) });
@@ -2276,7 +2278,7 @@ mod tests {
             let before = std::fs::read(&wav).unwrap();
             let result = tauri::async_runtime::block_on(device_playlist_add_files(
                 root.to_str().unwrap().into(), "deviceLibrary".into(), playlist.to_string(),
-                vec![rbl_index::folder::loose_id(&wav)], enabled,
+                vec![rbl_index::folder::loose_id(&wav)], enabled, None,
             )).unwrap();
             assert_eq!(result.changed, 1);
             for name in rbl_export::cbm::FILES {

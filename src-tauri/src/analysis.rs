@@ -490,7 +490,7 @@ fn rekordbox_waves(waves: rbl_analysis::wave_creator::Waves) -> rbl_anlz::Rekord
 
 /// Prepare a loose file for a USB-only export. All work stays in memory;
 /// the export journal publishes its analysis and device rows together.
-pub(crate) fn usb_source(path: &std::path::Path) -> AppResult<rbl_export::SourceTrack> {
+pub(crate) fn usb_source(path: &std::path::Path, notation: crate::key_tag::KeyNotation) -> AppResult<rbl_export::SourceTrack> {
     let tags = rbl_db::import::read_tags(path).map_err(|error| {
         AppError::new(
             ErrorKind::Malformed,
@@ -545,7 +545,7 @@ pub(crate) fn usb_source(path: &std::path::Path) -> AppResult<rbl_export::Source
         key: analysis
             .key
             .as_ref()
-            .map_or(tags.key, |key| key.name.clone()),
+            .map_or(tags.key, |key| detected(key).name_for(notation).to_owned()),
         comment: tags.comment,
         duration_sec,
         bpm_x100,
@@ -844,11 +844,23 @@ mod tests {
 
     #[test]
     fn usb_source_analyses_a_loose_audio_file_without_writing_it() {
+        use crate::key_tag::KeyNotation;
         let dir = tempfile::tempdir().unwrap();
         let audio = dir.path().join("loose.wav");
         write_click_wav(&audio, 4, 0.5);
-        let original = std::fs::read(&audio).unwrap();
-        let source = usb_source(&audio).unwrap();
+        let mut original = std::fs::read(&audio).unwrap();
+        // Keep the fixture's WAV header and replace its clicks with an A-minor triad.
+        for (frame, bytes) in (0_u32..).zip(original[44..].chunks_exact_mut(2)) {
+            let time = f64::from(frame) / 22_050.0;
+            let chord: f64 = [220.0, 261.63, 329.63].iter()
+                .map(|frequency| (std::f64::consts::TAU * frequency * time).sin()).sum();
+            bytes.copy_from_slice(&((chord * 5_000.0) as i16).to_le_bytes());
+        }
+        std::fs::write(&audio, &original).unwrap();
+        let classic = usb_source(&audio, KeyNotation::Classic).unwrap();
+        let source = usb_source(&audio, KeyNotation::Alphanumeric).unwrap();
+        assert_eq!(classic.key, "Am");
+        assert_eq!(source.key, "8A");
         assert_eq!(source.id, 0);
         assert_eq!(source.source_path, audio);
         assert_eq!(source.cues, Some(Vec::new()));

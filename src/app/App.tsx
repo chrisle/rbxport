@@ -2912,7 +2912,7 @@ function AppBody() {
     },
     [deviceLibraries, deviceBusy, report, refuse, t],
   );
-  const addDraggedToDevice = useCallback((node: TreeNode) => {
+  const addDraggedToDevice = useEventCallback((node: TreeNode) => {
     const drag = draggedTracks;
     setDraggedTracks(null);
     const ref = parseDeviceNodeId(node.id);
@@ -2926,7 +2926,7 @@ function AppBody() {
       try {
         const backend = await getBackend();
         if (drag.sourceKind === "folder" && drag.ids.some((id) => id.startsWith("file:"))) {
-          const result = await backend.devicePlaylistAddFiles(ref.path, ref.format, ref.id, [...drag.ids], xdjR1Support);
+          const result = await backend.devicePlaylistAddFiles(ref.path, ref.format, ref.id, drag.ids, { xdjR1Support, keyDisplay: viewPrefs.keyDisplay });
           if (result.changed > 0) report(t("Added to {name}.", { name: node.name }));
           await deviceLibraries.refresh(ref.path);
           setDevices(await backend.listDevices());
@@ -2956,7 +2956,7 @@ function AppBody() {
         setSyncing(false);
       }
     })();
-  }, [draggedTracks, deviceBusy, stickDefaults, compatibilityFormat, xdjR1Support, askDuplicates, deviceLibraries, report, refuse, t]);
+  });
   const createOnDevice = useCallback(
     (parent: TreeNode, folder: boolean) => {
       const at = deviceParentFor(parent);
