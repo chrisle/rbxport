@@ -6012,10 +6012,30 @@ impl Writer {
     /// first: a row that names files that are not there is worse than files
     /// nothing names.
     pub fn set_analysis(&mut self, content: &str, analysis: &AnalysisWrite<'_>) -> Result<Changed> {
+        self.write_analysis(content, analysis, false)
+    }
+
+    /// Registers freshly authored DAT, EXT and 2EX files after publication.
+    /// Refreshes waveform registration for ordinary local rows only.
+    pub fn set_complete_local_analysis(&mut self, content: &str, analysis: &AnalysisWrite<'_>) -> Result<Changed> {
+        self.write_analysis(content, analysis, true)
+    }
+
+    fn write_analysis(&mut self, content: &str, analysis: &AnalysisWrite<'_>, complete: bool) -> Result<Changed> {
         self.prepare()?;
         let stamp = time::now();
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Compatibility schemas without ServiceID cannot classify the row.
+        let local_complete = if complete && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('djmdContent') WHERE name = 'ServiceID' COLLATE NOCASE)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            format!("COALESCE(ServiceID, 0) = 0 AND (COALESCE(ContentLink, 0) & {}) = 0", crate::track_path::CLOUD_SHARED)
+        } else {
+            "0".into()
+        };
         let key_id: Option<String> = match analysis.key.map(str::trim).filter(|k| !k.is_empty()) {
             Some(name) => tx
                 .query_row(
@@ -6027,22 +6047,30 @@ impl Writer {
             None => None,
         };
         let usn = next_usn(&tx)?;
+        // Rekordbox 7.2.19 uses these bits to recognize current analysis:
+        // RowDataTrack::isAnalyzedOldVer at 0x10008a5b0.
         let rows = tx.execute(
-            "UPDATE djmdContent SET
+            &format!("UPDATE djmdContent SET
                 BPM = ?1,
                 KeyID = COALESCE(?2, KeyID),
                 AnalysisDataPath = ?3,
                 Length = COALESCE(?4, Length),
                 Analysed = CASE
                     WHEN (COALESCE(Analysed, 0) & 127) IN (0, 1)
-                    THEN (COALESCE(Analysed, 0) & 128) | ?5
+                    THEN (CASE WHEN {local_complete} THEN COALESCE(Analysed, 0) ELSE COALESCE(Analysed, 0) & 128 END) | ?5
+                    WHEN {local_complete} AND (Analysed & 1) != 0
+                    THEN Analysed | 0x20
                     ELSE Analysed
                 END,
-                ContentLink = COALESCE(ContentLink, ?9),
+                ContentLink = CASE
+                    WHEN {local_complete} THEN COALESCE(ContentLink, ?9) | 0xc0600
+                    WHEN ?10 THEN ContentLink
+                    ELSE COALESCE(ContentLink, ?9)
+                END,
                 AnalysisUpdated = CAST(COALESCE(AnalysisUpdated, '0') AS INTEGER) + 1,
                 rb_local_usn = ?7,
                 updated_at = ?6
-             WHERE ID = ?8 AND rb_local_deleted = 0",
+             WHERE ID = ?8 AND rb_local_deleted = 0"),
             params![
                 i64::from(analysis.bpm_x100),
                 key_id,
@@ -6052,7 +6080,8 @@ impl Writer {
                 stamp,
                 usn,
                 content,
-                CONTENT_LINK_LOCAL
+                CONTENT_LINK_LOCAL,
+                complete,
             ],
         )?;
         set_counter(&tx, usn)?;
@@ -7834,6 +7863,66 @@ fn prune_backups(dir: &Path, keep: usize) {
             drop(std::fs::remove_file(with_suffix(&path, suffix)));
         }
         drop(std::fs::remove_file(path));
+    }
+}
+
+#[cfg(test)]
+mod analysis_registration_tests {
+    use super::{AnalysisWrite, Writer};
+    use crate::fixture::{self, Shape, track_id};
+    use crate::track_path::CLOUD_SHARED;
+
+    #[test]
+    fn current_analysis_flags_apply_only_to_complete_local_registration() -> Result<(), Box<dyn std::error::Error>> {
+        const OLD_CONTENT_LINK: i64 = 0x0020_0680;
+        const OLD_LOCKED_ANALYSED: i64 = 0xd9;
+        let dir = tempfile::tempdir()?;
+        let location = fixture::build(dir.path(), Shape::default())?;
+        let mut writer = Writer::open(location, dir.path().join("backups"))?;
+        let id = track_id(0);
+        let analysis = AnalysisWrite {
+            bpm_x100: 12_000,
+            key: None,
+            analysis_path: "/PIONEER/USBANLZ/old/ANLZ0000.DAT",
+            length_sec: None,
+        };
+        let flags = |writer: &Writer| -> rusqlite::Result<(i64, Option<i64>)> {
+            writer.library().connection().query_row(
+                "SELECT Analysed, ContentLink FROM djmdContent WHERE ID = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        };
+
+        for (service_id, content_link, complete, expected) in [
+            (0, Some(OLD_CONTENT_LINK), false, (OLD_LOCKED_ANALYSED, Some(OLD_CONTENT_LINK))),
+            (1, Some(OLD_CONTENT_LINK), true, (OLD_LOCKED_ANALYSED, Some(OLD_CONTENT_LINK))),
+            (1, None, true, (OLD_LOCKED_ANALYSED, None)),
+            (0, Some(OLD_CONTENT_LINK | CLOUD_SHARED), true, (OLD_LOCKED_ANALYSED, Some(OLD_CONTENT_LINK | CLOUD_SHARED))),
+            (0, Some(OLD_CONTENT_LINK), true, (0xf9, Some(0x002c_0680))),
+        ] {
+            writer.library().connection().execute(
+                "UPDATE djmdContent SET ServiceID = ?1, Analysed = ?2, ContentLink = ?3 WHERE ID = ?4",
+                (service_id, OLD_LOCKED_ANALYSED, content_link, &id),
+            )?;
+            if complete {
+                writer.set_complete_local_analysis(&id, &analysis)?;
+            } else {
+                writer.set_analysis(&id, &analysis)?;
+            }
+            assert_eq!(flags(&writer)?, expected);
+        }
+
+        writer.library().connection().execute("ALTER TABLE djmdContent DROP COLUMN ServiceID", [])?;
+        writer.library().connection().execute(
+            "UPDATE djmdContent SET Analysed = ?1, ContentLink = NULL WHERE ID = ?2",
+            (OLD_LOCKED_ANALYSED, &id),
+        )?;
+        writer.set_complete_local_analysis(&id, &analysis)?;
+        assert_eq!(flags(&writer)?, (OLD_LOCKED_ANALYSED, None));
+        writer.set_analysis(&id, &analysis)?;
+        assert_eq!(flags(&writer)?, (OLD_LOCKED_ANALYSED, Some(i64::from(super::CONTENT_LINK_LOCAL))));
+        Ok(())
     }
 }
 

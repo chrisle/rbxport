@@ -638,7 +638,7 @@ fn save_analysis_files(
     }
     let written = state
         .write(|writer| {
-            writer.set_analysis(
+            writer.set_complete_local_analysis(
                 track_id,
                 &rbl_db::write::AnalysisWrite {
                     bpm_x100,
@@ -1023,9 +1023,33 @@ mod tests {
         let link: i64 = db.connection().query_row("SELECT ContentLink FROM djmdContent WHERE ID = ?1", [track_id(0)], |r| r.get(0)).unwrap();
         assert_eq!(link, 0x002c_0600, "rekordbox needs the track registration to display its preview");
 
-        // A second analysis lands in the same place, files rewritten in place.
+        // Older analysis can have cues but lack current waveform registration.
+        // Reanalysis replaces an incomplete 2EX and preserves unrelated row flags.
+        let update_db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
+        update_db.connection().execute(
+            "UPDATE djmdContent SET Analysed = ?1, ContentLink = ?2 WHERE ID = ?3",
+            (0x59, 0x0020_1602, track_id(0)),
+        ).unwrap();
+        let two_path = rbl_anlz::sibling(&dat_path, "2EX");
+        let mut old_two = two;
+        old_two.sections.retain(|section| section.tag != rbl_core::FourCc::new(b"PWV6"));
+        std::fs::write(&two_path, old_two.to_bytes()).unwrap();
+
         let again = analyse_and_save(&state, &library, &share, &track_id(0), rbl_analysis::AnalysisPreset::Rbxport, &settings, &editor, None).expect("analysed again");
         assert_eq!(again.analysis_path, result.analysis_path);
+        let rewritten_two = rbl_anlz::Anlz::read(&two_path).unwrap();
+        assert_eq!(tags(&rewritten_two), ["PPTH", "PWV7", "PWV6", "PWVC"]);
+        assert_eq!(rewritten_two.waveform(b"PWV6").unwrap().1.len(), 3600);
+        let flags: (i64, i64) = db.connection().query_row(
+            "SELECT Analysed, ContentLink FROM djmdContent WHERE ID = ?1",
+            [track_id(0)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(flags, (0x79, 0x002c_1602));
+        let exports = rbl_db::export_info::track_extras(db.connection(), &[track_id(0)]).unwrap();
+        let metadata = &exports[&track_id(0)].metadata;
+        assert_eq!(metadata.analysed, 0x79);
+        assert_eq!(metadata.content_link, 0x000c_1700);
         let names: Vec<String> = std::fs::read_dir(dat_path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1037,8 +1061,8 @@ mod tests {
         let saved_files: Vec<_> = [dat_path.clone(), rbl_anlz::sibling(&dat_path, "EXT"), rbl_anlz::sibling(&dat_path, "2EX")]
             .into_iter().map(|path| { let bytes = std::fs::read(&path).unwrap(); (path, bytes) }).collect();
         let metadata = || db.connection().query_row(
-            "SELECT BPM, AnalysisDataPath, Analysed, Length, AnalysisUpdated FROM djmdContent WHERE ID = ?1", [track_id(0)],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)),
+            "SELECT BPM, AnalysisDataPath, Analysed, Length, AnalysisUpdated, ContentLink FROM djmdContent WHERE ID = ?1", [track_id(0)],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?)),
         ).unwrap();
         let before = metadata();
         let key_only = AnalysisSettings { bpm_grid: false, ..settings.clone() };
