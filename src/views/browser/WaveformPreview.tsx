@@ -184,7 +184,8 @@ export const WaveformPreview = memo(function WaveformPreview({
   startupCache = false,
 }: WaveformPreviewProps) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const painted = useRef<string | null>(null);
+  // A bitmap has a key. A marker-only paint is true, a blank canvas is false.
+  const painted = useRef<string | boolean>(false);
   // View › Color › Waveform color: the row follows the deck's palette, and a
   // bitmap rendered in one palette is not the row in another. View ›
   // Full/Preview Waveform switches the row between half and full, as it does
@@ -197,16 +198,16 @@ export const WaveformPreview = memo(function WaveformPreview({
     const dpr = window.devicePixelRatio || 1;
     const key = `${startupCache ? "startup" : "live"}:${palette}:${half ? "half" : "full"}:${WaveformCache.key(trackId, width, height, dpr)}`;
 
-    const deviceMarkers = device && !startupCache && durationSec > 0 && (hotCues.length || memoryCues?.length);
+    const deviceMarkers = Boolean(device && !startupCache && durationSec > 0 && (hotCues.length || memoryCues?.length));
     const paint = (entry: { bitmap: CanvasImageSource } | null) => {
       const canvas = ref.current;
-      const showMarkers = entry || deviceMarkers;
-      if (!canvas || cancelled || (!showMarkers && !painted.current)) return;
+      const next = entry ? key : deviceMarkers;
+      if (!canvas || cancelled || (!next && !painted.current)) return;
       const ctx = canvas.getContext("2d");
-      if (!ctx && showMarkers) return;
-      painted.current = showMarkers ? key : null;
+      if (!ctx && next) return;
+      painted.current = next;
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
-      if (!ctx || !showMarkers) return;
+      if (!ctx || !next) return;
       if (entry) ctx.drawImage(entry.bitmap, 0, 0, canvas.width, canvas.height);
       // A cue without a colour of its own takes its slot's HOT CUE color
       // default, as rekordbox's row preview does.

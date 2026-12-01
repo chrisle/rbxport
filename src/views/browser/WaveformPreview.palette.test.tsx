@@ -151,6 +151,25 @@ it("preserves only the current device row's markers and respects the preference 
   }
 });
 
+it("replaces and clears marker-only pixels before a same-key waveform read settles", async () => {
+  const pending = deferred(); read.mockReturnValueOnce(pending.promise);
+  showMarkers("pending-device", "A"); await drain();
+  expect(drawn).toBeNull();
+  expect(letters).toEqual(["A"]);
+  expect(memoryMarkers).toBe(1);
+
+  showMarkers("pending-device", "B"); await drain();
+  expect(letters).toEqual(["B"]);
+  showMarkers("pending-device", "B", { enabled: false }); await drain();
+  expect(letters).toEqual([]);
+  expect(memoryMarkers).toBe(0);
+  expect(read).toHaveBeenCalledTimes(1);
+
+  pending.resolve(new Uint8Array()); await drain();
+  expect(letters).toEqual([]);
+  expect(memoryMarkers).toBe(0);
+});
+
 it("clears a completed same-format miss and can reuse the unaffected palette", async () => {
   show("blue"); await drain(); expect(drawn).toBe(22);
   show("3band"); await drain(); expect(drawn).toBe(11);
