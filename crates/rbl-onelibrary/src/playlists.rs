@@ -71,12 +71,32 @@ pub struct Change {
 /// Opens a database for writing, with the durable rollback journal every
 /// other write to a stick's `exportLibrary.db` uses.
 pub fn open_read_write(path: &Path) -> Result<Connection> {
+    let conn = open_existing_writable(path)?;
+    crate::durable_writes(&conn)?;
+    Ok(conn)
+}
+
+fn open_existing_writable(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|source| crate::Error::Open { path: path.display().to_string(), source })?;
     unlock(&conn, &key::passphrase()?)?;
     conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))?;
-    crate::durable_writes(&conn)?;
     Ok(conn)
+}
+
+/// Checkpoints the WAL of a private database copy without switching its journal mode.
+/// The caller must use a disposable copy, since this writes the database.
+pub fn checkpoint_copy(path: &Path) -> Result<()> {
+    let conn = open_existing_writable(path)?;
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let result: (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    if mode == "wal" && result == (0, 0, 0) {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::InvalidQuery.into())
+    }
 }
 
 /// Applies `change` to the database at `path`, in one transaction.

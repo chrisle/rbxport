@@ -1492,6 +1492,10 @@ fn export_cancellable_inner(
             });
         }
     }
+    let one_library = format!("{root_name}/rekordbox/exportLibrary.db");
+    let wal = format!("{one_library}-wal");
+    let checkpoint = incremental::checkpointed_digest(destination, &one_library, &wal, &database_signatures, cancelled);
+    if cancelled() { return Err(ExportError::Cancelled); }
     let mut before = if generation_matches {
         previous.as_ref().and_then(|m| m.baseline.clone()).map_or_else(|| snapshot::Snapshot::read(destination), Ok)?
     } else if previous.is_none() { snapshot::Snapshot::read_for_first_sync(destination)? }
@@ -2502,7 +2506,6 @@ fn export_cancellable_inner(
     // Opening a reader may create an empty WAL on a checkpointed database,
     // and closing the last writer may remove it. Neither changes durable data.
     // Committed receipts and journal publication still include both sidecars.
-    let wal = format!("{root_name}/rekordbox/exportLibrary.db-wal");
     let empty_wal = blake3::hash(&[]).to_hex();
     for databases in [&mut initial_databases, &mut current_databases] {
         if let Some(digest) = databases.get_mut(&wal) {
@@ -2511,12 +2514,29 @@ fn export_cancellable_inner(
             }
         }
     }
+    // A completed checkpoint moves pages already visible at the start of
+    // sync into the main file. Only an exact replay of those bytes can
+    // account for this change; the rest of the signature still has to match.
+    let checkpoint = checkpoint.as_deref().filter(|expected| {
+        current_databases.get(&wal) == Some(&None)
+            && current_databases.get(&one_library).and_then(Option::as_deref) == Some(*expected)
+    });
+    if checkpoint.is_some() {
+        for path in [&one_library, &wal] {
+            let initial = initial_databases.get(path).cloned().flatten();
+            current_databases.insert(path.clone(), initial);
+        }
+    }
     let changed_input = if current_databases != initial_databases {
         Some("databases")
     } else if snapshot::analysis_stamp(destination, &before)? != analysis_before {
         Some("analysis")
     } else if incremental::inputs(requested_tracks)? != source_revisions {
         Some("source")
+    } else if checkpoint.is_some_and(|expected| {
+        !incremental::checkpoint_still_matches(destination, &one_library, &wal, expected)
+    }) {
+        Some("databases")
     } else {
         None
     };
@@ -3718,8 +3738,39 @@ mod tests {
         check_one_library_wal_during_export(WalChange::WriterCloses { commit: true });
     }
 
+    #[test]
+    fn checkpoint_of_already_observed_one_library_wal_does_not_conflict() {
+        check_one_library_wal_during_export(WalChange::AlreadyCommittedWriterCloses { later_commit: false });
+    }
+
+    #[test]
+    fn checkpoint_with_a_later_commit_to_the_nonempty_wal_still_conflicts() {
+        check_one_library_wal_during_export(WalChange::AlreadyCommittedWriterCloses { later_commit: true });
+    }
+
+    #[test]
+    fn checkpoint_rechecks_the_live_main_after_sampling_the_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("exportLibrary.db");
+        let wal = root.path().join("exportLibrary.db-wal");
+        std::fs::write(&main, b"projected image").unwrap();
+        let expected = super::incremental::content_digest(&main).unwrap().unwrap();
+        let matches = || super::incremental::checkpoint_still_matches(
+            root.path(), "exportLibrary.db", "exportLibrary.db-wal", &expected,
+        );
+        assert!(matches());
+        std::fs::write(&wal, b"new frames").unwrap();
+        assert!(!matches());
+        // Simulate a newer commit checkpointing after the first main hash
+        // was collected, so the initial map would have sampled an absent WAL.
+        std::fs::write(&main, b"more recent image").unwrap();
+        std::fs::remove_file(&wal).unwrap();
+        assert!(!matches());
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum WalChange {
+        AlreadyCommittedWriterCloses { later_commit: bool },
         ReaderOpens,
         WriterCloses { commit: bool },
         WriterCommits,
@@ -3759,18 +3810,20 @@ mod tests {
         let database = root.join("PIONEER/rekordbox/exportLibrary.db");
         let wal = database.with_extension("db-wal");
         let shm = database.with_extension("db-shm");
-        let writer_closes = matches!(change, WalChange::WriterCloses { .. });
+        let writer_closes = matches!(change, WalChange::WriterCloses { .. } | WalChange::AlreadyCommittedWriterCloses { .. });
         let mut existing_writer = {
             let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
             let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
             assert_eq!(mode, "wal");
             writer.execute("UPDATE property SET deviceName='Checkpointed'", []).unwrap();
-            let busy: i64 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
-            assert_eq!(busy, 0);
+            if !matches!(change, WalChange::AlreadyCommittedWriterCloses { .. }) {
+                let busy: i64 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
+                assert_eq!(busy, 0);
+            }
             writer_closes.then_some(writer)
         };
         if existing_writer.is_some() {
-            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+            assert_eq!(std::fs::metadata(&wal).unwrap().len() == 0, !matches!(change, WalChange::AlreadyCommittedWriterCloses { .. }));
             assert!(shm.exists());
         } else {
             assert!(!wal.exists() && !shm.exists());
@@ -3790,6 +3843,27 @@ mod tests {
             }
             staged = true;
             assert_eq!(std::fs::read(&database).unwrap(), initial);
+            if let WalChange::AlreadyCommittedWriterCloses { later_commit } = change {
+                assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+                let writer = existing_writer.take().unwrap();
+                let name: String = writer.query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
+                assert_eq!(name, "Checkpointed");
+                if later_commit {
+                    writer.execute("UPDATE property SET deviceName='Checkpointed concurrent edit'", []).unwrap();
+                }
+                drop(writer);
+                assert!(!wal.exists() && !shm.exists());
+                assert_ne!(std::fs::read(&database).unwrap(), initial);
+                let reader = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
+                let name: String = reader.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
+                if later_commit {
+                    checkpointed_edit = Some(std::fs::read(&database).unwrap());
+                    assert_eq!(name, "Checkpointed concurrent edit");
+                } else {
+                    assert_eq!(name, "Checkpointed");
+                }
+                return;
+            }
             assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
             if let WalChange::WriterCloses { commit } = change {
                 let writer = existing_writer.take().unwrap();
@@ -3838,13 +3912,25 @@ mod tests {
                 "USB sync conflict: The device changed during sync. Close other writers and retry."
             );
             assert_eq!(std::fs::read(&database).unwrap(), main);
-            assert!(!wal.exists() && !shm.exists());
+            // The read-only verification in the callback can create
+            // empty sidecars again after the writer removed them.
+            assert!(std::fs::metadata(&wal).map_or_else(
+                |error| error.kind() == std::io::ErrorKind::NotFound,
+                |metadata| metadata.len() == 0,
+            ));
+            let current = super::snapshot::Snapshot::read(root).unwrap();
+            assert_eq!(current.legacy.unwrap().playlists[0].name, "Before");
+            assert_eq!(current.one.unwrap().playlists[0].name, "Before");
             let read = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
             let name: String = read.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
             assert_eq!(name, "Checkpointed concurrent edit");
         } else {
             let report = result.unwrap();
             assert!(publishing && report.verified);
+            assert_eq!(report.bytes_copied, 0);
+            let current = super::snapshot::Snapshot::read(root).unwrap();
+            assert_eq!(current.legacy.unwrap().playlists[0].name, "After");
+            assert_eq!(current.one.unwrap().playlists[0].name, "After");
             assert!(!wal.exists() && !shm.exists());
             let read = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
             let name: String = read.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();

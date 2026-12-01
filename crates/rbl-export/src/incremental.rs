@@ -283,6 +283,48 @@ pub fn content_digest(path: &Path) -> std::io::Result<Option<String>> {
     Ok(Some(hash.finalize().to_hex().to_string()))
 }
 
+/// Predict the exact main file after SQLite checkpoints an already-observed
+/// WAL. Checkpoint only a private copy and trust neither input unless its
+/// bytes agree with the initial signatures. Failure leaves the normal
+/// conflict check in effect.
+pub fn checkpointed_digest(
+    root: &Path, database: &str, wal: &str, signatures: &BTreeMap<String, Option<String>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<String> {
+    let wal_digest = signatures.get(wal)?.as_ref()?;
+    if wal_digest.as_str() == blake3::hash(&[]).to_hex().as_str() {
+        return None;
+    }
+    let temporary = tempfile::tempdir().ok()?;
+    let copy = temporary.path().join("exportLibrary.db");
+    for (source, target) in [(database, copy.clone()), (wal, copy.with_extension("db-wal"))] {
+        let expected = signatures.get(source)?.as_ref()?;
+        crate::copy_staged_observed(&root.join(source), &target, &mut |_, _| !cancelled()).ok()?;
+        if content_digest(&target).ok()?.as_ref() != Some(expected) {
+            return None;
+        }
+    }
+    rbl_onelibrary::playlists::checkpoint_copy(&copy).ok()?;
+    content_digest(&copy).ok()?
+}
+
+/// The first digest scan reads the main file before its WAL. Recheck on the
+/// live paths so a commit checkpointed between those reads cannot be
+/// mistaken for the projected checkpoint.
+pub fn checkpoint_still_matches(root: &Path, database: &str, wal: &str, expected: &str) -> bool {
+    let database = root.join(database);
+    let wal = root.join(wal);
+    let Ok(Some(revision)) = revision_fresh(&database) else { return false };
+    let no_wal = || match std::fs::metadata(&wal) {
+        Ok(metadata) => metadata.is_file() && metadata.len() == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    no_wal()
+        && content_digest(&database).is_ok_and(|digest| digest.as_deref() == Some(expected))
+        && no_wal()
+        && revision_fresh(&database).is_ok_and(|after| after.as_ref() == Some(&revision))
+}
+
 pub fn output_paths(tracks: &[ManifestTrack]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for track in tracks {
