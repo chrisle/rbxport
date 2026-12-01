@@ -1409,7 +1409,10 @@ fn recopy_duration(frames: u64, rate: u32, recorded: u16, mp3_gapless: Option<bo
     u16::try_from(whole).unwrap_or(u16::MAX)
 }
 
-fn empty_history_export_tree(destination: &Path) -> std::io::Result<bool> {
+fn empty_history_export_tree(destination: &Path, root_name: &str) -> std::io::Result<bool> {
+    // Devices can save general settings before the first export. This file
+    // carries neither a catalog nor playback history.
+    let settings = destination.join(root_name).join("DEVSETTING.DAT");
     let mut roots: Vec<_> = ["PIONEER", ".PIONEER", "Contents"].into_iter()
         .map(|name| destination.join(name)).collect();
     while let Some(root) = roots.pop() {
@@ -1421,10 +1424,17 @@ fn empty_history_export_tree(destination: &Path) -> std::io::Result<bool> {
         }
         for entry in std::fs::read_dir(root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if path == settings {
+                if !kind.is_file() {
+                    return Ok(false);
+                }
+            } else if kind.is_dir() {
+                roots.push(path);
+            } else {
                 return Ok(false);
             }
-            roots.push(entry.path());
         }
     }
     Ok(true)
@@ -1471,7 +1481,7 @@ fn export_cancellable_inner(
     let history_epoch = previous.as_ref()
         .and_then(|manifest| manifest.history_epoch(db_id)).map(str::to_owned);
     let seed_history = managed_owner && previous.is_none()
-        && empty_history_export_tree(destination).unwrap_or(false);
+        && empty_history_export_tree(destination, root_name).unwrap_or(false);
     if let Some(previous) = &previous {
         reject_aliased_managed_audio(destination, previous)?;
     }
@@ -2594,7 +2604,7 @@ fn export_cancellable_inner(
     if cancelled() { return Err(ExportError::Cancelled); }
     progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     let seed_history = seed_history && before.history.is_empty() && before.legacy_history.is_empty()
-        && empty_history_export_tree(destination).unwrap_or(false);
+        && empty_history_export_tree(destination, root_name).unwrap_or(false);
     if let Err(error) = save_phase("publication", || publication.commit_retained_with_absent(&files, &new_ordinary_audio)) {
         if rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) {
             if let Err(rollback) = publication.rollback() {
@@ -3623,6 +3633,63 @@ mod tests {
         assert_eq!(recopy_duration(frames, 44_100, 3, Some(false), false), 2);
         assert_eq!(recopy_duration(frames, 44_100, 3, None, false), 2);
         assert_eq!(recopy_duration(u64::MAX, 1, u16::MAX, Some(true), false), u16::MAX);
+    }
+
+    #[test]
+    fn history_epoch_allows_only_root_level_settings_on_an_empty_device() {
+        for (name, alternate) in [("PIONEER", ".PIONEER"), (".PIONEER", "PIONEER")] {
+            let destination = tempfile::tempdir().unwrap();
+            let root = destination.path();
+            let settings = root.join(name).join("DEVSETTING.DAT");
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            assert!(super::empty_history_export_tree(root, name).unwrap());
+            std::fs::write(&settings, b"device settings").unwrap();
+            assert!(super::empty_history_export_tree(root, name).unwrap());
+
+            for unexpected in [
+                root.join(alternate).join("DEVSETTING.DAT"),
+                root.join(name).join("rekordbox/DEVSETTING.DAT"),
+                root.join(name).join("rekordbox/export.pdb"),
+                root.join("Contents/Previous.mp3"),
+            ] {
+                std::fs::create_dir_all(unexpected.parent().unwrap()).unwrap();
+                std::fs::write(&unexpected, b"unexpected file").unwrap();
+                assert!(!super::empty_history_export_tree(root, name).unwrap());
+                std::fs::remove_file(unexpected).unwrap();
+            }
+
+            std::fs::remove_file(&settings).unwrap();
+            #[cfg(unix)]
+            {
+                let target = root.join("outside-settings");
+                std::fs::write(&target, b"device settings").unwrap();
+                std::os::unix::fs::symlink(target, &settings).unwrap();
+                assert!(!super::empty_history_export_tree(root, name).unwrap());
+                std::fs::remove_file(&settings).unwrap();
+            }
+            std::fs::create_dir(&settings).unwrap();
+            assert!(!super::empty_history_export_tree(root, name).unwrap());
+        }
+    }
+
+    #[test]
+    fn history_epoch_requires_an_owner_and_does_not_adopt_an_existing_catalog() {
+        use super::{ExportOptions, Manifest, SyncSource, create_library, export_with_options};
+
+        for existing_catalog in [false, true] {
+            let device = tempfile::tempdir().unwrap();
+            let root = device.path();
+            std::fs::create_dir(root.join("PIONEER")).unwrap();
+            std::fs::write(root.join("PIONEER/DEVSETTING.DAT"), b"device settings").unwrap();
+            if existing_catalog {
+                assert!(create_library(root, None, &[], None).unwrap());
+            }
+            let sync = SyncSource { db_id: if existing_catalog { 123 } else { 0 }, ..Default::default() };
+            let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+            let export = export_with_options(root, &[], &[], &[], &options, &mut |_| {}).unwrap();
+            assert!(export.verified);
+            assert!(Manifest::load(root).unwrap().generation.unwrap().history_epoch.is_none());
+        }
     }
 
     #[test]

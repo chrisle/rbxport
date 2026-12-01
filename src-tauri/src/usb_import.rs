@@ -1603,6 +1603,57 @@ mod tests {
     }
 
     #[test]
+    fn history_import_counts_new_plays_after_saving_settings_on_a_blank_usb() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        std::fs::create_dir(&usb).unwrap();
+        rbl_devices::settings::edit(&usb, |current| -> Result<_, rbl_devices::settings::SettingsError> {
+            let mut next = current.clone();
+            let mut settings = next.dev.take().unwrap_or_default();
+            settings.key_display = rbl_devices::settings::KeyDisplay::Alphanumeric;
+            next.dev = Some(settings);
+            Ok(next)
+        }).unwrap();
+        let settings = usb.join("PIONEER/DEVSETTING.DAT");
+        let settings_bytes = std::fs::read(&settings).unwrap();
+        assert!(!usb.join("PIONEER/rekordbox/exportLibrary.db").exists());
+
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let content = rbl_db::fixture::track_id(0);
+        let source = dir.path().join("Song.mp3");
+        std::fs::write(&source, b"test track").unwrap();
+        let track = rbl_export::SourceTrack {
+            id: content.parse().unwrap(), source_path: source, title: "Song".into(),
+            ..Default::default()
+        };
+        let sync = rbl_export::SyncSource { db_id, ..Default::default() };
+        let options = rbl_export::ExportOptions { sync: Some(&sync), ..Default::default() };
+        let exported = rbl_export::export_with_options(&usb, &[track], &[], &[], &options, &mut |_| {}).unwrap();
+        assert!(exported.verified);
+        assert_eq!(exported.tracks, 1);
+        assert_eq!(std::fs::read(&settings).unwrap(), settings_bytes);
+
+        let one = usb.join("PIONEER/rekordbox/exportLibrary.db");
+        {
+            let connection = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+            connection.execute("INSERT INTO history VALUES (7, 1, 'New Play', 0, NULL)", []).unwrap();
+            assert_eq!(connection.execute("INSERT INTO history_content SELECT 7, content_id, 1 FROM content", []).unwrap(), 1);
+        }
+        let play_count = || state.read_db(|db| {
+            Ok(db.connection().query_row(
+                "SELECT COALESCE(DJPlayCount, 0) FROM djmdContent WHERE ID=?1", [&content], |row| row.get::<_, i64>(0),
+            )?)
+        }).unwrap();
+        let initial = play_count();
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let run = || import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!(run().histories, 1);
+        assert_eq!(play_count(), initial + 1);
+        assert_eq!(run().histories, 0);
+        assert_eq!(play_count(), initial + 1);
+    }
+
+    #[test]
     fn history_import_fills_an_unmatched_middle_play_and_keeps_removals() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());
