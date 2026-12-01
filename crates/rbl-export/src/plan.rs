@@ -42,8 +42,12 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
             approximate: false, unknown_size: false, kept_existing: manifest.generation.as_ref().map_or(0, |g| g.kept_existing),
             device_additions: std::collections::BTreeSet::new() });
     }
-    let mut before = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| g.databases == signatures))
-        .and_then(|m| m.baseline.clone()).map_or_else(|| Snapshot::read(destination), Ok)?;
+    let mut before = if previous.is_none() {
+        Snapshot::read_for_first_sync(destination)?
+    } else {
+        previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| g.databases == signatures))
+            .and_then(|m| m.baseline.clone()).map_or_else(|| Snapshot::read(destination), Ok)?
+    };
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
     if let Some(old) = &mut previous {
         old.verify_legacy_owner(destination, db_id);

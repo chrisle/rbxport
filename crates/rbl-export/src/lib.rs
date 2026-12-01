@@ -1494,7 +1494,8 @@ fn export_cancellable_inner(
     }
     let mut before = if generation_matches {
         previous.as_ref().and_then(|m| m.baseline.clone()).map_or_else(|| snapshot::Snapshot::read(destination), Ok)?
-    } else { snapshot::Snapshot::read(destination)? };
+    } else if previous.is_none() { snapshot::Snapshot::read_for_first_sync(destination)? }
+    else { snapshot::Snapshot::read(destination)? };
     let trusted = incremental::trusted_paths(destination, previous.as_ref())?;
     let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
     if let Some(old) = &mut previous {
@@ -3373,6 +3374,106 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn independently_numbered_catalogs_keep_the_same_recordings_on_first_sync() {
+        use super::{ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, export_with_options, snapshot::Snapshot};
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let tracks = ["First", "Second"].map(|title| {
+            let (id, year, extension, audio_file_type) = if title == "First" { (41, 2001, "mp3", None) }
+                else { (42, 2002, "m4a", Some(6)) };
+            let path = source.path().join(format!("{title}.{extension}"));
+            std::fs::write(&path, title.as_bytes()).unwrap();
+            SourceTrack { id, year, title: title.into(), source_path: path,
+                metadata: rbl_core::ExportMetadata { audio_file_type, ..Default::default() }, ..Default::default() }
+        });
+        let playlists = [SourcePlaylist { id: 31, name: "Both".into(), track_indices: vec![1, 0], ..Default::default() }];
+        let sync = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        let run = || export_with_options(root, &tracks, &playlists, &[], &options, &mut |_| {});
+        assert!(run().unwrap().verified);
+        let original = Snapshot::read(root).unwrap();
+        let indexed = original.one.as_ref().unwrap();
+        let first = indexed.tracks.iter().find(|track| track.title == "First").unwrap().id;
+        let second = indexed.tracks.iter().find(|track| track.title == "Second").unwrap().id;
+        std::fs::remove_file(Manifest::path(root)).unwrap();
+
+        let db_path = root.join("PIONEER/rekordbox/exportLibrary.db");
+        let db = rbl_onelibrary::playlists::open_read_write(&db_path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE").unwrap();
+        for table in ["content", "playlist_content"] {
+            let statement = format!("UPDATE {table} SET content_id=?1 WHERE content_id=?2");
+            for (from, to) in [(first, u32::MAX), (second, first), (u32::MAX, second)] {
+                db.execute(&statement, [to, from]).unwrap();
+            }
+        }
+        db.execute_batch("COMMIT").unwrap();
+        // The Classic year must supplement the same recording's missing year,
+        // even when the other recording occupies its old numeric ID.
+        db.execute("UPDATE content SET releaseYear=0, fileType=4 WHERE content_id=?1", [first]).unwrap();
+        // Force a path fallback for the second pair and verify that the
+        // compatible known Classic owner still identifies the desktop track.
+        db.execute("UPDATE content SET masterDbId=0, masterContentId=0 WHERE content_id=?1", [first]).unwrap();
+        for (id, name) in [(7, "Collision"), (8, "Mirrored")] {
+            db.execute("INSERT INTO history VALUES (?1, 1, ?2, 0, 0)", rusqlite::params![id, name]).unwrap();
+            for position in [1, 2] {
+                db.execute("INSERT INTO history_content(history_id,content_id,sequenceNo) VALUES (?1,?2,?3)",
+                    rusqlite::params![id, first, position]).unwrap();
+            }
+        }
+        drop(db);
+        let pdb = root.join("PIONEER/rekordbox/export.pdb");
+        let bytes = std::fs::read(&pdb).unwrap();
+        let histories = [(7_u32, "Collision", first), (8, "Mirrored", second)];
+        let sessions = histories.map(|(id, name, _)| rbl_pdb::rows::simple_named_row(id, name));
+        let bytes = rbl_pdb::build::replace_table(&bytes, 11, &sessions).unwrap();
+        let plays: Vec<_> = histories.into_iter().flat_map(|(id, _, content)| [1_u16, 2].map(|position| {
+            let mut row = content.to_le_bytes().to_vec();
+            row.extend_from_slice(&id.to_le_bytes());
+            row.extend_from_slice(&position.to_le_bytes());
+            row.extend_from_slice(&[0, 0]);
+            row
+        })).collect();
+        std::fs::write(&pdb, rbl_pdb::build::replace_table(&bytes, 12, &plays).unwrap()).unwrap();
+
+        let independently_numbered = Snapshot::read(root).unwrap();
+        assert_eq!(independently_numbered.one.as_ref().unwrap().tracks.iter().find(|track| track.title == "First").unwrap().id, second);
+        let projected = Snapshot::read_for_first_sync(root).unwrap();
+        assert_eq!(projected.identity[&first], (123, 42));
+        let (carried, _) = super::reconcile::all(root, &projected, None).unwrap();
+        let second_track = carried.iter().find(|track| track.title == "Second").unwrap();
+        assert_eq!(second_track.year, 2002);
+        assert_eq!(second_track.metadata.audio_file_type, Some(6));
+        assert_eq!(super::plan::preview(root, &tracks, &playlists, &[], &options).unwrap().estimate.copy_bytes, 0);
+        let report = run().unwrap();
+        assert!(report.verified);
+        assert_eq!(report.bytes_copied, 0);
+        let output = Snapshot::read(root).unwrap();
+        let library = output.one.as_ref().unwrap();
+        assert_eq!(output.legacy.as_ref(), Some(library));
+        assert_eq!(library.tracks.len(), 2);
+        let playlist = library.playlists.iter().find(|playlist| playlist.name == "Both").unwrap();
+        assert_eq!(playlist.tracks.iter().map(|id| library.tracks.iter().find(|track| track.id == *id).unwrap().title.as_str()).collect::<Vec<_>>(), ["Second", "First"]);
+        let histories_with_tracks = |histories: &[super::snapshot::History]| {
+            let mut decoded: Vec<_> = histories.iter().map(|history| (history.name.clone(), history.tracks.iter().map(|id|
+                library.tracks.iter().find(|track| track.id == *id).unwrap().title.as_str()).collect::<Vec<_>>())).collect();
+            decoded.sort();
+            decoded
+        };
+        let expected = [
+            ("Collision".into(), vec!["First", "First"]),
+            ("Collision".into(), vec!["Second", "Second"]),
+            ("Mirrored".into(), vec!["Second", "Second"]),
+        ];
+        assert_eq!(histories_with_tracks(&output.history), expected);
+        assert_eq!(histories_with_tracks(&output.legacy_history), expected);
+        let repeat = run().unwrap();
+        assert!(repeat.verified);
+        assert_eq!(repeat.bytes_copied, 0);
+    }
+
     #[test]
     fn usb_only_add_preserves_numbered_analysis_on_an_incomplete_device() {
         use super::{DeviceTrack, ExportError, Manifest, SourcePlaylist, SourceTrack, add_in_place_to_playlist,

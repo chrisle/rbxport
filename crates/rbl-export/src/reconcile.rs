@@ -785,13 +785,14 @@ fn sources_from_legacy(root: &Path, dir: &Path, before: &Snapshot, out: &mut BTr
         .unwrap_or_default()
     {
         let legacy_year = t.year;
-        out.entry(t.id).and_modify(|one| {
+        let id = before.legacy_track_id(t.id);
+        out.entry(id).and_modify(|one| {
             // Type 4 is the old generic M4A fallback. Borrow the more specific
             // ALAC fact only from this exact paired row/audio/origin identity.
             let origin = (u64::from(t.master_db_id), u64::from(t.master_content_id));
             if one.metadata.audio_file_type.is_none() && t.audio_file_type == 6
-                && paired.get(&t.id).is_some_and(|path| *path == t.file_path)
-                && origin.0 != 0 && origin.1 != 0 && before.identity.get(&t.id) == Some(&origin) {
+                && paired.get(&id).is_some_and(|path| *path == t.file_path)
+                && origin.0 != 0 && origin.1 != 0 && before.identity.get(&id) == Some(&origin) {
                 one.metadata.audio_file_type = Some(6);
             }
             if one.year == 0 && legacy_year != 0 {

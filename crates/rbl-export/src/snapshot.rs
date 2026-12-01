@@ -7,6 +7,8 @@ use std::{
     path::Path,
 };
 
+mod track_ids;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     #[serde(default)]
@@ -115,6 +117,9 @@ pub struct Snapshot {
     /// Read from live Device Library rows for the first-sync overwrite check.
     #[serde(skip)]
     pub legacy_identity: BTreeMap<u32, (u64, u64)>,
+    /// Only set on a first-sync view. Other readers see the raw catalog IDs.
+    #[serde(skip)]
+    pub(crate) legacy_track_ids: BTreeMap<u32, u32>,
     pub history: Vec<History>,
     #[serde(default)]
     pub legacy_history: Vec<History>,
@@ -178,7 +183,17 @@ impl Snapshot {
         Self::read_at(root, crate::export_root_name(root)?)
     }
     pub fn read_at(root: &Path, name: &str) -> Result<Self> {
-        let (mut snapshot, histories) = Self::read_with_history(root, name, false)?;
+        Self::read_snapshot(root, name, false)
+    }
+
+    /// The independent catalogs on an unmanaged device may have allocated
+    /// different numeric track IDs. The first export needs one namespace.
+    pub(crate) fn read_for_first_sync(root: &Path) -> Result<Self> {
+        Self::read_snapshot(root, crate::export_root_name(root)?, true)
+    }
+
+    fn read_snapshot(root: &Path, name: &str, first_sync: bool) -> Result<Self> {
+        let (mut snapshot, histories) = Self::read_with_history(root, name, false, first_sync)?;
         snapshot.history = histories.into_iter().map(|entry| entry.history).collect();
         Ok(snapshot)
     }
@@ -191,7 +206,7 @@ impl Snapshot {
     /// Histories are returned separately; the snapshot supplies each format's
     /// track rows and master identities without borrowing its sibling's IDs.
     pub fn read_history_import_with_snapshot(root: &Path) -> Result<(Self, Vec<HistoryImport>)> {
-        let (snapshot, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true)?;
+        let (snapshot, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true, false)?;
         let sessions = histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
             let mut sources = entry.sources.into_iter();
             Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })
@@ -199,7 +214,7 @@ impl Snapshot {
         Ok((snapshot, sessions))
     }
 
-    fn read_with_history(root: &Path, name: &str, preserve_sources: bool) -> Result<(Self, Vec<ReadHistory>)> {
+    fn read_with_history(root: &Path, name: &str, preserve_sources: bool, first_sync: bool) -> Result<(Self, Vec<ReadHistory>)> {
         let dir = root.join(name).join("rekordbox");
         let mut out = Self::default();
         let mut legacy_history = Vec::new();
@@ -214,6 +229,9 @@ impl Snapshot {
         }
         if !preserve_sources {
             out.legacy_history = legacy_history.iter().map(|entry| entry.history.clone()).collect();
+        }
+        if first_sync {
+            track_ids::align(&mut out, root, &mut legacy_history, &history)?;
         }
         // Merge histories by full session contents. Equal numeric IDs alone
         // are insufficient when the stick was used by both generations of player.
@@ -233,6 +251,10 @@ impl Snapshot {
         }
         history.sort_by_key(|entry| entry.history.id);
         Ok((out, history))
+    }
+
+    pub(crate) fn legacy_track_id(&self, raw: u32) -> u32 {
+        self.legacy_track_ids.get(&raw).copied().unwrap_or(raw)
     }
     pub fn merged_library(&self) -> Option<Library> {
         self.merged_library_above(0)
@@ -322,11 +344,8 @@ impl Snapshot {
         Ok(())
     }
     fn track_identity_conflict(&self, legacy: &Track, one: &Track, destination: Option<&Path>) -> Option<&'static str> {
-        let different_known = |a, b| a != 0 && b != 0 && a != b;
         let owners = self.legacy_identity.get(&legacy.id).zip(self.identity.get(&one.id));
-        if owners.is_some_and(|(&(legacy_db, legacy_content), &(one_db, one_content))| {
-            different_known(legacy_db, one_db) || different_known(legacy_content, one_content)
-        }) {
+        if owners.is_some_and(|(&legacy, &one)| track_ids::conflicting_owners(legacy, one)) {
             return Some("record conflicting master IDs");
         }
 
@@ -1122,11 +1141,11 @@ pub fn analysis_hash(files: &[(String, Vec<u8>)]) -> u64 {
 /// before publication so a late cue edit cannot be overwritten unnoticed.
 pub fn analysis_stamp(root: &Path, snapshot: &Snapshot) -> Result<BTreeMap<String, Option<crate::incremental::FileRevision>>> {
     let mut files = BTreeMap::new();
-    for t in snapshot
-        .merged_library()
-        .as_ref()
-        .into_iter()
-        .flat_map(|l| &l.tracks)
+    let merged = snapshot.merged_library();
+    // If IDs were aligned on this first sync, a matching Classic row might
+    // still name a different analysis path. Stamp it as well before rewriting.
+    let legacy = snapshot.legacy.iter().filter(|_| !snapshot.legacy_track_ids.is_empty());
+    for t in merged.iter().chain(legacy).flat_map(|library| &library.tracks)
     {
         if t.analysis.is_empty() {
             continue;
@@ -1136,9 +1155,10 @@ pub fn analysis_stamp(root: &Path, snapshot: &Snapshot) -> Result<BTreeMap<Strin
                 .with_extension(extension)
                 .to_string_lossy()
                 .into_owned();
-            let path = crate::checked_under(root, &relative)?;
-            let stamp = crate::incremental::revision(&path)?;
-            files.insert(relative, stamp);
+            if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(relative) {
+                let path = crate::checked_under(root, entry.key())?;
+                entry.insert(crate::incremental::revision(&path)?);
+            }
         }
     }
     Ok(files)
