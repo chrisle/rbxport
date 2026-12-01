@@ -1744,6 +1744,34 @@ describe("post-sync device refresh ownership", () => {
     expect(pendingLabel?.trim()).toBe("Refreshing…");
   });
 
+  it("keeps a final sync error visible when queued progress arrives during refresh", async () => {
+    click(box("Closing"));
+    click(box("USB B"));
+    await settle();
+    let finishRefresh!: () => void;
+    const pendingRefresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+    let deliverQueuedProgress: (() => void) | undefined;
+    const message = "USB B: Could not write the playlist.";
+    syncDevices.mockImplementationOnce(() => {
+      const listener = progress!;
+      deliverQueuedProgress = () => listener({ path: "/Volumes/USB B", state: "writing" });
+      listDevices.mockImplementationOnce(async () => { await pendingRefresh; return DEVICES; });
+      return Promise.resolve([{ path: "/Volumes/USB B", error: "Could not write the playlist." }]);
+    });
+    click(syncButton());
+    await settle();
+    await settle();
+    expect(syncButton()?.textContent?.trim()).toBe("Refreshing…");
+    expect(status()).toBe(message);
+    expect(progress).toBeNull();
+    act(() => deliverQueuedProgress!());
+    expect(status()).toBe(message);
+    act(() => finishRefresh());
+    await settle();
+    expect(status()).toBe(message);
+    expect(syncButton()?.disabled).toBe(false);
+  });
+
   it.each(["discovery", "contents"] as const)("retains the completed report and releases controls when post-sync %s fails", async (stage) => {
     click(box("Closing")); click(box("USB B")); await settle();
     const backend = await getBackend();

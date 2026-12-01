@@ -720,7 +720,6 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     setStatus([t("Preparing for export…")]);
     setStatusDetail([]);
     void (async () => {
-      let stop = () => {};
       try {
         const backend = await getBackend();
         // The device list can go stale between the last mount notification and
@@ -770,12 +769,22 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           setStatus([...ineligible].map(([path, message]) => `${nameOf(path)}: ${message}`));
           return;
         }
-        stop = backend.onSyncProgress((progress) => {
+        let acceptingProgress = true;
+        const stop = backend.onSyncProgress((progress) => {
+          if (!acceptingProgress) return;
           if (progress.state === "writing") setStatus([t("Writing to {device}…", { device: nameOf(progress.path) })]);
           if (progress.state === "ejecting") setStatus([t("Ejecting {device}…", { device: nameOf(progress.path) })]);
         });
+        let writtenReports: SyncDeviceReport[];
+        try {
+          writtenReports = await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support);
+        } finally {
+          // A queued notification can arrive even after unsubscribing.
+          acceptingProgress = false;
+          stop();
+        }
         const reports: SyncDeviceReport[] = [
-          ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support),
+          ...writtenReports,
           ...[...ineligible].map(([path, error]) => ({ path, error })),
         ];
         setCompletedReports(new Map(reports.flatMap(r => r.report ? [[r.path, r.report] as const] : [])));
@@ -820,7 +829,6 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       } catch (e) {
         setStatus([e instanceof Error || (e && typeof e === "object" && "message" in e) || typeof e === "string" ? errorMessage(e) : t("The sync could not be written.")]);
       } finally {
-        stop();
         setOperation(null);
       }
     })();
