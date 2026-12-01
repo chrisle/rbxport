@@ -33,6 +33,8 @@ import { formatKey } from "@/lib/preferences";
 
 export interface SimplePlayerProps {
   track: RowDto | null;
+  /** A successful explicit Load also retries a missing overview. */
+  loadIntent: number;
   deck: DeckId;
   /** The deck's own element, for the shell's "who has the keyboard" check. */
   shell: React.RefObject<HTMLElement | null>;
@@ -69,7 +71,7 @@ export interface SimplePlayerProps {
 }
 
 export const SimplePlayer = memo(function SimplePlayer({
-  track, deck, shell, armed, droppable, onDragOver, onDrop,
+  track, loadIntent, deck, shell, armed, droppable, onDragOver, onDrop,
   playing, idle, onToggle, positionSource, total, bpmX100, baseBpmX100, onBpmChange, cues, grid, cuePoint,
   overviewRef, overview, overviewHead, scrubFill, scrubPress,
   onEject, onLoadSelected, drawn,
@@ -165,6 +167,7 @@ export const SimplePlayer = memo(function SimplePlayer({
             {track && drawn ? (
               <WaveformDetail
                 trackId={track.id}
+                loadIntent={loadIntent}
                 progress={0.5}
                 span={1}
                 width={overview.width}

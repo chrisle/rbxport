@@ -22,8 +22,10 @@ vi.mock("@/canvas", () => ({
 }));
 
 import { __setBackend as setIpcBackend } from "@/ipc/client";
+import { createMockBackend } from "@/ipc/backend-mock";
 import { watchDetailWaveforms } from "@/lib/detailWaveformCache";
 import type { Backend } from "@/ipc/types";
+import { Player } from "./Player";
 import { WaveformDetail, type WaveformSourceOpening } from "./WaveformDetail";
 import { PreferencesProvider } from "@/store/usePreferences";
 import { DEFAULT_PREFERENCES } from "@/lib/preferences";
@@ -106,6 +108,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   __setBackend(null);
 });
 
@@ -701,6 +704,42 @@ it.each([false, true])("refreshes a previously loaded track after analysis chang
 
 
 describe("explicit deck load waveform reads", () => {
+  it("retries a missing simple preview overview on an explicit reload of the same track", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private notify: ResizeObserverCallback) {}
+      observe() {
+        this.notify([{ contentRect: new DOMRect(0, 0, 400, 80) } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      disconnect() {}
+    });
+    const backend = createMockBackend({ trackCount: 1 });
+    const view = await backend.openView({ source: { kind: "collection" }, sort: "title", descending: false, query: "" });
+    const [row] = await backend.fetchRows(view.viewId, 0, 1);
+    if (!row) throw new Error("Expected one fixture track");
+    const track = { ...row, analysed: 1, hasArtwork: false };
+    const bytes = new Uint8Array([90, 50, 20, 80, 40, 10]);
+    const read = vi.fn().mockResolvedValue(new Uint8Array());
+    backend.trackWaveform = read;
+    __setBackend(backend);
+
+    const show = (loadIntent: number, title = track.title) => act(async () => {
+      root.render(<Player simple track={{ ...track, title }} loadIntent={loadIntent} />);
+      await Promise.resolve();
+    });
+    const previewReads = () => read.mock.calls.filter(([id, kind]) => id === track.id && kind === "bands");
+    await show(1);
+    expect(host.querySelector('[data-testid="simple-player-overview"] canvas')).not.toBeNull();
+    expect(previewReads()).toHaveLength(1);
+    expect(drawn.wave).not.toHaveBeenCalled();
+
+    read.mockResolvedValue(bytes);
+    await show(1, "Updated metadata");
+    expect(previewReads()).toHaveLength(1);
+    await show(2, "Updated metadata");
+    expect(previewReads()).toHaveLength(2);
+    expect(drawn.wave).toHaveBeenLastCalledWith(expect.anything(), bytes, 400, 80, "3band", false, true, expect.anything());
+  });
+
   it.each(["empty", "rejected", "positive"] as const)("retries %s only when explicitly loaded again", async first => {
     const bytes = new Uint8Array([90, 50, 20, 80, 40, 10]);
     const read = vi.fn().mockResolvedValue(bytes);

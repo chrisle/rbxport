@@ -2282,6 +2282,7 @@ export const Player = memo(function Player({
     return (
       <SimplePlayer
         track={track}
+        loadIntent={loadIntent}
         deck={deck}
         shell={shell}
         armed={armed}
