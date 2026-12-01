@@ -32,6 +32,8 @@ interface LoadedTag extends LoadedWaveform {
   palette: WavePalette;
 }
 interface DrawnTag extends LoadedTag {
+  requestedPalette: WavePalette;
+  detail: boolean;
   loadIntent: number;
   originMs: number;
 }
@@ -147,9 +149,10 @@ export const WaveformDetail = memo(function WaveformDetail({
     shown.current = what;
     void loadTag(trackId, palette, detail, retryPendingMiss).then(async (loaded) => {
       if (!live || committed.current !== request) return;
+      const tag = { ...loaded, requestedPalette: palette, detail, loadIntent };
       const attackColumn = detail ? detailWaveAttackColumn(loaded.bytes, loaded.palette) : null;
       if (attackColumn === null) {
-        setData({ ...loaded, loadIntent, originMs: 0 });
+        setData({ ...tag, originMs: 0 });
         return;
       }
       let opening = sourceOpening.current;
@@ -164,13 +167,13 @@ export const WaveformDetail = memo(function WaveformDetail({
       }
       const tagAttack = (attackColumn + 0.5) * 1000 / DETAIL_WAVE_COLUMNS_PER_SECOND;
       if (opening.attackMs !== undefined) {
-        setData({ ...loaded, loadIntent, originMs: detailWaveOriginMs(tagAttack, opening.attackMs) });
+        setData({ ...tag, originMs: detailWaveOriginMs(tagAttack, opening.attackMs) });
         return;
       }
       // A new or remounted renderer can show the tag before PCM is ready.
-      setData({ ...loaded, loadIntent, originMs: 0 });
+      setData({ ...tag, originMs: 0 });
       const attackMs = await opening.attack;
-      if (live && committed.current === request) setData({ ...loaded, loadIntent, originMs: detailWaveOriginMs(tagAttack, attackMs) });
+      if (live && committed.current === request) setData({ ...tag, originMs: detailWaveOriginMs(tagAttack, attackMs) });
     });
     return () => { live = false; };
   }, [request, sourceOpening]);
@@ -267,7 +270,8 @@ export const WaveformDetail = memo(function WaveformDetail({
       }, { top: inset.top * pcmScale, bottom: inset.bottom * pcmScale });
       return;
     }
-    if (!data || data.trackId !== trackId) {
+    // A palette or format change commits before the next tag read starts.
+    if (!data || data.trackId !== trackId || data.requestedPalette !== palette || data.detail !== detail) {
       ctx.clearRect(0, 0, w, h);
       return;
     }

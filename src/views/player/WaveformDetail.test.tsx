@@ -4,11 +4,11 @@
  * runs. The previous render's bytes must never be decoded by the new path in
  * that intervening layout frame.
  */
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const drawn = vi.hoisted(() => ({ wave: vi.fn(), pcm: vi.fn(), translate: vi.fn() }));
+const drawn = vi.hoisted(() => ({ wave: vi.fn(), pcm: vi.fn(), clear: vi.fn(), translate: vi.fn() }));
 
 vi.mock("@/canvas", () => ({
   drawWave: drawn.wave,
@@ -83,6 +83,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   drawn.wave.mockReset();
   drawn.pcm.mockReset();
+  drawn.clear.mockReset();
   drawn.translate.mockReset();
   pcm = deferred<Uint8Array>();
   pwv7 = deferred<Uint8Array>();
@@ -94,7 +95,7 @@ beforeEach(() => {
     onAnalysisProgress: () => () => {},
   } as unknown as Backend);
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-  clearRect: vi.fn(),
+    clearRect: drawn.clear,
     save: vi.fn(),
     translate: drawn.translate,
     restore: vi.fn(),
@@ -878,4 +879,45 @@ it("retires a queued retry when the palette changes", async () => {
   old.resolve(new Uint8Array()); await settle();
   expect(read.mock.calls.map(([, kind]) => kind)).toEqual(["bandsDetail", "colourDetail"]);
   expect(drawn.wave).not.toHaveBeenCalled();
+});
+
+
+it("clears the old detail palette in the layout commit while the new tag loads", async () => {
+  const bands = new Uint8Array(300).fill(0xff);
+  const colour = new Uint8Array(200).fill(0xff);
+  const pending = deferred<Uint8Array>();
+  const read = vi.fn((_id: string, kind: string) => kind === "bandsDetail" ? Promise.resolve(bands) : pending.promise);
+  __setBackend({
+    trackWaveform: read,
+    trackPcmWaveform: () => Promise.resolve(new Uint8Array()),
+    onAnalysisChanged: () => () => {},
+    onAnalysisProgress: () => () => {},
+  } as unknown as Backend);
+
+  let pixels: unknown = null;
+  const layoutPixels: unknown[] = [];
+  drawn.clear.mockImplementation(() => { pixels = null; });
+  drawn.wave.mockImplementation((_ctx, _bytes, _width, _height, palette) => { pixels = palette; });
+  function Deck({ color }: { color: "3band" | "rgb" }) {
+    // The child has drawn into the canvas before the parent's layout effect.
+    useLayoutEffect(() => { layoutPixels.push(pixels); }, [color]);
+    return (
+      <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, waveformColor: color } }, update: () => {}, reset: () => {} }}>
+        <WaveformDetail trackId="loaded-palette-change" progress={0.5} span={1} width={400} height={80} detail />
+      </PreferencesProvider>
+    );
+  }
+  act(() => root.render(<Deck color="3band" />));
+  await settle();
+  expect(pixels).toBe("3band");
+
+  drawn.wave.mockClear();
+  act(() => root.render(<Deck color="rgb" />));
+  await settle();
+  expect(read.mock.calls.map(([, kind]) => kind)).toEqual(["bandsDetail", "colourDetail"]);
+  expect(layoutPixels).toEqual([null, null]);
+  expect(drawn.wave).not.toHaveBeenCalled();
+  pending.resolve(colour);
+  await settle();
+  expect(pixels).toBe("rgb");
 });
