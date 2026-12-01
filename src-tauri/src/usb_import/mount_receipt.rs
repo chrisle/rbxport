@@ -1,10 +1,13 @@
 //! Keep the existing desktop history UUID when a witnessed volume is remounted.
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use rbl_db::{write::Writer, DbError, Result};
 use rbl_export::snapshot::{History, HistoryFormat, HistorySource};
 use serde::{Deserialize, Serialize};
+
+use super::history::Recording;
 
 pub(super) struct Store {
     folder: PathBuf,
@@ -20,7 +23,8 @@ struct Receipt {
     source: (u8, i64, String),
     display_name: String,
     uuid: String,
-    observed: Vec<(Option<i64>, u32, String)>,
+    observed: Vec<(Option<i64>, u32, Option<Recording>)>,
+    issued: BTreeSet<String>,
 }
 
 impl Store {
@@ -50,7 +54,8 @@ impl Store {
         writer: &mut Writer,
         session: &History,
         source: &HistorySource,
-        tracks: &[String],
+        recordings: &HashMap<u32, Recording>,
+        tracks: &[Option<String>],
     ) -> Result<usize> {
         let format = match source.format {
             HistoryFormat::OneLibrary => 1,
@@ -62,27 +67,46 @@ impl Store {
         let path = self.folder.join(format!("{source_digest}.json"));
         let (legacy_name, legacy_uuid) = legacy_key(&self.legacy_mount, session);
         let digest = blake3::hash(format!("{}:{source_digest}", self.scope).as_bytes()).to_hex();
-        let uuid = format!(
-            "{}-{}-8{}-8{}-{}",
-            &digest[..8],
-            &digest[8..12],
-            &digest[13..16],
-            &digest[17..20],
-            &digest[20..32],
-        );
+        let uuid = uuid_from_digest(digest.as_str());
         let display_name = format!("{} (USB {})", session.name, &digest[..6]);
-        let observed = source
+        let observed: Vec<_> = source
             .plays
             .iter()
+            .map(|play| {
+                (
+                    play.ordinal,
+                    play.content_id,
+                    recordings.get(&play.content_id).cloned(),
+                )
+            })
+            .collect();
+        let mut fingerprint = blake3::Hasher::new();
+        fingerprint.update(b"RBXport USB history occurrence v1");
+        fingerprint.update(uuid.as_bytes());
+        let mut slots = observed
+            .iter()
             .zip(tracks)
-            .map(|(play, track)| (play.ordinal, play.content_id, track.clone()))
-            .collect::<Vec<_>>();
-        let proposed = Receipt {
+            .map(|(observation, track)| {
+                let encoded = serde_json::to_vec(observation).map_err(io::Error::other)?;
+                fingerprint.update(&(encoded.len() as u64).to_le_bytes());
+                fingerprint.update(&encoded);
+                Ok::<_, io::Error>((
+                    uuid_from_digest(fingerprint.finalize().to_hex().as_str()),
+                    observation.2.as_ref().and(track.as_ref()).cloned(),
+                    true,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if slots.iter().all(|(_, track, _)| track.is_none()) {
+            return Ok(0);
+        }
+        let mut proposed = Receipt {
             mount: self.legacy_mount.clone(),
             source: key,
             display_name,
             uuid,
             observed,
+            issued: BTreeSet::new(),
         };
 
         let _lease = lock_collection(&self.collection_folder)?;
@@ -102,14 +126,35 @@ impl Store {
             {
                 return Err(conflict());
             }
-            if receipt.mount != proposed.mount {
+            if receipt.mount != proposed.mount && receipt.observed.len() != proposed.observed.len()
+            {
+                // A changed source after remount cannot append based on a
+                // prefix alone. An already-imported repeat can still be read.
+                let complete = complete_tracks(tracks)?;
                 let result =
-                    writer.verify_usb_history_repeat(&receipt.uuid, &legacy_uuid, tracks)?;
+                    writer.verify_usb_history_repeat(&receipt.uuid, &legacy_uuid, &complete)?;
                 guard_legacy(&marker, &receipt.uuid)?;
                 return Ok(result);
             }
             guard_legacy(&marker, &receipt.uuid)?;
-            return writer.import_usb_history(&receipt.display_name, &receipt.uuid, tracks);
+            proposed.mount.clone_from(&receipt.mount);
+            proposed.issued.clone_from(&receipt.issued);
+            issue_slots(&mut proposed, &mut slots);
+            let changed = proposed != receipt;
+            if changed {
+                save(&path, &proposed)?;
+            }
+            let result = writer.import_matched_usb_history(
+                &receipt.display_name,
+                &receipt.uuid,
+                &legacy_uuid,
+                &slots,
+                false,
+            );
+            if changed && matches!(&result, Ok(0) | Err(DbError::Conflict(_))) {
+                save(&path, &receipt)?;
+            }
+            return result;
         }
 
         let conn = writer.library().connection();
@@ -123,12 +168,18 @@ impl Store {
         // A previous build bound this only to a mount number or drive
         // letter. Seeing that legacy UUID is not proof of this volume.
         if known(&proposed.uuid)? {
-            let result = writer.verify_usb_history_repeat(&proposed.uuid, &legacy_uuid, tracks)?;
+            let complete = complete_tracks(tracks)?;
+            let result =
+                writer.verify_usb_history_repeat(&proposed.uuid, &legacy_uuid, &complete)?;
             guard_legacy(&marker, &proposed.uuid)?;
             return Ok(result);
         }
         if known(&legacy_uuid)? {
-            return writer.import_usb_history(&legacy_name, &legacy_uuid, tracks);
+            return writer.import_usb_history(
+                &legacy_name,
+                &legacy_uuid,
+                &complete_tracks(tracks)?,
+            );
         }
         let ambiguous: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE Name=?1 AND ParentID='root' AND Attribute=0)",
@@ -141,9 +192,15 @@ impl Store {
         // recoverable before considering a previous import on any mount.
         let new_marker = guard_legacy(&marker, &proposed.uuid)?;
         crate::durable::create_dir_all(&self.folder)?;
-        let bytes = serde_json::to_vec(&proposed).map_err(io::Error::other)?;
-        crate::durable::write(&path, &bytes)?;
-        let result = writer.import_usb_history(&proposed.display_name, &proposed.uuid, tracks);
+        issue_slots(&mut proposed, &mut slots);
+        save(&path, &proposed)?;
+        let result = writer.import_matched_usb_history(
+            &proposed.display_name,
+            &proposed.uuid,
+            &legacy_uuid,
+            &slots,
+            true,
+        );
         if matches!(&result, Err(DbError::Conflict(_))) {
             // The immediate transaction refused before writing any rows.
             // Preserve the intent for other errors with an uncertain outcome.
@@ -158,6 +215,38 @@ impl Store {
         }
         result
     }
+}
+
+// Record attempted additions before the native commit. A missing issued row
+// may be a desktop purge, even if the process stopped immediately after commit.
+fn issue_slots(receipt: &mut Receipt, slots: &mut [(String, Option<String>, bool)]) {
+    for (uuid, content, may_insert) in slots {
+        *may_insert = content.is_some() && receipt.issued.insert(uuid.clone());
+    }
+}
+
+fn save(path: &Path, receipt: &Receipt) -> io::Result<()> {
+    let bytes = serde_json::to_vec(receipt).map_err(io::Error::other)?;
+    crate::durable::write(path, &bytes)
+}
+
+fn uuid_from_digest(digest: &str) -> String {
+    format!(
+        "{}-{}-8{}-8{}-{}",
+        &digest[..8],
+        &digest[8..12],
+        &digest[13..16],
+        &digest[17..20],
+        &digest[20..32]
+    )
+}
+
+fn complete_tracks(tracks: &[Option<String>]) -> Result<Vec<String>> {
+    tracks
+        .iter()
+        .cloned()
+        .collect::<Option<_>>()
+        .ok_or_else(conflict)
 }
 
 fn collection_folder(root: &Path, library: &Path, db_id: u64) -> PathBuf {
@@ -301,23 +390,91 @@ mod tests {
                 })
                 .collect(),
         };
+        let recordings = (1..=3)
+            .map(|id| {
+                (
+                    id,
+                    Recording {
+                        path: format!("Contents/{id}.mp3"),
+                        master: Some(if id == 2 {
+                            (0, 0)
+                        } else {
+                            (db_id, u64::from(id))
+                        }),
+                        fallback: (id == 2).then(|| (10001, "/original.mp3".to_owned())),
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
         let tracks = [
             rbl_db::fixture::track_id(0),
             rbl_db::fixture::track_id(1),
             rbl_db::fixture::track_id(0),
         ];
+        let complete = tracks.each_ref().map(|track| Some(track.clone()));
+        let partial = [complete[0].clone(), None, complete[2].clone()];
         assert_eq!(
             before
-                .import(&mut writer, &session, &source, &tracks)
+                .import(&mut writer, &session, &source, &recordings, &partial)
                 .unwrap(),
-            3
+            2
+        );
+        let plays = |writer: &Writer| {
+            let mut query = writer.library().connection().prepare(
+                "SELECT ID, UUID, ContentID, TrackNo, rb_local_deleted FROM djmdSongHistory ORDER BY TrackNo, ID",
+            ).unwrap();
+            query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let first = plays(&writer);
+        assert_eq!(
+            first.iter().map(|row| (&row.2, row.3)).collect::<Vec<_>>(),
+            [(&tracks[0], 1), (&tracks[0], 2)]
         );
         assert_eq!(
             after
-                .import(&mut writer, &session, &source, &tracks)
+                .import(&mut writer, &session, &source, &recordings, &partial)
                 .unwrap(),
             0
         );
+        let mut reassigned = recordings.clone();
+        reassigned.get_mut(&2).unwrap().fallback = Some((10003, "/different.mp3".to_owned()));
+        assert!(matches!(
+            after.import(&mut writer, &session, &source, &reassigned, &complete),
+            Err(DbError::Conflict(_))
+        ));
+        assert_eq!(
+            after
+                .import(&mut writer, &session, &source, &recordings, &complete)
+                .unwrap(),
+            1
+        );
+        let filled = plays(&writer);
+        assert_eq!(
+            filled.iter().map(|row| (&row.2, row.3)).collect::<Vec<_>>(),
+            [(&tracks[0], 1), (&tracks[1], 2), (&tracks[0], 3)]
+        );
+        for (prior, next) in first.iter().zip([&filled[0], &filled[2]]) {
+            assert_eq!((&prior.0, &prior.1), (&next.0, &next.1));
+        }
+        assert_eq!(
+            after
+                .import(&mut writer, &session, &source, &recordings, &complete)
+                .unwrap(),
+            0
+        );
+        assert_eq!(plays(&writer), filled);
 
         let old_uuid: String = writer
             .library()
@@ -333,7 +490,13 @@ mod tests {
             plays: source.plays.clone(),
         };
         assert!(matches!(
-            before.import(&mut writer, &session, &switched_catalog, &tracks),
+            before.import(
+                &mut writer,
+                &session,
+                &switched_catalog,
+                &recordings,
+                &complete
+            ),
             Err(DbError::Conflict(_))
         ));
         for transient in ["old mount", "new mount"] {
@@ -358,7 +521,13 @@ mod tests {
         };
         changed_source.plays[0].content_id = 9;
         assert!(matches!(
-            after.import(&mut writer, &session, &changed_source, &tracks),
+            after.import(
+                &mut writer,
+                &session,
+                &changed_source,
+                &recordings,
+                &complete
+            ),
             Err(DbError::Conflict(_))
         ));
         changed_source.plays = source.plays.clone();
@@ -366,10 +535,10 @@ mod tests {
             ordinal: Some(4),
             content_id: 3,
         });
-        let mut longer = tracks.to_vec();
-        longer.push(rbl_db::fixture::track_id(2));
+        let mut longer = complete.to_vec();
+        longer.push(Some(rbl_db::fixture::track_id(2)));
         assert!(matches!(
-            after.import(&mut writer, &session, &changed_source, &longer),
+            after.import(&mut writer, &session, &changed_source, &recordings, &longer),
             Err(DbError::Conflict(_))
         ));
         writer
@@ -382,7 +551,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             after
-                .import(&mut writer, &session, &source, &tracks)
+                .import(&mut writer, &session, &source, &recordings, &complete)
                 .unwrap(),
             0
         );
@@ -405,7 +574,7 @@ mod tests {
         );
         assert_eq!(
             other
-                .import(&mut writer, &session, &source, &tracks)
+                .import(&mut writer, &session, &source, &recordings, &complete)
                 .unwrap(),
             3
         );

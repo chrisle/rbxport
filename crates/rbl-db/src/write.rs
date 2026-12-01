@@ -4895,26 +4895,9 @@ impl Writer {
     ) -> Result<usize> {
         self.prepare()?;
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let conflict = || DbError::Conflict("This USB history changed since its last import; it was left unchanged.".into());
-        let mut histories = tx.prepare(
-            "SELECT ID, Attribute, rb_local_deleted FROM djmdHistory WHERE UUID=?1",
-        )?;
-        let mut rows = histories.query([source_uuid])?;
-        let row = rows.next()?.ok_or_else(conflict)?;
-        let id: String = row.get(0)?;
-        let kind: i64 = row.get(1)?;
-        let deleted: i64 = row.get(2)?;
-        if kind != 0 || rows.next()?.is_some() {
-            return Err(conflict());
-        }
-        let alternate: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE UUID=?1 AND UUID<>?2)",
-            [alternate_uuid, source_uuid], |row| row.get(0),
-        )?;
-        if alternate {
-            return Err(conflict());
-        }
-        if deleted != 0 {
+        let (id, deleted) = find_usb_history_receipt(&tx, source_uuid, alternate_uuid)?
+            .ok_or_else(usb_history_conflict)?;
+        if deleted {
             return Ok(0);
         }
         let previous: Vec<String> = tx.prepare(
@@ -4923,8 +4906,127 @@ impl Writer {
         if tracks == previous.as_slice() {
             Ok(0)
         } else {
-            Err(conflict())
+            Err(usb_history_conflict())
         }
+    }
+
+    /// Imports the matched occurrences of a session whose source identity
+    /// the caller verified. An unmatched slot retains any prior desktop row.
+    /// A slot may add a row only when the caller permits its first insertion.
+    pub fn import_matched_usb_history(
+        &mut self,
+        name: &str,
+        source_uuid: &str,
+        alternate_uuid: &str,
+        slots: &[(String, Option<String>, bool)],
+        allow_create: bool,
+    ) -> Result<usize> {
+        let positions: std::collections::HashMap<_, _> = slots.iter()
+            .enumerate()
+            .map(|(index, (uuid, _, _))| (uuid.as_str(), index))
+            .collect();
+        if positions.len() != slots.len() || positions.contains_key("") {
+            return Err(usb_history_conflict());
+        }
+
+        self.prepare()?;
+        let candidate = self.unused_id("djmdHistory")?;
+        let stamp = time::now();
+        let created = time::local_stamp();
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let session = match find_usb_history_receipt(&tx, source_uuid, alternate_uuid)? {
+            Some((_, true)) => return Ok(0),
+            Some((id, false)) => Some(id),
+            None if allow_create => None,
+            None => return Err(usb_history_conflict()),
+        };
+
+        let mut existing = vec![None; slots.len()];
+        if let Some(id) = &session {
+            let mut plays = tx.prepare(
+                "SELECT ID, TrackNo, ContentID, UUID, rb_local_deleted FROM djmdSongHistory
+                 WHERE HistoryID=?1 ORDER BY TrackNo, ID",
+            )?;
+            let mut rows = plays.query([id])?;
+            // An import always creates at least one play. A now-empty live
+            // session cannot show which plays a previous writer removed.
+            let mut row = rows.next()?.ok_or_else(usb_history_conflict)?;
+            let mut last_live = None;
+            loop {
+                let uuid: Option<String> = row.get(3)?;
+                let index = uuid.as_deref().and_then(|uuid| positions.get(uuid)).copied()
+                    .ok_or_else(usb_history_conflict)?;
+                let content: Option<String> = row.get(2)?;
+                if existing[index].is_some() || content.is_none()
+                    || slots[index].1.as_ref().is_some_and(|matched| Some(matched) != content.as_ref())
+                {
+                    return Err(usb_history_conflict());
+                }
+                let deleted: i64 = row.get(4)?;
+                let position: Option<i64> = row.get(1)?;
+                if deleted == 0 {
+                    let position = position.filter(|position| *position > 0).ok_or_else(usb_history_conflict)?;
+                    if last_live.is_some_and(|(previous_index, previous_position)| {
+                        index <= previous_index || position <= previous_position
+                    }) {
+                        return Err(usb_history_conflict());
+                    }
+                    last_live = Some((index, position));
+                }
+                existing[index] = Some((row.get::<_, String>(0)?, position, deleted != 0));
+                let Some(next) = rows.next()? else { break; };
+                row = next;
+            }
+        }
+
+        let mut updates = Vec::new();
+        let mut additions = Vec::new();
+        let mut position = 0_i64;
+        for ((uuid, matched, may_insert), existing) in slots.iter().zip(existing) {
+            match existing {
+                Some((_, _, true)) => (),
+                Some((id, old, false)) => {
+                    position += 1;
+                    if old != Some(position) {
+                        updates.push((id, position));
+                    }
+                }
+                None => {
+                    let Some(content) = matched.as_ref().filter(|_| *may_insert) else { continue; };
+                    if !content_exists(&tx, content)? {
+                        return Err(DbError::WriteRefused("USB history contains an unknown track".into()));
+                    }
+                    position += 1;
+                    additions.push((content, uuid, position));
+                }
+            }
+        }
+        if additions.is_empty() {
+            return Ok(0);
+        }
+        let session = if let Some(id) = session {
+            id
+        } else {
+            if find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
+                return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
+            }
+            insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
+        };
+        let usn = next_usn(&tx)?;
+        for (id, position) in updates {
+            tx.execute(
+                "UPDATE djmdSongHistory SET TrackNo=?1, rb_local_usn=?2, updated_at=?3 WHERE ID=?4",
+                params![position, usn, stamp, id],
+            )?;
+        }
+        let count = additions.len();
+        for (content, uuid, position) in additions {
+            let id = self.rng.uuid4();
+            insert_usb_history_play(&tx, &session, content, position, (&id, uuid), usn, &stamp)?;
+        }
+        set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok(count)
     }
 
     /// Imports a USB session once, preserving order and repeated plays.
@@ -4971,7 +5073,9 @@ impl Writer {
         let usn = next_usn(&tx)?;
         for (index, (content, (id, uuid))) in tracks.iter().zip(ids).enumerate().skip(previous_tracks.len()) {
             if !content_exists(&tx, content)? { return Err(DbError::WriteRefused("USB history contains an unknown track".into())); }
-            tx.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)", params![id, session, content, i64::try_from(index + 1).map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?, uuid, usn, stamp])?;
+            let position = i64::try_from(index + 1)
+                .map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?;
+            insert_usb_history_play(&tx, &session, content, position, (&id, &uuid), usn, &stamp)?;
             count += 1;
         }
         set_counter(&tx, usn)?;
@@ -7359,6 +7463,53 @@ fn history_node(
         return Ok(found);
     }
     insert_history_node(conn, name, parent, attribute, id, uuid, created, stamp)
+}
+
+fn usb_history_conflict() -> DbError {
+    DbError::Conflict("This USB history changed since its last import; it was left unchanged.".into())
+}
+
+fn find_usb_history_receipt(
+    conn: &Connection,
+    source_uuid: &str,
+    alternate_uuid: &str,
+) -> Result<Option<(String, bool)>> {
+    let alternate: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM djmdHistory WHERE UUID=?1 AND UUID<>?2)",
+        [alternate_uuid, source_uuid], |row| row.get(0),
+    )?;
+    if alternate {
+        return Err(usb_history_conflict());
+    }
+    let mut histories = conn.prepare("SELECT ID, Attribute, rb_local_deleted FROM djmdHistory WHERE UUID=?1")?;
+    let mut rows = histories.query([source_uuid])?;
+    let Some(row) = rows.next()? else { return Ok(None); };
+    let id = row.get(0)?;
+    let kind: i64 = row.get(1)?;
+    let deleted: i64 = row.get(2)?;
+    if kind != 0 || rows.next()?.is_some() {
+        return Err(usb_history_conflict());
+    }
+    Ok(Some((id, deleted != 0)))
+}
+
+fn insert_usb_history_play(
+    conn: &Connection,
+    session: &str,
+    content: &str,
+    position: i64,
+    ids: (&str, &str),
+    usn: i64,
+    stamp: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO djmdSongHistory
+            (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status,
+             rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)",
+        params![ids.0, session, content, position, ids.1, usn, stamp],
+    )?;
+    Ok(())
 }
 
 fn find_history_node(

@@ -193,8 +193,14 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 #[allow(clippy::too_many_arguments, reason = "the stage limit allows disposable budget regression tests")]
-#[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
 fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64) -> AppResult<ImportReport> {
+    import_with_volume_probe(state, editor, root, cues, history, settings, ratings, stage_limit, rbl_devices::persistent_volume_id)
+}
+
+#[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
+#[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
+#[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
+fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
     // The stick first, the library after: an import waiting here for an
     // export to finish writing the stick must not hold the library's edit
     // gate, or every analysis and the next sync's preparation wait behind
@@ -508,12 +514,13 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
     if history {
         use rusqlite::OptionalExtension;
         let volume = rbl_devices::volume_id(root);
-        let persistent_volume = if db_id != 0 { rbl_devices::persistent_volume_id(root) } else { None };
+        let persistent_volume = if db_id != 0 { volume_probe(root) } else { None };
         let store = persistent_volume.as_ref().map(|stable| {
             mount_receipt::Store::new(state.backup_dir(), &location.master_db, db_id, stable, volume.clone())
         });
         let (catalogs, histories) = rbl_export::snapshot::Snapshot::read_history_import_with_snapshot(root)
             .map_err(|e| err(format!("Could not read play history: {e}")))?;
+        let recordings = store.as_ref().map(|_| history::Recordings::from_catalogs(&catalogs, manifest.as_ref(), db_id));
         let history_tracks = state.read_db(|db| {
             let mapping = db.drive_mapping();
             let mut query = db.connection().prepare("SELECT FolderPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0")?;
@@ -532,7 +539,7 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
             })
         }).map_err(write_error)?;
         if persistent_volume.is_some()
-            && (rbl_devices::volume_id(root) != volume || rbl_devices::persistent_volume_id(root) != persistent_volume)
+            && (rbl_devices::volume_id(root) != volume || volume_probe(root) != persistent_volume)
         {
             return Err(err("Device is no longer connected"));
         }
@@ -548,17 +555,25 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 report.ambiguous_history_order.push(session.name);
                 return None;
             }
-            if !history_tracks.aliases_match(source, &entry.aliases) {
+            if !history_tracks.aliases_match(source, &entry.aliases, recordings.as_ref()) {
                 report.skipped += source.plays.len();
                 report.warnings.push(format!("History '{}' has disagreeing track associations across its USB catalogs; it was left on the USB.", session.name));
                 return None;
             }
             let tracks = history_tracks.for_source(source);
-            let matched: Vec<String> = source.plays.iter().filter_map(|play| tracks.get(&play.content_id).cloned()).collect();
-            if matched.len() != source.plays.len() {
-                report.skipped += source.plays.len() - matched.len();
-                report.warnings.push(format!("History '{}' contains tracks that could not be matched to this library; it was left on the USB.", session.name));
-                return None;
+            let source_recordings = recordings.as_ref().map(|recordings| recordings.for_source(source));
+            let matched: Vec<Option<String>> = source.plays.iter().map(|play| {
+                if source_recordings.is_some_and(|rows| !rows.contains_key(&play.content_id)) { return None; }
+                tracks.get(&play.content_id).cloned()
+            }).collect();
+            let unavailable = matched.iter().filter(|track| track.is_none()).count();
+            if unavailable != 0 {
+                report.skipped += unavailable;
+                if store.is_none() || unavailable == matched.len() {
+                    report.warnings.push(format!("History '{}' contains tracks that could not be matched to this library; it was left on the USB.", session.name));
+                    return None;
+                }
+                report.warnings.push(format!("History '{}' has plays that could not be matched to this library.", session.name));
             }
             if matched.is_empty() { return None; }
             Some((session, entry.source, matched))
@@ -569,16 +584,17 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
                 let mut skipped = 0;
                 let mut warnings = Vec::new();
                 for (session, source, matched) in std::iter::once(first).chain(sessions) {
-                    let result = if let Some(store) = &store {
-                        store.import(w, &session, &source, &matched)
+                    let result = if let Some((store, recordings)) = store.as_ref().zip(recordings.as_ref()) {
+                        store.import(w, &session, &source, recordings.for_source(&source), &matched)
                     } else {
+                        let tracks: Vec<_> = matched.iter().flatten().cloned().collect();
                         mount_receipt::import_legacy(w, state.backup_dir(), &location.master_db,
-                            db_id, &volume, &session, &matched)
+                            db_id, &volume, &session, &tracks)
                     };
                     match result {
                         Ok(count) => imported += count,
                         Err(rbl_db::DbError::Conflict(reason)) => {
-                            skipped += matched.len();
+                            skipped += matched.iter().flatten().count();
                             warnings.push(format!("History '{}': {reason}", session.name));
                         }
                         Err(error) => return Err(error),
@@ -1570,6 +1586,50 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(values)
         }).unwrap()
+    }
+
+    #[test]
+    fn history_import_fills_an_unmatched_middle_play_and_keeps_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[(7, "Partial", &[1, 2, 1])]);
+        let original_usb = std::fs::read(&one).unwrap();
+        let middle = rbl_db::fixture::track_id(1);
+        let set_available = |value: i64| state.write(|writer| {
+            writer.library().connection().execute(
+                "UPDATE djmdContent SET rb_local_deleted=?1 WHERE ID=?2",
+                rusqlite::params![value, middle],
+            ).map_err(Into::into)
+        }).unwrap();
+        assert_eq!(set_available(1), 1);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
+            MAX_IMPORT_STAGE_BYTES, |_| Some("host fixture volume".to_owned())).unwrap();
+        let partial = run();
+        assert_eq!((partial.histories, partial.skipped, partial.warnings.len()), (2, 1, 1));
+        let initial = imported_history_rows(&state, "Partial");
+        assert_eq!(initial.len(), 2);
+
+        assert_eq!(set_available(0), 1);
+        assert_eq!(run().histories, 1);
+        let filled = imported_history_rows(&state, "Partial");
+        assert_eq!(filled.iter().map(|row| (&row.1, row.2)).collect::<Vec<_>>(),
+            [(&initial[0].1, 1), (&middle, 2), (&initial[1].1, 3)]);
+        assert_eq!((&filled[0].3, &filled[2].3), (&initial[0].3, &initial[1].3));
+        let session_id: String = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT ID FROM djmdHistory WHERE UUID=?1", [&filled[0].0], |row| row.get(0),
+        )?)).unwrap();
+        assert_eq!(state.write(|writer| writer.remove_from_history(&session_id, std::slice::from_ref(&middle))).unwrap().rows, 1);
+        let edited = imported_history_rows(&state, "Partial");
+        assert_eq!(edited.len(), 2);
+        assert_eq!(run().histories, 0);
+        assert_eq!(imported_history_rows(&state, "Partial"), edited);
+        assert_eq!(state.write(|writer| Ok(writer.library().connection().execute(
+            "DELETE FROM djmdSongHistory WHERE UUID=?1", [&filled[1].3],
+        )?)).unwrap(), 1);
+        assert_eq!(run().histories, 0, "a previously issued play cannot be backfilled after purge");
+        assert_eq!(imported_history_rows(&state, "Partial"), edited);
+        assert_eq!(std::fs::read(one).unwrap(), original_usb);
     }
 
     fn legacy_history_catalog(one: &Path, owner: u32, content: u32, name: &str, audio: &str) -> PathBuf {
