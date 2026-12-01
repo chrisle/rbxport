@@ -1921,15 +1921,12 @@ fn export_cancellable_inner(
                 _ => {}
             }
         }
-        if content_changed {
-            hydrated.file_size = size;
-            if let Some(properties) = properties {
-                if let Some(rate) = properties.sample_rate.filter(|r| *r > 0) {
-                    hydrated.sample_rate = rate;
-                    if let Some(frames) = properties.frames { hydrated.duration_sec = u16::try_from(frames / u64::from(rate)).unwrap_or(u16::MAX); }
-                }
-                if let Some(depth) = properties.bit_depth { hydrated.metadata.bit_depth = u16::try_from(depth).unwrap_or(0); }
+        if let Some(properties) = properties.filter(|_| content_changed) {
+            if let Some(rate) = properties.sample_rate.filter(|r| *r > 0) {
+                hydrated.sample_rate = rate;
+                if let Some(frames) = properties.frames { hydrated.duration_sec = u16::try_from(frames / u64::from(rate)).unwrap_or(u16::MAX); }
             }
+            if let Some(depth) = properties.bit_depth { hydrated.metadata.bit_depth = u16::try_from(depth).unwrap_or(0); }
         }
         let analysis_not_updated = track.analysis_source.as_ref().is_some_and(|base| previous.as_ref().and_then(|m| m.generation.as_ref()).is_some_and(|g| {
             incremental::analysis_paths(base).iter().all(|(_, path)| {
@@ -3491,6 +3488,79 @@ mod tests {
         let rebuilt = publish();
         assert!(rebuilt.verified && !rebuilt.up_to_date);
         assert_eq!((rebuilt.bytes_copied, rebuilt.reused), (0, 2));
+        assert_eq!(preview().peak_bytes, 0);
+        assert!(publish().up_to_date);
+    }
+
+    #[test]
+    fn recopy_after_mp3_tag_edit_preserves_stock_duplicate_fields() {
+        use super::{ExportOptions, Manifest, SourceTrack, SyncSource, export_with_options, incremental, plan};
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let audio = include_bytes!("../../rbl-deck/tests/fixtures/seek-noise.mp3");
+        let source_path = source.path().join("same.mp3");
+        std::fs::write(&source_path, audio).unwrap();
+        let source_size = u32::try_from(audio.len()).unwrap();
+        let tracks = [SourceTrack {
+            id: 45, source_path, title: "Same".into(), file_size: u64::from(source_size),
+            duration_sec: 2, bitrate: 64, sample_rate: 44_100, ..Default::default()
+        }];
+        let sync = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), keep_unlisted: true, ..Default::default() };
+        let publish = || export_with_options(root, &tracks, &[], &[], &options, &mut |_| {}).unwrap();
+        assert_eq!(publish().bytes_copied, u64::from(source_size));
+
+        // Rekordbox's duplicate check uses the effective master pair and
+        // these six stored audio properties, not the copied bytes' length.
+        let catalog = root.join("PIONEER/rekordbox");
+        let duplicate_fields = || {
+            let bytes = std::fs::read(catalog.join("export.pdb")).unwrap();
+            let classic = rbl_pdb::Pdb::parse(&bytes).unwrap();
+            let rows = classic.track_rows(classic.table(rbl_pdb::PageType::Tracks).unwrap());
+            let row = &rows[0];
+            let classic = [row.master_db_id, row.master_content_id, u32::from(row.duration_sec), row.bitrate,
+                u32::from(row.sample_depth), u32::from(row.audio_file_type), row.file_size, row.sample_rate];
+            let db = rbl_onelibrary::ExportLibrary::open_read_only(&catalog.join("exportLibrary.db")).unwrap();
+            let one = db.connection().query_row(
+                "SELECT masterDbId, masterContentId, length, bitrate, bitDepth, fileType, fileSize, samplingRate FROM content",
+                [],
+                |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?]),
+            ).unwrap();
+            [classic, one]
+        };
+        let expected = [123, 45, 2, 64, 0, 1, source_size, 44_100];
+        assert_eq!(duplicate_fields(), [expected; 2]);
+        assert!(publish().up_to_date);
+
+        // Grow only the leading ID3v2.4 tag padding; the MP3 frames are identical.
+        assert_eq!(&audio[..10], b"ID3\x04\x00\x00\x00\x00\x00\x22");
+        let tag_end = 44;
+        let mut edited = audio[..tag_end].to_vec();
+        edited[9] += 16;
+        edited.extend_from_slice(&[0; 16]);
+        edited.extend_from_slice(&audio[tag_end..]);
+        std::fs::write(&tracks[0].source_path, &edited).unwrap();
+
+        let recopy = publish();
+        assert!(recopy.verified && !recopy.up_to_date);
+        assert_eq!(recopy.bytes_copied, edited.len() as u64);
+        let mut old = Manifest::load(root).unwrap();
+        let copied = root.join(old.tracks[0].audio.trim_start_matches('/'));
+        assert_eq!(std::fs::read(copied).unwrap(), edited);
+        assert_eq!(duplicate_fields(), [expected; 2]);
+
+        // Supersede the prior mismatch receipt without invalidating the audio copy.
+        let original = incremental::request(&tracks, &[], &[], &options).unwrap();
+        old.generation.as_mut().unwrap().request = incremental::digest(&("catalog-source-size-v1", original)).unwrap();
+        old.save(root).unwrap();
+        let preview = || plan::preview(root, &tracks, &[], &[], &options).unwrap();
+        assert!(preview().database_bytes > 0);
+        let migrated = publish();
+        assert!(migrated.verified && !migrated.up_to_date);
+        assert_eq!((migrated.bytes_copied, migrated.reused), (0, 1));
+        assert_eq!(duplicate_fields(), [expected; 2]);
         assert_eq!(preview().peak_bytes, 0);
         assert!(publish().up_to_date);
     }
