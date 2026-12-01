@@ -256,11 +256,10 @@ pub async fn device_libraries(path: String) -> AppResult<Vec<DeviceLibraryDto>> 
 /// of the detected catalogs can be read, return the first failure so the
 /// Devices tree can distinguish a read error from a blank stick.
 fn readable_libraries(mount: &Path) -> rbl_export::Result<Vec<DeviceLibraryDto>> {
-    rbl_export::export_root_name(mount)?;
     let mut libraries = Vec::new();
     let mut first_error = None;
-    for format in device::formats(mount) {
-        match device::read(mount, format) {
+    for format in device::playlist_formats(mount)? {
+        match device::read_playlist(mount, format) {
             Ok(library) => libraries.push(library_dto(&library)),
             Err(error) => {
                 tracing::warn!(device = %mount.display(), library = format_name(format), %error, "a library on the device cannot be read");
@@ -389,7 +388,7 @@ pub async fn device_playlist_collection_tracks(
     blocking("device_playlist_collection_tracks", move || {
         let mount = connected(&path)?;
         let format = format_from(&format)?;
-        let library = device::read(&mount, format).map_err(|e| device_error(&e))?;
+        let library = device::read_playlist(&mount, format).map_err(|e| device_error(&e))?;
         let db_id = state
             .read_db(|db| rbl_db::export_info::db_id(db.connection()))
             .map_err(crate::commands::write_error)?;
@@ -419,7 +418,7 @@ pub async fn device_playlist_duplicates(path: String, format: String, playlist: 
 fn duplicates_of(path: &str, format: &str, playlist: &str, rows: &[String]) -> AppResult<Vec<String>> {
     let mount = connected(path)?;
     let format = format_from(format)?;
-    let library = device::read(&mount, format).map_err(|e| device_error(&e))?;
+    let library = device::read_playlist(&mount, format).map_err(|e| device_error(&e))?;
     let playlist_id = id_from(playlist)?;
     if library.node(playlist_id).is_none_or(|node| node.folder) {
         return Err(AppError::new(ErrorKind::NotFound, "That playlist is no longer on the device."));
@@ -1434,7 +1433,7 @@ fn audio_path(mount: &Path, relative: &str) -> PathBuf {
 /// The stick's track ids behind rows' `file:` ids, in the rows' order.
 /// A row that is not a track of this library is refused.
 fn track_ids(mount: &Path, format: Format, rows: &[String]) -> AppResult<Vec<u32>> {
-    let library = device::read(mount, format).map_err(|e| device_error(&e))?;
+    let library = device::read_playlist(mount, format).map_err(|e| device_error(&e))?;
     track_ids_in(&library, mount, rows)
 }
 
@@ -1469,7 +1468,7 @@ pub async fn open_view(state: &State<'_, Arc<AppState>>, path: String, format: S
         let mount = connected(&path)?;
         let format = format_from(&format)?;
         let playlist = id_from(&playlist)?;
-        let library = device::read(&mount, format).map_err(|e| device_error(&e))?;
+        let library = device::read_playlist(&mount, format).map_err(|e| device_error(&e))?;
         let ids: Vec<u32> = if playlist == 0 {
             library.tracks.iter().map(|t| t.id).collect()
         } else {
@@ -1672,11 +1671,9 @@ fn cue_from_analysis(entry: &rbl_anlz::CueEntry) -> Option<rbl_index::Cue> {
 /// connection is explicitly read-only; malformed individual rows are ignored.
 fn one_library_cues(mount: &Path) -> HashMap<u32, Vec<rbl_index::Cue>> {
     let read = || -> rbl_onelibrary::Result<HashMap<u32, Vec<rbl_index::Cue>>> {
-        let root = rbl_export::export_root_name(mount)
+        let path = device::playlist_catalog_path(mount, Format::OneLibrary)
             .map_err(|error| rbl_onelibrary::Error::Io(std::io::Error::other(error)))?;
-        let db = rbl_onelibrary::ExportLibrary::open_read_only(
-            &mount.join(root).join("rekordbox/exportLibrary.db"),
-        )?;
+        let db = rbl_onelibrary::ExportLibrary::open_read_only(&path)?;
         let mut stmt = db.connection().prepare(
             "SELECT content_id, kind, colorTableIndex, inUsec, outUsec FROM cue ORDER BY cue_id",
         )?;
@@ -2223,6 +2220,104 @@ mod tests {
         assert_eq!(error.message, "The device library could not be read or written.");
         assert_eq!(error.detail.as_deref(), Some(lease_error.as_str()));
         assert!(std::fs::symlink_metadata(&lock).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn a_settings_only_sibling_does_not_hide_the_device_playlist() {
+        use tauri::Manager;
+
+        let (src, dest) = stick();
+        let mount = dest.path();
+        let path = mount.to_str().unwrap();
+        let catalog = "PIONEER/rekordbox/export.pdb";
+        std::fs::remove_file(mount.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        rbl_devices::settings::edit::<rbl_devices::settings::SettingsError>(mount, |settings| {
+            let mut settings = settings.clone();
+            settings.device_library_background = Some(3);
+            Ok(settings)
+        }).unwrap();
+        std::fs::create_dir(mount.join(".PIONEER")).unwrap();
+        let settings = rbl_devices::settings::DevSetting::default().encode();
+        std::fs::write(mount.join(".PIONEER/DEVSETTING.DAT"), &settings).unwrap();
+
+        let mut before = contents_under(mount);
+        assert_eq!(rbl_devices::settings::read(mount).device_library_background, Some(3));
+        assert!(rbl_export::create_library(mount, None, &[], None).is_err());
+        assert!(rbl_devices::settings::edit::<rbl_devices::settings::SettingsError>(mount, |value| {
+            let mut settings = value.clone();
+            settings.device_library_background = Some(4);
+            Ok(settings)
+        }).is_err());
+        assert_eq!(contents_under(mount), before);
+
+        let list = || tauri::async_runtime::block_on(device_libraries(path.to_owned()));
+        let found = list().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].format, "deviceLibrary");
+        let friday = found[0].nodes.iter().find(|node| node.name == "Friday").unwrap();
+        assert_eq!(friday.count, 2);
+
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(AppState::with_backups(src.path().join("backups"))));
+        let state = app.state::<Arc<AppState>>();
+        let spec = serde_json::from_value(serde_json::json!({
+            "source": {"kind":"collection"}, "sort":"trackNo", "descending":false, "query":""
+        })).unwrap();
+        let row_ids = |playlist: &str| {
+            let view = tauri::async_runtime::block_on(open_view(
+                &state, path.to_owned(), "deviceLibrary".into(), playlist.to_owned(), &spec,
+            )).unwrap();
+            let rows = state.device_view(view.view_id).unwrap();
+            rows.rows.iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        let original_rows = row_ids(&friday.id);
+        assert_eq!(original_rows, [1, 2]);
+
+        let rename = |name: &str| apply_edit(path, "deviceLibrary", DeviceEditDto::Rename {
+            id: friday.id.clone(), name: name.to_owned(),
+        }, false);
+        assert_eq!(rename("Friday night").unwrap().changed, 1);
+        let renamed = list().unwrap();
+        let friday = renamed[0].nodes.iter().find(|node| node.id == friday.id).unwrap();
+        assert_eq!((friday.name.as_str(), friday.count), ("Friday night", 2));
+        assert_eq!(row_ids(&friday.id), original_rows);
+        assert_eq!(rbl_devices::settings::read(mount).device_library_background, Some(3));
+        let after_catalog = std::fs::read(mount.join(catalog)).unwrap();
+        let before_catalog = &mut before.iter_mut().find(|(name, _)| Path::new(name) == Path::new(catalog)).unwrap().1;
+        assert_ne!(*before_catalog, after_catalog);
+        *before_catalog = after_catalog;
+        assert_eq!(contents_under(mount), before);
+
+        std::fs::create_dir(mount.join(".PIONEER/rekordbox")).unwrap();
+        std::fs::copy(mount.join(catalog), mount.join(".PIONEER/rekordbox/export.pdb")).unwrap();
+        let conflicting = contents_under(mount);
+        assert!(list().unwrap_err().message.contains("Both PIONEER and .PIONEER"));
+        assert!(rename("Must not write").unwrap_err().message.contains("Both PIONEER and .PIONEER"));
+        assert_eq!(contents_under(mount), conflicting);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_only_sibling_must_have_plain_catalog_paths() {
+        let (_src, dest) = stick();
+        let mount = dest.path();
+        let path = mount.to_str().unwrap();
+        let hidden = mount.join(".PIONEER");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("DEVSETTING.DAT"), rbl_devices::settings::DevSetting::default().encode()).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let linked = hidden.join("rekordbox");
+        std::os::unix::fs::symlink(outside.path(), &linked).unwrap();
+        assert!(readable_libraries(mount).unwrap_err().to_string().contains("unexpected type"));
+        let edit = DeviceEditDto::Create { parent: "0".into(), name: "Must not write".into(), folder: false };
+        assert!(apply_edit(path, "deviceLibrary", edit, false).unwrap_err().message.contains("unexpected type"));
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("missing"), linked.join("exportLibrary.db")).unwrap();
+        assert!(readable_libraries(mount).unwrap_err().to_string().contains("unexpected type"));
     }
 
     #[test]
