@@ -63,7 +63,24 @@ pub fn formats(root: &Path) -> Vec<Format> {
 
 /// Catalogs shown in the Devices playlist tree.
 pub fn playlist_formats(root: &Path) -> Result<Vec<Format>> {
-    Ok(formats_at(&playlist_catalog(root)?.dir))
+    loop {
+        let lease = rbl_core::durable::read_lease(root)?;
+        let selected = playlist_catalog(root)?;
+        let journal = root.join(PUBLICATION);
+        if !plain_path_exists(&journal, true)? {
+            return Ok(formats_at(&selected.dir));
+        }
+        if selected.settings_split || publication_spans_layouts(root, &journal)? {
+            return Err(refused(PENDING_PLAYLIST_PUBLICATION));
+        }
+        if !plain_path_exists(&journal.join("publication.json"), false)? {
+            return Err(refused(PENDING_PLAYLIST_PUBLICATION));
+        }
+        // A target renamed into .previous is invisible until replay. Release
+        // the shared lease before recovery attempts the exclusive lock.
+        drop(lease);
+        crate::recover(root)?;
+    }
 }
 
 const FORMATS: [Format; 2] = [Format::DeviceLibrary, Format::OneLibrary];
@@ -216,7 +233,7 @@ fn playlist_catalog(root: &Path) -> Result<PlaylistCatalog> {
     };
     let regular = root.join("PIONEER");
     let hidden = root.join(".PIONEER");
-    let dir = match (root_markers(&regular)?, root_markers(&hidden)?) {
+    let dir = match (root_markers(&regular, true)?, root_markers(&hidden, true)?) {
         ((true, _), (false, true)) => regular,
         ((false, true), (true, _)) => hidden,
         _ => return Err(conflict),
@@ -224,7 +241,25 @@ fn playlist_catalog(root: &Path) -> Result<PlaylistCatalog> {
     Ok(PlaylistCatalog { dir, settings_split: true })
 }
 
-fn root_markers(path: &Path) -> Result<(bool, bool)> {
+/// A retained image can be the only evidence of the catalog's layout while
+/// its live target is missing. Do not let that hide a settings split.
+fn publication_spans_layouts(root: &Path, journal: &Path) -> Result<bool> {
+    let previous = journal.join(".previous");
+    let previous_exists = plain_path_exists(&previous, true)?;
+    let marked = |name| -> Result<bool> {
+        let has_marker = |tree: &Path| root_markers(&tree.join(name), false)
+            .map(|(catalog, settings)| catalog || settings);
+        let live = has_marker(root)?;
+        let staged = has_marker(journal)?;
+        let backup = previous_exists && has_marker(&previous)?;
+        Ok(live || staged || backup)
+    };
+    let regular = marked("PIONEER")?;
+    let hidden = marked(".PIONEER")?;
+    Ok(regular && hidden)
+}
+
+fn root_markers(path: &Path, require_database_for_sidecars: bool) -> Result<(bool, bool)> {
     if !plain_path_exists(path, true)? {
         return Ok((false, false));
     }
@@ -236,7 +271,9 @@ fn root_markers(path: &Path) -> Result<(bool, bool)> {
     let legacy = plain_path_exists(&dir.join(Format::DeviceLibrary.file_name()), false)?;
     let one = plain_path_exists(&dir.join(Format::OneLibrary.file_name()), false)?;
     for suffix in ["-wal", "-shm", "-journal"] {
-        if plain_path_exists(&dir.join(format!("exportLibrary.db{suffix}")), false)? && !one {
+        if plain_path_exists(&dir.join(format!("exportLibrary.db{suffix}")), false)?
+            && require_database_for_sidecars && !one
+        {
             return Err(refused("A OneLibrary sidecar is present without its database."));
         }
     }
@@ -279,7 +316,7 @@ pub fn read_playlist(root: &Path, format: Format) -> Result<Library> {
     }
     let _lease = rbl_core::durable::read_lease(root)?;
     match std::fs::symlink_metadata(root.join(PUBLICATION)) {
-        Ok(_) => return Err(refused("Resolve the interrupted USB publication before opening this playlist catalog.")),
+        Ok(_) => return Err(refused(PENDING_PLAYLIST_PUBLICATION)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -713,6 +750,8 @@ fn plan(nodes: &[Node], tracks: &BTreeSet<u32>, edit: &Edit) -> Result<(Vec<Node
 /// The same publication journal an export uses, so either one finishes the
 /// other's interrupted write before going on.
 const PUBLICATION: &str = ".rbxport-publication";
+const PENDING_PLAYLIST_PUBLICATION: &str =
+    "Resolve the interrupted USB publication before opening this playlist catalog.";
 
 /// Applies `edit` to one library on the stick at `root` and publishes the
 /// changed database file. The other library, the audio and every other file

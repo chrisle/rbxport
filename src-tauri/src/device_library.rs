@@ -2190,6 +2190,7 @@ mod tests {
         let blank = tempfile::tempdir().unwrap();
         let list = || tauri::async_runtime::block_on(device_libraries(blank.path().to_string_lossy().into_owned()));
         assert!(list().unwrap().is_empty());
+        assert!(std::fs::read_dir(blank.path()).unwrap().next().is_none());
 
         let dir = blank.path().join("PIONEER/rekordbox");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2202,6 +2203,96 @@ mod tests {
         let all = list().unwrap_err();
         assert_eq!(all.kind, first.kind);
         assert_eq!(all.message, first.message);
+    }
+
+    fn interrupted_classic_publication() -> (tempfile::TempDir, Vec<u8>) {
+        let (_src, dest) = stick();
+        let mount = dest.path();
+        let catalog = Path::new("PIONEER/rekordbox/export.pdb");
+        let target = mount.join(catalog);
+        std::fs::remove_file(mount.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        let prior = std::fs::read(&target).unwrap();
+        rbl_devices::settings::edit::<rbl_devices::settings::SettingsError>(mount, |settings| {
+            let mut settings = settings.clone();
+            settings.device_library_background = Some(3);
+            Ok(settings)
+        }).unwrap();
+        let next = std::fs::read(&target).unwrap();
+        assert_ne!(prior, next, "the normal settings writer produced the replacement catalog");
+        let journal = mount.join(".rbxport-publication");
+        let staged = journal.join(catalog);
+        let previous = journal.join(".previous").join(catalog);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+        // This is the durable state after moving the old image aside and
+        // before publishing its replacement. No scheduling race is needed.
+        std::fs::rename(&target, &staged).unwrap();
+        std::fs::write(&target, prior).unwrap();
+        std::fs::write(journal.join("publication.json"), serde_json::to_vec(&serde_json::json!([{
+            "path": catalog, "present": true, "had_target": true, "exact": true
+        }])).unwrap()).unwrap();
+        std::fs::rename(&target, previous).unwrap();
+        assert!(!target.exists());
+        (dest, next)
+    }
+
+    #[test]
+    fn devices_recovers_a_missing_sole_catalog_before_listing_formats() {
+        let (dest, expected) = interrupted_classic_publication();
+        let mount = dest.path();
+        std::fs::create_dir(mount.join(".PIONEER")).unwrap();
+        let list = || tauri::async_runtime::block_on(device_libraries(mount.to_string_lossy().into_owned()));
+        let first = list().unwrap();
+        let journal_after_first = mount.join(".rbxport-publication").exists();
+        // General independently reads Orange from the recovered classic PDB.
+        let settings = rbl_devices::settings::read(mount);
+        assert_eq!(settings.device_library_background, Some(3));
+        assert!(!settings.has_one_library);
+        assert_eq!(std::fs::read(mount.join("PIONEER/rekordbox/export.pdb")).unwrap(), expected);
+        assert_eq!(first.len(), 1, "Devices must not cache the recoverable USB as blank");
+        assert!(!journal_after_first, "the tree's first read recovered the publication");
+        assert!(first[0].nodes.iter().any(|node| node.name == "Friday" && node.count == 2));
+        let clean = contents_under(mount);
+        assert_eq!(list().unwrap().len(), 1);
+        assert_eq!(contents_under(mount), clean);
+    }
+
+    #[test]
+    fn devices_leaves_a_split_settings_publication_pending_even_if_the_catalog_is_hidden() {
+        for catalog_visible in [true, false] {
+            let (dest, _) = interrupted_classic_publication();
+            let mount = dest.path();
+            let catalog = "PIONEER/rekordbox/export.pdb";
+            if catalog_visible {
+                // Earlier interruption, before the existing catalog moved aside.
+                std::fs::rename(mount.join(".rbxport-publication/.previous").join(catalog), mount.join(catalog)).unwrap();
+            }
+            let hidden = mount.join(".PIONEER");
+            std::fs::create_dir(&hidden).unwrap();
+            std::fs::write(hidden.join("DEVSETTING.DAT"), rbl_devices::settings::DevSetting::default().encode()).unwrap();
+            let before = contents_under(mount);
+            let result = readable_libraries(mount).unwrap_err();
+            assert!(result.to_string().contains("Resolve the interrupted USB publication"));
+            assert_eq!(contents_under(mount), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devices_does_not_recover_through_a_linked_publication_record() {
+        let (dest, _) = interrupted_classic_publication();
+        let mount = dest.path();
+        let record = mount.join(".rbxport-publication/publication.json");
+        let external = tempfile::tempdir().unwrap();
+        let real_record = external.path().join("publication.json");
+        let original = std::fs::read(&record).unwrap();
+        std::fs::rename(&record, &real_record).unwrap();
+        std::os::unix::fs::symlink(&real_record, &record).unwrap();
+        let result = readable_libraries(mount).unwrap_err();
+        assert!(result.to_string().contains("unexpected type"));
+        assert!(!mount.join("PIONEER/rekordbox/export.pdb").exists());
+        assert_eq!(std::fs::read_link(&record).unwrap(), real_record);
+        assert_eq!(std::fs::read(&real_record).unwrap(), original);
     }
 
     #[cfg(unix)]
