@@ -212,11 +212,11 @@ impl Preview {
 
     fn prefer_usable(
         self,
-        cached: &Option<Arc<Anlz>>,
+        cached: Option<&Arc<Anlz>>,
         read: Option<Arc<Anlz>>,
     ) -> Option<Arc<Anlz>> {
-        if self.available_in(cached.as_deref()) || !self.available_in(read.as_deref()) {
-            cached.clone().or(read)
+        if self.available_in(cached.map(Arc::as_ref)) || !self.available_in(read.as_deref()) {
+            cached.cloned().or(read)
         } else {
             read
         }
@@ -224,16 +224,16 @@ impl Preview {
 }
 
 impl Parsed {
-    fn file_for(&self, preview: Preview) -> &Option<Arc<Anlz>> {
+    fn file_for(&self, preview: Preview) -> Option<&Arc<Anlz>> {
         match preview {
-            Preview::Mono => &self.dat,
-            Preview::Rgb => &self.ext,
-            Preview::ThreeBand => &self.two_ex,
+            Preview::Mono => self.dat.as_ref(),
+            Preview::Rgb => self.ext.as_ref(),
+            Preview::ThreeBand => self.two_ex.as_ref(),
         }
     }
 
     fn has_preview(&self, preview: Preview) -> bool {
-        preview.available_in(self.file_for(preview).as_deref())
+        preview.available_in(self.file_for(preview).map(Arc::as_ref))
     }
 }
 
@@ -1212,7 +1212,7 @@ impl IndexCatalog {
                 if preview == Some(kind) {
                     return kind.prefer_usable(previous, read(path).map(Arc::new));
                 }
-                return previous.clone();
+                return previous.cloned();
             }
             read(path).map(Arc::new)
         };
@@ -1252,9 +1252,9 @@ impl IndexCatalog {
             if cached.path == parsed.path {
                 // Keep existing analysis unless the read supplies a preview
                 // that was missing from that file.
-                parsed.dat = Preview::Mono.prefer_usable(&cached.dat, parsed.dat);
-                parsed.ext = Preview::Rgb.prefer_usable(&cached.ext, parsed.ext);
-                parsed.two_ex = Preview::ThreeBand.prefer_usable(&cached.two_ex, parsed.two_ex);
+                parsed.dat = Preview::Mono.prefer_usable(cached.dat.as_ref(), parsed.dat);
+                parsed.ext = Preview::Rgb.prefer_usable(cached.ext.as_ref(), parsed.ext);
+                parsed.two_ex = Preview::ThreeBand.prefer_usable(cached.two_ex.as_ref(), parsed.two_ex);
             }
         }
         if cache.entries.len() >= ANALYSIS_CACHE {
