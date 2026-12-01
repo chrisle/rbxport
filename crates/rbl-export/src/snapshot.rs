@@ -954,17 +954,33 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
         history.push(ReadHistory::new(h, HistoryFormat::OneLibrary, plays, preserve_sources));
     }
     let mut tags=conn.prepare("SELECT myTag_id, COALESCE(sequenceNo,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(myTag_id_parent,0) FROM myTag ORDER BY myTag_id").map_err(|error| read_error("myTag", error))?;
-    out.my_tags = tags
+    let tags = tags
         .query_map([], |r| {
-            Ok(crate::SourceMyTag {
+            Ok((r.get::<_, i64>(1)?, crate::SourceMyTag {
                 id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                seq: r.get(1)?,
+                seq: 0,
                 name: r.get(2)?,
                 attribute: r.get(3)?,
                 parent: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-            })
+            }))
         })
         .map_err(|error| read_error("myTag", error))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| read_error("myTag", error))?;
+    // [OBS] Rekordbox 7.2.19 orders USB My Tags by signed sequenceNo and
+    // includes a row with -1 ahead of zero. Shift only those sibling groups
+    // so that the existing unsigned positions retain the same relative order.
+    let shifted_groups: BTreeSet<_> = tags.iter()
+        .filter(|(sequence, _)| *sequence == -1)
+        .map(|(_, tag)| tag_group(tag))
+        .collect();
+    out.my_tags = tags.into_iter()
+        .map(|(sequence, mut tag)| {
+            let shift = i64::from(shifted_groups.contains(&tag_group(&tag)));
+            tag.seq = sequence.checked_add(shift).and_then(|position| u32::try_from(position).ok())
+                .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, sequence))?;
+            Ok(tag)
+        })
         .collect::<std::result::Result<_, _>>()
         .map_err(|error| read_error("myTag", error))?;
     let mut tags = conn
@@ -1224,6 +1240,63 @@ mod my_tag_position_tests {
             got.iter().map(|t| (t.id, t.seq)).collect::<Vec<_>>(),
             vec![(11, 1), (13, 2), (31, 1)]
         );
+    }
+
+    #[test]
+    fn sync_preserves_a_device_tag_with_minus_one_position() {
+        let source = tempfile::tempdir().unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        let audio = source.path().join("track.mp3");
+        std::fs::write(&audio, [7_u8; 128]).unwrap();
+        let tracks = [crate::SourceTrack {
+            id: 1,
+            title: "Track".into(),
+            source_path: audio,
+            my_tags: vec![11],
+            ..Default::default()
+        }];
+        let playlists = [crate::SourcePlaylist {
+            id: 1,
+            name: "Playlist".into(),
+            track_indices: vec![0],
+            ..Default::default()
+        }];
+        let mut library_tags = tags(1);
+        library_tags.extend([tag(2, 2, "Mood", 1, 0), tag(21, 1, "Dark", 0, 2)]);
+        let root = stick.path();
+        let sync = crate::SyncSource { db_id: 123, ..Default::default() };
+        let run = || crate::export_with_options(
+            root, &tracks, &playlists, &library_tags,
+            &crate::ExportOptions { sync: Some(&sync), ..Default::default() },
+            &mut |_| {},
+        );
+        assert!(run().unwrap().verified);
+        let manifest = Manifest::load(root).unwrap();
+        let content = manifest.tracks[0].export_id;
+        std::fs::remove_file(Manifest::path(root)).unwrap();
+
+        let database = root.join("PIONEER/rekordbox/exportLibrary.db");
+        let write = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        write.execute(
+            "INSERT INTO myTag (myTag_id, sequenceNo, name, attribute, myTag_id_parent) VALUES (19, -2, 'Device only', 0, 1)", [],
+        ).unwrap();
+        drop(write);
+        let before = std::fs::read(&database).unwrap();
+        assert!(run().unwrap_err().to_string().contains("Integer -2 out of range"));
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+
+        let write = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        write.execute("UPDATE myTag SET sequenceNo=-1 WHERE myTag_id=19", []).unwrap();
+        drop(write);
+        let after = run().unwrap();
+        assert!(after.verified);
+        let snapshot = Snapshot::read(root).unwrap();
+        let positions = snapshot.my_tags.iter().map(|tag| (tag.id, tag.seq)).collect::<Vec<_>>();
+        assert_eq!(positions, vec![(1, 0), (2, 1), (11, 1), (12, 2), (19, 0), (21, 0)]);
+        assert_eq!(snapshot.tag_memberships[&content], vec![11]);
+        let repeat = run().unwrap();
+        assert!(repeat.verified);
+        assert_eq!(repeat.bytes_copied, 0);
     }
 }
 

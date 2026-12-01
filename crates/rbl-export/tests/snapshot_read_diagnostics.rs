@@ -27,7 +27,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 #[test]
 fn failed_mytag_snapshot_names_its_query_and_ordinal() {
-    refusal("myTag", "INSERT INTO myTag(myTag_id,sequenceNo,name,attribute,myTag_id_parent) VALUES(1,-1,'private-tag-name',0,0)");
+    refusal("myTag", "INSERT INTO myTag(myTag_id,sequenceNo,name,attribute,myTag_id_parent) VALUES(1,-2,'private-tag-name',0,0)");
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn refusal(query: &str, change: &str) {
     let conn = rbl_onelibrary::playlists::open_read_write(&path).unwrap();
     conn.execute_batch(change).unwrap();
     let expected = if query == "myTag" {
-        rusqlite::Error::IntegralValueOutOfRange(1, -1).to_string()
+        rusqlite::Error::IntegralValueOutOfRange(1, -2).to_string()
     } else {
         rbl_onelibrary::playlists::read(&conn)
             .err()
@@ -111,7 +111,7 @@ fn refusal(query: &str, change: &str) {
             "private data entered a diagnostic"
         );
     }
-    assert!(!logged.contains("-1"), "no rejected value is logged");
+    assert!(!logged.contains("-2"), "no rejected value is logged");
     assert!(
         !logged.contains(&expected),
         "no arbitrary error text is logged"
