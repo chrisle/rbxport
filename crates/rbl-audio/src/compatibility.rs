@@ -90,6 +90,10 @@ pub struct AudioProperties {
     pub bit_depth: Option<u32>,
     pub channels: Option<u32>,
     pub frames: Option<u64>,
+    /// Whether an MP3's frame count excludes its reported encoder delay and padding.
+    /// None for other codecs and probes cached before this fact was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mp3_gapless: Option<bool>,
     /// The frame count the converter requires the decoder to produce.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversion_frames: Option<u64>,
@@ -141,11 +145,13 @@ pub fn inspect(path: &Path) -> Result<AudioProperties> {
         symphonia::core::codecs::CODEC_TYPE_AAC => 4,
         _ => 0,
     });
+    let mp3_gapless = (p.codec == CODEC_TYPE_MP3)
+        .then_some(p.n_frames.is_some() && p.delay.is_some() && p.padding.is_some());
     Ok(AudioProperties { mp4_file_type, compatible: codec_ok
         && matches!(p.sample_rate, Some(44_100 | 48_000))
         && p.channels.is_some_and(|c| matches!(c.count(), 1 | 2)),
         sample_rate: p.sample_rate, bit_depth: p.bits_per_sample,
-        channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames, conversion_frames: conversion_frames(p) })
+        channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames, mp3_gapless, conversion_frames: conversion_frames(p) })
 }
 
 struct Output {

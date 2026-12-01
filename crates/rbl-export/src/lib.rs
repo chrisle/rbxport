@@ -1395,6 +1395,20 @@ fn render_export_analysis(
     Ok(parsed.to_bytes())
 }
 
+fn recopy_duration(frames: u64, rate: u32, recorded: u16, mp3_gapless: Option<bool>, converted: bool) -> u16 {
+    let rate = u64::from(rate);
+    let whole = frames / rate;
+    // Desktop analysis rounds to the nearest second. Keep that recorded
+    // length for a direct gapless MP3 when the probe agrees, so a tag edit
+    // does not change what rekordbox uses for duplicate recognition.
+    if !converted && mp3_gapless == Some(true)
+        && whole + u64::from(frames % rate >= rate.div_ceil(2)) == u64::from(recorded)
+    {
+        return recorded;
+    }
+    u16::try_from(whole).unwrap_or(u16::MAX)
+}
+
 fn empty_history_export_tree(destination: &Path) -> std::io::Result<bool> {
     let mut roots: Vec<_> = ["PIONEER", ".PIONEER", "Contents"].into_iter()
         .map(|name| destination.join(name)).collect();
@@ -1924,7 +1938,9 @@ fn export_cancellable_inner(
         if let Some(properties) = properties.filter(|_| content_changed) {
             if let Some(rate) = properties.sample_rate.filter(|r| *r > 0) {
                 hydrated.sample_rate = rate;
-                if let Some(frames) = properties.frames { hydrated.duration_sec = u16::try_from(frames / u64::from(rate)).unwrap_or(u16::MAX); }
+                if let Some(frames) = properties.frames {
+                    hydrated.duration_sec = recopy_duration(frames, rate, track.duration_sec, properties.mp3_gapless, conversion.is_some());
+                }
             }
             if let Some(depth) = properties.bit_depth { hydrated.metadata.bit_depth = u16::try_from(depth).unwrap_or(0); }
         }
@@ -3495,17 +3511,36 @@ mod tests {
     #[test]
     fn recopy_after_mp3_tag_edit_preserves_stock_duplicate_fields() {
         use super::{ExportOptions, Manifest, SourceTrack, SyncSource, export_with_options, incremental, plan};
+        use rbl_audio::compatibility::{Format, convert, inspect};
+
+        let encode_mp3 = |path: &std::path::Path, frames: u32| {
+            let source = path.with_extension("wav");
+            let data_len = frames * 2;
+            let mut wave = Vec::new();
+            wave.extend_from_slice(b"RIFF");
+            wave.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wave.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            wave.extend_from_slice(&44_100_u32.to_le_bytes());
+            wave.extend_from_slice(&88_200_u32.to_le_bytes());
+            wave.extend_from_slice(b"\x02\0\x10\0data");
+            wave.extend_from_slice(&data_len.to_le_bytes());
+            wave.resize(44 + data_len as usize, 0);
+            std::fs::write(&source, wave).unwrap();
+            convert(&source, path, Format::Mp3).unwrap();
+            std::fs::read(path).unwrap()
+        };
 
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
         let root = destination.path();
-        let audio = include_bytes!("../../rbl-deck/tests/fixtures/seek-noise.mp3");
         let source_path = source.path().join("same.mp3");
-        std::fs::write(&source_path, audio).unwrap();
+        let audio = encode_mp3(&source_path, 44_100 * 11 / 4);
+        let decoded = rbl_audio::decode_mono(&source_path, None).unwrap();
+        assert!((2.6..2.9).contains(&decoded.duration_secs()), "desktop analysis rounds this to 3 seconds");
         let source_size = u32::try_from(audio.len()).unwrap();
         let tracks = [SourceTrack {
             id: 45, source_path, title: "Same".into(), file_size: u64::from(source_size),
-            duration_sec: 2, bitrate: 64, sample_rate: 44_100, ..Default::default()
+            duration_sec: 3, bitrate: 320, sample_rate: 44_100, ..Default::default()
         }];
         let sync = SyncSource { db_id: 123, ..Default::default() };
         let options = ExportOptions { sync: Some(&sync), keep_unlisted: true, ..Default::default() };
@@ -3530,25 +3565,26 @@ mod tests {
             ).unwrap();
             [classic, one]
         };
-        let expected = [123, 45, 2, 64, 0, 1, source_size, 44_100];
+        let expected = [123, 45, 3, 320, 0, 1, source_size, 44_100];
         assert_eq!(duplicate_fields(), [expected; 2]);
         assert!(publish().up_to_date);
 
-        // Grow only the leading ID3v2.4 tag padding; the MP3 frames are identical.
-        assert_eq!(&audio[..10], b"ID3\x04\x00\x00\x00\x00\x00\x22");
-        let tag_end = 44;
-        let mut edited = audio[..tag_end].to_vec();
-        edited[9] += 16;
+        // Add a leading ID3v2.4 tag containing only padding; the MP3 frames are identical.
+        let mut edited = b"ID3\x04\0\0\0\0\0\x10".to_vec();
         edited.extend_from_slice(&[0; 16]);
-        edited.extend_from_slice(&audio[tag_end..]);
+        edited.extend_from_slice(&audio);
         std::fs::write(&tracks[0].source_path, &edited).unwrap();
+        let properties = inspect(&tracks[0].source_path).unwrap();
+        assert_eq!(properties.sample_rate, Some(44_100));
+        assert_eq!(properties.mp3_gapless, Some(true));
+        assert_eq!(properties.frames.unwrap() / 44_100, 2, "the media probe's whole seconds differ");
 
         let recopy = publish();
         assert!(recopy.verified && !recopy.up_to_date);
         assert_eq!(recopy.bytes_copied, edited.len() as u64);
         let mut old = Manifest::load(root).unwrap();
         let copied = root.join(old.tracks[0].audio.trim_start_matches('/'));
-        assert_eq!(std::fs::read(copied).unwrap(), edited);
+        assert_eq!(std::fs::read(&copied).unwrap(), edited);
         assert_eq!(duplicate_fields(), [expected; 2]);
 
         // Supersede the prior mismatch receipt without invalidating the audio copy.
@@ -3563,6 +3599,30 @@ mod tests {
         assert_eq!(duplicate_fields(), [expected; 2]);
         assert_eq!(preview().peak_bytes, 0);
         assert!(publish().up_to_date);
+
+        // A genuinely different duration keeps the existing measured fallback.
+        let replacement = encode_mp3(&source.path().join("replacement.mp3"), 44_100 * 19 / 4);
+        std::fs::write(&tracks[0].source_path, &replacement).unwrap();
+        let recopy = publish();
+        assert!(recopy.verified && !recopy.up_to_date);
+        assert_eq!(recopy.bytes_copied, replacement.len() as u64);
+        assert_eq!(std::fs::read(copied).unwrap(), replacement);
+        let mut replacement_fields = expected;
+        replacement_fields[2] = 4;
+        assert_eq!(duplicate_fields(), [replacement_fields; 2]);
+    }
+
+    #[test]
+    fn rounded_recopy_duration_applies_only_to_qualified_direct_mp3s() {
+        use super::recopy_duration;
+        let frames = 44_100 * 11 / 4;
+        assert_eq!(recopy_duration(frames, 44_100, 3, Some(true), false), 3);
+        assert_eq!(recopy_duration(frames, 44_100, 2, Some(true), false), 2);
+        assert_eq!(recopy_duration(frames, 44_100, 0, Some(true), false), 2);
+        assert_eq!(recopy_duration(frames, 44_100, 3, Some(true), true), 2);
+        assert_eq!(recopy_duration(frames, 44_100, 3, Some(false), false), 2);
+        assert_eq!(recopy_duration(frames, 44_100, 3, None, false), 2);
+        assert_eq!(recopy_duration(u64::MAX, 1, u16::MAX, Some(true), false), u16::MAX);
     }
 
     #[test]
