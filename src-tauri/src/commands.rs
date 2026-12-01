@@ -2134,9 +2134,21 @@ fn source_track(
     let analysed = extra.analysis.as_ref();
     let analysis_path = analysed.map_or_else(|| library.analysis_path.get(i), |a| a.analysis_path.as_str());
     let artwork_path = analysed.map_or_else(|| library.artwork_path.get(i), |a| a.artwork_path.as_str());
-    // The library's own image, share-relative like the analysis.
+    let folder_path = library.folder_path.get(i);
+    // A Spotify row can store a CDN URL in ImagePath. It is not a local
+    // cover to probe under the share directory during export.
+    let remote_spotify_artwork = rbl_export::incremental::is_spotify_track_uri(folder_path)
+        && tauri::Url::parse(artwork_path).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.domain().is_some_and(|domain| {
+                    domain.ends_with(".scdn.co") || domain.ends_with(".spotifycdn.com")
+                })
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path().strip_prefix("/image/").is_some_and(|image| !image.is_empty())
+        });
     let artwork = Some(artwork_path)
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && !remote_spotify_artwork)
         .map(|p| share.join(p.trim_start_matches(['/', '\\'])));
     rbl_export::SourceTrack {
         cues: Some(extra.cues.clone()),
@@ -2145,7 +2157,7 @@ fn source_track(
         // The content id is how a second export to the same stick
         // recognises a track it has already written.
         id: library.ids.get(i).copied().unwrap_or(0),
-        source_path: source_audio(library.folder_path.get(i), &extra.alternate_paths),
+        source_path: source_audio(folder_path, &extra.alternate_paths),
         artwork,
         my_tags: extra.my_tags.iter().filter_map(|t| t.parse().ok()).collect(),
         title: library.title.get(i).to_owned(),
@@ -5322,6 +5334,68 @@ mod tests {
         verified.as_ref().unwrap().check(&stable).unwrap();
         let Err(missing) = missing else { panic!("unlisted mount must be refused"); };
         assert!(missing.message.contains("not a connected external drive"));
+    }
+
+    #[test]
+    fn usb_export_excludes_only_spotify_remote_artwork() {
+        const SPOTIFY: &str = "spotify:track:6rqhFgbbKwnb9MLmUQDhG6";
+        const REMOTE: &str = "https://i.scdn.co/image/ab67616d0000b2730123456789abcdef01234567";
+        let share = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let local_audio = share.path().join("local.mp3");
+        std::fs::write(&local_audio, [7_u8; 128]).unwrap();
+        let mut library = rbl_index::Library::default();
+        library.ids.extend([1, 2]);
+        library.title.push("Spotify");
+        library.title.push("Local");
+        library.folder_path.push(SPOTIFY);
+        library.folder_path.push(&local_audio.to_string_lossy());
+        library.artwork_path.push(REMOTE);
+
+        let streaming = super::source_track(&library, share.path(), 0, &Default::default());
+        assert_eq!(streaming.source_path, std::path::Path::new(SPOTIFY));
+        assert_eq!(streaming.artwork, None);
+        let inputs = rbl_export::incremental::inputs(std::slice::from_ref(&streaming)).unwrap();
+        assert_eq!(inputs.get(SPOTIFY), Some(&None));
+        assert_eq!(inputs.len(), 1);
+        let local = super::source_track(&library, share.path(), 1, &Default::default());
+        let playlist = rbl_export::SourcePlaylist {
+            id: 1,
+            name: "Set".into(),
+            track_indices: vec![0, 1],
+            ..Default::default()
+        };
+        let report = rbl_export::export_with_options(
+            destination.path(),
+            &[streaming, local],
+            &[playlist],
+            &[],
+            &rbl_export::ExportOptions::default(),
+            &mut |_| {},
+        ).unwrap();
+        assert!(report.verified && report.failed.is_empty());
+        assert_eq!(report.skipped, ["Spotify"]);
+        let verification = rbl_export::verify(destination.path()).unwrap();
+        assert_eq!((verification.tracks, verification.playlist_entries), (1, 1));
+
+        for (row, image, expected) in [
+            (0, REMOTE, None),
+            (0, "https://image-cdn-ak.spotifycdn.com/image/cover", None),
+            (0, "/PIONEER/Artwork/cover.jpg", Some("PIONEER/Artwork/cover.jpg")),
+            (0, "https://i.scdn.co.example/image/cover", Some("https://i.scdn.co.example/image/cover")),
+            (0, "https://i.scdn.co/image/", Some("https://i.scdn.co/image/")),
+            (1, REMOTE, Some(REMOTE)),
+        ] {
+            let extra = rbl_db::export_info::TrackExtras {
+                analysis: Some(rbl_db::export_info::AnalysisFacts {
+                    artwork_path: image.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let track = super::source_track(&library, share.path(), row, &extra);
+            assert_eq!(track.artwork, expected.map(|relative| share.path().join(relative)));
+        }
     }
 
     #[test]

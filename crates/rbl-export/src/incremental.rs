@@ -175,16 +175,19 @@ pub fn request(tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[Sou
     if options.xdj_r1_support { digest(&("xdj-r1-v3", normal)) } else { digest(&normal) }
 }
 
-/// Windows rejects a Spotify track URI stored in FolderPath as an invalid
+/// Whether a collection path is a canonical Spotify track URI.
+pub fn is_spotify_track_uri(path: &str) -> bool {
+    path.strip_prefix("spotify:track:")
+        .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+/// Windows rejects a Spotify track URI stored in `FolderPath` as an invalid
 /// filesystem name. Treat that specific source as unavailable after preflight.
 pub(super) fn unavailable_spotify_audio(path: &Path, error: &std::io::Error) -> bool {
     const ERROR_INVALID_NAME: i32 = 123;
     cfg!(windows)
         && error.raw_os_error() == Some(ERROR_INVALID_NAME)
-        && path
-            .to_str()
-            .and_then(|path| path.strip_prefix("spotify:track:"))
-            .is_some_and(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        && path.to_str().is_some_and(is_spotify_track_uri)
 }
 
 pub fn inputs(tracks: &[SourceTrack]) -> std::io::Result<BTreeMap<String, Option<FileRevision>>> {
