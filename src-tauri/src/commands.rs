@@ -2098,7 +2098,12 @@ impl ExportSelection {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
         if recover_device { rbl_export::recover(destination).map_err(|e| AppError::internal(e.to_string()))?; }
-        let recorded = rbl_export::Manifest::load(destination).filter(|m| m.db_id == self.sync.db_id).map(|m| m.loose).unwrap_or_default();
+        let recorded = rbl_export::Manifest::load(destination)
+            .and_then(|mut manifest| {
+                manifest.verify_legacy_owner(destination, self.sync.db_id);
+                (manifest.db_id == self.sync.db_id).then_some(manifest.loose)
+            })
+            .unwrap_or_default();
         let held: std::collections::HashSet<u64> = self.tracks.iter().map(|t| t.id).collect();
         let missing: Vec<u64> = recorded.into_iter().filter(|id| !held.contains(id)).collect();
         if missing.is_empty() {
@@ -6035,6 +6040,71 @@ mod tests {
         assert_eq!(super::held_on_stick(&state, &library, &stick).0, std::slice::from_ref(&a));
         export_playlist_to(&state, &location, &stick, &b);
         assert_eq!(on_stick(&stick), [(a, false), (b, false)]);
+    }
+
+    #[test]
+    fn the_same_master_keeps_legacy_loose_tracks_in_export_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path();
+        let playlist = rbl_db::fixture::playlist_id(0);
+        let loose = rbl_db::fixture::track_id(39);
+        let loose_id = loose.parse::<u64>().unwrap();
+        export_track_to(&state, &location, stick, &loose);
+
+        let library = state.library().unwrap();
+        let share = &location.share_root;
+        let selection = super::ExportSelection::from_playlists(
+            &state, &library, share, std::slice::from_ref(&playlist), false,
+        ).unwrap();
+        assert!(!selection.tracks.iter().any(|track| track.id == loose_id));
+
+        let mut manifest = rbl_export::Manifest::load(stick).unwrap();
+        assert_eq!(manifest.loose, [loose_id]);
+        assert_eq!(manifest.db_id, selection.sync.db_id);
+        assert_ne!(manifest.db_id, 0);
+        manifest.version = 1;
+        manifest.generation = None;
+        manifest.baseline = None;
+        let receipt = rbl_export::Manifest::path(stick);
+        let mut legacy = serde_json::to_value(&manifest).unwrap();
+        legacy.as_object_mut().unwrap().remove("db_id");
+        let legacy = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&receipt, &legacy).unwrap();
+
+        let old_record = rbl_export::sync_record::FILES.map(|file| {
+            let path = stick.join(file);
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        });
+        let has_loose = |selection: &super::ExportSelection| {
+            selection.tracks.iter().any(|track| track.id == loose_id)
+        };
+        let preview = |cleanup| selection.for_stick_inspected(
+            &state, &library, share, stick, cleanup, false,
+        ).unwrap();
+
+        for (path, _) in &old_record {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(!has_loose(&preview(false)), "missing evidence must not adopt the loose track");
+
+        let foreign = rbl_export::SyncSource { db_id: selection.sync.db_id + 1, ..Default::default() };
+        for (path, _) in &old_record {
+            std::fs::write(path, rbl_export::sync_record::render(&foreign, &[], 0, &Default::default())).unwrap();
+        }
+        assert!(!has_loose(&preview(false)), "foreign evidence must not adopt the loose track");
+
+        for (path, bytes) in &old_record {
+            std::fs::write(path, bytes).unwrap();
+        }
+        assert!(!has_loose(&preview(true)), "cleanup explicitly discards loose selections");
+        assert!(has_loose(&preview(false)), "preview keeps the verified legacy loose track");
+        assert_eq!(std::fs::read(receipt).unwrap(), legacy, "preparing a selection leaves the receipt unchanged");
+        assert!(has_loose(&selection.for_stick(&state, &library, share, stick, false).unwrap()));
+        assert!(has_loose(&super::playlist_export_selection(
+            &state, &library, share, stick, &playlist, false,
+        ).unwrap()));
     }
 
     /// An edit made with three tracks selected writes all three, and one

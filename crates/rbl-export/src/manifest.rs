@@ -165,8 +165,9 @@ impl Manifest {
     }
 
     /// Resolves a manifest without a DBID in memory when the USB's sync
-    /// record identifies the selected master library.
-    pub(crate) fn verify_legacy_owner(&mut self, destination: &Path, db_id: u64) {
+    /// record identifies the selected master library. Callers must still
+    /// compare the resulting DBID against the selected master.
+    pub fn verify_legacy_owner(&mut self, destination: &Path, db_id: u64) {
         if self.db_id == 0 && db_id != 0
             && crate::sync_record::read(destination).is_some_and(|record| record.db_id == db_id)
         {
