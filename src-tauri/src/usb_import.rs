@@ -553,19 +553,31 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
             Some((session, matched))
         });
         if let Some(first) = sessions.next() {
-            let imported = state.write(|w| {
+            let (imported, skipped, warnings) = state.write(|w| {
                 let mut imported = 0;
+                let mut skipped = 0;
+                let mut warnings = Vec::new();
                 for (session, matched) in std::iter::once(first).chain(sessions) {
                     // Keep existing import UUIDs readable. Raw on-media IDs
                     // and positions alone cannot identify previously counted plays.
                     let key = format!("{}:{}:{}", rbl_devices::volume_id(root), session.id, session.name);
                     let hash = rbl_export::manifest::hash(key.as_bytes());
                     let uuid = format!("00000000-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff);
-                    imported += w.import_usb_history(&format!("{} (USB {:06x})", session.name, hash & 0x00ff_ffff), &uuid, &matched)?;
+                    let name = format!("{} (USB {:06x})", session.name, hash & 0x00ff_ffff);
+                    match w.import_usb_history(&name, &uuid, &matched) {
+                        Ok(count) => imported += count,
+                        Err(rbl_db::DbError::Conflict(reason)) => {
+                            skipped += matched.len();
+                            warnings.push(format!("History '{}': {reason}", session.name));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                Ok(imported)
+                Ok((imported, skipped, warnings))
             }).map_err(write_error)?;
             report.histories += imported;
+            report.skipped += skipped;
+            report.warnings.extend(warnings);
         }
     }
     if settings {
@@ -1594,6 +1606,71 @@ mod tests {
     }
 
     #[test]
+    fn history_import_never_appends_to_an_ordinary_same_named_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[
+            (7, "History 002", &[1, 2, 1]), (8, "Independent", &[3]),
+        ]);
+        let source_key = format!("{}:7:History 002", rbl_devices::volume_id(&usb));
+        let hash = rbl_export::manifest::hash(source_key.as_bytes());
+        let source_uuid = format!("00000000-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff);
+        let display_name = format!("History 002 (USB {:06x})", hash & 0xff_ffff);
+        let ordinary_uuid = "398c05de-6b76-4089-a6a5-a08b684a924d";
+        let baseline = "2026-11-25 00:00:00";
+        state.write(|writer| {
+            let conn = writer.library().connection();
+            conn.execute(
+                "INSERT INTO djmdHistory (ID, Seq, Name, Attribute, ParentID, UUID, created_at, updated_at)
+                   VALUES ('900001', 1, ?1, 0, 'root', ?2, ?3, ?3)",
+                rusqlite::params![display_name, ordinary_uuid, baseline],
+            )?;
+            conn.execute(
+                "INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_local_usn, created_at, updated_at)
+                   VALUES ('900002', '900001', ?1, 1, '62b2ca0c-0c18-4ecc-b2e6-eebb50e1579c', 0, ?2, ?2)",
+                rusqlite::params![rbl_db::fixture::track_id(0), baseline],
+            )?;
+            Ok(())
+        }).unwrap();
+        let before = imported_history_rows(&state, "History 002");
+        let usb_before = std::fs::read(&one).unwrap();
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let result = import(&state, &editor, &usb, false, true, false, false);
+
+        assert_eq!(
+            imported_history_rows(&state, "History 002"), before,
+            "the native writer appended plays to ordinary desktop history {ordinary_uuid} for a distinct USB receipt {source_uuid}; result={result:?}",
+        );
+        let receipts = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COUNT(*) FROM djmdHistory WHERE UUID=?1", [&source_uuid], |row| row.get::<_, i64>(0),
+        )?)).unwrap();
+        assert_eq!(receipts, 0);
+        let report = result.unwrap();
+        assert_eq!((report.histories, report.skipped), (1, 3));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].starts_with("History 'History 002': "));
+        let independent = imported_history_rows(&state, "Independent");
+        assert_eq!(independent.len(), 1);
+        assert_eq!(independent[0].1, rbl_db::fixture::track_id(2));
+
+        // A legacy name-based import could have used an ordinary row and
+        // left no USB receipt when the user subsequently deleted the row.
+        state.write(|writer| {
+            writer.library().connection().execute_batch(
+                "UPDATE djmdHistory SET rb_local_deleted=1 WHERE ID='900001';
+                 UPDATE djmdSongHistory SET rb_local_deleted=1 WHERE HistoryID='900001';",
+            )?;
+            Ok(())
+        }).unwrap();
+        let repeat = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((repeat.histories, repeat.skipped), (0, 3));
+        assert_eq!(repeat.warnings, report.warnings);
+        assert!(imported_history_rows(&state, "History 002").is_empty());
+        assert_eq!(imported_history_rows(&state, "Independent"), independent);
+        assert_eq!(std::fs::read(one).unwrap(), usb_before);
+    }
+
+    #[test]
     fn history_import_leaves_a_deleted_desktop_session_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());
@@ -1891,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_history_writer_preserves_append_repeat_and_committed_prefix_on_later_refusal() {
+    fn shared_history_writer_continues_after_a_history_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());
         write_history_sessions(&state, &usb, &[(1, "Alpha", &[1, 2, 1]), (2, "Beta", &[2])]);
@@ -1912,19 +1989,23 @@ mod tests {
         assert_eq!(imported_history_rows(&state, "Alpha"), alpha_appended);
         assert_eq!(imported_history_rows(&state, "Beta"), beta_appended);
         assert_eq!(std::fs::read(&one).unwrap(), source_before);
-        // Alpha commits before Beta's changed prefix refuses. Sharing the
-        // connection must not turn the sessions into one atomic transaction.
-        write_history_sessions(&state, &usb, &[(1, "Alpha", &[1, 2, 1, 3, 2]), (2, "Beta", &[1, 3])]);
+        write_history_sessions(&state, &usb, &[
+            (1, "Alpha", &[1, 2, 1, 3, 2]), (2, "Beta", &[1, 3]), (3, "Gamma", &[3]),
+        ]);
         let source_before = std::fs::read(&one).unwrap();
         let opens = state.writer_opens();
-        let error = import(&state, &editor, &usb, false, true, false, false).unwrap_err();
-        assert!(error.message.contains("history changed"));
+        let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((report.histories, report.skipped), (2, 2));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].starts_with("History 'Beta': "));
+        assert!(report.warnings[0].contains("history changed"));
         assert_eq!(state.writer_opens() - opens, 1);
         let alpha_after = imported_history_rows(&state, "Alpha");
         assert_eq!(alpha_after.len(), 5);
         assert_eq!(&alpha_after[..4], alpha_appended.as_slice());
         assert_eq!(alpha_after[4].1, rbl_db::fixture::track_id(1));
         assert_eq!(imported_history_rows(&state, "Beta"), beta_appended);
+        assert_eq!(imported_history_rows(&state, "Gamma")[0].1, rbl_db::fixture::track_id(2));
         assert_eq!(std::fs::read(one).unwrap(), source_before);
     }
 
