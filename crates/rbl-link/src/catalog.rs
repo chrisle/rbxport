@@ -180,6 +180,13 @@ struct Parsed {
     two_ex: Option<Arc<Anlz>>,
 }
 
+impl Parsed {
+    fn has_preview(&self) -> bool {
+        self.dat.as_ref().and_then(|dat| dat.waveform(b"PWAV"))
+            .is_some_and(|(_, columns)| !columns.is_empty())
+    }
+}
+
 /// A set of tracks players have added to history with the `0x3001`
 /// command. The catalog keeps two: one for this link session, which decides
 /// the rows a player greys as played (tracks played during the current link
@@ -1117,9 +1124,9 @@ impl IndexCatalog {
         &self,
         library: &Arc<Library>,
         row: rbl_index::Row,
-        require_dat: bool,
+        require_preview: bool,
     ) -> Option<Arc<Parsed>> {
-        self.parsed_with_reader(library, row, require_dat, |path| {
+        self.parsed_with_reader(library, row, require_preview, |path| {
             std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok())
         })
     }
@@ -1128,14 +1135,14 @@ impl IndexCatalog {
         &self,
         library: &Arc<Library>,
         row: rbl_index::Row,
-        require_dat: bool,
+        require_preview: bool,
         read: impl Fn(&std::path::Path) -> Option<Anlz>,
     ) -> Option<Arc<Parsed>> {
         let owner = Arc::downgrade(library);
         let epoch = {
             let mut cache = self.analysis.lock();
             if let Some(at) = cache.entries.iter().position(|p| {
-                p.row == row && p.library.ptr_eq(&owner) && (!require_dat || p.dat.is_some())
+                p.row == row && p.library.ptr_eq(&owner) && (!require_preview || p.has_preview())
             }) {
                 let hit = cache.entries.remove(at);
                 cache.entries.push(Arc::clone(&hit));
@@ -1146,7 +1153,7 @@ impl IndexCatalog {
         let dat_path = self.source.analysis_file(library, row)?;
         let track = *library.ids.get(row as usize)?;
         let dat = read(&dat_path);
-        if require_dat && dat.is_none() {
+        if require_preview && dat.is_none() {
             // A player browsing the playlist again must be able to recover
             // from a temporarily unavailable DAT without a library reload.
             // This reply has no use for the other files without its DAT.
@@ -1174,7 +1181,11 @@ impl IndexCatalog {
         }) {
             let cached = cache.entries.remove(at);
             if cached.path == parsed.path {
-                parsed.dat = cached.dat.clone().or(parsed.dat);
+                // Other requests can use a DAT without a preview. Keep it
+                // unless the newly read DAT now has usable preview columns.
+                if cached.has_preview() || !parsed.has_preview() {
+                    parsed.dat = cached.dat.clone().or(parsed.dat);
+                }
                 parsed.ext = cached.ext.clone().or(parsed.ext);
                 parsed.two_ex = cached.two_ex.clone().or(parsed.two_ex);
             }
@@ -3003,6 +3014,81 @@ mod tests {
     }
 
     #[test]
+    fn playlist_previews_recover_when_readable_dat_files_gain_waveforms() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut library = library_from(&[
+            TestTrack { id: 10, ..TestTrack::default() },
+            TestTrack { id: 11, ..TestTrack::default() },
+        ]);
+        let playlist = add_playlist(&mut library, "Restored previews", &[0, 1]);
+        let playlist = u32::try_from(library.playlists().ids[playlist]).unwrap();
+        let paths = ["/missing-preview.DAT", "/empty-preview.DAT"];
+        let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 500 }];
+        let write_dat = |path: &str, preview: Option<&[u8]>| {
+            let mut builder = rbl_anlz::AnlzBuilder::new();
+            builder.beat_grid(&beats);
+            if let Some(preview) = preview {
+                builder.waveform_preview(b"PWAV", preview);
+            }
+            std::fs::write(rbl_anlz::resolve(root.path(), path), builder.finish()).unwrap();
+        };
+        library.analysis_path = rbl_index::strings::StrColumn::default();
+        for path in paths {
+            library.analysis_path.push(path);
+        }
+        write_dat(paths[0], None);
+        write_dat(paths[1], Some(&[]));
+        let source = AnalysisSource {
+            library: Mutex::new(Arc::new(library)),
+            root: root.path().into(),
+        };
+        let catalog = Arc::new(IndexCatalog::new(Arc::new(source), Played::default()));
+        let query = Query::Tracks { scope: TrackScope::Playlist(playlist), sort: Sort::Default };
+        let track_ids = ids(&catalog.list(&query));
+        assert_eq!(track_ids, [10, 11]);
+        let mut session = rbl_dbserver::session::CatalogHandler::new(catalog.clone()).open();
+        session.handle(&setup_request(1));
+        let request = |transaction, track| Message::new(
+            transaction,
+            kind::WAVEFORM_PREVIEW,
+            [0x0c03_0401, 0, track, 0].into_iter().map(Argument::Number).collect(),
+        );
+        assert_eq!(catalog.analysis(10, &Wanted::BeatGrid), Some(blobs::beat_grid_blob(&beats)));
+        let missing = session.handle(&request(10, track_ids[0]));
+        assert_eq!(missing[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        assert_eq!(missing[0].arguments[1], Argument::Number(0x32));
+        let empty = session.handle(&request(11, track_ids[1]));
+        assert_eq!(empty[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        assert_eq!(empty[0].arguments[1], Argument::Number(0));
+        assert_eq!(empty[0].arguments[3], Argument::Blob(blobs::waveform_preview_blob(&[], &[])));
+
+        for (path, height) in paths.into_iter().zip([9, 7]) {
+            write_dat(path, Some(&[height]));
+        }
+        let restored: Vec<_> = ids(&catalog.list(&query)).into_iter()
+            .map(|id| session.handle(&request(20 + id, id))).collect();
+        for replies in &restored {
+            assert_eq!(replies[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+        }
+        let previews: Vec<_> = restored.iter().map(|replies| &replies[0].arguments[1..]).collect();
+        let expected = [9, 7].map(|height| {
+            let preview = blobs::waveform_preview_blob(&[height], &[]);
+            [Argument::Number(0), Argument::Number(u32::try_from(preview.len()).unwrap()), Argument::Blob(preview)]
+        });
+        assert_eq!(previews, expected.each_ref(), "every row should recover");
+        for path in paths {
+            std::fs::remove_file(rbl_anlz::resolve(root.path(), path)).unwrap();
+        }
+        for (id, replies) in track_ids.into_iter().zip(restored) {
+            assert_eq!(session.handle(&request(40 + id, id))[0].arguments, replies[0].arguments);
+        }
+        assert_eq!(catalog.analysis(10, &Wanted::BeatGrid), Some(blobs::beat_grid_blob(&beats)));
+    }
+
+    #[test]
     fn a_concurrent_read_without_dat_cannot_displace_a_recovered_preview() {
         use std::{sync::mpsc, time::Duration};
 
@@ -3101,7 +3187,7 @@ mod tests {
     }
 
     #[test]
-    fn parsed_dat_without_preview_stays_cached() {
+    fn parsed_dat_without_preview_stays_cached_for_other_requests() {
         let root = tempfile::tempdir().unwrap();
         let path = "/track.DAT";
         std::fs::write(
@@ -3113,11 +3199,11 @@ mod tests {
             root: root.path().into(),
         };
         let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+        let tag = Wanted::Tag { fourcc: *b"PPTH", extension: *b"DAT" };
+        let stored_path = catalog.analysis(10, &tag).unwrap();
+        std::fs::remove_file(rbl_anlz::resolve(root.path(), path)).unwrap();
         assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), None);
-        write_preview(root.path(), path, 9);
-        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), None);
-        catalog.forget_analysis();
-        assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), Some(blobs::waveform_preview_blob(&[9], &[])));
+        assert_eq!(catalog.analysis(10, &tag), Some(stored_path));
     }
 
     #[test]
