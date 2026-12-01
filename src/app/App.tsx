@@ -102,7 +102,7 @@ import type { LibraryQuestion } from "@/views/library/NewLibraryDialog";
 import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, toSpecFilter, type FilterState } from "@/lib/trackFilter";
-import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
+import type { AnalysisResult, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
 import { useTooltip } from "@/store/usePreferences";
@@ -3013,40 +3013,13 @@ function AppBody() {
   // buttonClicked` @0x1001d802c]: the plan is asked again for that folder's
   // free space, and OK copies there.
   const [copyPrompt, setCopyPrompt] = useState<{
+    id: number;
     plan: DevicePlaylistImportPlan;
-    /** The folder picked with Change…, or null for the default. */
-    chosen: string | null;
-    checkingDestination: boolean;
-    ref: { path: string; format: DeviceFormat; id: string };
+    choose: (signal: AbortSignal) => Promise<{ plan: DevicePlaylistImportPlan; destination: string } | null>;
     settle: (destination: string | null | false) => void;
   } | null>(null);
   const askImportActive = useRef(false);
-  const pendingCopyCheck = useRef<NonNullable<typeof copyPrompt>["settle"] | null>(null);
-  const changeCopyDestination = async ({ ref: { path, format, id }, settle }: NonNullable<typeof copyPrompt>) => {
-    if (pendingCopyCheck.current === settle) return;
-    pendingCopyCheck.current = settle;
-    setCopyPrompt((open) => open?.settle === settle ? { ...open, checkingDestination: true } : open);
-    let updated: { plan: DevicePlaylistImportPlan; chosen: string } | undefined;
-    try {
-      const backend = await getBackend();
-      if (pendingCopyCheck.current !== settle) return;
-      const picked = await backend.pickFolder(t("Music file copy destination:"));
-      if (!picked || pendingCopyCheck.current !== settle) return;
-      const plan = await backend.devicePlaylistImportPlan(path, format, id, picked);
-      updated = { plan, chosen: picked };
-    } catch (e) {
-      if (pendingCopyCheck.current === settle) {
-        refuse(e instanceof Error ? t(e.message) : t("That folder could not be found."));
-      }
-    } finally {
-      if (pendingCopyCheck.current === settle) {
-        pendingCopyCheck.current = null;
-        setCopyPrompt((open) => open?.settle === settle
-          ? { ...open, ...updated, checkingDestination: false }
-          : open);
-      }
-    }
-  };
+  const copyPromptId = useRef(0);
   const importFromDevice = useCallback(
     (node: TreeNode) => {
       const ref = parseDeviceNodeId(node.id);
@@ -3064,8 +3037,15 @@ function AppBody() {
           if (ask) {
             const plan = await backend.devicePlaylistImportPlan(ref.path, ref.format, ref.id);
             if (plan.files > 0) {
-              const answer = await new Promise<string | null | false>((settle) =>
-                setCopyPrompt({ plan, chosen: null, checkingDestination: false, ref: { path: ref.path, format: ref.format, id: ref.id }, settle }));
+              const choose = async (signal: AbortSignal) => {
+                const picked = await backend.pickFolder(t("Music file copy destination:"));
+                if (!picked || signal.aborted) return null;
+                const plan = await backend.devicePlaylistImportPlan(ref.path, ref.format, ref.id, picked);
+                return { plan, destination: picked };
+              };
+              const id = ++copyPromptId.current;
+              const answer = await new Promise<string | null | false>((settle) => setCopyPrompt({ id, plan, choose, settle }));
+              setCopyPrompt(null);
               if (answer === false) return;
               destination = answer;
             }
@@ -3834,18 +3814,9 @@ function AppBody() {
       {skipNotice ? <ImportSkipsDialog skipped={skipNotice} onClose={() => setSkipNotice(null)} /> : null}
       {folderClashPrompt ? <FolderClashDialog name={folderClashPrompt.name} onAnswer={folderClashPrompt.settle} /> : null}
       {copyPrompt ? (
-        <DeviceImportCopyDialog
-          plan={copyPrompt.plan}
-          checkingDestination={copyPrompt.checkingDestination}
-          onAnswer={(copy) => {
-            const { settle, chosen } = copyPrompt;
-            const checking = pendingCopyCheck.current === settle;
-            if (copy && (checking || copyPrompt.checkingDestination)) return;
-            if (checking) pendingCopyCheck.current = null;
-            setCopyPrompt((open) => open?.settle === settle ? null : open);
-            settle(copy ? chosen : false);
-          }}
-          onChange={() => { void changeCopyDestination(copyPrompt); }}
+        <DeviceImportCopyDialog key={copyPrompt.id} plan={copyPrompt.plan}
+          onChange={copyPrompt.choose} onAnswer={copyPrompt.settle}
+          onError={(error) => refuse(error instanceof Error ? t(error.message) : t("That folder could not be found."))}
         />
       ) : null}
       {missingLibrary !== null ? (

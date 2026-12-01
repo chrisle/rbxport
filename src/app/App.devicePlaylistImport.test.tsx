@@ -179,3 +179,18 @@ it("keeps one import request while opening the destination prompt", async () => 
     expect(mocks.importPlaylist).toHaveBeenCalledExactlyOnceWith("/Volumes/TEST", "deviceLibrary", "1", "copy", null);
   });
 });
+
+
+it("discards a folder picker result after cancelling the USB import", async () => {
+  await withAskImport(async (host) => {
+    let finish!: (destination: string) => void;
+    mocks.pickFolder.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click(host, "Import USB test playlist");
+    await click(host, "Change…");
+    expect(mocks.pickFolder).toHaveBeenCalledOnce();
+    await click(host, "Cancel");
+    await act(async () => { finish(PICKED); await Promise.resolve(); });
+    expect(mocks.importPlan).toHaveBeenCalledOnce();
+    expect(mocks.importPlaylist).not.toHaveBeenCalled();
+  });
+});

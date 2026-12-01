@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useTranslation } from "@/i18n";
 import type { DevicePlaylistImportPlan } from "@/ipc/types";
@@ -23,26 +23,52 @@ import styles from "./ConfirmDialog.module.css";
  * @0x1001d7544 and `buttonClicked` @0x1001d82cc compare the size with the
  * free space). OK copies and imports; Cancel and Escape import nothing.
  */
-export function DeviceImportCopyDialog({ plan, checkingDestination = false, onAnswer, onChange }: {
+export function DeviceImportCopyDialog({ plan: initialPlan, onAnswer, onChange, onError }: {
   plan: DevicePlaylistImportPlan;
-  checkingDestination?: boolean;
-  onAnswer: (copy: boolean) => void;
-  onChange?: () => void;
+  onAnswer: (destination: string | null | false) => void;
+  onChange?: (signal: AbortSignal) => Promise<{ plan: DevicePlaylistImportPlan; destination: string } | null>;
+  onError?: (error: unknown) => void;
 }) {
   const t = useTranslation();
   const ok = useRef<HTMLButtonElement>(null);
+  const pending = useRef<AbortController | null>(null);
+  const [selection, setSelection] = useState<{ plan: DevicePlaylistImportPlan; destination: string } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const plan = selection?.plan ?? initialPlan;
 
-  useEffect(() => ok.current?.focus(), []);
+  useLayoutEffect(() => {
+    ok.current?.focus();
+    return () => pending.current?.abort();
+  }, []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
+      pending.current?.abort();
       onAnswer(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onAnswer]);
+
+  const change = async () => {
+    if (!onChange || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setChecking(true);
+    try {
+      const selected = await onChange(controller.signal);
+      if (!controller.signal.aborted && selected) setSelection(selected);
+    } catch (error) {
+      if (!controller.signal.aborted) onError?.(error);
+    } finally {
+      if (!controller.signal.aborted) {
+        pending.current = null;
+        setChecking(false);
+      }
+    }
+  };
 
   const title = t("Import Playlist from Device");
   const tooBig = plan.freeBytes !== null && plan.freeBytes < plan.bytes;
@@ -53,7 +79,7 @@ export function DeviceImportCopyDialog({ plan, checkingDestination = false, onAn
   return (
     <div className={styles.backdrop} role="presentation">
       <div className={styles.window} role="alertdialog" aria-modal="true" aria-label={title}
-        aria-describedby="device-import-copy-message" aria-busy={checkingDestination || undefined}>
+        aria-describedby="device-import-copy-message" aria-busy={checking || undefined}>
         <div className={styles.title}>{title}</div>
         <div id="device-import-copy-message" className={styles.message}>
           <p>{t("The playlist you are trying to import contains music files that are not present in rekordbox on your computer.")}</p>
@@ -68,13 +94,16 @@ export function DeviceImportCopyDialog({ plan, checkingDestination = false, onAn
           </p>
           <p>{plan.destination}</p>
           {onChange
-            ? <p><button type="button" className={styles.button} disabled={checkingDestination} onClick={onChange}>{t("Change…")}</button></p>
+            ? <p><button type="button" className={styles.button} disabled={checking} onClick={() => { void change(); }}>{t("Change…")}</button></p>
             : null}
         </div>
         <div className={styles.buttons}>
-          <button ref={ok} type="button" className={`${styles.button} ${styles.primary}`} disabled={tooBig || checkingDestination}
-            onClick={() => onAnswer(true)}>{t("OK")}</button>
-          <button type="button" className={styles.button} onClick={() => onAnswer(false)}>{t("Cancel")}</button>
+          <button ref={ok} type="button" className={`${styles.button} ${styles.primary}`} disabled={tooBig || checking}
+            onClick={() => { if (!pending.current) onAnswer(selection?.destination ?? null); }}>{t("OK")}</button>
+          <button type="button" className={styles.button} onClick={() => {
+            pending.current?.abort();
+            onAnswer(false);
+          }}>{t("Cancel")}</button>
         </div>
       </div>
     </div>
