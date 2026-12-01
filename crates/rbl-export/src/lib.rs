@@ -716,6 +716,13 @@ fn sibling(audio: &str, name: &str) -> String {
     format!("{parent}/{name}")
 }
 
+fn collision_audio_name(original: &Path, id: u32, serial: u32) -> String {
+    let stem = original.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = original.extension().map_or(String::new(), |ext| format!(".{}", ext.to_string_lossy()));
+    let suffix = if serial == 0 { format!("-{id}") } else { format!("-{id}-{serial}") };
+    format!("{stem}{suffix}{extension}")
+}
+
 /// The shape the former Windows collision writer produced. Do not interpret
 /// arbitrary backslashes (including literal Unix filenames) as separators.
 fn historical_audio_spelling(audio: &str) -> Option<String> {
@@ -904,12 +911,9 @@ fn layouts(destination: &Path, tracks: &[SourceTrack], ids: &[u32], root: &str, 
         if fixed { return place; }
         if !used.insert(audio_reservation_key(&place.audio)) {
             let original = Path::new(&place.audio);
-            let stem = original.file_stem().unwrap_or_default().to_string_lossy();
-            let ext = original.extension().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
             let mut serial = 0_u32;
             loop {
-                let suffix = if serial == 0 { format!("-{id}") } else { format!("-{id}-{serial}") };
-                let name = format!("{stem}{suffix}{ext}");
+                let name = collision_audio_name(original, *id, serial);
                 let audio = sibling(&place.audio, &name);
                 if used.insert(audio_reservation_key(&audio)) { place.audio = audio; place.file_name = name; break; }
                 serial += 1;
@@ -1683,6 +1687,7 @@ fn export_cancellable_inner(
     // Copies accepted outside a trusted generation keep their observed stamp
     // bound across upfront preparation, including a relocation's original.
     let mut inspected_copies = Vec::new();
+    let mut new_ordinary_audio = BTreeSet::new();
     for entry in &audio_plan {
         if let Ok(prepared_audio::AudioPreparation::Ready(audio)) = entry {
             let moved_from = stale.get(&audio.key).map_or("", |old| old.audio.as_str());
@@ -1714,7 +1719,7 @@ fn export_cancellable_inner(
         let export_id = ids.get(index).copied().unwrap_or(0);
         let source = track.source_path.to_string_lossy().into_owned();
         let key = track_key(track.id, &source);
-        let prepared_audio::ReadyAudio { placement: prepared_audio::PreparedAudio { place, size, modified, absent, conversion },
+        let prepared_audio::ReadyAudio { placement: prepared_audio::PreparedAudio { place, size, modified, absent, conversion, expected_absent },
             in_place, adopted, retained_audio, moved, moved_copy_stamp, source_receipt_matches, copy_now, source_hash,
             existing_audio_hash, unchanged, .. } = match audio? {
             prepared_audio::AudioPreparation::Missing => { report.skipped.push(track.title.clone()); continue; }
@@ -1806,7 +1811,13 @@ fn export_cancellable_inner(
                 }).map(|(bytes, hash)| { copied_hash.set(Some(hash)); bytes }),
             };
             match written {
-                Ok(bytes) => { output_size = bytes; report.bytes_copied += bytes; },
+                Ok(bytes) => {
+                    if expected_absent {
+                        new_ordinary_audio.insert(PathBuf::from(place.audio.trim_start_matches('/')));
+                    }
+                    output_size = bytes;
+                    report.bytes_copied += bytes;
+                }
                 Err(_) if cancelled() => return Err(ExportError::Cancelled),
                 Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
                 Err(e) if e.kind() == std::io::ErrorKind::StorageFull || carried.is_some() => return Err(e.into()),
@@ -2491,7 +2502,7 @@ fn export_cancellable_inner(
     }
     if cancelled() { return Err(ExportError::Cancelled); }
     progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
-    if let Err(error) = save_phase("publication", || publication.commit_retained(&files)) {
+    if let Err(error) = save_phase("publication", || publication.commit_retained_with_absent(&files, &new_ordinary_audio)) {
         if rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) {
             if let Err(rollback) = publication.rollback() {
                 return Err(PublicationError::CommitRecoveryRequired { cause: error, rollback }.into());

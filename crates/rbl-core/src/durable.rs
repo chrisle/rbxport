@@ -570,8 +570,14 @@ impl Publication {
     }
     /// Publish while retaining both generations until independent validation.
     pub fn commit_retained(&self, paths: &[PathBuf]) -> std::io::Result<()> {
+        self.commit_retained_with_absent(paths, &std::collections::BTreeSet::new())
+    }
+
+    /// Publish retained images while keeping new destinations bound to the
+    /// caller's absence check, including during replay.
+    pub fn commit_retained_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
         write(&self.stage.path().join(".verification-required"), b"1")?;
-        self.commit(paths)
+        self.commit_with_absent(paths, expected_absent)
     }
 
     /// Mark independently verified files committed before reclaiming old images.
@@ -746,6 +752,10 @@ impl Publication {
     /// Missing staged files mean deletion. Paths are relative to root, and
     /// are the names the files are published under.
     pub fn commit(&self, paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+        self.commit_with_absent(paths, &std::collections::BTreeSet::new())
+    }
+
+    fn commit_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
         self.check_root()?;
         validate_paths(paths)?;
         self.prepare_overlapping_moves(paths)?;
@@ -770,7 +780,16 @@ impl Publication {
                     .map_err(at("flush", &image))?;
             }
             let target = self.root.join(path);
-            let had_target = target.try_exists()? && std::fs::metadata(&target)?.is_file();
+            let had_target = if expected_absent.contains(path) {
+                if path_entry_exists(&target)? {
+                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!(
+                        "Publication target appeared at {}; publication was not started", path.display()
+                    )));
+                }
+                false
+            } else {
+                target.try_exists()? && std::fs::metadata(&target)?.is_file()
+            };
             entries.push(PublicationEntry {
                 path: path.clone(),
                 present,
@@ -1040,7 +1059,12 @@ impl Publication {
                             entry.path.display()
                         )));
                     }
-                    if target.try_exists()? {
+                    let target_exists = if entry.had_target == Some(false) {
+                        path_entry_exists(&target)?
+                    } else {
+                        target.try_exists()?
+                    };
+                    if target_exists {
                         if target.is_dir() {
                             return Err(std::io::Error::new(std::io::ErrorKind::IsADirectory, format!(
                                 "Publication target is a directory: {}",
@@ -1235,6 +1259,14 @@ fn published_at(journal: &Path) -> std::io::Result<std::time::SystemTime> {
         .modified()?
         .checked_add(Duration::from_secs(2))
         .ok_or_else(|| std::io::Error::other("Invalid publication timestamp"))
+}
+
+fn path_entry_exists(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether `target` was written after `since`: by another writer, since a

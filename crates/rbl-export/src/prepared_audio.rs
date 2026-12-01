@@ -16,6 +16,7 @@ pub(super) struct PreparedAudio {
     pub modified: i64,
     pub absent: bool,
     pub conversion: Option<rbl_audio::compatibility::Format>,
+    pub expected_absent: bool,
 }
 
 pub(super) enum AudioPreparation<T = PreparedAudio> {
@@ -132,6 +133,55 @@ fn converted_audio_path(
     Err(ExportError::Conflict("No free name for converted audio".into()))
 }
 
+fn audio_leaf(directory: &Path, name: &str) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(directory.join(name)) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if is_device_gone(&error) => Err(ExportError::DeviceGone),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Existing managed files already belong to the prior generation. If that
+// name only matches through case or normalization, verify the actual file.
+fn ordinary_audio_path(
+    destination: &Path,
+    track: &SourceTrack,
+    export_id: u32,
+    place: &mut Layout,
+    managed_paths: &BTreeMap<String, Vec<&str>>,
+    reservations: &BTreeMap<String, usize>,
+) -> Result<bool> {
+    let parent = place.audio.rsplit_once('/').map_or("/Contents", |(parent, _)| parent);
+    let directory = super::checked_under(destination, parent)?;
+    match audio_leaf(&directory, &place.file_name)? {
+        None => return Ok(true),
+        Some(metadata) if metadata.is_file() => {
+            let candidate = directory.join(&place.file_name);
+            if managed_paths.get(&audio_reservation_key(&place.audio)).is_some_and(|paths| {
+                paths.iter().any(|&old| old == place.audio || super::existing_audio_file(destination, old)
+                    .is_some_and(|old| same_file(&old, &candidate)))
+            }) {
+                return Ok(false);
+            }
+        }
+        Some(_) => {}
+    }
+
+    let default = super::layout(track, export_id).file_name;
+    for serial in 0..=200_003 {
+        let name = super::collision_audio_name(Path::new(&default), export_id, serial);
+        let audio = super::sibling(&place.audio, &name);
+        if reservations.contains_key(&audio_reservation_key(&audio)) || audio_leaf(&directory, &name)?.is_some() {
+            continue;
+        }
+        place.audio = audio;
+        place.file_name = name;
+        return Ok(true);
+    }
+    Err(ExportError::Conflict("No free name for ordinary audio".into()))
+}
+
 /// Reserve the final audio and analysis names in input order. Keep read
 /// failures as explicit outcomes so the caller retains its reporting order.
 #[allow(
@@ -144,6 +194,8 @@ pub(super) fn prepare(
     export_id: u32,
     mut place: Layout,
     previous: Option<&ManifestTrack>,
+    fixed_audio: Option<&str>,
+    managed_paths: &BTreeMap<String, Vec<&str>>,
     root_name: &str,
     r1_lookup: Option<&Path>,
     compatibility: Option<CompatibilityFormat>,
@@ -236,7 +288,9 @@ pub(super) fn prepare(
         place.audio = audio;
         place.file_name = name;
     }
-    if let Some(old) = previous.filter(|old| conversion.is_none() && path_key(&old.audio) == path_key(&place.audio)) {
+    if let Some(old) = previous.filter(|old| {
+        conversion.is_none() && fixed_audio.is_none() && path_key(&old.audio) == path_key(&place.audio)
+    }) {
         place.audio.clone_from(&old.audio);
         place.file_name = Path::new(&old.audio)
             .file_name()
@@ -244,12 +298,16 @@ pub(super) fn prepare(
             .to_string_lossy()
             .into_owned();
     }
+    let mut expected_absent = false;
     if conversion.is_some() {
         // The converted audio candidate already checked its analysis
         // slot. Assign it without another filename rewrite.
         place.anlz_dir = analysis_directory(&place.audio, root_name);
         written_analysis_paths.insert(analysis_slot_key(&place.anlz_dir, &place.anlz_name));
-    } else if !track.device.as_ref().is_some_and(|d| d.preserve) {
+    } else if !preserved {
+        if fixed_audio != Some(place.audio.as_str()) {
+            expected_absent = ordinary_audio_path(destination, track, export_id, &mut place, managed_paths, audio_reservations)?;
+        }
         let analysis_available = |audio: &str, directory: &str| -> Result<bool> {
             if written_analysis_paths.contains(&analysis_slot_key(directory, &place.anlz_name)) {
                 return Ok(false);
@@ -282,12 +340,10 @@ pub(super) fn prepare(
                 {
                     continue;
                 }
-                match std::fs::symlink_metadata(directory_on_disk.join(&name)) {
-                    Ok(_) => continue,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) if is_device_gone(&error) => return Err(ExportError::DeviceGone),
-                    Err(error) => return Err(error.into()),
+                if audio_leaf(&directory_on_disk, &name)?.is_some() {
+                    continue;
                 }
+                expected_absent = true;
                 place.file_name = name;
                 place.audio = audio;
                 place.anlz_dir = directory;
@@ -310,6 +366,7 @@ pub(super) fn prepare(
         modified,
         absent,
         conversion,
+        expected_absent,
     }))
 }
 
@@ -371,6 +428,7 @@ pub(super) fn inspect(
         modified,
         absent,
         conversion,
+        ..
     } = &placement;
     let (size, modified, absent, conversion) = (*size, *modified, *absent, *conversion);
     let source = track.source_path.to_string_lossy().into_owned();
@@ -562,6 +620,18 @@ pub(super) fn batch(
         .flat_map(|m| &m.tracks)
         .map(|t| (t.key(), t))
         .collect();
+    let mut managed_paths = BTreeMap::<String, Vec<&str>>::new();
+    for old in recorded.values().filter(|old| {
+        !previous_in_place.contains(&path_key(&old.audio)) && !super::carried_entry(destination, old)
+    }) {
+        let portable = if cfg!(windows) {
+            super::historical_audio_spelling(&old.audio)
+        } else {
+            None
+        };
+        let key = audio_reservation_key(portable.as_deref().unwrap_or(&old.audio));
+        managed_paths.entry(key).or_default().push(&old.audio);
+    }
     let mut written_audio_paths = BTreeSet::new();
     let mut audio_reservations = BTreeMap::new();
     // A conversion or analysis conflict can change an allocated basename.
@@ -600,12 +670,16 @@ pub(super) fn batch(
                     &track.source_path.to_string_lossy(),
                 ))
                 .copied();
+            let in_place_path = in_place_paths.get(index).and_then(Option::as_deref);
+            let adopted_path = adopted_paths.get(index).and_then(Option::as_deref);
             prepare(
                 destination,
                 track,
                 ids.get(index).copied().unwrap_or(0),
                 place,
                 old,
+                in_place_path.or(adopted_path),
+                &managed_paths,
                 root_name,
                 xdj_r1_support.then_some(destination),
                 compatibility,
@@ -623,8 +697,8 @@ pub(super) fn batch(
                     placement,
                     old,
                     previous,
-                    in_place_paths.get(index).and_then(Option::as_deref),
-                    adopted_paths.get(index).and_then(Option::as_deref),
+                    in_place_path,
+                    adopted_path,
                     source_contents_unchanged,
                     inspected_source_hashes,
                     cache,
@@ -1102,6 +1176,156 @@ mod tests {
         assert!(ready[4].retained_audio);
         assert_eq!(std::fs::read(omitted).unwrap(), omitted_before);
         assert_eq!(std::fs::read(uncataloged).unwrap(), b"independent file");
+    }
+
+    fn occupied_ordinary_audio_name(directory: bool) {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let prefix = "/Contents/Ànne _ &/UnknownAlbum/";
+        let first = format!("{prefix}tone.wav");
+        let occupied = if directory { format!("{prefix}tone-2.wav") } else { first.clone() };
+        let blocker = under(root, &occupied);
+        if directory {
+            std::fs::create_dir_all(&blocker).unwrap();
+        } else {
+            std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        }
+        let unrelated = if directory { blocker.join("unrelated.wav") } else { blocker };
+        generated_wave(&unrelated, 44_100, 3);
+        let unrelated_bytes = std::fs::read(&unrelated).unwrap();
+
+        let mut tracks = Vec::new();
+        for (index, artist) in ["Ànne / &", "A\u{300}nne _ &"].into_iter().take(if directory { 2 } else { 1 }).enumerate() {
+            let folder = source.path().join(index.to_string());
+            std::fs::create_dir(&folder).unwrap();
+            let audio = folder.join("tone.wav");
+            generated_wave(&audio, 44_100, u32::try_from(index).unwrap() + 1);
+            tracks.push(SourceTrack {
+                id: 10 + index as u64,
+                title: format!("Tone {index}"),
+                artist: artist.into(),
+                source_path: audio,
+                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/original.wav").finish())],
+                ..Default::default()
+            });
+        }
+        let playlist = crate::SourcePlaylist {
+            id: 10,
+            name: "Set".into(),
+            track_indices: (0..tracks.len()).collect(),
+            ..Default::default()
+        };
+        let options = crate::ExportOptions::default();
+        let preview = || crate::plan::preview(root, &tracks, std::slice::from_ref(&playlist), &[], &options).unwrap();
+        let publish = || crate::export_with_options(root, &tracks, std::slice::from_ref(&playlist), &[], &options, &mut |_| {});
+        let estimated = preview().estimate.copy_bytes;
+        let report = publish().unwrap();
+        assert!(report.verified);
+        assert_eq!((report.bytes_copied, report.converted), (estimated, 0));
+        assert!(std::fs::read(&unrelated).unwrap() == unrelated_bytes, "ordinary export overwrote an unrelated WAV");
+
+        let paths = if directory { vec![first, format!("{prefix}tone-2-1.wav")] } else { vec![format!("{prefix}tone-1.wav")] };
+        let manifest = crate::Manifest::load(root).unwrap();
+        let catalogs = crate::snapshot::Snapshot::read(root).unwrap();
+        let legacy = catalogs.legacy.unwrap();
+        let one = catalogs.one.unwrap();
+        for (index, expected) in paths.iter().enumerate() {
+            let id = u32::try_from(index).unwrap() + 1;
+            let saved = manifest.tracks.iter().find(|track| track.export_id == id).unwrap();
+            assert_eq!(&saved.audio, expected);
+            assert_eq!(std::fs::read(under(root, expected)).unwrap(), std::fs::read(&tracks[index].source_path).unwrap());
+            assert_eq!(saved.anlz_dir, analysis_directory(expected, "PIONEER"));
+            let dat = under(root, &saved.anlz_dir).join("ANLZ0000.DAT");
+            assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().path().as_deref(), Some(expected.as_str()));
+            for catalog in [&legacy, &one] {
+                assert!(catalog.tracks.iter().any(|track| track.id == id && &track.path == expected));
+                assert_eq!(catalog.playlists[0].tracks.len(), tracks.len());
+            }
+        }
+
+        let repeat = publish().unwrap();
+        assert!(repeat.verified);
+        assert_eq!(repeat.bytes_copied, 0);
+        assert_eq!(preview().estimate.copy_bytes, 0);
+        assert!(std::fs::read(&unrelated).unwrap() == unrelated_bytes, "repeat overwrote an unrelated WAV");
+    }
+
+    #[test]
+    fn ordinary_export_keeps_a_file_at_the_default_audio_name() {
+        occupied_ordinary_audio_name(false);
+    }
+
+    #[test]
+    fn ordinary_export_skips_a_directory_at_the_first_collision_suffix() {
+        occupied_ordinary_audio_name(true);
+    }
+
+    #[test]
+    fn ordinary_export_keeps_the_live_spelling_of_an_in_place_file() {
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let live = "/Music/Ànne.wav";
+        let audio = under(root, live);
+        std::fs::create_dir_all(audio.parent().unwrap()).unwrap();
+        generated_wave(&audio, 44_100, 1);
+        let tracks = [SourceTrack { id: 10, source_path: audio, ..Default::default() }];
+        let ids = [1];
+        let old: crate::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 1, "written": "", "playlists": [], "tracks": [{
+                "export_id": 1, "library_id": 10, "source": tracks[0].source_path,
+                "audio": "/Music/A\u{300}nne.wav", "anlz_dir": "", "analysis": 0,
+                "size": 0, "modified": 0, "in_place": true,
+            }],
+        })).unwrap();
+        let previous_in_place = [path_key(&old.tracks[0].audio)].into_iter().collect();
+        let in_place = [Some(live.to_owned())];
+        let layouts = super::super::layouts(root, &tracks, &ids, "PIONEER", Some(&old), &in_place, &previous_in_place).unwrap();
+        let ready = batch(
+            root, &tracks, &ids, layouts, &previous_in_place, Some(&old), "PIONEER",
+            &in_place, &[None], None, None, &BTreeSet::new(), &BTreeMap::new(), false,
+            &|| false, &mut |_, _| Ok(()), false,
+        ).unwrap();
+        let AudioPreparation::Ready(ready) = ready[0].as_ref().unwrap() else {
+            panic!("expected an in-place track");
+        };
+        assert_eq!(ready.placement.place.audio, live);
+        assert!(ready.in_place);
+        assert!(!ready.writes_audio());
+    }
+
+    #[test]
+    fn ordinary_export_does_not_replace_a_file_that_appears_after_planning() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let audio = source.path().join("tone.wav");
+        generated_wave(&audio, 44_100, 1);
+        let track = SourceTrack { id: 10, source_path: audio, artist: "Ànne / &".into(), ..Default::default() };
+        let planned = root.join("Contents/Ànne _ &/UnknownAlbum/tone.wav");
+        let mut appeared = false;
+        let result = crate::export_with_options(
+            root, std::slice::from_ref(&track), &[], &[], &crate::ExportOptions::default(),
+            &mut |progress| {
+                if progress.stage == "publishing" && !appeared {
+                    std::fs::create_dir_all(planned.parent().unwrap()).unwrap();
+                    std::fs::write(&planned, b"arrived after planning").unwrap();
+                    appeared = true;
+                }
+            },
+        );
+        assert!(appeared);
+        assert!(matches!(result, Err(ExportError::Io(ref error))
+            if error.kind() == std::io::ErrorKind::AlreadyExists && error.to_string().contains("Publication target appeared")),
+            "{result:?}");
+        assert_eq!(std::fs::read(&planned).unwrap(), b"arrived after planning");
+        assert!(!root.join(".rbxport-publication").exists());
+        assert!(!root.join("PIONEER/rekordbox/export.pdb").exists());
+
+        assert!(crate::export(root, std::slice::from_ref(&track), &[]).unwrap().verified);
+        let saved = crate::Manifest::load(root).unwrap();
+        assert_eq!(saved.tracks[0].audio, "/Contents/Ànne _ &/UnknownAlbum/tone-1.wav");
+        assert_eq!(std::fs::read(&planned).unwrap(), b"arrived after planning");
     }
 
     #[test]
