@@ -4908,14 +4908,19 @@ impl Writer {
                     [source_uuid], |row| row.get(0),
                 )?;
                 if deleted { return Ok(0); }
-                history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
+                // A name match cannot distinguish a desktop history from one
+                // an older import reused without creating a receipt.
+                if find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
+                    return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
+                }
+                insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
             }
         };
         let previous: i64 = tx.query_row("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", [&session], |r| r.get(0))?;
         let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?
             .query_map([&session], |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
         if !tracks.starts_with(&previous_tracks) {
-            return Err(DbError::WriteRefused("This USB history changed since its last import; it was left unchanged.".into()));
+            return Err(DbError::Conflict("This USB history changed since its last import.".into()));
         }
         if previous_tracks.len() == tracks.len() { return Ok(0); }
         let mut count = 0;
@@ -7306,18 +7311,39 @@ fn history_node(
     created: &str,
     stamp: &str,
 ) -> Result<String> {
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT ID FROM djmdHistory
-             WHERE Name = ?1 AND ParentID = ?2 AND Attribute = ?3 AND rb_local_deleted = 0
-             ORDER BY Seq LIMIT 1",
-            params![name, parent, attribute],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(found) = existing {
+    if let Some(found) = find_history_node(conn, name, parent, attribute, false)? {
         return Ok(found);
     }
+    insert_history_node(conn, name, parent, attribute, id, uuid, created, stamp)
+}
+
+fn find_history_node(
+    conn: &Connection,
+    name: &str,
+    parent: &str,
+    attribute: i64,
+    include_deleted: bool,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT ID FROM djmdHistory
+         WHERE Name = ?1 AND ParentID = ?2 AND Attribute = ?3 AND (rb_local_deleted = 0 OR ?4)
+         ORDER BY Seq LIMIT 1",
+        params![name, parent, attribute, include_deleted],
+        |r| r.get(0),
+    ).optional()
+}
+
+#[allow(clippy::too_many_arguments, reason = "the fields of one desktop history node")]
+fn insert_history_node(
+    conn: &Connection,
+    name: &str,
+    parent: &str,
+    attribute: i64,
+    id: &str,
+    uuid: &str,
+    created: &str,
+    stamp: &str,
+) -> Result<String> {
     let seq: i64 = conn.query_row(
         "SELECT COALESCE(MAX(Seq), 0) + 1 FROM djmdHistory WHERE ParentID = ?1 AND rb_local_deleted = 0",
         params![parent],
