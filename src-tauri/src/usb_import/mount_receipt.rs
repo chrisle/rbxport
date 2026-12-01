@@ -350,25 +350,26 @@ impl Store {
                 return Err(conflict());
             }
             let receipt = recover_attempt(writer, &path, &uuid)?;
-            if receipt.is_some() || native_history_exists(writer, &uuid)? {
-                if target.is_some() || native_history_exists(writer, &proposed.uuid)? {
+            if let Some(receipt) = receipt {
+                let mut primary_observed = observations(source, recordings);
+                if target.is_some()
+                    || native_history_exists(writer, &proposed.uuid)?
+                    || !primary_observed.starts_with(&receipt.observed)
+                {
                     return Err(conflict());
                 }
-                let mut primary_observed = observations(source, recordings);
+                // Record the already-admitted prefix. If a suffix is
+                // refused, the observed alias still identifies that prefix.
                 let mut observed = proposed.observed.clone();
-                if let Some(receipt) =
-                    receipt.filter(|receipt| primary_observed.starts_with(&receipt.observed))
-                {
-                    // Record the already-admitted prefix. If a suffix is
-                    // refused, the observed alias still identifies that prefix.
-                    primary_observed.truncate(receipt.observed.len());
-                    observed.truncate(receipt.observed.len());
-                }
+                primary_observed.truncate(receipt.observed.len());
+                observed.truncate(receipt.observed.len());
                 target = Some(Alias {
                     primary: key,
                     primary_observed,
                     observed,
                 });
+            } else if native_history_exists(writer, &uuid)? {
+                return Err(conflict());
             }
         }
         Ok(target)
@@ -1522,6 +1523,31 @@ mod tests {
             "different mount epoch",
             "later mount".into(),
         );
+        let mut unrelated = HistorySource {
+            format: HistoryFormat::OneLibrary,
+            session_id: source.session_id,
+            plays: source.plays.clone(),
+        };
+        unrelated.plays[1].content_id = 3;
+        old_legacy.plays.clone_from(&unrelated.plays);
+        let changed_pair = [(&old_legacy, &recordings)];
+        let wrong = [
+            complete[0].clone(),
+            Some(rbl_db::fixture::track_id(2)),
+            complete[2].clone(),
+        ];
+        assert!(matches!(
+            later_catalog.import(
+                &mut writer,
+                &session,
+                &unrelated,
+                &recordings,
+                &changed_pair,
+                &wrong
+            ),
+            Err(DbError::Conflict(_))
+        ));
+        assert!(!later_catalog.alias_path(source_key(&source)).exists());
         old_legacy.plays.clone_from(&changed_source.plays);
         let later_both = [(&old_legacy, &recordings)];
         assert!(matches!(
