@@ -45,9 +45,23 @@ pub fn flush(file: &std::fs::File) -> std::io::Result<()> {
 /// [`flush`] with the full flush supplied, so a test can stand in for a
 /// filesystem that lacks it.
 fn flush_with(file: &std::fs::File, full: impl FnOnce(&std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
-    match full(file) {
-        #[cfg(target_vendor = "apple")]
-        Err(error) if unsupported(&error) => rustix::fs::fsync(file).map_err(std::io::Error::from),
+    #[cfg(target_vendor = "apple")]
+    {
+        finish_apple_flush(full(file), || rustix::fs::fsync(file))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        full(file)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn finish_apple_flush(
+    full: std::io::Result<()>,
+    plain: impl FnMut() -> rustix::io::Result<()>,
+) -> std::io::Result<()> {
+    match full {
+        Err(error) if unsupported(&error) => rustix::io::retry_on_intr(plain).map_err(std::io::Error::from),
         other => other,
     }
 }
@@ -1637,6 +1651,25 @@ mod tests {
         .unwrap();
         assert!(asked);
         flush_with(&file, |_| Err(std::io::Error::from_raw_os_error(102))).unwrap();
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn interrupted_plain_flush_retries_after_unsupported_full_flush() {
+        use rustix::io::Errno;
+        let mut results = [Err(Errno::INTR), Ok(())].into_iter();
+        finish_apple_flush(Err(std::io::Error::from_raw_os_error(45)), || results.next().unwrap()).unwrap();
+        assert!(results.next().is_none());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn interrupted_plain_flush_keeps_a_later_io_error() {
+        use rustix::io::Errno;
+        let mut results = [Err(Errno::INTR), Err(Errno::IO)].into_iter();
+        let result = finish_apple_flush(Err(std::io::Error::from_raw_os_error(45)), || results.next().unwrap());
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(Errno::IO.raw_os_error()));
+        assert!(results.next().is_none());
     }
 
     #[test]
