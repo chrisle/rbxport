@@ -44,7 +44,7 @@ impl Recordings {
                 let track = row?;
                 let master = identities.get(&id).copied();
                 let fallback = master.and_then(|(owner, content)| {
-                    if (owner != 0 && owner != db_id) || (owner != 0 && content != 0) {
+                    if owner != 0 && (owner != db_id || content != 0) {
                         return None;
                     }
                     let entry = receipts

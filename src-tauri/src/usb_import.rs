@@ -582,16 +582,17 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
                 report.warnings.push(format!("History '{}' has plays that could not be matched to this library.", session.name));
             }
             if matched.is_empty() { return None; }
-            Some((session, entry.source, matched))
+            Some((session, entry.source, entry.aliases, matched))
         });
         if let Some(first) = sessions.next() {
             let (imported, skipped, warnings) = state.write(|w| {
                 let mut imported = 0;
                 let mut skipped = 0;
                 let mut warnings = Vec::new();
-                for (session, source, matched) in std::iter::once(first).chain(sessions) {
+                for (session, source, aliases, matched) in std::iter::once(first).chain(sessions) {
                     let result = if let Some((store, recordings)) = store.as_ref().zip(recordings.as_ref()) {
-                        store.import(w, &session, &source, recordings.for_source(&source), &matched)
+                        let aliases: Vec<_> = aliases.iter().map(|alias| (alias, recordings.for_source(alias))).collect();
+                        store.import(w, &session, &source, recordings.for_source(&source), &aliases, &matched)
                     } else {
                         let tracks: Vec<_> = matched.iter().flatten().cloned().collect();
                         mount_receipt::import_legacy(w, state.backup_dir(), &location.master_db,
