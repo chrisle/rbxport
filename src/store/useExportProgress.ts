@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getBackend } from "@/ipc/client";
 import type { ExportProgress } from "@/ipc/types";
 import { isExportActive } from "@/lib/exportProgress";
@@ -15,14 +15,52 @@ function progressOrder(incoming: ExportProgress, previous: ExportProgress): numb
     : Number(incoming.jobId) - Number(previous.jobId);
 }
 
+function replaceWithSnapshot(current: ReadonlyMap<string, ExportProgress>, snapshot: ExportProgress[]) {
+  return new Map(snapshot.map(job => {
+    const previous = current.get(job.path);
+    // Retain the progress object so an unchanged snapshot does not reset the details timer.
+    if (job.jobId && previous?.jobId === job.jobId && previous.sequence === job.sequence) {
+      return [job.path, previous];
+    }
+    return [job.path, job];
+  }));
+}
+
+function reconcileVisibleJobs(
+  current: ReadonlyMap<string, ExportProgress>,
+  atRequest: ReadonlyMap<string, ExportProgress>,
+  snapshot: ExportProgress[],
+) {
+  const native = new Map(snapshot.map(job => [job.path, job]));
+  const newestJobId = snapshot.reduce((latest, job) => Math.max(latest, Number(job.jobId) || 0), 0);
+  let next: Map<string, ExportProgress> | undefined;
+  for (const [path, previous] of current) {
+    const job = native.get(path);
+    if (job && (progressOrder(job, previous) ?? 0) > 0) {
+      next ??= new Map(current);
+      next.set(path, job);
+    } else if (!job && previous.jobId && isExportActive(previous) &&
+               atRequest.get(path) === previous && Number(previous.jobId) < newestJobId) {
+      // A nonempty later batch can replace an export whose terminal event
+      // never arrived. Retire the old row without reporting a result.
+      next ??= new Map(current);
+      next.delete(path);
+    }
+  }
+  return next ?? current;
+}
+
 /** All windows follow the backend job, independently of the initiating view. */
 export function useExportProgress() {
   const [jobs, setJobs] = useState<ReadonlyMap<string, ExportProgress>>(new Map());
+  const visibleJobs = useRef(jobs);
+  const [snapshotMode, setSnapshotMode] = useState<"listening" | "fallback" | null>(null);
+  const hasActiveJobs = [...jobs.values()].some(isExportActive);
+  useEffect(() => { visibleJobs.current = jobs; }, [jobs]);
   useEffect(() => {
     let live = true;
     let batchStarted = false;
     let stop: (() => void) | undefined;
-    let retry: number | undefined;
     void getBackend().then(async backend => {
       if (!live) return;
       const updated = new Set<string>();
@@ -44,31 +82,10 @@ export function useExportProgress() {
         ? await subscription.ready.then(() => true, () => false)
         : true;
       if (!live) return;
-      if (!listening) {
-        // A single snapshot can leave a finished export looking active.
-        // Follow native snapshots until any visible export has finished.
-        let hasActiveJobs = false;
-        const refresh = async () => {
-          const snapshot = await backend.exportProgress().catch(() => undefined);
-          if (!live) return;
-          if (snapshot) {
-            setJobs(current => new Map(snapshot.map(job => {
-              const previous = current.get(job.path);
-              // The details timer starts from the last actual progress event.
-              if (job.jobId && previous?.jobId === job.jobId && previous.sequence === job.sequence) {
-                return [job.path, previous];
-              }
-              return [job.path, job];
-            })));
-            hasActiveJobs = snapshot.some(isExportActive);
-          }
-          if (hasActiveJobs) retry = window.setTimeout(() => void refresh(), 1000);
-        };
-        await refresh();
-        return;
-      }
-      const snapshot = await backend.exportProgress();
-      if (live) setJobs(current => {
+      const snapshot = await backend.exportProgress().catch(() => undefined);
+      if (!live) return;
+      if (snapshot) setJobs(current => {
+        if (!listening) return replaceWithSnapshot(current, snapshot);
         const next = new Map(current);
         for (const job of snapshot) {
           const previous = current.get(job.path);
@@ -81,12 +98,31 @@ export function useExportProgress() {
         }
         return next;
       });
+      setSnapshotMode(listening ? "listening" : "fallback");
     }).catch(() => {});
     return () => {
       live = false;
       stop?.();
-      window.clearTimeout(retry);
     };
   }, []);
+  useEffect(() => {
+    if (!hasActiveJobs || snapshotMode === null) return;
+    let live = true;
+    const refresh = async () => {
+      const atRequest = visibleJobs.current;
+      const snapshot = await getBackend().then(backend => backend.exportProgress()).catch(() => undefined);
+      if (!live) return;
+      if (snapshot) setJobs(current => snapshotMode === "fallback"
+        ? replaceWithSnapshot(current, snapshot)
+        : reconcileVisibleJobs(current, atRequest, snapshot));
+      retry = window.setTimeout(() => void refresh(), 1000);
+    };
+    let retry = window.setTimeout(() => void refresh(), 1000);
+    return () => {
+      live = false;
+      window.clearTimeout(retry);
+    };
+  }, [hasActiveJobs, snapshotMode]);
+
   return jobs;
 }

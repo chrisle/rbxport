@@ -203,6 +203,73 @@ it("keeps reading while the snapshot shows Copying 100% after the native listene
   }
 });
 
+it("rechecks a visible export when the ready listener misses completion", async () => {
+  invoke.mockResolvedValue([]);
+  const { host, root, register, emit } = await mountDuringListenerRegistration(true);
+  try {
+    await act(async () => {
+      register();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    });
+    vi.useFakeTimers();
+    act(() => emit(copying));
+    expect(host.textContent).toContain("Copying audio");
+    expect(host.querySelector("progress")?.value).toBe(100);
+
+    invoke.mockRejectedValueOnce(new Error("Snapshot temporarily unavailable"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(host.textContent).toContain("Copying audio");
+    expect(invoke).toHaveBeenCalledTimes(2);
+
+    invoke.mockResolvedValue([{ ...done, warningsCount: 1 }]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(host.textContent).toContain("Export complete with warnings");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(invoke).toHaveBeenCalledTimes(3);
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it("retires an absent active row when a later native batch replaces it", async () => {
+  invoke.mockResolvedValue([]);
+  const { host, root, register, emit } = await mountDuringListenerRegistration(true);
+  try {
+    await act(async () => {
+      register();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    });
+    vi.useFakeTimers();
+    act(() => emit(copying));
+    const later = { ...copying, path: "/Volumes/NEXT", jobId: "2" };
+    act(() => emit({ ...later, state: "preparing", sequence: 1 }));
+
+    invoke.mockResolvedValueOnce([]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(host.textContent).toContain("Copying audio");
+
+    let resolvePrevious!: (snapshot: ExportProgress[]) => void;
+    invoke.mockImplementationOnce(() => new Promise<ExportProgress[]>(resolve => { resolvePrevious = resolve; }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    act(() => emit({ ...copying, sequence: 3 }));
+    await act(async () => {
+      resolvePrevious([later]);
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Copying audio");
+
+    invoke.mockResolvedValue([{ ...later, state: "done", sequence: 3 }]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(host.textContent).toBe("");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(invoke).toHaveBeenCalledTimes(4);
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
 it("clears a pending fallback refresh when the view unmounts", async () => {
   invoke.mockResolvedValue([copying]);
   const { root, failRegistration } = await mountDuringListenerRegistration();
