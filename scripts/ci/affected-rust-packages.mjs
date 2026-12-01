@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path, { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export function affectedRustPackages(metadata, changedPaths) {
+export function affectedRustPackages(metadata, changedPaths, { unitOnly = false } = {}) {
   const workspaceIds = new Set(metadata.workspace_members);
   const packages = metadata.packages.filter(pkg => workspaceIds.has(pkg.id));
   const workspaceRoot = metadata.workspace_root;
@@ -32,8 +32,13 @@ export function affectedRustPackages(metadata, changedPaths) {
   if (changed.size === 0) return null;
 
   const reverseDependencies = new Map(packages.map(pkg => [pkg.name, new Set()]));
+  const directTestConsumers = new Set();
   for (const pkg of packages) {
     for (const dependency of pkg.dependencies) {
+      if (unitOnly && dependency.kind === "dev") {
+        if (changed.has(dependency.name)) directTestConsumers.add(pkg.name);
+        continue;
+      }
       if (reverseDependencies.has(dependency.name)) {
         reverseDependencies.get(dependency.name).add(pkg.name);
       }
@@ -50,15 +55,18 @@ export function affectedRustPackages(metadata, changedPaths) {
     }
   }
 
-  return [...changed].sort();
+  return [...new Set([...changed, ...directTestConsumers])].sort();
 }
 
 function main() {
   const metadataPath = process.argv[2];
-  if (!metadataPath) throw new Error("usage: affected-rust-packages.mjs <cargo-metadata.json>");
+  const mode = process.argv[3];
+  if (!metadataPath || (mode !== undefined && mode !== "--unit-only")) {
+    throw new Error("usage: affected-rust-packages.mjs <cargo-metadata.json> [--unit-only]");
+  }
   const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
   const changedPaths = readFileSync(0, "utf8").split(/\0|\r?\n/);
-  const packages = affectedRustPackages(metadata, changedPaths);
+  const packages = affectedRustPackages(metadata, changedPaths, { unitOnly: mode === "--unit-only" });
   process.stdout.write(packages ? `${packages.join("\n")}\n` : "--workspace\n");
 }
 

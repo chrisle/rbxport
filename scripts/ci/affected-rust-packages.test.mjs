@@ -59,3 +59,28 @@ test("desktop shell changes target the application package", () => {
 test("unowned Rust files fall back to the complete workspace", () => {
   assert.equal(affectedRustPackages(metadata, ["build.rs"]), null);
 });
+
+test("unit-only follows production and build dependencies and includes direct test consumers once", () => {
+  const scoped = structuredClone(metadata);
+  for (const [name, dependency, kind] of [
+    ["test-consumer", "rbl-core", "dev"],
+    ["build-consumer", "rbl-db", "build"],
+    ["test-consumers-client", "test-consumer", null],
+    ["indirect-test-consumer", "rbl-db", "dev"],
+  ]) {
+    scoped.workspace_members.push(name);
+    scoped.packages.push({
+      id: name, name, manifest_path: `/repo/crates/${name}/Cargo.toml`,
+      dependencies: [{ name: dependency, kind }],
+    });
+  }
+  const paths = ["crates/rbl-core/src/lib.rs"];
+  assert.deepEqual(affectedRustPackages(scoped, paths, { unitOnly: true }), [
+    "build-consumer", "rbl-core", "rbl-db", "rbxport-lib", "test-consumer",
+  ]);
+  assert.deepEqual(affectedRustPackages(scoped, paths), [
+    "build-consumer", "indirect-test-consumer", "rbl-core", "rbl-db", "rbxport-lib",
+    "test-consumer", "test-consumers-client",
+  ]);
+  assert.equal(affectedRustPackages(scoped, ["Cargo.lock"], { unitOnly: true }), null);
+});
