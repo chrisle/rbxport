@@ -3699,6 +3699,102 @@ mod tests {
     }
 
     #[test]
+    fn crossed_device_playlist_ids_keep_each_folders_membership_on_first_sync() {
+        use super::{ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, device_library,
+            export_with_options, plan, snapshot::Snapshot, sync_record::SyncNode};
+        use device_library::{Edit, Format};
+
+        let source = tempfile::tempdir().unwrap();
+        let tracks = ["First", "Second"].map(|title| {
+            let path = source.path().join(format!("{title}.mp3"));
+            std::fs::write(&path, title.as_bytes()).unwrap();
+            SourceTrack { id: if title == "First" { 41 } else { 42 }, title: title.into(),
+                source_path: path, ..Default::default() }
+        });
+        let selection = [(10, "A"), (20, "B")].into_iter().flat_map(|(id, name)| [
+            SourcePlaylist { id, name: name.into(), folder: true, ..Default::default() },
+            SourcePlaylist { id: id + 1, name: format!("Set {name}"), parent_id: id,
+                track_indices: vec![0, 1], ..Default::default() },
+        ]).collect::<Vec<_>>();
+        let sync = SyncSource {
+            db_id: 123,
+            tree: selection.iter().map(|p| SyncNode {
+                id: p.id, parent: p.parent_id, attribute: u8::from(p.folder),
+            }).collect(),
+            ..Default::default()
+        };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+
+        for (crossed, agreed) in [(false, false), (true, false), (true, true)] {
+            let destination = tempfile::tempdir().unwrap();
+            let root = destination.path();
+            let run = || export_with_options(root, &tracks, &selection, &[], &options, &mut |_| {});
+            assert!(run().unwrap().verified);
+            std::fs::remove_file(Manifest::path(root)).unwrap();
+            let original = Snapshot::read(root).unwrap();
+            let catalog = original.one.as_ref().unwrap();
+            let parents = ["A", "B"].map(|name| catalog.playlists.iter().find(|p| p.name == name).unwrap().id);
+            let members = ["First", "Second"].map(|title| catalog.tracks.iter().find(|t| t.title == title).unwrap().id);
+            let add = |format, index: usize, member| {
+                let id = device_library::apply(root, format, &Edit::Create {
+                    parent: parents[index], name: "Warmup".into(), folder: false,
+                }).unwrap().id;
+                device_library::apply(root, format, &Edit::Add {
+                    playlist: id, tracks: vec![member], duplicates: false,
+                }).unwrap();
+                id
+            };
+            let classic = [0, 1].map(|index| add(Format::DeviceLibrary, index, members[index]));
+            let plus_order = if crossed { [1, 0] } else { [0, 1] };
+            let plus = plus_order.map(|index| {
+                let member = if agreed || index == 1 { members[index] } else { members[1 - index] };
+                add(Format::OneLibrary, index, member)
+            });
+            assert_eq!(classic, plus, "both catalogs allocated the same IDs independently");
+            if !agreed {
+                let paths = ["export.pdb", "exportLibrary.db"].map(|name| root.join("PIONEER/rekordbox").join(name));
+                let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+                let error = run().unwrap_err().to_string();
+                assert!(error.contains("differ on playlist 'Warmup'"), "{error}");
+                assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), before);
+                assert!(Manifest::load(root).is_none());
+                continue;
+            }
+
+            let receipt_path = root.join("PIONEER/rekordbox/playlists3Plus.sync");
+            let receipt = std::fs::read_to_string(&receipt_path).unwrap();
+            let duplicated = format!(
+                r#"<NODE Id="CAFE" Dev_ID="{}" Attribute="0" CheckType="0"/><NODE Id="CAFE" Dev_ID="{}" Attribute="0" CheckType="0"/></Playlists>"#,
+                plus[0], u32::MAX,
+            );
+            let damaged = receipt.replace("</Playlists>", &duplicated);
+            assert_eq!(super::sync_record::parse(damaged.as_bytes()).unwrap().device_ids[&0xCAFE], u32::MAX);
+            std::fs::write(&receipt_path, &damaged).unwrap();
+            let error = plan::preview(root, &tracks, &selection, &[], &options).unwrap_err().to_string();
+            assert!(error.contains("differ on playlist 'Warmup'"), "{error}");
+            assert_eq!(std::fs::read_to_string(&receipt_path).unwrap(), damaged);
+            assert!(Manifest::load(root).is_none());
+            std::fs::write(&receipt_path, receipt).unwrap();
+
+            plan::preview(root, &tracks, &selection, &[], &options).unwrap();
+            assert!(run().unwrap().verified);
+            let output = Snapshot::read(root).unwrap();
+            let catalog = output.one.as_ref().unwrap();
+            assert_eq!(output.legacy.as_ref(), Some(catalog));
+            for (parent, member) in parents.into_iter().zip(members) {
+                let warmups: Vec<_> = catalog.playlists.iter().filter(|p| p.parent == parent && p.name == "Warmup").collect();
+                assert_eq!(warmups.len(), 1);
+                assert_eq!(warmups[0].tracks, [member]);
+            }
+            let repeat = run().unwrap();
+            assert!(repeat.verified && repeat.up_to_date);
+            let after_repeat = Snapshot::read(root).unwrap();
+            assert_eq!(after_repeat.legacy.as_ref(), Some(catalog));
+            assert_eq!(after_repeat.one.as_ref(), Some(catalog));
+        }
+    }
+
+    #[test]
     fn independently_numbered_catalogs_keep_the_same_recordings_on_first_sync() {
         use super::{ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, export_with_options, snapshot::Snapshot};
 

@@ -190,6 +190,12 @@ fn records(mount: &Path) -> impl Iterator<Item = SyncRecord> {
 /// would be a dependency for one tag.
 #[must_use]
 pub fn parse(bytes: &[u8]) -> Option<SyncRecord> {
+    parse_with_master_id_check(bytes, false).map(|(record, _)| record)
+}
+
+// The first-sync namespace inference needs to know about duplicate raw NODEs
+// before the parsed map overwrites one. Ordinary readers keep the same record.
+pub(crate) fn parse_with_master_id_check(bytes: &[u8], check_master_ids: bool) -> Option<(SyncRecord, bool)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let sync = text.find("<Sync ")?;
     let header = &text[sync..text[sync..].find('>').map_or(text.len(), |end| sync + end)];
@@ -199,9 +205,15 @@ pub fn parse(bytes: &[u8]) -> Option<SyncRecord> {
     let mut device_ids = BTreeMap::new();
     let mut folders = BTreeSet::new();
     let mut timestamps = BTreeMap::new();
+    let mut seen_master_ids = check_master_ids.then(BTreeSet::new);
+    let mut unique_master_ids = true;
     for node in text.split("<NODE ").skip(1) {
         let node = &node[..node.find('>').unwrap_or(node.len())];
-        if let (Some(id), Some(device)) = (attribute(node, "Id").and_then(|s| u64::from_str_radix(s,16).ok()), attribute(node, "Dev_ID").and_then(|s| s.parse::<u32>().ok())) {
+        let master_id = attribute(node, "Id").and_then(|s| u64::from_str_radix(s, 16).ok());
+        if let (Some(ids), Some(id)) = (seen_master_ids.as_mut(), master_id) {
+            unique_master_ids &= ids.insert(id);
+        }
+        if let (Some(id), Some(device)) = (master_id, attribute(node, "Dev_ID").and_then(|s| s.parse::<u32>().ok())) {
             if id != 0 && device != 0 {
                 device_ids.insert(id, device);
                 if attribute(node, "Attribute") == Some("1") { folders.insert(id); }
@@ -210,14 +222,14 @@ pub fn parse(bytes: &[u8]) -> Option<SyncRecord> {
         if attribute(node, "Attribute") == Some("1") || attribute(node, "CheckType") != Some("1") {
             continue;
         }
-        if let Some(id) = attribute(node, "Id").and_then(|hex| u64::from_str_radix(hex, 16).ok()) {
+        if let Some(id) = master_id {
             ticked.push(id);
             if let Some(stamp) = attribute(node, "Timestamp").and_then(|t| t.parse::<u64>().ok()) {
                 timestamps.insert(id, stamp);
             }
         }
     }
-    Some(SyncRecord { folders, device_ids, db_id, automatic, ticked, timestamps })
+    Some((SyncRecord { folders, device_ids, db_id, automatic, ticked, timestamps }, unique_master_ids))
 }
 
 /// The value of `name="…"` in one tag, if there.

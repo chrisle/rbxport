@@ -1,7 +1,7 @@
 //! Retain device-only playlists/tracks and history while replacing the selected
 //! master-library portion. Device identities are never inferred from titles.
 use crate::{
-    snapshot::{Library, Snapshot},
+    snapshot::{Library, Playlist, Snapshot},
     sync_record::SyncRecord,
     DeviceTrack, ExportError, ExportOptions, Manifest, Result, SourcePlaylist, SourceTrack,
 };
@@ -20,10 +20,17 @@ fn sql(e: impl std::fmt::Display) -> ExportError {
 /// Existing rbxport baselines already use one namespace and keep their edit checks.
 pub(crate) fn playlist_namespace(root: &Path, before: &mut Snapshot, previous: Option<&Manifest>, db_id: u64) -> Option<SyncRecord> {
     let dir = crate::export_root(root).join("rekordbox");
-    let read = |name: &str, library: &Library| std::fs::read(dir.join(name)).ok()
-        .and_then(|bytes| crate::sync_record::parse(&bytes))
-        .filter(|r| r.db_id == db_id && db_id != 0)
-        .map(|mut r| {
+    let first_sync = previous.is_none();
+    let mut recorded_ids = BTreeSet::new();
+    let mut unique_master_ids = true;
+    let mut read = |name: &str, library: &Library| std::fs::read(dir.join(name)).ok()
+        .and_then(|bytes| crate::sync_record::parse_with_master_id_check(&bytes, first_sync))
+        .filter(|(r, _)| r.db_id == db_id && db_id != 0)
+        .map(|(mut r, unique)| {
+            if first_sync {
+                unique_master_ids &= unique;
+                recorded_ids.extend(r.device_ids.values().copied());
+            }
             let mut counts = BTreeMap::<u32, usize>::new();
             for id in r.device_ids.values() { *counts.entry(*id).or_default() += 1; }
             r.device_ids.retain(|master, id| counts.get(id) == Some(&1) && library.playlists.iter().any(|p| p.id == *id && p.folder == r.folders.contains(master)));
@@ -56,6 +63,13 @@ pub(crate) fn playlist_namespace(root: &Path, before: &mut Snapshot, previous: O
             }
             if pairs.len() == count { break; }
         }
+        if first_sync && unique_master_ids {
+            let paired_folders = left.folders.iter().filter_map(|master| {
+                let id = left.device_ids.get(master)?;
+                Some((*id, *pairs.get(id)?))
+            }).collect();
+            pair_crossed_device_playlists(legacy, one, &recorded_ids, &paired_folders, &mut pairs);
+        }
     }
     let floor = previous.into_iter().flat_map(|m| &m.playlists).map(|p| p.export_id).max().unwrap_or(0);
     let ids = crate::snapshot::legacy_playlist_ids_with(legacy, one, floor, &pairs);
@@ -67,6 +81,49 @@ pub(crate) fn playlist_namespace(root: &Path, before: &mut Snapshot, previous: O
         record.device_ids = record.device_ids.into_iter().filter_map(|(master, id)| ids.get(&id).map(|mapped| (master, *mapped))).collect();
         record
     }))
+}
+
+/// Separately edited device libraries can give the same two IDs to two
+/// same-named playlists in opposite order. A clear permutation within proven
+/// folders takes precedence over the same-ID match. A move or content edit
+/// without a reciprocal match still reaches the existing conflict check.
+fn pair_crossed_device_playlists(
+    legacy: &Library, one: &Library, recorded_ids: &BTreeSet<u32>,
+    paired_folders: &BTreeMap<u32, u32>, pairs: &mut BTreeMap<u32, u32>,
+) {
+    let unique_ids = |library: &Library| {
+        let mut ids = BTreeSet::new();
+        library.playlists.iter().all(|p| p.id != 0 && ids.insert(p.id))
+    };
+    if paired_folders.len() < 2 || !unique_ids(legacy) || !unique_ids(one) { return; }
+    let right_children = unique_leaf_playlists(one);
+    let mut crossings = BTreeMap::new();
+    for ((parent, name), left) in unique_leaf_playlists(legacy) {
+        let (Some(left), Some(&right_parent)) = (left, paired_folders.get(&parent)) else { continue; };
+        let Some(Some(right)) = right_children.get(&(right_parent, name)) else { continue; };
+        if left.id != right.id && left.tracks == right.tracks
+            && !recorded_ids.contains(&left.id) && !recorded_ids.contains(&right.id)
+        {
+            crossings.insert(left.id, (left, *right));
+        }
+    }
+    for (id, (left, right)) in &crossings {
+        if let Some((other, reverse)) = crossings.get(&right.id) {
+            if reverse.id == *id && left.name == other.name && left.tracks != other.tracks {
+                pairs.insert(*id, right.id);
+            }
+        }
+    }
+}
+
+fn unique_leaf_playlists(library: &Library) -> BTreeMap<(u32, &str), Option<&Playlist>> {
+    let mut children = BTreeMap::new();
+    for playlist in library.playlists.iter().filter(|p| !p.folder) {
+        children.entry((playlist.parent, playlist.name.as_str()))
+            .and_modify(|existing| *existing = None)
+            .or_insert(Some(playlist));
+    }
+    children
 }
 
 #[allow(clippy::too_many_arguments, reason = "shared validated playlist record accompanies the snapshot")]
