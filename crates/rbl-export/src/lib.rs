@@ -1432,7 +1432,8 @@ fn export_cancellable_inner(
     }
     r1::protect(destination, previous.as_ref())?;
     let mut full_source_hashes = BTreeMap::new();
-    if verify_all && previous.is_some() {
+    let verify_existing = verify_all && previous.is_some();
+    if verify_existing {
         progress(&ExportProgress { stage: "verifying-all", ..Default::default() });
         let check = verification::verify_content(destination)?;
         if !check.is_ok() { return Err(ExportError::Conflict(format!("Full integrity check failed: {}", verification_failure(&check)))); }
@@ -1534,15 +1535,35 @@ fn export_cancellable_inner(
             inspected_source_hashes.insert(key, hash);
         }
     }
-    if let Some(cache) = cache {
+    if cache.is_some() || (verify_existing && compatibility.is_some()) {
         let recorded: BTreeMap<_, _> = previous.as_ref().into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
         for track in &mut tracks {
             if cancelled() { return Err(ExportError::Cancelled); }
             if !track.source_path.is_file() || track.device.as_ref().is_some_and(|d| d.preserve) || on_stick(destination, &track.source_path).is_some() { continue; }
             let old = recorded.get(&track_key(track.id, &track.source_path.to_string_lossy())).copied();
-            let same_source = old.is_some_and(|old| std::fs::metadata(&track.source_path).is_ok_and(|m| source_stamp(&m) == (old.size, old.modified)))
-                && previous.as_ref().and_then(|m| m.generation.as_ref()).is_none_or(|g| g.inputs.get(&track.source_path.to_string_lossy().into_owned()).is_none_or(|r| incremental::revision(&track.source_path).is_ok_and(|now| now == *r)));
+            if cache.is_none() {
+                // The same-owner receipt must identify the exact fallback whose
+                // audio Verify All already checked. Live catalog identity alone
+                // does not prove those bytes have been verified.
+                let verified_fallback = old
+                    .filter(|old| !old.in_place && old.audio_hash != 0)
+                    .zip(track.fallback.as_deref())
+                    .is_some_and(|(old, fallback)| {
+                        fallback.device.as_ref().is_some_and(|device| {
+                            device.id == old.export_id && device.audio == old.audio
+                        }) && fallback.source_path == under(destination, &old.audio)
+                            && std::fs::symlink_metadata(&fallback.source_path).is_ok_and(|metadata| metadata.is_file())
+                    });
+                if !verified_fallback { continue; }
+            }
             let prepared = (|| -> Result<Option<PathBuf>> {
+                let Some(cache) = cache else {
+                    rbl_audio::compatibility::needs_conversion(&track.source_path)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    return Ok(track.prepared_audio.clone());
+                };
+                let same_source = old.is_some_and(|old| std::fs::metadata(&track.source_path).is_ok_and(|m| source_stamp(&m) == (old.size, old.modified)))
+                    && previous.as_ref().and_then(|m| m.generation.as_ref()).is_none_or(|g| g.inputs.get(&track.source_path.to_string_lossy().into_owned()).is_none_or(|r| incremental::revision(&track.source_path).is_ok_and(|now| now == *r)));
                 let conversion = if let Some(target) = compatibility {
                     cache.needs_conversion(&track.source_path)?.then_some(target.audio())
                 } else { None };
@@ -1562,6 +1583,9 @@ fn export_cancellable_inner(
                 }
                 Err(error) => {
                     if let Some(fallback) = track.fallback.take().filter(|t| t.source_path.is_file()) {
+                        if let Some(receipt) = old.filter(|_| cache.is_none()) {
+                            full_source_hashes.insert(fallback.source_path.clone(), receipt.audio_hash);
+                        }
                         let id = track.id;
                         *track = *fallback;
                         track.id = id;

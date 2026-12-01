@@ -908,6 +908,114 @@ mod tests {
     }
 
     #[test]
+    fn full_verification_retains_played_track_when_desktop_audio_is_undecodable() {
+        let source = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::PreparationCache::new(cache_dir.path().to_owned());
+        let path = source.path().join("Played.wav");
+        let tracks = [SourceTrack {
+            id: 1,
+            source_path: path.clone(),
+            title: "Played".into(),
+            cues: Some(vec![rbl_anlz::cues::ExportCue { time_ms: 275, ..Default::default() }]),
+            analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/Played.wav").finish())],
+            ..Default::default()
+        }];
+        let playlists = [crate::SourcePlaylist {
+            id: 10,
+            name: "Set".into(),
+            track_indices: vec![0],
+            ..Default::default()
+        }];
+        let sync = crate::SyncSource { db_id: 123, ..Default::default() };
+        let export = |root: &Path, verify_all, progress: &mut dyn FnMut(&crate::ExportProgress)| {
+            crate::export_with_options(
+                root, &tracks, &playlists, &[],
+                &crate::ExportOptions {
+                    compatibility: Some(CompatibilityFormat::Wav),
+                    verify_all,
+                    sync: Some(&sync),
+                    cache: Some(&cache),
+                    ..Default::default()
+                },
+                progress,
+            )
+        };
+        for (verify_all, has_verified_receipt, change_usb_audio) in [
+            (false, true, false), (true, true, false), (true, false, false), (true, true, true),
+        ] {
+            let destination = tempfile::tempdir().unwrap();
+            let root = destination.path();
+            generated_wave(&path, 44_100, 1);
+            assert!(export(root, false, &mut |_| {}).unwrap().verified);
+            let mut manifest = crate::Manifest::load(root).unwrap();
+            assert_ne!(manifest.tracks[0].audio_hash, 0);
+            if !has_verified_receipt {
+                manifest.tracks[0].audio_hash = 0;
+            }
+            if change_usb_audio {
+                manifest.generation = None;
+            }
+            manifest.save(root).unwrap();
+            let track = &manifest.tracks[0];
+            let audio = under(root, &track.audio);
+            let audio_before = std::fs::read(&audio).unwrap();
+            let dat = under(root, &track.anlz_dir).join("ANLZ0000.DAT");
+            let pdb = root.join("PIONEER/rekordbox/export.pdb");
+            let bytes = std::fs::read(&pdb).unwrap();
+            let bytes = rbl_pdb::build::replace_table(&bytes, 11, &[rbl_pdb::rows::simple_named_row(7, "Played set")]).unwrap();
+            let mut play = track.export_id.to_le_bytes().to_vec();
+            play.extend_from_slice(&7_u32.to_le_bytes());
+            play.extend_from_slice(&1_u16.to_le_bytes());
+            play.extend_from_slice(&[1, 0]);
+            std::fs::write(&pdb, rbl_pdb::build::replace_table(&bytes, 12, &[play]).unwrap()).unwrap();
+            let before = crate::snapshot::Snapshot::read(root).unwrap();
+            assert_eq!(before.legacy_history[0].tracks, [track.export_id]);
+            assert!(crate::verification::verify_content(root).unwrap().is_ok());
+
+            std::fs::write(&path, b"RIFF invalid audio").unwrap();
+            assert!(rbl_audio::compatibility::needs_conversion(&path).is_err());
+            let mut verified_all = false;
+            let mut changed_audio = audio_before.clone();
+            *changed_audio.last_mut().unwrap() ^= 1;
+            let result = export(root, verify_all, &mut |p| {
+                verified_all |= p.stage == "verifying-all";
+                if change_usb_audio && p.stage == "verifying" {
+                    std::fs::write(&audio, &changed_audio).unwrap();
+                }
+            });
+            assert_eq!(verified_all, verify_all);
+            if change_usb_audio {
+                assert_eq!(result.unwrap_err().to_string(), "USB sync conflict: Source changed while it was being prepared");
+                assert_eq!(crate::snapshot::Snapshot::read(root).unwrap(), before);
+                assert_eq!(std::fs::read(&audio).unwrap(), changed_audio);
+                continue;
+            }
+            if !has_verified_receipt {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "USB sync conflict: A track being removed is still referenced by USB history. Import and clear that history in rekordbox first."
+                );
+                assert_eq!(crate::snapshot::Snapshot::read(root).unwrap(), before);
+                assert_eq!(std::fs::read(&audio).unwrap(), audio_before);
+                continue;
+            }
+            let report = result.unwrap();
+            assert!(report.verified);
+            assert!(report.failed.is_empty());
+            assert_eq!((report.kept_existing, report.bytes_copied, report.converted), (1, 0, 0));
+            assert!(report.warnings.iter().any(|warning| warning.track_id == 1 && warning.reason == "update-failed"));
+            let after = crate::snapshot::Snapshot::read(root).unwrap();
+            assert_eq!(after.history, before.history);
+            assert_eq!(after.legacy_history, before.legacy_history);
+            assert_eq!(after.legacy, before.legacy);
+            assert_eq!(after.one, before.one);
+            assert_eq!(std::fs::read(&audio).unwrap(), audio_before);
+            assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().legacy_cue_entries()[0].time_ms, 275);
+        }
+    }
+
+    #[test]
     fn long_compatibility_names_keep_their_ids_and_avoid_carried_audio() {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
