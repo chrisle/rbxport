@@ -145,12 +145,17 @@ impl DeviceAssets {
         // `resolve_under` only joins (#271), so whether the file is there is
         // asked here: a miss is what sends the lookup to the listings.
         let there = |relative: &str| crate::protocol::resolve_under(mount, relative).filter(|path| plainly_under(mount, path));
-        there(relative).or_else(|| {
-            let found = device::StickFiles::new(mount).locate(relative);
-            let within = found.strip_prefix(mount).ok()?.to_str()?.to_owned();
-            there(&within)
-        })
+        there(relative).or_else(|| find_plain_stick_file(mount, relative, &mut device::StickFiles::new(mount)))
     }
+}
+
+/// Resolve alternate device spellings only when every path component is
+/// unambiguous and the resulting on-disk path contains no links.
+pub(crate) fn find_plain_stick_file(mount: &Path, relative: &str, files: &mut device::StickFiles) -> Option<PathBuf> {
+    let found = files.locate(relative);
+    let within = found.strip_prefix(mount).ok()?.to_str()?;
+    let path = crate::protocol::resolve_under(mount, within)?;
+    plainly_under(mount, &path).then_some(path)
 }
 
 /// Whether `path` is there below `mount` with no link on the way down.

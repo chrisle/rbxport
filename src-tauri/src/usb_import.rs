@@ -275,6 +275,7 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
         let mut unavailable_grid_identity = 0usize;
         let mut ordered: Vec<_> = tracks.values().collect();
         ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut stick_files = rbl_export::device_library::StickFiles::new(root);
         for (id, analysis) in ordered {
             // Read on the open handle. Opening the library, for the lock
             // bit here and the analysis path below, derives its key again:
@@ -283,29 +284,38 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
             // an hour (#284).
             if editor.is_locked(id) || state.read_db(|db| crate::grid::locked_in(db, id)).map_err(write_error)? { report.skipped += 1; continue; }
             if analysis.is_empty() { report.skipped += 1; continue; }
-            let source_path = root.join(analysis.trim_start_matches('/'));
-            match std::fs::metadata(&source_path) {
-                Ok(_) => {},
+            let catalog_dat = root.join(analysis.trim_start_matches('/'));
+            let (source_path, companion_dat) = match std::fs::metadata(&catalog_dat) {
+                Ok(_) => (catalog_dat.clone(), catalog_dat),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    report.skipped += 1;
-                    report.warnings.push(format!("Track {id}: USB analysis file is missing ({analysis}); cues and grid were left unchanged."));
-                    continue;
+                    let indexed = crate::protocol::resolve_under(root, analysis);
+                    let alternate = indexed.as_deref().and_then(Path::file_name).and_then(|name| {
+                        let found = crate::device_library::find_plain_stick_file(root, analysis, &mut stick_files)?;
+                        let companion_dat = found.with_file_name(name);
+                        Some((found, companion_dat))
+                    });
+                    let Some(paths) = alternate else {
+                        report.skipped += 1;
+                        report.warnings.push(format!("Track {id}: USB analysis file is missing ({analysis}); cues and grid were left unchanged."));
+                        continue;
+                    };
+                    paths
                 }
                 Err(e) => return Err(err(e)),
-            }
+            };
             let source = within_usb_path(root, &source_path)?;
             let source_dat = read_import_anlz(&source, "USB", "DAT", id)?;
             // DAT cue sections are copied to the library even when EXT is the
             // authoritative cue source. Validate their framing as well.
             source_dat.strict_cue_entries().map_err(|e| err(format!("USB DAT for track {id}: {e}")))?;
-            // The indexed DAT path determines which EXT belongs to this track,
-            // even when the DAT resolves to a different leaf or mount path.
-            let exact_ext = source_path.with_extension("EXT");
+            // Keep the catalog's leaf name for EXT, even when the DAT
+            // resolves to another leaf or its parent differs in spelling.
+            let exact_ext = companion_dat.with_extension("EXT");
             let companion = if exact_ext.is_file() {
                 Some(exact_ext)
             } else {
                 use crate::device_library::{browser_ext_sibling, BrowserExt};
-                match browser_ext_sibling(&source_path) {
+                match browser_ext_sibling(&companion_dat) {
                     BrowserExt::Missing => None,
                     BrowserExt::Present(path) => Some(path),
                     BrowserExt::Refused => {
@@ -2398,6 +2408,11 @@ mod tests {
     /// A library and a stick rekordbox wrote from it: every fixture track on
     /// the stick, with cues, under `OneLibrary` identity.
     fn library_and_stick(dir: &Path) -> (AppState, rbl_db::LibraryLocation, std::path::PathBuf, usize) {
+        library_and_stick_with_first_analysis_directory(dir, "P000")
+    }
+
+    fn library_and_stick_with_first_analysis_directory(dir: &Path, first_analysis_directory: &str)
+        -> (AppState, rbl_db::LibraryLocation, PathBuf, usize) {
         let location = rbl_db::fixture::build(dir, rbl_db::fixture::Shape::default()).unwrap();
         let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
         let (library, _) = rbl_index::load(&db).unwrap();
@@ -2412,7 +2427,8 @@ mod tests {
         let mut builder = rbl_onelibrary::build::Builder::create(&one).unwrap();
         for index in 0..tracks {
             let content_id = i64::try_from(index + 1).unwrap();
-            let analysis = format!("/PIONEER/USBANLZ/P000/{content_id:08X}/ANLZ0000.DAT");
+            let analysis_directory = if index == 0 { first_analysis_directory } else { "P000" };
+            let analysis = format!("/PIONEER/USBANLZ/{analysis_directory}/{content_id:08X}/ANLZ0000.DAT");
             let folder = usb.join(analysis.trim_start_matches('/')).parent().unwrap().to_path_buf();
             std::fs::create_dir_all(&folder).unwrap();
             write_stick(&folder, &[stick_cue(1, 2000, None, 22, "")]);
@@ -2528,6 +2544,49 @@ mod tests {
         let imported = import(&state, &editor, &usb, true, false, false, false).unwrap();
         assert_eq!((imported.tracks, read_cue()), (1, Some(3000)));
         assert_eq!(rbl_anlz::Anlz::read(&target).unwrap().beat_grid().unwrap()[0].time_ms, 750);
+    }
+
+    #[test]
+    fn cue_and_grid_import_find_a_usb_analysis_directory_in_another_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("spelling-probe");
+        std::fs::create_dir(&probe).unwrap();
+        // Linux commonly distinguishes ordinary ASCII case. HFS+ has an
+        // older case table that also distinguishes these Deseret letters.
+        let (catalog_name, disk_name) = [("P001", "p001"), ("𐐀", "𐐨")].into_iter()
+            .find(|(catalog, disk)| {
+                std::fs::create_dir(probe.join(disk)).unwrap();
+                !probe.join(catalog).exists()
+            })
+            .unwrap_or(("Exact", "Exact"));
+        let (state, location, usb, _) = library_and_stick_with_first_analysis_directory(dir.path(), catalog_name);
+        let local = local_analysis_for(&state, &location, 1).remove(0);
+        let analysis_root = usb.join("PIONEER/USBANLZ");
+        if catalog_name != disk_name {
+            std::fs::rename(analysis_root.join(catalog_name), analysis_root.join(disk_name)).unwrap();
+            assert!(!analysis_root.join(catalog_name).exists(), "the exact catalog directory must miss");
+            eprintln!("USB cue/grid spelling-miss fixture: catalog {catalog_name:?}, on disk {disk_name:?}");
+        } else {
+            eprintln!("USB cue/grid exact-path control: this temp filesystem folds both test case pairs");
+        }
+        let dat = analysis_root.join(disk_name).join("00000001/ANLZ0000.DAT");
+        let ext = dat.with_extension("EXT");
+        let catalog = usb.join("PIONEER/rekordbox/exportLibrary.db");
+        let source_bytes = [&dat, &ext, &catalog].map(|p| std::fs::read(p).unwrap());
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+
+        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!(report.tracks, 1, "{catalog_name:?} -> {disk_name:?}: {report:?}");
+        assert!(report.warnings.is_empty());
+        assert_eq!(rbl_anlz::Anlz::read(&local).unwrap().beat_grid().unwrap()[0].time_ms, 250);
+        let id = rbl_db::fixture::track_id(0);
+        let cues: u32 = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COUNT(*) FROM djmdCue WHERE ContentID=?1 AND InMsec=2000 AND Kind=1 AND rb_local_deleted=0",
+            [&id], |row| row.get(0))?)).unwrap();
+        assert_eq!(cues, 1);
+        assert_eq!([&dat, &ext, &catalog].map(|p| std::fs::read(p).unwrap()), source_bytes);
+        let repeat = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!((repeat.tracks, repeat.unchanged), (0, 1));
     }
 
     #[test]
