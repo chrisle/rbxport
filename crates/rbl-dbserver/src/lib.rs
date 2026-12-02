@@ -472,6 +472,8 @@ pub mod kind {
     pub const SAVE_WAVEFORM: u16 = 0x2005;
     /// Track information: the path and the copyright text (7 rows).
     pub const TRACK_INFO: u16 = 0x2102;
+    /// Read the track's legacy USB cue records.
+    pub const LEGACY_CUES: u16 = 0x2104;
     /// The beat grid.
     pub const BEAT_GRID: u16 = 0x2204;
     pub const SAVE_GRID_OFFSET: u16 = 0x2605;

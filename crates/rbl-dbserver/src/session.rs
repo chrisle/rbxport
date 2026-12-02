@@ -594,10 +594,7 @@ impl LinkSession {
         }
     }
 
-    /// RX3's `DBSMain_RetCueToClient` failure envelope for a Hot Cue Bank
-    /// request. It is deliberately not the usual unavailable-blob reply:
-    /// `dbcl_WaitCue` requires the eleven-field `4702` layout even when a
-    /// source has no selected bank or rejects a change.
+    /// The eleven-field `4702` failure envelope expected by `dbcl_WaitCue`.
     fn hot_cue_bank_unavailable(message: &Message) -> Vec<Message> {
         vec![Message::new(
             message.transaction,
@@ -1376,6 +1373,14 @@ impl LinkSession {
                     None,
                 )
             }
+            kind::LEGACY_CUES => match message.arguments.as_slice() {
+                [Argument::Number(_), Argument::Number(track), ..]
+                    if self.catalog.track_row(*track, None).is_some() =>
+                {
+                    Self::usb_cue_reply(message, self.catalog.usb_cues(*track))
+                }
+                _ => Self::hot_cue_bank_unavailable(message),
+            },
             kind::EXTENDED_CUES => self.extended_cue_list(message, Self::number(message, 1)),
             kind::ANLZ_TAG | kind::ANLZ_TAG_2EX => {
                 let track = Self::number(message, 1);
@@ -1686,6 +1691,7 @@ impl Session for LinkSession {
             | kind::BEAT_GRID
             | kind::VBR
             | kind::WAVEFORM_DETAIL
+            | kind::LEGACY_CUES
             | kind::EXTENDED_CUES
             | kind::ANLZ_TAG
             | kind::ANLZ_TAG_2EX
