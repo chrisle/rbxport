@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { PERFORMANCE_KEYMAP } from "./fixtures/performanceKeymap";
 import { KEYMAP, KEYMAP_GROUPS, keyForPlatform } from "./keymap";
 import reference from "./keymap-reference.fixture.json";
 import { BINDINGS } from "./shortcuts";
@@ -37,10 +38,14 @@ describe("the Export key map", () => {
   });
 
   it("every binding that names a command names one that exists", () => {
-    const ids = new Set(Object.values(KEYMAP).flat().map((r) => r.id));
+    const exportIds = new Set(Object.values(KEYMAP).flat().map((r) => r.id));
+    const performanceIds = new Set(PERFORMANCE_KEYMAP.map((r) => r.id));
     for (const binding of BINDINGS) {
-      if (binding.command !== undefined) expect(ids.has(binding.command), binding.label).toBe(true);
-      else if (!binding.alias) expect(binding.pane, `${binding.label} needs a pane`).toBeDefined();
+      if (binding.command !== undefined) {
+        if (exportIds.has(binding.command)) continue;
+        expect(performanceIds.has(binding.command), binding.label).toBe(true);
+      }
+      if (!binding.alias) expect(binding.pane, `${binding.label} needs a pane`).toBeDefined();
     }
   });
 

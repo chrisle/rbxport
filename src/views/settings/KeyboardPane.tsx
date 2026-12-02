@@ -1,13 +1,12 @@
 /**
- * Keyboard: rekordbox's EXPORT mode key map, grouped as its pane groups it.
+ * Keyboard: rekordbox's Export key map and additional Performance commands.
  * Capture docs/screenshots 9.48.54 PM.
  *
- * Every row is rekordbox's — the ten groups and the commands in each, with
+ * The pane lists the reference groups and commands, with
  * the key the chosen preset gives it. The dropdown holds rekordbox's
  * presets (`keyPresets.ts`): Export (Preset), the one this app's layout
  * clones, and the two Performance presets and None, which rekordbox keeps
- * for PERFORMANCE mode; a Performance preset's keys land on the same
- * rekordbox commands here, Deck 1's on Player A and Deck 2's on Player B.
+ * for PERFORMANCE mode. Deck 1 maps to Player A and Deck 2 to Player B.
  * A row this app answers is drawn live and its key can be changed: click
  * the badge, press the new chord, and it is stored with the preferences and
  * read by every key handler through `keyMap`. Escape leaves the key as it
@@ -22,6 +21,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { TwistyIcon } from "@/components/icons";
 import { useTranslation } from "@/i18n";
+import { PERFORMANCE_KEYMAP } from "@/lib/fixtures/performanceKeymap";
 import {
   KEY_PRESETS, KEY_PRESET_NAMES, keyMap, performanceKeys, presetChord, type KeyPreset,
 } from "@/lib/keyPresets";
@@ -32,6 +32,18 @@ import {
 import { usePreferencesContext } from "@/store/usePreferences";
 import styles from "./Preferences.module.css";
 import { Button } from "./controls";
+
+const PERFORMANCE_ONLY_GROUPS = ["All Decks", "Sampler", "Recordings"] as const;
+type PaneGroup = KeymapGroup | (typeof PERFORMANCE_ONLY_GROUPS)[number];
+
+const exportIds = new Set(Object.values(KEYMAP).flat().map(({ id }) => id));
+const performanceOnlyRows = PERFORMANCE_KEYMAP.filter(({ id }) => !exportIds.has(id));
+
+export function groupsFor(preset: KeyPreset): readonly PaneGroup[] {
+  return preset === "performance1" || preset === "performance2"
+    ? [...KEYMAP_GROUPS, ...PERFORMANCE_ONLY_GROUPS]
+    : KEYMAP_GROUPS;
+}
 
 interface Row {
   id: string;
@@ -50,13 +62,19 @@ interface Row {
 
 /** The pane's rows for a group: rekordbox's, then this app's own. */
 export function rowsFor(
-  group: KeymapGroup, mac: boolean, overrides: KeyOverrides = {}, preset: KeyPreset = "export",
+  group: PaneGroup, mac: boolean, overrides: KeyOverrides = {}, preset: KeyPreset = "export",
 ): Row[] {
   const platform = { mac };
   const keys = keyMap({ preset, overrides });
   const chordOf = (id: string, fallback: KeyChord) => keys[id] ?? fallback;
   const byCommand = new Map(BINDINGS.filter((b) => b.command !== undefined).map((b) => [b.command, b]));
-  const rows: Row[] = KEYMAP[group].map((row) => {
+  const exportRows = group in KEYMAP ? KEYMAP[group as KeymapGroup] : [];
+  const performanceGroup = group === "Player A" ? "Deck 1" : group === "Player B" ? "Deck 2" : group;
+  const additionalRows = preset === "performance1" || preset === "performance2"
+    ? performanceOnlyRows.filter((row) => row.group === performanceGroup)
+        .map(({ id, name }) => ({ id, label: name, key: null }))
+    : [];
+  const rows: Row[] = [...exportRows, ...additionalRows].map((row) => {
     const binding = byCommand.get(row.id);
     if (binding?.action === undefined) {
       // Show effective menu keys too; Performance 1 reclaims five for Deck B.
@@ -89,10 +107,13 @@ export function rowsFor(
     return out;
   });
   for (const binding of BINDINGS) {
-    if (binding.command !== undefined || binding.pane !== group || binding.alias) continue;
+    if (binding.pane !== group || binding.alias) continue;
+    if (rows.some(({ id }) => id === binding.command)) continue;
+    // Bindings with a command and pane describe rows outside the Export tree.
+    if (binding.command !== undefined && (preset === "export" || preset === "none") && !(binding.id in overrides)) continue;
     const chord = chordOf(binding.id, binding.chord);
     rows.push({
-      id: `ours:${binding.id}`,
+      id: binding.command ?? `ours:${binding.id}`,
       label: binding.label,
       key: chord.key === "" ? null : describeChord(chord, platform),
       built: true,
@@ -132,7 +153,7 @@ export function KeyboardPane() {
   const platform = useMemo(detectPlatform, []);
   const { preferences, update } = usePreferencesContext();
   const { overrides, preset } = preferences.keyboard;
-  const [open, setOpen] = useState<Set<KeymapGroup>>(() => new Set());
+  const [open, setOpen] = useState<Set<PaneGroup>>(() => new Set());
   /** The binding waiting for its new key. */
   const [listening, setListening] = useState<string | null>(null);
 
@@ -183,7 +204,7 @@ export function KeyboardPane() {
         </Button>
       </div>
       <div className={styles.keys}>
-        {KEYMAP_GROUPS.map((group) => {
+        {groupsFor(preset).map((group) => {
           const shown = open.has(group);
           const rows = shown ? rowsFor(group, platform.mac, overrides, preset) : [];
           return (
@@ -202,7 +223,7 @@ export function KeyboardPane() {
                 }
               >
                 <TwistyIcon />
-                {group}
+                {t(group)}
               </button>
               {shown && rows.length === 0 ? (
                 <div className={styles.keyRow} data-dim="">
@@ -216,7 +237,7 @@ export function KeyboardPane() {
                   data-dim={row.built ? undefined : ""}
                   title={row.built ? undefined : t("rekordbox has this; it is not built here")}
                 >
-                  <span className={styles.keyName}>{row.label}</span>
+                  <span className={styles.keyName}>{t(row.label)}</span>
                   {row.bindingId !== null ? (
                     <button
                       type="button"
@@ -224,7 +245,7 @@ export function KeyboardPane() {
                       data-listening={listening === row.bindingId ? "" : undefined}
                       data-changed={row.changed ? "" : undefined}
                       data-shell={row.shell ? "" : undefined}
-                      aria-label={`${row.label} key`}
+                      aria-label={`${t(row.label)} key`}
                       title={listening === row.bindingId
                         ? t("Press the new key; Escape keeps this one, Backspace takes it away")
                         : row.shell
