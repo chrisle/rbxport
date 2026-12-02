@@ -506,27 +506,27 @@ describe("backing store (#346)", () => {
   });
 });
 
+function serveTags(tags: Partial<Record<string, Uint8Array>>) {
+  const asked: string[] = [];
+  __setBackend({
+    trackPcmWaveform: fetchPcm,
+    trackWaveform: (_track: string, kind: string) => {
+      asked.push(kind);
+      return Promise.resolve(tags[kind] ?? new Uint8Array());
+    },
+    onAnalysisChanged: () => () => {},
+    onAnalysisProgress: () => () => {},
+  } as unknown as Backend);
+  return asked;
+}
+
 describe("overview without the palette's tag (#372)", () => {
   // A stick exported before 3Band data existed has no .2EX: rekordbox's deck
   // overview then shows the .DAT's PWAV in blue (UiPlayer::updateTrackData).
   const pwav = new Uint8Array(400).fill(0x35);
 
-  function overview(tags: Partial<Record<string, Uint8Array>>) {
-    const asked: string[] = [];
-    __setBackend({
-      trackPcmWaveform: fetchPcm,
-      trackWaveform: (_track: string, kind: string) => {
-        asked.push(kind);
-        return Promise.resolve(tags[kind] ?? new Uint8Array());
-      },
-      onAnalysisChanged: () => () => {},
-      onAnalysisProgress: () => () => {},
-    } as unknown as Backend);
-    return asked;
-  }
-
   it("draws the .DAT's PWAV in blue when the 3Band PWV6 is missing", async () => {
-    const asked = overview({ mono: pwav });
+    const asked = serveTags({ mono: pwav });
     act(() => root.render(<WaveformDetail trackId="no-2ex-track" progress={0.5} span={1} width={400} height={40} />));
     await settle();
     expect(asked).toEqual(["bands", "mono"]);
@@ -537,7 +537,7 @@ describe("overview without the palette's tag (#372)", () => {
 
   it("draws the PWV6 when it is there, without asking for the PWAV", async () => {
     const pwv6 = new Uint8Array(1_200 * 3).fill(20);
-    const asked = overview({ bands: pwv6, mono: pwav });
+    const asked = serveTags({ bands: pwv6, mono: pwav });
     act(() => root.render(<WaveformDetail trackId="with-2ex-track" progress={0.5} span={1} width={400} height={40} />));
     await settle();
     expect(asked).toEqual(["bands"]);
@@ -546,13 +546,35 @@ describe("overview without the palette's tag (#372)", () => {
     );
   });
 
-  it("does not put the PWAV in the detail, which has no such fallback", async () => {
-    const asked = overview({ mono: pwav });
+  it("keeps detail blank when only the overview PWAV exists", async () => {
+    const asked = serveTags({ mono: pwav });
     act(() => root.render(<WaveformDetail trackId="no-2ex-detail" progress={0.5} span={0.02} width={400} height={80} detail />));
     await settle();
-    expect(asked).toEqual(["bandsDetail"]);
+    expect(asked).toEqual(["bandsDetail", "monoDetail"]);
     expect(drawn.wave).not.toHaveBeenCalled();
   });
+});
+
+it("draws Classic detail with Three Band selected and automatic analysis off", async () => {
+  const pwv3 = new Uint8Array(150).fill(0x35);
+  const asked = serveTags({ monoDetail: pwv3 });
+  const preferences = {
+    ...DEFAULT_PREFERENCES,
+    view: { ...DEFAULT_PREFERENCES.view, waveformColor: "3band" as const },
+    analysis: { ...DEFAULT_PREFERENCES.analysis, auto: false },
+  };
+  act(() => root.render(
+    <PreferencesProvider value={{ preferences, update: () => {}, reset: () => {} }}>
+      <WaveformDetail trackId="classic-only-detail" progress={0.5} span={1}
+        durationMs={1000} width={400} height={80} detail />
+    </PreferencesProvider>,
+  ));
+  await settle();
+  expect(asked).toEqual(["bandsDetail", "monoDetail"]);
+  expect(drawn.wave).toHaveBeenLastCalledWith(
+    expect.anything(), pwv3, 400, 80, "blue", true, false, expect.anything(),
+  );
+  expect(fetchPcm).not.toHaveBeenCalled();
 });
 
 describe("a waveform being drawn by an analysis", () => {
@@ -608,7 +630,11 @@ it.each(["empty", "rejected", "valid"] as const)("waveform remount recovery: %s 
   const read = vi.fn().mockResolvedValue(bytes);
   if (first === "empty") read.mockResolvedValueOnce(new Uint8Array());
   else if (first === "rejected") read.mockRejectedValueOnce(new Error("temporary read failure"));
-  __setBackend({ trackWaveform: read, onAnalysisChanged: () => () => {}, onAnalysisProgress: () => () => {} } as unknown as Backend);
+  __setBackend({
+    trackWaveform: (_id: string, kind: string) => kind === "bandsDetail" ? read() : Promise.resolve(new Uint8Array()),
+    onAnalysisChanged: () => () => {},
+    onAnalysisProgress: () => () => {},
+  } as unknown as Backend);
   const show = () => act(() => root.render(<WaveformDetail trackId={`generated-recovery-${first}`} progress={0.5} span={1} width={400} height={80} detail />));
   show();
   await settle();
@@ -628,7 +654,7 @@ it("keeps an unavailable waveform blank without retrying on ordinary renders", a
   await settle();
   show(0.6);
   await settle();
-  expect(read).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(2);
   expect(drawn.wave).not.toHaveBeenCalled();
 });
 
@@ -746,7 +772,11 @@ describe("explicit deck load waveform reads", () => {
     const read = vi.fn().mockResolvedValue(bytes);
     if (first === "empty") read.mockResolvedValueOnce(new Uint8Array());
     else if (first === "rejected") read.mockRejectedValueOnce(new Error("companion unavailable"));
-    __setBackend({ trackWaveform: read, onAnalysisChanged: () => () => {}, onAnalysisProgress: () => () => {} } as unknown as Backend);
+    __setBackend({
+      trackWaveform: (_id: string, kind: string) => kind === "bandsDetail" ? read() : Promise.resolve(new Uint8Array()),
+      onAnalysisChanged: () => () => {},
+      onAnalysisProgress: () => () => {},
+    } as unknown as Backend);
     const show = (loadIntent: number, progress = 0.5) => act(() => root.render(
       <WaveformDetail trackId={`explicit-reload-${first}`} loadIntent={loadIntent} progress={progress} span={1} width={400} height={80} detail />,
     ));
@@ -803,7 +833,11 @@ it.each([false, true])("two visible views share one bounded retry (still missing
   const fresh = deferred<Uint8Array>();
   const bytes = new Uint8Array([90, 50, 20, 80, 40, 10]);
   const read = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise).mockResolvedValue(new Uint8Array());
-  __setBackend({ trackWaveform: read, onAnalysisChanged: () => () => {}, onAnalysisProgress: () => () => {} } as unknown as Backend);
+  __setBackend({
+    trackWaveform: (_id: string, kind: string) => kind === "bandsDetail" ? read() : Promise.resolve(new Uint8Array()),
+    onAnalysisChanged: () => () => {},
+    onAnalysisProgress: () => () => {},
+  } as unknown as Backend);
   const show = (loadIntent: number) => act(() => root.render(<>
     {["a", "b"].map(deck => <WaveformDetail key={deck} trackId={`pending-two-views-${missing}`} loadIntent={loadIntent} progress={0.5} span={1} width={400} height={80} detail />)}
   </>));
