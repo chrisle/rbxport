@@ -35,6 +35,7 @@ const metadata = {
 const analysis = "src-tauri/src/analysis.rs";
 const deviceLibrary = "src-tauri/src/device_library.rs";
 const usbImport = "src-tauri/src/usb_import.rs";
+const linkBridge = "src-tauri/src/link.rs";
 const plan = (...paths) => rustUnitPlan(metadata, paths.map(path => ({ status: "M", path })));
 
 test("only known app modules narrow Rust unit tests, including direct consumers", () => {
@@ -79,6 +80,42 @@ test("shared Rust and workspace changes retain the existing broad fallback", () 
   assert.deepEqual(cargoUnitArguments(plan(analysis, "Cargo.lock")), [
     "test", "--locked", "--workspace", "--lib", "--bins",
   ]);
+});
+
+test("LINK bridge and protocol changes run the owning crate units and desktop LINK units", () => {
+  const linkMetadata = structuredClone(metadata);
+  for (const [name, dependencies] of [
+    ["rbl-db", []],
+    ["rbl-dbserver", []],
+    ["rbl-link", ["rbl-db", "rbl-dbserver"]],
+    ["rbl-export", ["rbl-db"]],
+  ]) {
+    linkMetadata.workspace_members.push(name);
+    linkMetadata.packages.push({
+      id: name, name, manifest_path: `/repo/crates/${name}/Cargo.toml`,
+      dependencies: dependencies.map(name => ({ name })),
+    });
+  }
+  linkMetadata.packages[0].dependencies.push({ name: "rbl-link" }, { name: "rbl-export" });
+  const changes = [
+    { status: "M", path: "crates/rbl-db/src/details.rs" },
+    { status: "A", path: "crates/rbl-dbserver/src/legacy_cues.rs" },
+    { status: "M", path: "crates/rbl-dbserver/tests/session.rs" },
+    { status: "M", path: "crates/rbl-link/src/catalog.rs" },
+    { status: "M", path: "docs/reference/link-testing.md" },
+    { status: "M", path: linkBridge },
+  ];
+  assert.deepEqual(rustUnitPlan(linkMetadata, changes), {
+    packages: ["rbl-db", "rbl-dbserver", "rbl-link"],
+    scopes: ["link::"],
+  });
+  const mixed = [...changes, { status: "M", path: deviceLibrary }];
+  assert.deepEqual(rustUnitPlan(linkMetadata, mixed), {
+    packages: ["rbl-db", "rbl-dbserver", "rbl-export", "rbl-link", "rbxport"],
+  });
+  assert.deepEqual(rustUnitPlan(linkMetadata, [...changes, { status: "M", path: "Cargo.lock" }]), {
+    packages: null,
+  });
 });
 
 test("NUL-delimited name status preserves paths and rejects ambiguous records", () => {

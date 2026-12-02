@@ -28,7 +28,35 @@ const appUnitScopes = new Map([
     "usb_import::",
     "file_journal::tests::",
   ]],
+  ["src-tauri/src/link.rs", ["link::"]],
 ]);
+
+function linkUnitPlan(changes) {
+  const packages = new Set();
+  let linkBridgeChanged = false;
+  for (const { status, path } of changes) {
+    if (isCompanionPath(path)) continue;
+    if (path === "src-tauri/src/link.rs" && status === "M") {
+      linkBridgeChanged = true;
+      continue;
+    }
+    if (status !== "A" && status !== "M") return null;
+    if (path === "crates/rbl-db/src/details.rs" && status === "M") {
+      packages.add("rbl-db");
+      continue;
+    }
+    const owner = path.match(/^crates\/(rbl-dbserver|rbl-link)\/(?:src|tests)\/.+\.rs$/)?.[1];
+    if (!owner) return null;
+    packages.add(owner);
+  }
+  if (!linkBridgeChanged || ![...packages].some(pkg => pkg !== "rbl-db")) return null;
+
+  // These crates own the contract exercised by the desktop LINK bridge.
+  // Include both protocol ends even when only one changed.
+  packages.add("rbl-dbserver");
+  packages.add("rbl-link");
+  return { packages: [...packages].sort(), scopes: appUnitScopes.get("src-tauri/src/link.rs") };
+}
 
 function isCompanionPath(path) {
   return /^(README|CONTRIBUTING)\.md$/.test(path)
@@ -57,6 +85,8 @@ export function readNameStatus(input) {
 export function rustUnitPlan(metadata, changes) {
   const scopes = new Set();
   const packages = affectedRustPackages(metadata, changes.map(({ path }) => path), { unitOnly: true });
+  const linkPlan = linkUnitPlan(changes);
+  if (linkPlan && linkPlan.packages.every(pkg => packages?.includes(pkg))) return linkPlan;
   if (packages?.length === 1 && packages[0] === "rbxport") {
     for (const { status, path } of changes) {
       if (isCompanionPath(path)) continue;
@@ -95,10 +125,14 @@ async function main() {
     console.log(JSON.stringify(plan));
     return;
   }
+  if (plan.scopes && plan.packages && !(await runUnits({ packages: plan.packages }))) return;
+  await runUnits(plan);
+}
+
+async function runUnits(plan) {
   console.log(plan.scopes
     ? `Rust unit test scopes: ${plan.scopes.join(", ")}`
     : `Rust unit test packages: ${plan.packages?.join(", ") ?? "workspace"}`);
-
   const child = spawn("cargo", cargoUnitArguments(plan), {
     stdio: ["ignore", plan.scopes ? "pipe" : "inherit", "inherit"],
   });
@@ -115,13 +149,14 @@ async function main() {
   });
   if (status !== 0) {
     process.exitCode = status ?? 1;
-    return;
+    return false;
   }
   const missing = plan.scopes ? missingTestScopes(plan.scopes, testLines.join("\n")) : [];
   if (missing.length > 0) {
     console.error(`No Rust unit tests passed for required scopes: ${missing.join(", ")}`);
     process.exitCode = 1;
   }
+  return missing.length === 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await main();
