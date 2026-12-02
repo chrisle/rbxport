@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { ExportProgress } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
 import { canStopExport, formatElapsed, isExportActive, stageLabel, stagePercent } from "@/lib/exportProgress";
@@ -13,6 +13,8 @@ import styles from "./ExportProgressDetails.module.css";
  */
 export function ExportProgressDetails({ job, name, buttonClass }: { job: ExportProgress; name: string; buttonClass?: string | undefined }) {
   const t = useTranslation();
+  const conversionNoteId = useId();
+  const converting = job.state === "converting";
   const [sinceUpdate, setSinceUpdate] = useState(0);
   useEffect(() => {
     setSinceUpdate(0);
@@ -40,7 +42,7 @@ export function ExportProgressDetails({ job, name, buttonClass }: { job: ExportP
     (job.reused ?? 0) + (job.copied ?? 0) + (job.converted ?? 0) > 0 ? t("{reused} reused · {copied} copied · {converted} converted", { reused: job.reused ?? 0, copied: job.copied ?? 0, converted: job.converted ?? 0 }) : "",
   ].filter(Boolean).join(" · ");
   return <div className={styles.progress} data-state={job.state}>
-    <progress data-state={job.state} aria-label={t("Exporting {device}", { device: name })} max={100} value={percent} />
+    <progress data-state={job.state} aria-label={t("Exporting {device}", { device: name })} aria-describedby={converting ? conversionNoteId : undefined} max={100} value={percent} />
     <div className={styles.line}>
       <span className={styles.text} aria-live="polite">{stage}</span>
       <span className={styles.aside}>{percent === undefined ? "" : `${percent}%`}</span>
@@ -52,6 +54,7 @@ export function ExportProgressDetails({ job, name, buttonClass }: { job: ExportP
       <span className={styles.text} title={figures || undefined}>{figures}</span>
       <span className={styles.aside}>{elapsed >= 1000 ? t("{time} elapsed", { time: formatElapsed(elapsed) }) : ""}</span>
     </div>
+    {converting ? <div id={conversionNoteId} className={styles.figures}>{t("Converted audio may be cached on this computer. The final files are saved on the USB drive when the export completes.")}</div> : null}
     {canStopExport(job) ? <StopExport path={job.path} className={buttonClass} /> : null}
   </div>;
 }

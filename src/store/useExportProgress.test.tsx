@@ -120,6 +120,26 @@ it("replaces Copying 100% with the newer completion from the native snapshot", a
   }
 });
 
+it("explains the local conversion cache and USB destination during conversion", () => {
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const note = "Converted audio may be cached on this computer. The final files are saved on the USB drive when the export completes.";
+  const render = (state: ExportProgress["state"]) => {
+    act(() => root.render(<ExportProgressDetails job={{ ...copying, state }} name="USB" />));
+  };
+  try {
+    render("converting");
+    const noteId = host.querySelector("progress")?.getAttribute("aria-describedby");
+    expect(noteId).toBeTruthy();
+    expect([...host.querySelectorAll("[id]")].find(element => element.id === noteId)?.textContent).toBe(note);
+    render("copying");
+    expect(host.textContent).not.toContain(note);
+    expect(host.querySelector("progress")?.hasAttribute("aria-describedby")).toBe(false);
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 it("uses the newer completion even after receiving a preparing event", async () => {
   let snapshot!: (value: ExportProgress[]) => void;
   invoke.mockImplementation(() => new Promise<ExportProgress[]>(resolve => { snapshot = resolve; }));

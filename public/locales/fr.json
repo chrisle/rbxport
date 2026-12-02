@@ -1815,5 +1815,6 @@
   "Hot Cue {letter} has been set since": "Hot Cue {letter} has been set since",
   "The track list changed. Start the drag again.": "The track list changed. Start the drag again.",
   "The Device Library menu settings could not be updated safely; its settings were left unchanged.": "The Device Library menu settings could not be updated safely; its settings were left unchanged.",
-  "{track}: exported with incomplete analysis": "{track}: exported with incomplete analysis"
+  "{track}: exported with incomplete analysis": "{track}: exported with incomplete analysis",
+  "Converted audio may be cached on this computer. The final files are saved on the USB drive when the export completes.": "Converted audio may be cached on this computer. The final files are saved on the USB drive when the export completes."
 }
