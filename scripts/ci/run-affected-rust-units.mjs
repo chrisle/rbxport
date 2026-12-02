@@ -33,6 +33,7 @@ const appUnitScopes = new Map([
 
 function linkUnitPlan(changes) {
   const packages = new Set();
+  const integrationFixtures = new Set();
   let linkBridgeChanged = false;
   for (const { status, path } of changes) {
     if (isCompanionPath(path)) continue;
@@ -45,17 +46,26 @@ function linkUnitPlan(changes) {
       packages.add("rbl-db");
       continue;
     }
-    const owner = path.match(/^crates\/(rbl-dbserver|rbl-link)\/(?:src|tests)\/.+\.rs$/)?.[1];
+    const owner = path.match(/^crates\/(rbl-dbserver|rbl-link)\/(src|tests)\/.+\.rs$/);
     if (!owner) return null;
-    packages.add(owner);
+    const [, name, directory] = owner;
+    if (directory === "tests") integrationFixtures.add(name);
+    else packages.add(name);
   }
   if (!linkBridgeChanged || ![...packages].some(pkg => pkg !== "rbl-db")) return null;
+  // Only treat integration fixtures as companions to a source change in
+  // their own crate. Integration tests themselves run in the full lane.
+  if ([...integrationFixtures].some(name => !packages.has(name))) return null;
 
-  // These crates own the contract exercised by the desktop LINK bridge.
-  // Include both protocol ends even when only one changed.
+  // Run the owning crate units without the generic reverse-dependency
+  // expansion. The bridge builds with both protocol crates and exercises
+  // the shared database reader through its LINK call sites.
   packages.add("rbl-dbserver");
   packages.add("rbl-link");
-  return { packages: [...packages].sort(), scopes: appUnitScopes.get("src-tauri/src/link.rs") };
+  return { passes: [
+    { packages: [...packages].sort() },
+    { scopes: appUnitScopes.get("src-tauri/src/link.rs") },
+  ] };
 }
 
 function isCompanionPath(path) {
@@ -86,7 +96,7 @@ export function rustUnitPlan(metadata, changes) {
   const scopes = new Set();
   const packages = affectedRustPackages(metadata, changes.map(({ path }) => path), { unitOnly: true });
   const linkPlan = linkUnitPlan(changes);
-  if (linkPlan && linkPlan.packages.every(pkg => packages?.includes(pkg))) return linkPlan;
+  if (linkPlan && linkPlan.passes[0].packages.every(pkg => packages?.includes(pkg))) return linkPlan;
   if (packages?.length === 1 && packages[0] === "rbxport") {
     for (const { status, path } of changes) {
       if (isCompanionPath(path)) continue;
@@ -98,13 +108,20 @@ export function rustUnitPlan(metadata, changes) {
   return scopes.size > 0 ? { scopes: [...scopes].sort() } : { packages };
 }
 
-export function cargoUnitArguments(plan) {
+function cargoUnitArguments(plan) {
   const args = ["test", "--locked"];
   if (plan.scopes) {
     return [...args, "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", ...plan.scopes];
   }
   const packages = plan.packages ? plan.packages.flatMap(pkg => ["-p", pkg]) : ["--workspace"];
   return [...args, ...packages, "--lib", "--bins"];
+}
+
+export function cargoUnitPasses(plan) {
+  return (plan.passes ?? [plan]).map(pass => ({
+    args: cargoUnitArguments(pass),
+    plan: pass,
+  }));
 }
 
 export function missingTestScopes(scopes, stdout) {
@@ -125,15 +142,16 @@ async function main() {
     console.log(JSON.stringify(plan));
     return;
   }
-  if (plan.scopes && plan.packages && !(await runUnits({ packages: plan.packages }))) return;
-  await runUnits(plan);
+  for (const pass of cargoUnitPasses(plan)) {
+    if (!(await runUnits(pass))) return;
+  }
 }
 
-async function runUnits(plan) {
+async function runUnits({ args, plan }) {
   console.log(plan.scopes
     ? `Rust unit test scopes: ${plan.scopes.join(", ")}`
     : `Rust unit test packages: ${plan.packages?.join(", ") ?? "workspace"}`);
-  const child = spawn("cargo", cargoUnitArguments(plan), {
+  const child = spawn("cargo", args, {
     stdio: ["ignore", plan.scopes ? "pipe" : "inherit", "inherit"],
   });
   const testLines = [];

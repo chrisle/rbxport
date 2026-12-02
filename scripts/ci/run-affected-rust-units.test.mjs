@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  cargoUnitArguments,
+  cargoUnitPasses,
   missingTestScopes,
   readNameStatus,
   rustUnitPlan,
@@ -37,6 +37,7 @@ const deviceLibrary = "src-tauri/src/device_library.rs";
 const usbImport = "src-tauri/src/usb_import.rs";
 const linkBridge = "src-tauri/src/link.rs";
 const plan = (...paths) => rustUnitPlan(metadata, paths.map(path => ({ status: "M", path })));
+const commands = plan => cargoUnitPasses(plan).map(pass => pass.args);
 
 test("only known app modules narrow Rust unit tests, including direct consumers", () => {
   const analysisPlan = plan(analysis, "src/views/analysis/AnalysisDialog.tsx", "docs/development/analysis.md");
@@ -55,10 +56,10 @@ test("only known app modules narrow Rust unit tests, including direct consumers"
 test("one libtest invocation selects the union of affected scopes", () => {
   const focused = plan(analysis, usbImport);
   assert.equal(focused.scopes.filter(scope => scope === "file_journal::tests::").length, 1);
-  assert.deepEqual(cargoUnitArguments(focused), [
+  assert.deepEqual(commands(focused), [[
     "test", "--locked", "-p", "rbxport", "--lib", "--",
     "--format", "pretty", "--color", "never", ...focused.scopes,
-  ]);
+  ]]);
 });
 
 test("unlisted, moved, newly added, and removed app paths keep package units", () => {
@@ -68,18 +69,18 @@ test("unlisted, moved, newly added, and removed app paths keep package units", (
   for (const status of ["D", "A", "T"]) {
     assert.deepEqual(rustUnitPlan(metadata, [{ status, path: analysis }]), { packages: ["rbxport"] });
   }
-  assert.deepEqual(cargoUnitArguments(plan(analysis, "src-tauri/src/state.rs")), [
+  assert.deepEqual(commands(plan(analysis, "src-tauri/src/state.rs")), [[
     "test", "--locked", "-p", "rbxport", "--lib", "--bins",
-  ]);
+  ]]);
 });
 
 test("shared Rust and workspace changes retain the existing broad fallback", () => {
   assert.deepEqual(plan(analysis, "crates/rbl-core/src/durable.rs"), { packages: ["rbl-core", "rbxport"] });
   assert.deepEqual(plan(analysis, "Cargo.lock"), { packages: null });
   assert.deepEqual(plan(), { packages: null });
-  assert.deepEqual(cargoUnitArguments(plan(analysis, "Cargo.lock")), [
+  assert.deepEqual(commands(plan(analysis, "Cargo.lock")), [[
     "test", "--locked", "--workspace", "--lib", "--bins",
-  ]);
+  ]]);
 });
 
 test("LINK bridge and protocol changes run the owning crate units and desktop LINK units", () => {
@@ -105,10 +106,15 @@ test("LINK bridge and protocol changes run the owning crate units and desktop LI
     { status: "M", path: "docs/reference/link-testing.md" },
     { status: "M", path: linkBridge },
   ];
-  assert.deepEqual(rustUnitPlan(linkMetadata, changes), {
-    packages: ["rbl-db", "rbl-dbserver", "rbl-link"],
-    scopes: ["link::"],
-  });
+  const focused = rustUnitPlan(linkMetadata, changes);
+  assert.deepEqual(focused, { passes: [
+    { packages: ["rbl-db", "rbl-dbserver", "rbl-link"] },
+    { scopes: ["link::"] },
+  ] });
+  assert.deepEqual(commands(focused), [
+    ["test", "--locked", "-p", "rbl-db", "-p", "rbl-dbserver", "-p", "rbl-link", "--lib", "--bins"],
+    ["test", "--locked", "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", "link::"],
+  ]);
   const mixed = [...changes, { status: "M", path: deviceLibrary }];
   assert.deepEqual(rustUnitPlan(linkMetadata, mixed), {
     packages: ["rbl-db", "rbl-dbserver", "rbl-export", "rbl-link", "rbxport"],
@@ -116,6 +122,12 @@ test("LINK bridge and protocol changes run the owning crate units and desktop LI
   assert.deepEqual(rustUnitPlan(linkMetadata, [...changes, { status: "M", path: "Cargo.lock" }]), {
     packages: null,
   });
+  const withoutMatchingSource = changes.filter(change => change.path !== "crates/rbl-dbserver/src/legacy_cues.rs");
+  assert.deepEqual(rustUnitPlan(linkMetadata, withoutMatchingSource), rustUnitPlan(linkMetadata, mixed));
+  for (const status of ["A", "D", "T"]) {
+    const bridgeChanged = changes.map(change => change.path === linkBridge ? { status, path: linkBridge } : change);
+    assert.deepEqual(rustUnitPlan(linkMetadata, bridgeChanged), rustUnitPlan(linkMetadata, mixed));
+  }
 });
 
 test("NUL-delimited name status preserves paths and rejects ambiguous records", () => {
