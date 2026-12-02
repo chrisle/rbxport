@@ -41,10 +41,24 @@ same verified session. Repeating an unchanged import leaves the counts
 unchanged.
 
 On a USB export without verified history tracking, Import can add fully matched
-sessions to **Histories** while leaving **DJ Play Count** unchanged. A session
-stays on the USB if the two catalogs disagree about the tracks it contains.
-Without verified history tracking, a session also stays on the USB if any of
-its plays cannot be matched.
+sessions to **Histories** while leaving **DJ Play Count** unchanged, and the
+status line says so. Such a USB cannot show whether a session is new, a
+renamed copy of one already imported, or a new session reusing an old one's
+number with the same tracks, so counting its plays could count them twice. A
+session stays on the USB if the two catalogs disagree about the tracks it
+contains. Without verified history tracking, a session also stays on the USB
+if any of its plays cannot be matched.
+
+A USB gets verified history tracking when its first sync is RBXport's SYNC
+and the drive has no files in its `PIONEER`, `.PIONEER` or `Contents`
+folders yet, apart from display settings saved for the USB under **Devices**
+(`PIONEER/DEVSETTING.DAT`). Any other file there, including CDJ/mixer settings
+saved by a player (`MYSETTING.DAT`, `MYSETTING2.DAT`, `DJMMYSETTING.DAT`), means
+the drive is not empty and it does not get the tracking. Later
+RBXport syncs keep the tracking. A USB first written by rekordbox or by an
+RBXport version without history tracking does not gain it from a later sync.
+To have DJ Play Count follow your sets, import the history from such a USB,
+then sync your playlists to an empty USB drive and play from that one.
 
 Like rekordbox, RBXport brings device edits back only when you ask.
 In rekordbox, choose **Update Collection** on the device or use the

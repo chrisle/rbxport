@@ -906,6 +906,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                 : result.settings
                   ? t("{device}: imported {count} CDJ/mixer settings files. Sync gives them to USB devices that have no settings of their own.", { device: device.name, count: result.settings })
                   : t("{device}: no CDJ/mixer settings files found.", { device: device.name }));
+              // So a history that arrived without its plays counted does not
+              // look like a lost play count (#581).
+              if (result.uncountedHistoryPlays) results.push(t("{device}: DJ Play Count was not changed for these entries because this USB has no verified history tracking.", { device: device.name }));
               if (result.warnings?.length) results.push(...result.warnings.map(warning => `${device.name}: ${warning}`));
               for (const history of result.ambiguousHistoryOrder ?? []) {
                 results.push(t("{device}: History ‘{history}’ was left on the USB because the selected USB database has invalid play positions.", { device: device.name, history }));

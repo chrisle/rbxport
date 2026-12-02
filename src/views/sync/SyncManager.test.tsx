@@ -1244,6 +1244,23 @@ it("names a USB history skipped for ambiguous play order", async () => {
   expect(status()).toContain("USB A: History ‘Damaged history’ was left on the USB because the selected USB database has invalid play positions.");
 });
 
+it("says when imported USB history left DJ Play Count unchanged", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: true, importButtonSettings: false });
+  click(box("USB A"));
+  await settle();
+  const note = "USB A: DJ Play Count was not changed for these entries because this USB has no verified history tracking.";
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 3, settings: 0, ratings: 0, skipped: 0, uncountedHistoryPlays: 3 });
+  click(importButton());
+  await settle();
+  expect(status()).toContain("USB A: imported 3 play-history entries.");
+  expect(status()).toContain(note);
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 1, settings: 0, ratings: 0, skipped: 0 });
+  click(importButton());
+  await settle();
+  expect(status()).toContain("USB A: imported 1 play-history entry.");
+  expect(status()).not.toContain(note);
+});
+
 it("reports cleared ratings and a stick with no rating changes", async () => {
   await renderWith({ importButtonCues: false, importButtonHistory: false, importButtonSettings: false, importButtonRatings: true });
   click(box("USB A"));

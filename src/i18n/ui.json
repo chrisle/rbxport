@@ -1771,6 +1771,7 @@
   "{device}: imported {count} play-history entries.",
   "{device}: imported {count} play-history entry.",
   "{device}: History ‘{history}’ was left on the USB because the selected USB database has invalid play positions.",
+  "{device}: DJ Play Count was not changed for these entries because this USB has no verified history tracking.",
   "{device}: imported {count} track rating.",
   "{device}: imported {count} track ratings.",
   "{device}: no CDJ/mixer settings files found.",

@@ -1451,6 +1451,7 @@
   "{device}: imported {count} play-history entry.": "{device}: imported {count} play-history entry.",
   "{device}: imported {count} play-history entries.": "{device}: imported {count} play-history entries.",
   "{device}: History ‘{history}’ was left on the USB because the selected USB database has invalid play positions.": "{device}：歷程記錄「{history}」已保留在 USB 裝置上，因為選取的 USB 資料庫含有無效的播放位置。",
+  "{device}: DJ Play Count was not changed for these entries because this USB has no verified history tracking.": "{device}：此 USB 沒有經過驗證的歷程追蹤，因此這些項目的 DJ播放次數未變更。",
   "{device}: no new play-history entries.": "{device}: no new play-history entries.",
   "{device}: imported {count} track rating.": "{device}: imported {count} track rating.",
   "{device}: imported {count} track ratings.": "{device}: imported {count} track ratings.",
