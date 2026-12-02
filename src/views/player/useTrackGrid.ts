@@ -8,19 +8,19 @@
  * state (tempo, undo, redo, lock) rides along, from the same events, so the
  * beats the waveform draws and the BPM the field prints never disagree.
  *
- * A track without a grid — not analysed, or its file gone — has an empty
- * grid and no state, and the panel greys itself.
+ * A collection track can still report its analysis lock without a beat grid.
  */
 import { useEffect, useState } from "react";
 
 import type { GridState, RowDto } from "@/ipc/types";
 import { getBackend } from "@/ipc/client";
 import { gridSourceKey } from "@/lib/gridEdit";
+import { isCollectionTrack } from "@/lib/locateLoaded";
 import { NO_BEATS, parseBeatGrid, type BeatGrid } from "@/lib/player";
 
 export interface TrackGrid {
   grid: BeatGrid;
-  /** The panel's view of the grid, or `null` while there is none. */
+  /** The panel's grid and lock state, or `null` while unavailable. */
   state: GridState | null;
   /** Replaces the state from a command's own answer, ahead of the refetch. */
   setState: (state: GridState) => void;
@@ -41,7 +41,7 @@ export function useTrackGrid(track: RowDto | null): TrackGrid {
   const [readSource, setReadSource] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!track || !track.analysed) {
+    if (!track || (!track.analysed && (track.deviceSource || !isCollectionTrack(track.id)))) {
       setGrid(NO_BEATS);
       setState(null);
       setGridTrackId(track?.id ?? null);
@@ -60,8 +60,6 @@ export function useTrackGrid(track: RowDto | null): TrackGrid {
       const backend = await getBackend();
       const [bytes, found] = await Promise.all([
         backend.trackBeats(id, track.deviceSource).catch(() => new Uint8Array()),
-        // A track with no grid answers `notFound`; that is a state, not
-        // an error the deck has to show.
         backend.gridState(id, track.deviceSource).catch(() => null),
       ]);
       // The track may have changed while this was in flight.

@@ -59,6 +59,16 @@ it("refreshes the loaded grid and BPM after analysis without reloading the track
   act(() => root.render(null));
   expect(stop).toHaveBeenCalledTimes(1);
 });
+it("reads the registered grid when a collection row still has an old analysis flag", async () => {
+  const row = { ...track, id: "42", analysed: 0 };
+  act(() => root.render(<Probe row={row} />));
+  await settle();
+  expect(gridState).toHaveBeenCalledWith("42", undefined);
+  expect(trackBeats).toHaveBeenCalledWith("42", undefined);
+  expect(latest.state?.beats).toBe(1);
+  expect(Array.from(latest.grid.times)).toEqual([467]);
+});
+
 it("does not let a pre-analysis read overwrite the refreshed grid", async () => {
   let resolveOld!: (value: Uint8Array) => void;
   trackBeats.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }));

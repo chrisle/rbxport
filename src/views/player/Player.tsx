@@ -818,15 +818,17 @@ function gridButton(
         title: `Metronome volume: ${deck.metronomeLevel}. Click to cycle Low → Medium → High.`,
         handlers: { onClick: deck.cycleMetronomeVolume },
       };
-    case "lock":
+    case "lock": {
+      const locked = editor.state?.locked ?? false;
       return {
-        disabled: !editor.hasGrid || deck.readOnly || editor.state?.lockable === false,
+        disabled: !editor.canToggleLock,
         pressed: locked,
         title: t(editor.state?.lockable === false
           ? "Analysis Lock is set on tracks in the collection, not on a device"
           : locked ? "Unlock the beat grid for editing" : "Lock the beat grid so nothing here changes it"),
         handlers: { onClick: editor.toggleLock },
       };
+    }
     default:
       return { disabled: true, pressed: undefined, title: "", handlers: {} };
   }
@@ -936,7 +938,7 @@ export const Player = memo(function Player({
   const grid = nudgePreview ?? savedGrid;
   // The tempo, from the grid where there is one: an edit that changes it
   // reaches here before the browser's row is re-read.
-  const bpmX100 = gridState?.bpmX100 ?? track?.bpmX100 ?? 0;
+  const bpmX100 = gridState && gridState.beats > 0 ? gridState.bpmX100 : track?.bpmX100 ?? 0;
   // The tempo under the playhead, for the GRID panel's field: a grid that
   // changes tempo partway through has to read as the tempo where the edits
   // would land, not as the one it started at. The state's tempo is the first

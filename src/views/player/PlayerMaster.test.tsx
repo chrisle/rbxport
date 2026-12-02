@@ -31,6 +31,67 @@ function flush(update: () => void) {
   return act(() => { update(); return done(); });
 }
 
+it("toggles the collection analysis lock from the GRID padlock without beats", async () => {
+  const backend = createMockBackend({ trackCount: 32, latencyMs: 0, writable: true });
+  const { viewId } = await backend.openView({ source: { kind: "collection" }, sort: "trackNo", descending: false, query: "" });
+  const unanalysed = (await backend.fetchRows(viewId, 0, 32)).find(track => track.analysed === 0);
+  if (!unanalysed) throw new Error("The mock collection needs an unanalysed track");
+  let loadId = 0;
+  let onLoad = (_event: DeckEvent) => {};
+  const gridLock = vi.spyOn(backend.edits, "gridLock");
+  __setBackend({ ...backend, deckState: () => Promise.resolve(emptyTick),
+    deckLoad: (_, _track, id) => { loadId = id; return done(); },
+    onDeckEvent: listener => { onLoad = listener; return () => undefined; },
+  });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("requestAnimationFrame", () => 1);
+  vi.stubGlobal("cancelAnimationFrame", () => undefined);
+  const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  try {
+    await flush(() => root.render(
+      <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: vi.fn(), reset: vi.fn() }}>
+        <Player track={{ ...unanalysed, bpmX100: 12_550 }} />
+      </PreferencesProvider>,
+    ));
+    expect(loadId).toBeGreaterThan(0);
+    await flush(() => onLoad({ deck: "a", loadId, totalFrames: rate * 40, sampleRate: rate, message: null }));
+    await flush(() => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(tab => tab.textContent === "GRID")!.click());
+    const button = host.querySelector<HTMLButtonElement>('button[aria-label="Lock the grid"]')!;
+    const downbeat = host.querySelector<HTMLButtonElement>('button[aria-label="Mark the downbeat here"]')!;
+    expect(button.disabled).toBe(false);
+    expect(downbeat.disabled).toBe(true);
+    const bpm = host.querySelector<HTMLInputElement>('input[aria-label="Grid BPM"]')!;
+    expect(bpm.disabled).toBe(true);
+    expect(bpm.value).toBe("125.50");
+
+    await flush(() => button.click());
+    expect(gridLock).toHaveBeenLastCalledWith(unanalysed.id, true);
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+    expect(await backend.anyAnalysisLocked([unanalysed.id])).toBe(true);
+    expect(downbeat.disabled).toBe(true);
+
+    await flush(() => button.click());
+    expect(gridLock).toHaveBeenLastCalledWith(unanalysed.id, false);
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    expect(await backend.anyAnalysisLocked([unanalysed.id])).toBe(false);
+
+    // The browser context menu uses the same backend operation. Its event
+    // refreshes the loaded deck without applying the command's return value.
+    await act(async () => { await backend.edits.gridLock(unanalysed.id, true); });
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+    expect(downbeat.disabled).toBe(true);
+  } finally {
+    await flush(() => root.unmount());
+    host.remove();
+    canvas.mockRestore();
+    vi.unstubAllGlobals();
+    __setBackend(null);
+  }
+});
+
 it("scopes held and released CUE to the load and promotes it only with PLAY", async () => {
   const backend = createMockBackend({ trackCount: 4 });
   let loadId = 0;

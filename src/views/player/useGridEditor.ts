@@ -30,6 +30,7 @@ export interface GridEditorActions {
   nudging: boolean;
   hasGrid: boolean;
   canEdit: boolean;
+  canToggleLock: boolean;
   fromMs: number | null;
   tapBpmX100: number | null;
   tap: () => void;
@@ -57,6 +58,7 @@ export function useGridEditor(deck: GridEditorDeck): GridEditorActions {
   const playheadMs = useCallback(() => Math.max(0, Math.round(positionMs())), [positionMs]);
   const hasGrid = trackId !== null && state !== null && state.beats > 0;
   const canEdit = hasGrid && !readOnly && !state.locked;
+  const canToggleLock = trackId !== null && state !== null && state.lockable !== false && !deviceSource && !readOnly;
   const [fromMs, setFromMs] = useState<number | null>(null);
   const [taps, setTaps] = useState<number[]>([]);
   const tapsRef = useRef<number[]>([]);
@@ -228,7 +230,9 @@ export function useGridEditor(deck: GridEditorDeck): GridEditorActions {
   const undo = useCallback(() => { if (isCurrent() && hasGrid && !readOnly && trackId !== null) { cancelTaps(); run(edits => deviceSource ? edits.gridUndo(trackId, deckId, deviceSource) : edits.gridUndo(trackId, deckId)); } }, [hasGrid, readOnly, trackId, deckId, deviceSource, run, cancelTaps, isCurrent]);
   const redo = useCallback(() => { if (isCurrent() && hasGrid && !readOnly && trackId !== null) { cancelTaps(); run(edits => deviceSource ? edits.gridRedo(trackId, deckId, deviceSource) : edits.gridRedo(trackId, deckId)); } }, [hasGrid, readOnly, trackId, deckId, deviceSource, run, cancelTaps, isCurrent]);
   const toggleLock = useCallback(() => {
-    if (isCurrent() && hasGrid && !readOnly && trackId !== null && state !== null && state.lockable !== false) { cancelTaps(); run(edits => edits.gridLock(trackId, !state.locked)); }
-  }, [hasGrid, readOnly, trackId, state, cancelTaps, run, isCurrent]);
-  return { state, nudging, hasGrid, canEdit, fromMs, tapBpmX100: tapTempo(taps), tap, mark, shift, stretch, double, halve, adjustAll, adjustFrom, align, setBpm, undo, redo, toggleLock };
+    if (!isCurrent() || !canToggleLock) return;
+    cancelTaps();
+    run(edits => edits.gridLock(trackId, !state.locked));
+  }, [canToggleLock, trackId, state, cancelTaps, run, isCurrent]);
+  return { state, nudging, hasGrid, canEdit, canToggleLock, fromMs, tapBpmX100: tapTempo(taps), tap, mark, shift, stretch, double, halve, adjustAll, adjustFrom, align, setBpm, undo, redo, toggleLock };
 }

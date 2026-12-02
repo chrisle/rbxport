@@ -1736,11 +1736,18 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return gridChanged(track, held, source, source ? undefined : next.bpm);
     },
     gridLock: (track, on) => {
-      const held = gridOf(track);
-      if (!held) return notFound("That track has no beat grid to edit.");
       if (track.startsWith("file:")) return refuse("Analysis Lock is set on a track in the collection, not on a device.");
-      held.locked = on;
-      return gridChanged(track, held, undefined, all.find((r) => r.id === track)?.bpmX100);
+      const row = all.find((r) => r.id === track);
+      if (!row) return notFound("That track is not in the library.");
+      if (on) analysisLocks.add(track);
+      else analysisLocks.delete(track);
+      const held = gridOf(track);
+      if (held) {
+        held.locked = on;
+        return gridChanged(track, held, undefined, row.bpmX100);
+      }
+      for (const listener of gridListeners) listener(track);
+      return wait(analysisLockOnlyState(track));
     },
   };
 
@@ -1761,6 +1768,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     locked: boolean;
   }
   const gridStore = new Map<string, HeldGrid>();
+  const analysisLocks = new Set<string>();
+  const analysisLockOnlyState = (trackId: string): GridState => ({
+    bpmX100: 0, beats: 0, canUndo: false, canRedo: false, locked: analysisLocks.has(trackId), lockable: true,
+  });
   const gridListeners = new Set<(trackId: string) => void>();
   const deviceListeners = new Set<() => void>();
   const analysisListeners = new Set<(trackId: string) => void>();
@@ -1782,7 +1793,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     for (let n = 0; n < count; n++) {
       beats.push({ number: (n % 4) + 1, tempoX100: row.bpmX100, timeMs: Math.round(n * beatMs) });
     }
-    const made = { trackId, beats, durationMs: row.durationSec * 1000, undo: [], redo: [], locked: false };
+    const made = { trackId, beats, durationMs: row.durationSec * 1000, undo: [], redo: [], locked: !source && analysisLocks.has(trackId) };
     gridStore.set(key, made);
     return made;
   };
@@ -2463,11 +2474,12 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       });
       return wait(bytes);
     },
-    anyAnalysisLocked: (ids) => wait(ids.some(id => gridStore.get(gridSourceKey(id))?.locked === true)),
+    anyAnalysisLocked: (ids) => wait(ids.some(id => analysisLocks.has(id))),
     gridState: (trackId, source) => {
       const held = gridOf(trackId, source);
-      if (!held) return notFound("That track has no beat grid.");
-      return wait(gridStateOf(held, trackId));
+      if (held) return wait(gridStateOf(held, trackId));
+      if (!source && all.some(row => row.id === trackId)) return wait(analysisLockOnlyState(trackId));
+      return notFound("That track has no beat grid.");
     },
 
     // The memory cue and the row's own hot cues, so the player's markers and
@@ -3247,7 +3259,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const index = Number.parseInt(trackId, 10) - 100000;
       const row = all[index];
       if (!row) return Promise.reject(new Error("That track is not in the library."));
-      if (gridOf(trackId)?.locked) return Promise.reject(new Error("This track's analysis is locked. Unlock it to analyze."));
+      if (analysisLocks.has(trackId)) return Promise.reject(new Error("This track's analysis is locked. Unlock it to analyze."));
       if (settings && !settings.bpmGrid && !settings.key) return Promise.reject(new Error("Select BPM / Grid or KEY to analyze."));
       // Every seventh track fails, so the failure path is exercised too.
       if (index % 7 === 6) {

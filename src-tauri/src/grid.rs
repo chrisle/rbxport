@@ -416,6 +416,25 @@ pub(crate) fn state_with(editor: &GridEditor, library: &Library, share: &Path, t
     Ok(editor.state_for(track, &beats))
 }
 
+// A collection track's analysis lock lives in its row and still applies when
+// its beat grid is absent or unreadable. Grid edits keep using state_with.
+fn collection_grid_state(editor: &GridEditor, library: &Library, share: &Path, track: &str,
+    registered: Option<&str>) -> AppResult<GridStateDto> {
+    match state_with(editor, library, share, track, registered) {
+        Err(error) if error.kind == ErrorKind::NotFound && library.row_of(track).is_some() => Ok(GridStateDto {
+            bpm_x100: 0,
+            beats: 0,
+            can_undo: false,
+            can_redo: false,
+            undo_label: None,
+            redo_label: None,
+            locked: editor.is_locked(track),
+            lockable: true,
+        }),
+        result => result,
+    }
+}
+
 /// Applies one action to a track's grid: the files, the history and, through
 /// `set_bpm`, the database row when the tempo changed.
 ///
@@ -959,7 +978,7 @@ pub async fn grid_state(
     let registered = state.registered_analysis(&track);
     let editor = Arc::clone(&editor);
     blocking("grid_state", move || {
-        let mut result = state_with(&editor, &library, &location.share_root, &track, registered.as_deref())?;
+        let mut result = collection_grid_state(&editor, &library, &location.share_root, &track, registered.as_deref())?;
         result.locked |= database_locked(&location, &track)?;
         Ok(result)
     }).await
@@ -1051,8 +1070,24 @@ fn selected_analysis_locked(db: &rusqlite::Connection, tracks: &[String]) -> Res
     Ok(locked)
 }
 
-/// Locks or unlocks a track's grid. Nothing in the library changes: see the
-/// module docs for where the lock lives.
+fn set_collection_analysis_lock(
+    state: &AppState, editor: &GridEditor, track: &str, on: bool,
+) -> AppResult<GridStateDto> {
+    if state.device_assets(track).is_some() {
+        return Err(AppError::new(ErrorKind::ReadOnly, "Analysis Lock is set on a track in the collection, not on a device."));
+    }
+    let library = state.library()?;
+    let location = state.location()?;
+    let registered = state.registered_analysis(track);
+    let _gate = state.edit_gate.lock();
+    let mut result = collection_grid_state(editor, &library, &location.share_root, track, registered.as_deref())?;
+    state.write(|writer| writer.set_analysis_lock(track, on)).map_err(write_error)?;
+    editor.set_locked(track, false)?;
+    result.locked = on;
+    Ok(result)
+}
+
+/// Locks or unlocks a collection track's analysis in its library row.
 #[tauri::command]
 pub async fn grid_lock<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -1061,23 +1096,10 @@ pub async fn grid_lock<R: tauri::Runtime>(
     track: String,
     on: bool,
 ) -> AppResult<GridStateDto> {
-    if state.device_assets(&track).is_some() {
-        return Err(AppError::new(ErrorKind::ReadOnly, "Analysis Lock is set on a track in the collection, not on a device."));
-    }
-    let library = state.library()?;
-    let location = state.location()?;
-    let registered = state.registered_analysis(&track);
     let editor = Arc::clone(&editor);
     let state = Arc::clone(&state);
     let changed = track.clone();
-    let result = blocking("grid_lock", move || {
-        let _gate = state.edit_gate.lock();
-        state.write(|writer| writer.set_analysis_lock(&track, on)).map_err(write_error)?;
-        editor.set_locked(&track, false)?;
-        let mut result = state_with(&editor, &library, &location.share_root, &track, registered.as_deref())?;
-        result.locked = database_locked(&location, &track)?;
-        Ok(result)
-    }).await?;
+    let result = blocking("grid_lock", move || set_collection_analysis_lock(&state, &editor, &track, on)).await?;
     let _ = tauri::Emitter::emit(&app, "grid:changed", &changed);
     Ok(result)
 }
@@ -1194,6 +1216,26 @@ mod tests {
         state.set_library(library, false, db.schema().db_version, 0, f.location.clone());
         crate::backups::create(&state).unwrap();
         state
+    }
+
+    #[test]
+    fn analysis_lock_updates_collection_rows_without_a_beat_grid() {
+        let f = open();
+        let track = Fixture::track();
+        fixture::set_analysis_path(&f.location, 1, "").unwrap();
+        let state = app_state(&f);
+        let library = state.library().unwrap();
+        assert_eq!(state_with(&f.editor, &library, &f.location.share_root, &track, None).unwrap_err().kind, ErrorKind::NotFound);
+        for on in [true, false] {
+            let result = set_collection_analysis_lock(&state, &f.editor, &track, on).unwrap();
+            assert_eq!(result.beats, 0);
+            assert_eq!(result.locked, on);
+            assert!(result.lockable);
+            assert!(!result.can_undo && !result.can_redo);
+            assert_eq!(database_locked(&f.location, &track).unwrap(), on);
+        }
+        let error = set_collection_analysis_lock(&state, &f.editor, "missing", true).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
     }
 
     #[test]
