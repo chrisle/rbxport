@@ -182,6 +182,74 @@ fn ordinary_audio_path(
     Err(ExportError::Conflict("No free name for ordinary audio".into()))
 }
 
+fn source_is_destination(destination: &Path, source: &Path) -> bool {
+    if let (Ok(destination), Ok(source)) = (destination.canonicalize(), source.canonicalize()) {
+        return source.starts_with(destination);
+    }
+    // The failed media may not be able to resolve the original pathname.
+    source.strip_prefix(destination).is_ok_and(|relative| {
+        relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+    })
+}
+
+fn source_io_error(error: std::io::Error, on_destination: bool) -> ExportError {
+    if !on_destination {
+        ExportError::AudioSourceIo(error)
+    } else if !super::is_usb_media_io(&error) && is_device_gone(&error) {
+        ExportError::DeviceGone
+    } else {
+        ExportError::Io(error)
+    }
+}
+
+fn failed_source_preparation<T>(
+    destination: &Path,
+    source: &Path,
+    previously_exported: bool,
+    error: ExportError,
+) -> Result<AudioPreparation<T>> {
+    match error {
+        ExportError::Io(error) => {
+            let media_failure = super::is_usb_media_io(&error) || is_device_gone(&error);
+            let on_destination = source_is_destination(destination, source);
+            if previously_exported || (on_destination && media_failure)
+                || error.kind() == std::io::ErrorKind::StorageFull
+            {
+                return Err(source_io_error(error, on_destination));
+            }
+            Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}")))
+        }
+        error if previously_exported || matches!(error, ExportError::Cancelled) => Err(error),
+        error => Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}"))),
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceFaultPoint {
+    Metadata,
+    Probe,
+    Hash,
+    CurrentHash,
+}
+
+#[cfg(all(test, any(unix, windows)))]
+thread_local! {
+    static SOURCE_FAULT: std::cell::RefCell<Option<(PathBuf, SourceFaultPoint)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, any(unix, windows)))]
+fn inject_source_fault(path: &Path, point: SourceFaultPoint) -> std::io::Result<()> {
+    SOURCE_FAULT.with_borrow_mut(|fault| {
+        if fault.as_ref().is_some_and(|(source, expected)| source == path && *expected == point) {
+            fault.take();
+            return Err(std::io::Error::from_raw_os_error(super::USB_MEDIA_FAILURE_CODES[0]));
+        }
+        Ok(())
+    })
+}
+
 /// Reserve the final audio and analysis names in input order. Keep read
 /// failures as explicit outcomes so the caller retains its reporting order.
 #[allow(
@@ -216,7 +284,12 @@ pub(super) fn prepare(
     // to that stick with it (#317). rekordbox's export never revisits a
     // device track it was not given, so it leaves such a row in place.
     let mut absent = false;
-    let (size, modified) = match std::fs::metadata(&track.source_path) {
+    let metadata = || -> std::io::Result<std::fs::Metadata> {
+        #[cfg(all(test, any(unix, windows)))]
+        inject_source_fault(&track.source_path, SourceFaultPoint::Metadata)?;
+        std::fs::metadata(&track.source_path)
+    };
+    let (size, modified) = match metadata() {
         Ok(meta) => source_stamp(&meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && preserved => {
             tracing::warn!(title = %track.title, path = %track.source_path.display(), "device track kept without its audio file");
@@ -235,8 +308,7 @@ pub(super) fn prepare(
         {
             return Ok(AudioPreparation::Missing);
         }
-        Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
-        Err(e) => return Err(e.into()),
+        Err(error) => return Err(source_io_error(error, source_is_destination(destination, &track.source_path))),
     };
 
     // Reconciliation may carry unrelated device tracks alongside this
@@ -244,21 +316,22 @@ pub(super) fn prepare(
     let conversion = compatibility
         .filter(|_| !track.device.as_ref().is_some_and(|d| d.preserve))
         .map(CompatibilityFormat::audio);
-    let conversion = match conversion {
-        Some(target) => match cache.map_or_else(
-            || {
-                rbl_audio::compatibility::needs_conversion(&track.source_path)
-                    .map_err(|e| std::io::Error::other(e.to_string()).into())
-            },
+    let probe = || {
+        #[cfg(all(test, any(unix, windows)))]
+        inject_source_fault(&track.source_path, SourceFaultPoint::Probe)?;
+        cache.map_or_else(
+            || rbl_audio::compatibility::needs_conversion(&track.source_path).map_err(|error| match error {
+                rbl_audio::AudioError::Io(error) => ExportError::Io(error),
+                error => std::io::Error::other(error.to_string()).into(),
+            }),
             |cache| cache.needs_conversion(&track.source_path),
-        ) {
+        )
+    };
+    let conversion = match conversion {
+        Some(target) => match probe() {
             Ok(true) => Some(target),
             Ok(false) => None,
-            Err(e) => {
-                return Ok(AudioPreparation::Failed(format!(
-                    "Could not read the audio: {e}"
-                )));
-            }
+            Err(error) => return failed_source_preparation(destination, &track.source_path, previous.is_some(), error),
         },
         None => None,
     };
@@ -498,25 +571,18 @@ pub(super) fn inspect(
         } else if conversion.is_some() && !preview {
             match inspected_source_hashes.get(&key).map_or_else(
                 || {
+                    #[cfg(all(test, any(unix, windows)))]
+                    inject_source_fault(&track.source_path, SourceFaultPoint::Hash)?;
                     cache.map_or_else(
-                        || file_hash_cancellable(&track.source_path, cancelled),
-                        |cache| {
-                            cache
-                                .source_hash(&track.source_path, cancelled)
-                                .map_err(std::io::Error::other)
-                        },
+                        || file_hash_cancellable(&track.source_path, cancelled).map_err(ExportError::Io),
+                        |cache| cache.source_hash(&track.source_path, cancelled),
                     )
                 },
                 |hash| Ok(*hash),
             ) {
                 Ok(hash) => hash,
-                Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
-                Err(e) if e.kind() == std::io::ErrorKind::StorageFull => return Err(e.into()),
-                Err(e) => {
-                    return Ok(AudioPreparation::Failed(format!(
-                        "Could not read the audio: {e}"
-                    )));
-                }
+                Err(_) if cancelled() => return Err(ExportError::Cancelled),
+                Err(error) => return failed_source_preparation(destination, &track.source_path, previous_entry.is_some(), error),
             }
         } else {
             0
@@ -547,7 +613,21 @@ pub(super) fn inspect(
                 inspected_source_hashes
                     .get(&key)
                     .copied()
-                    .map_or_else(|| file_hash_cancellable(&track.source_path, cancelled), Ok)?,
+                    .map_or_else(
+                        || {
+                            #[cfg(all(test, any(unix, windows)))]
+                            inject_source_fault(&track.source_path, SourceFaultPoint::CurrentHash)?;
+                            file_hash_cancellable(&track.source_path, cancelled)
+                        },
+                        Ok,
+                    )
+                    .map_err(|error| {
+                        if cancelled() {
+                            ExportError::Cancelled
+                        } else {
+                            source_io_error(error, source_is_destination(destination, &track.source_path))
+                        }
+                    })?,
             )
         } else {
             None
@@ -661,15 +741,17 @@ pub(super) fn batch(
                 audio_reservations.remove(&key);
             }
         }
+        let old = recorded
+            .get(&super::track_key(track.id, &track.source_path.to_string_lossy()))
+            .copied();
         let prepared = if let Some(error) = &track.preparation_error {
+            // The exporter skips these warnings before it checks the prepared
+            // entry. Stop here while the previous generation is still live.
+            if old.is_some() {
+                return Err(ExportError::AudioSourceIo(std::io::Error::other(error.clone())));
+            }
             Ok(AudioPreparation::Failed(error.clone()))
         } else {
-            let old = recorded
-                .get(&super::track_key(
-                    track.id,
-                    &track.source_path.to_string_lossy(),
-                ))
-                .copied();
             let in_place_path = in_place_paths.get(index).and_then(Option::as_deref);
             let adopted_path = adopted_paths.get(index).and_then(Option::as_deref);
             prepare(
@@ -955,6 +1037,118 @@ pub(super) fn preflight(
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn late_source_identity_prefers_the_canonical_volume() {
+        let local = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let local_audio = local.path().join("audio.wav");
+        let destination_audio = destination.path().join("audio.wav");
+        std::fs::write(&local_audio, b"local").unwrap();
+        std::fs::write(&destination_audio, b"destination").unwrap();
+        let local_alias = destination.path().join("local-link.wav");
+        std::os::unix::fs::symlink(&local_audio, &local_alias).unwrap();
+        let destination_alias = local.path().join("device-link.wav");
+        std::os::unix::fs::symlink(&destination_audio, &destination_alias).unwrap();
+        assert!(!source_is_destination(destination.path(), &local_alias));
+        assert!(source_is_destination(destination.path(), &destination_alias));
+        assert!(source_is_destination(destination.path(), &destination.path().join("unavailable.wav")));
+        assert!(!source_is_destination(destination.path(), &destination.path().join("../unavailable.wav")));
+    }
+
+    #[cfg(any(unix, windows))]
+    fn late_source_failure_preserves_the_existing_export(point: SourceFaultPoint) {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let local_cache = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let cache = cache::PreparationCache::new(local_cache.path().to_owned());
+        let fixture = include_bytes!("../../rbl-audio/tests/fixtures/stereo-96k.flac");
+        let tracks = [(1, "Previous track", "previous.flac"), (2, "New track", "new.flac")].map(|(id, title, file)| {
+            let source_path = source.path().join(file);
+            std::fs::write(&source_path, fixture).unwrap();
+            SourceTrack { id, title: title.into(), source_path, ..Default::default() }
+        });
+        let playlist = |count| super::super::SourcePlaylist {
+            id: 1, name: "Selected".into(), track_indices: (0..count).collect(), ..Default::default()
+        };
+        let sync = super::super::SyncSource { db_id: 42, ..Default::default() };
+        let ordinary = point == SourceFaultPoint::CurrentHash;
+        let options = super::super::ExportOptions { cache: Some(&cache), sync: Some(&sync),
+            compatibility: (!ordinary).then_some(CompatibilityFormat::Wav), ..Default::default() };
+        let initial = super::super::ExportOptions { compatibility: None, ..options };
+        let report = super::super::export_with_options(root, &tracks[..1], &[playlist(1)], &[], &initial, &mut |_| {}).unwrap();
+        assert_eq!(report.tracks, 1);
+        let manifest = super::super::Manifest::load(root).unwrap();
+        let recorded_audio = under(root, &manifest.tracks[0].audio);
+        if ordinary {
+            // A device-side timestamp change needs fresh verification of both
+            // copies, even though the collection's source bytes are unchanged.
+            std::fs::File::options().write(true).open(&recorded_audio).unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+                .unwrap();
+        }
+        let previous_bytes = [
+            recorded_audio,
+            super::super::Manifest::path(root),
+            root.join("PIONEER/rekordbox/export.pdb"),
+            root.join("PIONEER/rekordbox/exportLibrary.db"),
+        ].map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        });
+
+        // Reconciliation and its earlier compatibility precheck have already
+        // succeeded when the production placement callback reports this track.
+        let mut armed = false;
+        let result = super::super::export_with_options(root, &tracks, &[playlist(2)], &[], &options, &mut |event| {
+            if !armed && event.stage == "planning" && event.title == tracks[0].title {
+                SOURCE_FAULT.with_borrow_mut(|fault| *fault = Some((tracks[0].source_path.clone(), point)));
+                armed = true;
+            }
+        });
+        assert!(armed && SOURCE_FAULT.with_borrow(Option::is_none), "{point:?}");
+        assert!(matches!(result, Err(ExportError::AudioSourceIo(ref error))
+            if error.raw_os_error() == Some(super::super::USB_MEDIA_FAILURE_CODES[0])), "{point:?} {result:?}");
+        for (path, bytes) in previous_bytes {
+            assert_eq!(std::fs::read(path).unwrap(), bytes, "{point:?}");
+        }
+        let verification = super::super::verify(root).unwrap();
+        assert!(verification.is_ok());
+        assert_eq!(verification.playlist_entries, 1);
+        assert!(!super::super::recovery_pending(root));
+
+        let retried = super::super::export_with_options(root, &tracks, &[playlist(2)], &[], &options, &mut |_| {}).unwrap();
+        assert_eq!(retried.tracks, 2);
+        assert_eq!(retried.converted, if ordinary { 0 } else { 2 });
+        assert_eq!(super::super::verify(root).unwrap().playlist_entries, 2);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn late_source_metadata_failure_preserves_previous_export() {
+        late_source_failure_preserves_the_existing_export(SourceFaultPoint::Metadata);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn late_source_probe_failure_preserves_previous_export() {
+        late_source_failure_preserves_the_existing_export(SourceFaultPoint::Probe);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn late_source_hash_failure_preserves_previous_export() {
+        late_source_failure_preserves_the_existing_export(SourceFaultPoint::Hash);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn late_source_recheck_failure_preserves_previous_export() {
+        late_source_failure_preserves_the_existing_export(SourceFaultPoint::CurrentHash);
+    }
+
     fn overlap(bytes: u64) -> OverlapSpace {
         OverlapSpace {
             allocated: bytes,

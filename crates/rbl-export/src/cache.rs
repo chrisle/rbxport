@@ -339,7 +339,10 @@ impl PreparationCache {
             probe.properties
         } else {
                 incremental::count(false, false, true);
-                let properties = rbl_audio::compatibility::inspect(source).map_err(|e| std::io::Error::other(e.to_string()))?;
+                let properties = rbl_audio::compatibility::inspect(source).map_err(|error| match error {
+                    rbl_audio::AudioError::Io(error) => error,
+                    error => std::io::Error::other(error.to_string()),
+                })?;
                 if incremental::revision_fresh(source)?.as_ref() != Some(&revision) { return Err(ExportError::Conflict("Source changed during inspection".into())); }
                 properties
         };

@@ -2557,16 +2557,16 @@ fn sync_error(e: &rbl_export::ExportError) -> AppError {
 fn export_media_failed(error: &rbl_export::ExportError) -> bool {
     use rbl_export::{ExportError, PublicationError};
     match error {
-        ExportError::Io(io) => media_failure_source(io),
+        ExportError::Io(io) => rbl_export::is_usb_media_io(io),
         // The exporter also uses this for a read or write failure on media
         // that is still mounted. The caller checks for a disconnected USB.
         ExportError::DeviceGone => true,
         ExportError::Publication(error) => match error {
             PublicationError::CommitRecoveryRequired { cause, rollback } => {
-                media_failure_source(cause) || media_failure_source(rollback)
+                rbl_export::is_usb_media_io(cause) || rbl_export::is_usb_media_io(rollback)
             }
             PublicationError::VerificationRecoveryRequired { cause, rollback } => {
-                export_media_failed(cause) || media_failure_source(rollback)
+                export_media_failed(cause) || rbl_export::is_usb_media_io(rollback)
             }
             PublicationError::PreviousLibraryRestored(cause) => export_media_failed(cause),
         },
@@ -2584,46 +2584,9 @@ const MEDIA_FAILED: &str = "An error occurred while exporting: the USB drive cou
     The drive may be failing, or it lost power for a moment. Copy anything you need off it and check it with \
     Disk Utility First Aid (Mac) or Error checking (Windows) before syncing to it again.";
 
-#[cfg(unix)]
-const MEDIA_FAILURE_CODES: &[i32] = &[5];
-#[cfg(windows)]
-const MEDIA_FAILURE_CODES: &[i32] = &[23, 483, 1117];
-#[cfg(not(any(unix, windows)))]
-const MEDIA_FAILURE_CODES: &[i32] = &[];
-
-/// EIO on Unix, or CRC, device hardware and I/O device errors on Windows.
-/// Recovery errors may contain arbitrary file names, so check the actual
-/// error sources and the narrowly formatted tempfile error.
-fn media_failure_source(error: &std::io::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(inner) = source {
-        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
-            if io.raw_os_error().is_some_and(|code| MEDIA_FAILURE_CODES.contains(&code)) {
-                return true;
-            }
-            source = io.get_ref().map(|inner| inner as _);
-        } else {
-            source = inner.source();
-            // tempfile's opaque leaf exposes the OS error only at the
-            // start of "<OS error> at path <quoted path>". Never scan the path.
-            if source.is_none() {
-                let text = inner.to_string();
-                if MEDIA_FAILURE_CODES.iter().any(|&code| {
-                    let os_error = std::io::Error::from_raw_os_error(code).to_string();
-                    text.strip_prefix(&os_error)
-                        .is_some_and(|tail| tail.starts_with(" at path \"") && tail.ends_with('"'))
-                }) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Older export errors may have only the OS text after losing their source.
 fn media_failed(error: &std::io::Error) -> bool {
-    if media_failure_source(error) { return true; }
+    if rbl_export::is_usb_media_io(error) { return true; }
     // A filename can contain an OS-looking code. When the actual I/O kind
     // says this is a collision, permission or other definite non-media
     // failure, do not let that path turn the text fallback into evidence.
@@ -2635,7 +2598,7 @@ fn media_failed(error: &std::io::Error) -> bool {
         return false;
     }
     let text = error.to_string();
-    MEDIA_FAILURE_CODES.iter().any(|code| text.contains(&format!("(os error {code})")))
+    rbl_export::USB_MEDIA_FAILURE_CODES.iter().any(|code| text.contains(&format!("(os error {code})")))
 }
 
 #[allow(clippy::too_many_arguments, reason = "export options and independent progress/cancellation callbacks")]
@@ -5713,6 +5676,16 @@ mod tests {
         #[cfg(any(unix, windows))]
         assert!(super::media_failed(&std::io::Error::new(std::io::ErrorKind::AlreadyExists,
             std::io::Error::from_raw_os_error(media_code))));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_cached_audio_read_failure_does_not_blame_the_usb() {
+        let code = rbl_export::USB_MEDIA_FAILURE_CODES[0];
+        let source = rbl_export::ExportError::AudioSourceIo(std::io::Error::from_raw_os_error(code));
+        let destination = rbl_export::ExportError::Io(std::io::Error::from_raw_os_error(code));
+        assert_eq!(super::sync_error(&source).message, source.to_string());
+        assert_eq!(super::sync_error(&destination).message, super::MEDIA_FAILED);
     }
 
     #[cfg(unix)]

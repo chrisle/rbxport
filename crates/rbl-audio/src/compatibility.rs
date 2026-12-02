@@ -17,6 +17,19 @@ use symphonia::core::{
     probe::Hint,
 };
 
+/// Which side of a streaming conversion failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConversionError {
+    #[error(transparent)]
+    Source(#[from] AudioError),
+    #[error(transparent)]
+    Destination(#[from] std::io::Error),
+    #[error("Compatibility conversion cancelled")]
+    Cancelled,
+}
+
+type ConversionResult<T> = std::result::Result<T, ConversionError>;
+
 pub const RATE: u32 = 44_100;
 const CHUNK: usize = 1024;
 
@@ -164,7 +177,7 @@ struct Output {
     bytes_written: u64,
 }
 impl Output {
-    fn new(path: &Path, format: Format, byte_limit: Option<u64>) -> Result<Self> {
+    fn new(path: &Path, format: Format, byte_limit: Option<u64>) -> ConversionResult<Self> {
         // create_new also prevents accidentally overwriting a source path.
         let mut file = BufWriter::new(File::options().write(true).create_new(true).open(path)?);
         let encoder = if format == Format::Mp3 {
@@ -212,7 +225,7 @@ impl Output {
         }
         Ok(())
     }
-    fn write(&mut self, left: &[f32], right: &[f32]) -> Result<()> {
+    fn write(&mut self, left: &[f32], right: &[f32]) -> ConversionResult<()> {
         self.bytes.clear();
         if let Some(encoder) = &mut self.encoder {
             self.bytes
@@ -227,7 +240,7 @@ impl Output {
                 Format::Mp3 => (0, "converted PCM exceeds its container limit"),
             };
             if (self.frames + left.len() as u64) * 4 > u64::from(u32::MAX - overhead) {
-                return Err(error(message));
+                return Err(error(message).into());
             }
             for (&l, &r) in left.iter().zip(right) {
                 for sample in [l, r] {
@@ -248,9 +261,9 @@ impl Output {
         self.frames += left.len() as u64;
         Ok(())
     }
-    fn finish(mut self) -> Result<u64> {
+    fn finish(mut self) -> ConversionResult<u64> {
         if self.frames == 0 {
-            return Err(error("decoded no audio samples"));
+            return Err(error("decoded no audio samples").into());
         }
         if let Some(encoder) = &mut self.encoder {
             self.bytes.clear();
@@ -303,7 +316,7 @@ impl Output {
                     self.file.write_all(&0_u32.to_be_bytes())?;
                     self.file.write_all(&0_u32.to_be_bytes())?;
                 }
-                Format::Mp3 => return Err(error("MP3 encoder did not initialize")),
+                Format::Mp3 => return Err(error("MP3 encoder did not initialize").into()),
             }
         }
         self.file.flush()?;
@@ -335,6 +348,20 @@ pub fn convert_observed(source: &Path, destination: &Path, target: Format, progr
 /// before each encoded packet is written, including the final MP3 flush.
 #[allow(clippy::too_many_lines, reason = "linear streaming decode and resample loop")]
 pub fn convert_observed_limited(source: &Path, destination: &Path, target: Format, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<u64> {
+    convert_classified(source, destination, target, byte_limit, progress).map_err(|failure| match failure {
+        ConversionError::Source(error) => error,
+        ConversionError::Destination(error) => AudioError::Io(error),
+        ConversionError::Cancelled => error("Compatibility conversion cancelled"),
+    })
+}
+
+/// Convert into the export stage while retaining which side produced an error.
+pub fn convert_observed_classified(source: &Path, destination: &Path, target: Format, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
+    convert_classified(source, destination, target, None, progress)
+}
+
+#[allow(clippy::too_many_lines, reason = "linear streaming decode and resample loop")]
+fn convert_classified(source: &Path, destination: &Path, target: Format, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
     let (mut format, _) = open(source)?;
     let track = format.default_track().ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
@@ -349,7 +376,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
         .channels
         .map(symphonia::core::audio::Channels::count);
     if rate == 0 {
-        return Err(error("unknown sample rate"));
+        return Err(error("unknown sample rate").into());
     }
     let mut decoder = symphonia::default::get_codecs()
         .make(params, &DecoderOptions::default())
@@ -365,7 +392,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
     let mut input_frames = 0_u64;
     loop {
         if !progress(input_frames * 1000 / u64::from(rate), expected_frames.map(|n| n * 1000 / u64::from(rate))) {
-            return Err(error("Compatibility conversion cancelled"));
+            return Err(ConversionError::Cancelled);
         }
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -374,7 +401,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
             {
                 break
             }
-            Err(e) => return Err(error(e)),
+            Err(e) => return Err(error(e).into()),
         };
         if packet.track_id() != track_id {
             continue;
@@ -383,12 +410,10 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
         let frame_channels = audio.spec().channels.count();
         let channels = *channels.get_or_insert(frame_channels);
         if !matches!(channels, 1 | 2) {
-            return Err(error(
-                "compatibility conversion requires mono or stereo audio",
-            ));
+            return Err(error("compatibility conversion requires mono or stereo audio").into());
         }
         if audio.spec().rate != rate || frame_channels != channels {
-            return Err(error("audio format changed mid-track"));
+            return Err(error("audio format changed mid-track").into());
         }
         let mut samples = SampleBuffer::<f32>::new(audio.capacity() as u64, *audio.spec());
         samples.copy_interleaved_ref(audio);
@@ -419,7 +444,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
         }
     }
     if expected_frames.is_some_and(|expected| input_frames != expected) {
-        return Err(error("audio ended before its declared length"));
+        return Err(error("audio ended before its declared length").into());
     }
     if let Some(resampler) = &mut resampler {
         let target_frames = input_frames * u64::from(RATE) / u64::from(rate);
@@ -441,7 +466,7 @@ fn emit(
     samples: &[Vec<f32>],
     delay: &mut usize,
     target_frames: u64,
-) -> Result<()> {
+) -> ConversionResult<()> {
     let skip = (*delay).min(samples[0].len());
     *delay -= skip;
     let count = (samples[0].len() - skip).min(target_frames.saturating_sub(output.frames) as usize);
@@ -457,6 +482,44 @@ mod tests {
     use super::*;
     fn fixture() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stereo-96k.flac")
+    }
+
+    #[test]
+    fn classified_conversion_distinguishes_source_destination_and_cancel() {
+        let scratch = tempfile::tempdir().unwrap();
+        let destination = scratch.path().join("output.wav");
+        let source = scratch.path().join("missing.flac");
+        let convert = |source: &Path, progress: &mut dyn FnMut(u64, Option<u64>) -> bool| {
+            convert_observed_classified(source, &destination, Format::Wav, progress)
+        };
+        assert!(matches!(convert(&source, &mut |_, _| true),
+            Err(ConversionError::Source(AudioError::Io(error))) if error.kind() == std::io::ErrorKind::NotFound));
+        assert!(!destination.exists());
+
+        std::fs::write(&destination, b"keep this file").unwrap();
+        assert!(matches!(convert(&fixture(), &mut |_, _| true),
+            Err(ConversionError::Destination(error)) if error.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep this file");
+
+        std::fs::remove_file(&destination).unwrap();
+        assert!(matches!(convert(&fixture(), &mut |_, _| false), Err(ConversionError::Cancelled)));
+    }
+
+    #[test]
+    fn finished_conversion_reports_destination_write_failure() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut output = Output {
+            file: BufWriter::new(File::open(file.path()).unwrap()),
+            format: Format::Wav,
+            encoder: None,
+            bytes: Vec::new(),
+            frames: 0,
+            byte_limit: None,
+            bytes_written: 44,
+        };
+        output.write(&[0.0], &[0.0]).unwrap();
+        assert!(matches!(output.finish(), Err(ConversionError::Destination(_))));
+        assert!(std::fs::read(file.path()).unwrap().is_empty());
     }
 
     #[test]
