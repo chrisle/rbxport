@@ -234,6 +234,26 @@ fn extended_cue_entry(cue: &ExtendedCue, previous: Option<u16>, next: Option<u16
     e
 }
 
+/// The colour overview readers start the columns immediately after the
+/// fixed header and require a nonzero count of complete columns.
+pub(crate) fn complete_colour_preview(section: &Section) -> bool {
+    let (stride, header_size) = match &section.tag.0 {
+        b"PWV4" => (6, 12),
+        b"PWV6" => (3, 8),
+        _ => return false,
+    };
+    if section.header.len() != header_size || section.waveform_stride() != Some(stride) {
+        return false;
+    }
+    let Ok(count) = section.header[4..8].try_into().map(u32::from_be_bytes) else {
+        return false;
+    };
+    usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(stride as usize))
+        .is_some_and(|required| required != 0 && required <= section.payload.len())
+}
+
 /// The sections a track's blobs are built from, read once per file.
 pub struct Analysis<'a> {
     pub dat: Option<&'a Anlz>,
@@ -270,6 +290,13 @@ impl Analysis<'_> {
             b"DAT" => self.dat?,
             _ => return None,
         };
-        Some(tag_blob(file.section(fourcc)?))
+        let section = file.section(fourcc)?;
+        if matches!((fourcc, extension), (b"PWV4", b"EXT") | (b"PWV6", b"2EX"))
+            && !section.payload.is_empty()
+            && !complete_colour_preview(section)
+        {
+            return None;
+        }
+        Some(tag_blob(section))
     }
 }

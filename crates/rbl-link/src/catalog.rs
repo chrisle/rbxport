@@ -206,8 +206,10 @@ impl Preview {
             Self::Rgb => b"PWV4",
             Self::ThreeBand => b"PWV6",
         };
-        file.and_then(|file| file.waveform(tag))
-            .is_some_and(|(_, columns)| !columns.is_empty())
+        file.and_then(|file| file.section(tag)).is_some_and(|section| {
+            !section.payload.is_empty()
+                && (self == Self::Mono || blobs::complete_colour_preview(section))
+        })
     }
 
     fn prefer_usable(
@@ -3348,6 +3350,120 @@ mod tests {
                 assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), Some(blobs::waveform_preview_blob(&[9], &[])));
             }
         }
+    }
+
+    #[test]
+    fn playlist_colour_previews_retry_incomplete_geometry_at_the_same_path() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        const CONTEXT: u32 = 0x0101_0301;
+        let root = tempfile::tempdir().unwrap();
+        let mut library = library_from(&[
+            TestTrack { id: 10, ..TestTrack::default() },
+            TestTrack { id: 20, ..TestTrack::default() },
+        ]);
+        let playlist_row = add_playlist(&mut library, "Colour preview geometry", &[0, 1]);
+        let playlist = u32::try_from(library.playlists().ids[playlist_row]).unwrap();
+        let paths = ["/first.DAT", "/control.DAT"];
+        library.analysis_path = rbl_index::strings::StrColumn::default();
+        for path in paths {
+            library.analysis_path.push(path);
+            write_preview(root.path(), path, 9);
+        }
+
+        let modes = [
+            (kind::ANLZ_TAG, *b"PWV4", *b"EXT", 6, 12),
+            (kind::ANLZ_TAG_2EX, *b"PWV6", *b"2EX", 3, 8),
+        ];
+        let write_colour = |path: &str, mode, incomplete: bool, value| {
+            let (_, tag, extension, stride, header_size): (u16, [u8; 4], [u8; 3], u32, usize) = mode;
+            let dat = rbl_anlz::resolve(root.path(), path);
+            let file = rbl_anlz::sibling(&dat, std::str::from_utf8(&extension).unwrap());
+            let payload = vec![value; stride as usize * 1200];
+            let mut builder = rbl_anlz::AnlzBuilder::new();
+            if incomplete {
+                let mut header = vec![0; header_size];
+                let (width, count) = if tag == *b"PWV4" { (stride - 1, 1200_u32) } else { (stride, 1201_u32) };
+                header[..4].copy_from_slice(&width.to_be_bytes());
+                header[4..8].copy_from_slice(&count.to_be_bytes());
+                builder.copy_section(&rbl_anlz::Section::new(&tag, header, payload));
+            } else {
+                builder.waveform_scroll(&tag, stride, &payload);
+            }
+            let bytes = builder.finish();
+            std::fs::write(file, &bytes).unwrap();
+            let analysis = rbl_anlz::parse(&bytes).unwrap();
+            blobs::tag_blob(analysis.section(&tag).unwrap())
+        };
+        let controls = modes.map(|mode| write_colour(paths[1], mode, false, 19));
+        for mode in modes {
+            write_colour(paths[0], mode, true, 3);
+        }
+
+        let source = AnalysisSource {
+            library: Mutex::new(Arc::new(library)),
+            root: root.path().into(),
+        };
+        let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(IndexCatalog::new(
+            Arc::new(source),
+            Played::default(),
+        ))).open();
+        session.handle(&setup_request(1));
+        let request = |transaction, kind, args: &[u32]| Message::new(
+            transaction, kind, args.iter().copied().map(Argument::Number).collect(),
+        );
+
+        let mut visit = |transaction, repaired: Option<&[Vec<u8>; 2]>| {
+            session.handle(&request(transaction, kind::PLAYLIST_MENU, &[CONTEXT, 0, 0, 1]));
+            let selected = session.handle(&request(transaction + 1, kind::PLAYLIST_MENU, &[CONTEXT, 0, playlist, 0]));
+            assert_eq!(selected[0].arguments[1], Argument::Number(2));
+            let rendered = session.handle(&request(transaction + 2, kind::RENDER, &[CONTEXT, 0, 2, 0, 2, 0xc, 1, 0]));
+            let ids: Vec<_> = rendered.iter().filter(|row| row.kind == kind::MENU_ITEM)
+                .map(|row| {
+                    let Argument::Number(id) = row.arguments[1] else { panic!("missing track ID") };
+                    id
+                }).collect();
+            assert_eq!(ids, [10, 20]);
+            for (row, id) in ids.into_iter().enumerate() {
+                let mono = session.handle(&request(
+                    transaction + 3 + row as u32, kind::WAVEFORM_PREVIEW, &[CONTEXT, 0, id, 0],
+                ));
+                assert_eq!(mono[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
+                assert_eq!(mono[0].arguments[1], Argument::Number(0));
+                assert_eq!(mono[0].arguments[3], Argument::Blob(blobs::waveform_preview_blob(&[9], &[])));
+
+                for (index, (command, tag, extension, _, _)) in modes.into_iter().enumerate() {
+                    let tx = transaction + 5 + (row * 2 + index) as u32;
+                    let replies = session.handle(&request(tx, command, &[
+                        CONTEXT,
+                        id,
+                        u32::from_le_bytes(tag),
+                        u32::from_le_bytes([extension[0], extension[1], extension[2], 0]),
+                    ]));
+                    assert_eq!(replies.len(), 1);
+                    assert_eq!(replies[0].transaction, tx);
+                    assert_eq!(replies[0].kind, kind::ANLZ_TAG_REPLY);
+                    let preview = if row == 0 { repaired.map(|set| &set[index]) } else { Some(&controls[index]) };
+                    let data = preview.cloned().unwrap_or_default();
+                    assert_eq!(
+                        replies[0].arguments,
+                        [
+                            Argument::Number(u32::from(command)),
+                            Argument::Number(if preview.is_some() { 0 } else { 0x32 }),
+                            Argument::Number(u32::try_from(data.len()).unwrap()),
+                            Argument::Blob(data),
+                            Argument::Number(1),
+                        ],
+                        "track {id}, tag {tag:?}",
+                    );
+                }
+            }
+        };
+        visit(10, None);
+        let repaired = modes.map(|mode| write_colour(paths[0], mode, false, 7));
+        visit(20, Some(&repaired));
+        visit(30, Some(&repaired));
     }
 
     #[test]
