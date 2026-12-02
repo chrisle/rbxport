@@ -29,6 +29,7 @@ const appUnitScopes = new Map([
     "file_journal::tests::",
   ]],
   ["src-tauri/src/link.rs", ["link::"]],
+  ["src-tauri/src/menu.rs", ["menu::tests::"]],
 ]);
 
 function linkUnitPlan(changes, affectedPackages) {

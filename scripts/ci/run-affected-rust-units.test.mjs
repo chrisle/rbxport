@@ -36,6 +36,7 @@ const analysis = "src-tauri/src/analysis.rs";
 const deviceLibrary = "src-tauri/src/device_library.rs";
 const usbImport = "src-tauri/src/usb_import.rs";
 const linkBridge = "src-tauri/src/link.rs";
+const nativeMenu = "src-tauri/src/menu.rs";
 const plan = (...paths) => rustUnitPlan(metadata, paths.map(path => ({ status: "M", path })));
 const commands = plan => cargoUnitPasses(plan).map(pass => pass.args);
 
@@ -51,6 +52,7 @@ test("only known app modules narrow Rust unit tests, including direct consumers"
   assert.ok(plan(deviceLibrary).scopes.includes("grid::tests::device::"));
   assert.ok(plan(deviceLibrary).scopes.includes("usb_import::tests::legacy_dat_grid_only_"));
   assert.deepEqual(plan(usbImport).scopes, ["file_journal::tests::", "usb_import::"]);
+  assert.deepEqual(plan(nativeMenu, "src/views/browser/TrackTable.tsx"), { scopes: ["menu::tests::"] });
 });
 
 test("one libtest invocation selects the union of affected scopes", () => {
