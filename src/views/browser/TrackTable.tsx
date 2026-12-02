@@ -1664,11 +1664,12 @@ export const TrackTable = memo(function TrackTable({
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const action = dispatch(event, platform, target, keyOverrides);
-      // Command + L: whatever the open list holds, even nothing, since a
-      // track it lacks is found in All Tracks.
+      // Locate can switch to All Tracks, so leave the current view alone
+      // when a focused control, dialog or menu already owns the key.
       if (action === "locateLoaded") {
-        event.preventDefault();
-        if (answersLocate) locateLoadedTrack();
+        if (!answersLocate || event.defaultPrevented
+            || target?.closest?.('dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+        if (locateLoadedTrack()) event.preventDefault();
         return;
       }
       if (action === null || !LIST_COMMANDS.has(action)) return;
