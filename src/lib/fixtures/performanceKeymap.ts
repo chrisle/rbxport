@@ -1,4 +1,4 @@
-/** Complete reference labels/groups and key vectors; production needs only the keys. */
+/** Reference labels, groups, and key vectors for the Performance presets. */
 export interface PerformanceKeyRow {
   /** rekordbox's command id; a deck's are `30xx` for Deck 1 and `31xx` for Deck 2. */
   id: string;

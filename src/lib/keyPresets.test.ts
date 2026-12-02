@@ -7,7 +7,7 @@ import {
 } from "./keyPresets";
 import { sanitisePreferences } from "./preferences";
 import { BINDINGS, describeChord, dispatchBinding, matchBinding, type KeyChord } from "./shortcuts";
-import { assignChord, rowsFor } from "@/views/settings/KeyboardPane";
+import { assignChord, groupsFor, rowsFor } from "@/views/settings/KeyboardPane";
 
 const MAC = { mac: true };
 const WIN = { mac: false };
@@ -122,12 +122,12 @@ describe("a Performance preset's keys on this app's decks (#412)", () => {
       "301e", "301f", "3020", "3021", "3022", "3023", "3024", "3039", "303a", "303b", "3043", "3044", "3045",
       "304b", "304d", "3054", "3055", "3106", "3107", "3108", "3109", "310a", "310b", "310c", "3112", "3113", "3114", "3115", "3118", "3119", "311e",
       "311f", "3120", "3121", "3122", "3123", "3124", "3139", "313a", "313b", "3143", "3144", "3145", "314b",
-      "314d", "3154", "3155", "500a", "7003", "b139",
+      "314d", "3154", "3155", "500a", "7003", "b129", "b12a", "b139",
     ]);
     expect(answered.performance2?.sort()).toEqual([
       "3006", "3007", "300a", "300b", "300c", "3012", "3013", "301e", "301f", "3020", "3021", "3022", "3023",
       "304d", "3054", "3055", "307f", "308b", "3106", "3107", "310a", "310b", "310c", "3112", "3113", "311e",
-      "311f", "3120", "3121", "3122", "3123", "314d", "3154", "3155", "317f", "318b", "400d", "7003", "b139",
+      "311f", "3120", "3121", "3122", "3123", "314d", "3154", "3155", "317f", "318b", "400d", "7003", "b12d", "b12e", "b139",
     ]);
     // Performance 1 reclaims command + O, 7, 8, 9 and 0 for Deck 2.
     expect(shell.performance1).toEqual([]);
@@ -237,6 +237,100 @@ describe("a Performance preset's keys on this app's decks (#412)", () => {
 });
 
 describe("the Keyboard pane under a preset (#412)", () => {
+  it("shows Performance-only deck commands even when unavailable or unbound", () => {
+    const row = (preset: KeyPreset, mac = true) =>
+      rowsFor("Player A", mac, {}, preset).find(({ id }) => id === "3057");
+    expect(row("performance1")).toMatchObject({
+      label: "Return to the beginning of the track",
+      key: "shift + A",
+      built: false,
+      bindingId: null,
+    });
+    expect(row("performance2")).toMatchObject({ key: null, built: false });
+    expect(row("export")).toBeUndefined();
+    expect(row("none")).toBeUndefined();
+    expect(rowsFor("Player A", false, {}, "performance1").find(({ id }) => id === "30a7"))
+      .toMatchObject({ key: "alt + 1", built: false });
+    for (const preset of PERFORMANCE) {
+      const ids = groupsFor(preset).flatMap((group) => rowsFor(group, true, {}, preset).map(({ id }) => id));
+      for (const { id } of PERFORMANCE_KEYMAP) {
+        expect(ids.filter((rowId) => rowId === id), id).toHaveLength(1);
+      }
+    }
+  });
+
+  it("places shared commands in the captured Performance groups", () => {
+    for (const preset of PERFORMANCE) {
+      const general = rowsFor("General", true, {}, preset);
+      const browse = rowsFor("Browse", true, {}, preset);
+      const track = rowsFor("Track", true, {}, preset);
+      expect(general.find(({ id }) => id === "7000")).toMatchObject({ key: "ctrl + F", built: false });
+      expect(general.find(({ id }) => id === "7003")).toMatchObject({ key: "command + F", bindingId: "focusSearch" });
+      expect(browse.some(({ id }) => id === "7000" || id === "7003")).toBe(false);
+      expect(browse.find(({ id }) => id === "b139")).toMatchObject({ key: "command + L", bindingId: "locateLoaded" });
+      expect(browse.find(({ id }) => id === "b103")).toMatchObject({ key: "command + I", built: true, bindingId: null });
+      expect(track.some(({ id }) => id === "b139" || id === "b103")).toBe(false);
+    }
+    expect(rowsFor("Browse", true).some(({ id }) => id === "7000")).toBe(true);
+    expect(rowsFor("Track", true).some(({ id }) => id === "b139")).toBe(true);
+  });
+
+  it("distinguishes uncaptured beat-jump defaults from known unbound keys and overrides", () => {
+    for (const preset of PERFORMANCE) {
+      const jump = rowsFor("Player A", true, {}, preset).find(({ id }) => id === "309a");
+      expect(jump).toMatchObject({ key: null, defaultUncaptured: true, bindingId: "jumpForward4Beats" });
+      expect(rowsFor("Player B", true, {}, preset).find(({ id }) => id === "31a4"))
+        .toMatchObject({ key: null, defaultUncaptured: true, bindingId: "b.jumpBackward8Bars" });
+      const knownUnbound = rowsFor("Browse", true, {}, preset)
+        .find(({ id }) => id === (preset === "performance1" ? "b12d" : "b129"));
+      expect(knownUnbound).toMatchObject({ key: null, built: true });
+      expect(knownUnbound?.defaultUncaptured).toBeUndefined();
+      const overrides = assignChord({}, "jumpForward4Beats", { key: "j", shiftKey: true }, preset);
+      const customized = rowsFor("Player A", true, overrides, preset).find(({ id }) => id === "309a");
+      expect(customized).toMatchObject({ key: "shift + J", changed: true });
+      expect(customized?.defaultUncaptured).toBeUndefined();
+      expect(dispatchBinding({ key: "j", shiftKey: true }, MAC, null, keyMap({ preset, overrides }))?.action)
+        .toBe("jumpForward4Beats");
+    }
+    for (const preset of ["export", "none"] as const) {
+      expect(rowsFor("Player A", true, {}, preset).find(({ id }) => id === "309a")?.defaultUncaptured)
+        .toBeUndefined();
+    }
+  });
+
+  it("lists the Performance deck-load keys and preserves an override across preset switches", () => {
+    const overrides = assignChord({}, "loadDeck1", { key: "j", shiftKey: true }, "performance1");
+    for (const platform of [MAC, WIN]) {
+      for (const [preset, left, right] of [
+        ["performance1", "b129", "b12a"],
+        ["performance2", "b12d", "b12e"],
+      ] as const) {
+        const rows = rowsFor("Browse", platform.mac, {}, preset);
+        expect(rows.find((row) => row.id === left)).toMatchObject({ built: true, key: "shift + cursor left" });
+        expect(rows.find((row) => row.id === right)).toMatchObject({ built: true, key: "shift + cursor right" });
+        const keys = keyMap({ preset, overrides: {} });
+        for (const [key, id, action] of [
+          ["ArrowLeft", left, "loadPlayer1"],
+          ["ArrowRight", right, "loadPlayer2"],
+        ] as const) {
+          expect(dispatchBinding({ key, shiftKey: true }, platform, null, keys))
+            .toMatchObject({ command: id, action });
+          expect(dispatchBinding({ key, shiftKey: true }, platform, { tagName: "INPUT" }, keys)).toBeNull();
+          expect(dispatchBinding({ key }, platform, null, keys)).toBeNull();
+        }
+      }
+      const shiftedLeft = { key: "ArrowLeft", shiftKey: true };
+      expect(dispatchBinding(shiftedLeft, platform, null, keyMap({ preset: "export", overrides: {} })))
+        .toMatchObject({ action: "jumpBack", deck: "b" });
+      expect(dispatchBinding(shiftedLeft, platform, null, keyMap({ preset: "none", overrides: {} }))).toBeNull();
+      expect(rowsFor("Browse", platform.mac, overrides, "export").find((row) => row.id === "b129"))
+        .toMatchObject({ key: "shift + J", changed: true });
+      const restored = keyMap({ preset: "performance1", overrides });
+      expect(dispatchBinding({ key: "j", shiftKey: true }, platform, null, restored)?.action).toBe("loadPlayer1");
+      expect(dispatchBinding({ key: "ArrowLeft", shiftKey: true }, platform, null, restored)).toBeNull();
+    }
+  });
+
   it("lists the editable reveal shortcut without stealing Performance 1's Jump Reverse", () => {
     expect(rowsFor("Track", true).find((r) => r.bindingId === "showInFinder"))
       .toMatchObject({ key: "command + R", built: true });

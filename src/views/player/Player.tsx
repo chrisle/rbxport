@@ -2224,6 +2224,8 @@ export const Player = memo(function Player({
   useCommands(deckCommands, deck);
   const runQuantize = () => { runCommand("quantize", { scope: deck }); };
   const onDeckKey = useEventCallback((event: KeyboardEvent) => {
+    // Focused controls can claim arrow keys for their own keyboard navigation.
+    if (event.defaultPrevented) return;
     const hit = dispatchBinding(event, platform, event.target as HTMLElement | null, keyOverrides);
     if (hit?.action === undefined || !Object.hasOwn(deckCommands, hit.action)) return;
     // Player A's keys are Player A's and Player B's, with shift, Player B's:

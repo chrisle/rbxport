@@ -533,12 +533,11 @@ export interface Binding {
   /** The deck a Player row drives; a browse or menu row has none. */
   deck?: "a" | "b";
   /**
-   * rekordbox's command id for it in `keymap.ts`, when it is one of
-   * rekordbox's: the Keyboard pane draws that row live. A binding without
-   * one is this app's own, listed under `pane`.
+   * rekordbox's command id, used to look up its preset keys and draw the
+   * Keyboard row. A binding without one is this app's own.
    */
   command?: string;
-  /** Where the Keyboard pane files a binding that is this app's own. */
+  /** Where the Keyboard pane files a binding outside the Export tree. */
   pane?: "Browse" | "View" | "Track" | "File" | "General" | "Player A" | "Player B";
   /** A second chord for the same thing, not listed in the pane. */
   alias?: true;
@@ -643,6 +642,10 @@ export const BINDINGS: readonly Binding[] = [
   { id: "analyseSelection", group: "Browse", label: "Analyze Track", chord: { key: "a", metaKey: true, shiftKey: true }, action: "analyseSelection", pane: "Browse" },
   { id: "loadPlayer1", group: "Browse", label: "Load on Player 1", chord: { key: "Enter" }, action: "loadPlayer1", pane: "Browse" },
   { id: "loadPlayer2", group: "Browse", label: "Load on Player 2", chord: { key: "Enter", shiftKey: true }, action: "loadPlayer2", pane: "Browse" },
+  { id: "loadDeck1", group: "Browse", label: "Load track to Deck 1", chord: { key: "" }, action: "loadPlayer1", command: "b129", pane: "Browse" },
+  { id: "loadDeck2", group: "Browse", label: "Load track to Deck 2", chord: { key: "" }, action: "loadPlayer2", command: "b12a", pane: "Browse" },
+  { id: "loadLeftDeck", group: "Browse", label: "Load track to Left Deck", chord: { key: "" }, action: "loadPlayer1", command: "b12d", pane: "Browse" },
+  { id: "loadRightDeck", group: "Browse", label: "Load track to Right Deck", chord: { key: "" }, action: "loadPlayer2", command: "b12e", pane: "Browse" },
   { id: "locateLoaded", group: "Browse", label: "Locate track loaded on deck", chord: { key: "l", metaKey: true }, action: "locateLoaded", command: "b139" },
   // App default: reveal the selected file; configurable under Track.
   { id: "showInFinder", group: "Browse", label: "Show in Finder", chord: { key: "r", metaKey: true }, action: "showInFinder", command: "400d" },
