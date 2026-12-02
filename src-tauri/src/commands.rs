@@ -2426,7 +2426,12 @@ pub async fn format_device(path: String, layout: FormatLayout) -> AppResult<()> 
 fn disconnected_during_export(destination: &std::path::Path, error: AppError) -> AppError {
     // Cancelled is not a failure, and a stick that was gone before the sync
     // began is already reported as such.
-    if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::NotFound) || destination.is_dir() {
+    if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::NotFound) {
+        return error;
+    }
+    // A failing filesystem can refuse this probe while the mount still
+    // exists. Keep the write failure and its guidance unless the path is gone.
+    if !matches!(destination.metadata(), Err(probe) if probe.kind() == std::io::ErrorKind::NotFound) {
         return error;
     }
     let detail = error.detail.clone().unwrap_or_else(|| error.message.clone());
@@ -5708,6 +5713,44 @@ mod tests {
         #[cfg(any(unix, windows))]
         assert!(super::media_failed(&std::io::Error::new(std::io::ErrorKind::AlreadyExists,
             std::io::Error::from_raw_os_error(media_code))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_mount_probe_keeps_the_export_media_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("USB");
+        // A symlink loop gives a real metadata failure on the disposable
+        // path, without involving a device or pretending the mount vanished.
+        std::os::unix::fs::symlink("USB", &mount).unwrap();
+        assert_ne!(mount.metadata().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+        let media = std::io::Error::from_raw_os_error(5);
+        let failure = rbl_export::ExportError::from(media);
+        let presented = super::disconnected_during_export(&mount, super::sync_error(&failure));
+        assert_eq!(presented.kind, crate::error::ErrorKind::Internal);
+        assert_eq!(presented.message, super::MEDIA_FAILED);
+        assert_eq!(presented.detail, Some(format!("({failure})")));
+    }
+
+    #[test]
+    fn a_missing_mount_probe_still_reports_disconnection() {
+        use crate::error::{AppError, ErrorKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("USB");
+        let failure = || AppError::new(ErrorKind::Internal, "Unable to write the analysis.");
+        assert_eq!(mount.metadata().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let disconnected = super::disconnected_during_export(&mount, failure());
+        assert_eq!(disconnected.kind, ErrorKind::NotFound);
+        assert!(disconnected.message.starts_with("The USB was disconnected during the sync."));
+        assert_eq!(disconnected.detail.as_deref(), Some("Unable to write the analysis."));
+
+        std::fs::create_dir(&mount).unwrap();
+        let still_connected = super::disconnected_during_export(&mount, failure());
+        assert_eq!(still_connected.kind, ErrorKind::Internal);
+        assert_eq!(still_connected.message, "Unable to write the analysis.");
+        assert_eq!(still_connected.detail, None);
     }
 
     #[cfg(any(unix, windows))]
