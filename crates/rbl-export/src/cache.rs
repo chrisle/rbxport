@@ -374,7 +374,11 @@ impl PreparationCache {
         &self, source: &Path, target: rbl_audio::compatibility::Format,
         progress: &mut dyn FnMut(u64, Option<u64>), cancelled: &dyn Fn() -> bool,
     ) -> Result<(PathBuf, u64, bool)> {
-        let (key, source_revision) = Self::key(source, target.profile())?;
+        use rbl_audio::compatibility::{convert_observed_limited_classified, ConversionError};
+        let (key, source_revision) = Self::key(source, target.profile()).map_err(|error| match error {
+            ExportError::Io(error) => ExportError::AudioSourceIo(error),
+            error => error,
+        })?;
         let gate = self.gates.lock().map_err(|e| std::io::Error::other(e.to_string()))?
             .entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
         let _guard = Self::lock_gate(&gate, cancelled)?;
@@ -394,14 +398,26 @@ impl PreparationCache {
         let temp = tempfile::Builder::new().prefix("conversion-").tempdir_in(&self.root)?;
         let prepared = temp.path().join(format!("audio.{}", target.extension()));
         incremental::count(false, true, false);
-        let size = rbl_audio::compatibility::convert_observed_limited(source, &prepared, target, Some(self.conversion_temp_limit), &mut |done, total| {
+        let conversion = convert_observed_limited_classified(source, &prepared, target, Some(self.conversion_temp_limit), &mut |done, total| {
             if cancelled() { return false; }
             progress(done, total);
             true
-        }).map_err(|e| if cancelled() { ExportError::Cancelled } else {
-            match e { rbl_audio::AudioError::Io(error) => ExportError::Io(error), error => std::io::Error::other(error.to_string()).into() }
+        });
+        #[cfg(all(test, any(unix, windows)))]
+        let conversion = conversion.and_then(|size| {
+            crate::inject_copy_error(source, crate::CopyFault::Read)
+                .map_err(|error| ConversionError::Source(rbl_audio::AudioError::Io(error)))?;
+            crate::inject_copy_error(source, crate::CopyFault::Persist).map_err(ConversionError::Destination)?;
+            Ok(size)
+        });
+        let size = conversion.map_err(|error| match error {
+            _ if cancelled() => ExportError::Cancelled,
+            ConversionError::Cancelled => ExportError::Cancelled,
+            ConversionError::Source(rbl_audio::AudioError::Io(error)) => ExportError::AudioSourceIo(error),
+            ConversionError::Destination(error) => ExportError::Io(error),
+            ConversionError::Source(error) => std::io::Error::other(error.to_string()).into(),
         })?;
-        if incremental::revision_fresh(source)?.as_ref() != Some(&source_revision) {
+        if incremental::revision_fresh(source).map_err(ExportError::AudioSourceIo)?.as_ref() != Some(&source_revision) {
             return Err(ExportError::Conflict("Source changed during conversion; retry the sync".into()));
         }
         if rbl_audio::compatibility::needs_conversion(&prepared).map_err(|e| std::io::Error::other(e.to_string()))? {

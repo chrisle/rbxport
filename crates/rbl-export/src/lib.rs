@@ -1892,7 +1892,7 @@ fn export_cancellable_inner(
                 Some(target) => {
                     report.converted += 1;
                     let write_direct = |progress: &mut dyn FnMut(&ExportProgress)| {
-                        stage_direct_conversion(track, &audio_dest, target, carried.is_some(), &mut |done, total| {
+                        stage_direct_conversion(track, destination, &audio_dest, target, carried.is_some(), &mut |done, total| {
                             progress(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
                             !cancelled()
                         })
@@ -1907,9 +1907,8 @@ fn export_cancellable_inner(
                                 !cancelled()
                             }))
                         });
-                        // Errors from cache preparation and from reading its output
-                        // belong to the source side, even when the OS uses the same
-                        // code for failure to write the device.
+                        // Cache preparation can read the original from this stick.
+                        // Reading the prepared cache file is a separate operation.
                         let copied = match prepared {
                             Ok(Ok((bytes, hash))) => {
                                 copied_hash.set(Some(hash));
@@ -1917,6 +1916,9 @@ fn export_cancellable_inner(
                             }
                             Ok(Err(CopyIoError::Destination(error))) if is_usb_media_io(&error) => return Err(error.into()),
                             Ok(Err(CopyIoError::Destination(error))) if is_device_gone(&error) => return Err(ExportError::DeviceGone),
+                            Err(ExportError::AudioSourceIo(error)) if destination_audio_read_failed(destination, &track.source_path, &error) => {
+                                return Err(prepared_audio::source_io_error(error, true));
+                            }
                             Ok(Err(CopyIoError::Source(error))) | Err(ExportError::Io(error)) => Err(ExportError::AudioSourceIo(error)),
                             Ok(Err(error)) => Err(error.into_io().into()),
                             Err(error) => Err(error),
@@ -1951,6 +1953,9 @@ fn export_cancellable_inner(
                         Err(_) if cancelled() => return Err(ExportError::Cancelled),
                         Err(CopyIoError::Destination(error)) if is_usb_media_io(&error) => return Err(error.into()),
                         Err(CopyIoError::Destination(error)) if is_device_gone(&error) => return Err(ExportError::DeviceGone),
+                        Err(CopyIoError::Source(error)) if destination_audio_read_failed(destination, &track.source_path, &error) => {
+                            return Err(prepared_audio::source_io_error(error, true));
+                        }
                         Err(CopyIoError::Source(error)) if carried.is_some()
                             || error.kind() == std::io::ErrorKind::StorageFull => return Err(ExportError::AudioSourceIo(error)),
                         Err(error) => Err(error.into_io()),
@@ -3486,12 +3491,24 @@ fn fail_track(report: &mut ExportReport, track: &SourceTrack, reason: &str) {
     report.failed.push(format!("{}: {reason}", track.title));
 }
 
+fn destination_audio_read_failed(destination: &Path, source: &Path, error: &std::io::Error) -> bool {
+    (is_usb_media_io(error) || is_device_gone(error))
+        && prepared_audio::source_is_destination(destination, source)
+}
+
 // An export-stopping failure leaves the stage unpublished. A per-track
 // failure follows the ordinary copy reporting and cleanup path.
-fn stage_direct_conversion(track: &SourceTrack, destination: &Path, format: rbl_audio::compatibility::Format,
-    carried: bool, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<std::io::Result<u64>> {
+fn stage_direct_conversion(track: &SourceTrack, destination: &Path, staged_audio: &Path,
+    format: rbl_audio::compatibility::Format, carried: bool,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<std::io::Result<u64>> {
     use rbl_audio::compatibility::{convert_observed_classified, ConversionError};
-    let converted = convert_observed_classified(&track.source_path, destination, format, progress);
+    let converted = convert_observed_classified(&track.source_path, staged_audio, format, progress);
+    #[cfg(all(test, any(unix, windows)))]
+    let converted = converted.and_then(|bytes| {
+        inject_copy_error(&track.source_path, CopyFault::Read)
+            .map_err(|error| ConversionError::Source(rbl_audio::AudioError::Io(error)))?;
+        Ok(bytes)
+    });
     #[cfg(test)]
     let converted = converted.and_then(|bytes| DIRECT_CONVERSION_FINISH_FAULT.with(|fault| {
         fault.take().map_or(Ok(bytes), |code| Err(ConversionError::Destination(std::io::Error::from_raw_os_error(code))))
@@ -3501,6 +3518,9 @@ fn stage_direct_conversion(track: &SourceTrack, destination: &Path, format: rbl_
         Err(ConversionError::Destination(error)) if is_usb_media_io(&error)
             || error.kind() == std::io::ErrorKind::StorageFull => Err(error.into()),
         Err(ConversionError::Destination(error)) if is_device_gone(&error) => Err(ExportError::DeviceGone),
+        Err(ConversionError::Source(rbl_audio::AudioError::Io(error)))
+            if destination_audio_read_failed(destination, &track.source_path, &error) =>
+            Err(prepared_audio::source_io_error(error, true)),
         Err(ConversionError::Source(rbl_audio::AudioError::Io(error))) if carried => Err(ExportError::AudioSourceIo(error)),
         Err(ConversionError::Source(error)) if carried => Err(ExportError::AudioSourceIo(
             std::io::Error::other(format!("{}: {error}", track.title)))),
@@ -3825,6 +3845,69 @@ mod tests {
             assert_eq!(verify(root).unwrap().playlist_entries, 3);
         }
         assert_eq!(std::fs::read(unusable_cache).unwrap(), b"leave this file alone");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn destination_audio_read_error_aborts_new_ordinary_direct_and_cached_tracks() {
+        let source = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache = cache::PreparationCache::new(cache_root.path().to_owned());
+        let sync = SyncSource { db_id: 42, ..Default::default() };
+        let tracks = cached_audio_tracks(source.path());
+        for (compatibility, cache) in [
+            (None, None),
+            (Some(CompatibilityFormat::Wav), None),
+            (Some(CompatibilityFormat::Wav), Some(&cache)),
+        ] {
+            let destination = tempfile::tempdir().unwrap();
+            let root = destination.path();
+            let mut tracks = tracks.clone();
+            let options = ExportOptions { cache, sync: Some(&sync), compatibility, ..Default::default() };
+            export_with_options(root, &tracks[..1], &[cache_test_playlist(1)], &[], &options, &mut |_| {}).unwrap();
+
+            let device_source = root.join("PIONEER").join("collection-source.flac");
+            std::fs::copy(&tracks[2].source_path, &device_source).unwrap();
+            tracks[2].source_path = device_source.clone();
+            // This is a collection input from the selected volume. The normal
+            // in-place route excludes the reserved PIONEER folder.
+            assert!(on_stick(root, &device_source).is_none());
+            assert!(prepared_audio::source_is_destination(root, &device_source));
+            let before = previous_export_bytes(root);
+            let paths = staged_files(root, &[]).unwrap();
+            COPY_FAULT.with_borrow_mut(|fault| *fault = Some((device_source.clone(), CopyFault::Read)));
+
+            let error = export_with_options(root, &tracks, &[cache_test_playlist(3)], &[], &options, &mut |event| {
+                assert_ne!(event.stage, "publishing");
+            }).unwrap_err();
+            assert!(COPY_FAULT.with_borrow(Option::is_none));
+            assert!(matches!(error, ExportError::Io(ref io)
+                if io.raw_os_error() == Some(USB_MEDIA_FAILURE_CODES[0])), "{error:?}");
+            assert_eq!(previous_export_bytes(root), before);
+            assert_eq!(staged_files(root, &[]).unwrap(), paths);
+            assert!(!recovery_pending(root));
+            assert_eq!(verify(root).unwrap().playlist_entries, 1);
+
+            if cache.is_some() {
+                // The same error writing the local conversion cache leaves
+                // this healthy destination usable for the other new track.
+                COPY_FAULT.with_borrow_mut(|fault| *fault = Some((device_source.clone(), CopyFault::Persist)));
+                let report = export_with_options(root, &tracks, &[cache_test_playlist(3)], &[], &options, &mut |_| {}).unwrap();
+                assert_eq!(report.tracks, 2);
+                assert_eq!(report.failed.len(), 1);
+                assert!(report.failed[0].contains(&tracks[2].title));
+                assert!(COPY_FAULT.with_borrow(Option::is_none));
+                assert_eq!(verify(root).unwrap().playlist_entries, 2);
+            }
+            let mut retry_playlist = cache_test_playlist(3);
+            if cache.is_some() {
+                // A completed partial export can use the same request receipt.
+                retry_playlist.name = "Retry selection".into();
+            }
+            let retry = export_with_options(root, &tracks, &[retry_playlist], &[], &options, &mut |_| {}).unwrap();
+            assert_eq!(retry.tracks, 3);
+            assert_eq!(verify(root).unwrap().playlist_entries, 3);
+        }
     }
 
     #[cfg(any(unix, windows))]
