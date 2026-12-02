@@ -3166,9 +3166,13 @@ impl Writer {
     }
 
     fn import_covers<'a>(&mut self, contents: impl Iterator<Item = &'a str>) {
+        // Tracks from the same album often carry byte-identical cover art.
+        // Reuse its encoding within this batch while publishing each track's
+        // own files and keeping its independent guarded database update.
+        let mut last_cover = None;
         for content in contents {
             // A damaged cover must not make an otherwise usable file fail import.
-            if let Err(error) = self.import_artwork(content) {
+            if let Err(error) = self.import_artwork_with_cover(content, &mut last_cover) {
                 tracing::warn!(content, %error, "could not import embedded artwork");
             }
         }
@@ -5370,6 +5374,10 @@ impl Writer {
     /// Import a file's embedded cover only when the track has no artwork.
     /// Read the current database row so a stale index cannot replace custom art.
     pub fn import_artwork(&mut self, content: &str) -> Result<bool> {
+        self.import_artwork_with_cover(content, &mut None)
+    }
+
+    fn import_artwork_with_cover(&mut self, content: &str, last_cover: &mut Option<EmbeddedCover>) -> Result<bool> {
         self.prepare()?;
         let (stored_path, image): (String, Option<String>) = self.library.connection().query_row(
             "SELECT FolderPath, ImagePath FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
@@ -5380,7 +5388,7 @@ impl Writer {
         }
         let path = self.real_path(&stored_path);
         let Some(relative) = save_embedded_cover(
-            Path::new(&path), &self.library.location().share_root, &mut self.rng,
+            Path::new(&path), &self.library.location().share_root, &mut self.rng, last_cover,
         )? else {
             return Ok(false);
         };
@@ -5515,7 +5523,7 @@ impl Writer {
             [content], |r| r.get::<_, bool>(0),
         ).optional()?.unwrap_or(false);
         if needs_cover {
-            match save_embedded_cover(Path::new(&path), &share_root, &mut self.rng) {
+            match save_embedded_cover(Path::new(&path), &share_root, &mut self.rng, &mut None) {
                 Ok(Some(relative)) => fields.push(("ImagePath", Value::Text(relative))),
                 Ok(None) => {}
                 Err(error) => tracing::warn!(content, %error, "could not reload embedded artwork"),
@@ -6740,11 +6748,38 @@ struct TaggedCredits {
     remixer: Option<String>,
 }
 
-fn save_embedded_cover(path: &Path, share_root: &Path, rng: &mut Rng) -> Result<Option<String>> {
+// Retain one original for exact comparison. A large cover still imports
+// normally without keeping its original bytes beyond the current track.
+const CACHED_COVER_LIMIT: usize = 4 * 1024 * 1024;
+
+struct EmbeddedCover {
+    original: Vec<u8>,
+    extension: &'static str,
+    thumbnails: ArtworkThumbnails,
+}
+
+impl EmbeddedCover {
+    fn write(&self, share_root: &Path, rng: &mut Rng) -> Result<String> {
+        let uuid = rng.uuid4();
+        let bucket = uuid.get(..3).unwrap_or("000");
+        let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{}", self.extension);
+        let target = rbl_anlz::resolve(share_root, &relative);
+        write_artwork_original(&target, &self.original)?;
+        write_artwork_thumbnails(&target, &self.thumbnails)?;
+        Ok(relative)
+    }
+}
+
+fn save_embedded_cover(
+    path: &Path, share_root: &Path, rng: &mut Rng, last_cover: &mut Option<EmbeddedCover>,
+) -> Result<Option<String>> {
     let Some(bytes) = crate::import::read_artwork(path)
         .map_err(|e| DbError::WriteRefused(e.to_string()))? else {
         return Ok(None);
     };
+    if let Some(cover) = last_cover.as_ref().filter(|cover| cover.original == bytes) {
+        return cover.write(share_root, rng).map(Some);
+    }
     let format = image::guess_format(&bytes)
         .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
     let extension = match format {
@@ -6752,14 +6787,14 @@ fn save_embedded_cover(path: &Path, share_root: &Path, rng: &mut Rng) -> Result<
         image::ImageFormat::Png => "png",
         _ => return Ok(None),
     };
-    // Validate before publishing an ImagePath that rekordbox cannot draw.
-    image::load_from_memory(&bytes)
+    // Decode once, before publishing files or a path rekordbox cannot draw.
+    let decoded = image::load_from_memory_with_format(&bytes, format)
         .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
-    let uuid = rng.uuid4();
-    let bucket = uuid.get(..3).unwrap_or("000");
-    let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
-    let target = rbl_anlz::resolve(share_root, &relative);
-    write_artwork_sizes(&target, &bytes)?;
+    let cover = EmbeddedCover { extension, thumbnails: encode_artwork_thumbnails(&decoded), original: bytes };
+    let relative = cover.write(share_root, rng)?;
+    if cover.original.len() <= CACHED_COVER_LIMIT {
+        *last_cover = Some(cover);
+    }
     Ok(Some(relative))
 }
 
@@ -7364,22 +7399,39 @@ fn key_id_for(conn: &Connection, name: &str) -> Result<String> {
 /// still lands as given, with no small sizes: the track has its picture,
 /// the stick gets the big one to scale.
 fn write_artwork_sizes(target: &Path, bytes: &[u8]) -> Result<()> {
+    write_artwork_original(target, bytes)?;
+    if let Ok(decoded) = image::load_from_memory(bytes) {
+        write_artwork_thumbnails(target, &encode_artwork_thumbnails(&decoded))?;
+    }
+    Ok(())
+}
+
+const ARTWORK_SIZES: [(&str, u32); 2] = [("artwork_m.jpg", 240), ("artwork_s.jpg", 80)];
+type ArtworkThumbnails = [Option<Vec<u8>>; ARTWORK_SIZES.len()];
+
+fn write_artwork_original(target: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = target.parent() {
         rbl_core::durable::create_dir_all(dir)?;
     }
     rbl_core::durable::write(target, bytes)?;
-    let Ok(decoded) = image::load_from_memory(bytes) else {
-        return Ok(());
-    };
+    Ok(())
+}
+
+fn encode_artwork_thumbnails(decoded: &image::DynamicImage) -> ArtworkThumbnails {
     let side = decoded.width().min(decoded.height());
     let square = decoded.crop_imm((decoded.width() - side) / 2, (decoded.height() - side) / 2, side, side);
-    for (name, size) in [("artwork_m.jpg", 240_u32), ("artwork_s.jpg", 80_u32)] {
+    ARTWORK_SIZES.map(|(_, size)| {
         let small = square.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgb8();
-        let path = target.with_file_name(name);
         let mut out = Vec::new();
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-        if encoder.encode_image(&small).is_ok() {
-            rbl_core::durable::write(&path, &out)?;
+        encoder.encode_image(&small).ok().map(|()| out)
+    })
+}
+
+fn write_artwork_thumbnails(target: &Path, thumbnails: &ArtworkThumbnails) -> Result<()> {
+    for ((name, _), bytes) in ARTWORK_SIZES.iter().zip(thumbnails) {
+        if let Some(bytes) = bytes {
+            rbl_core::durable::write(&target.with_file_name(name), bytes)?;
         }
     }
     Ok(())
@@ -8112,5 +8164,78 @@ mod import_path_tests {
             assert_eq!(count, 1);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod embedded_artwork_tests {
+    use super::*;
+    use lofty::{
+        config::WriteOptions, picture::{MimeType, Picture, PictureType},
+        prelude::TagExt, tag::{Tag, TagType},
+    };
+
+    #[test]
+    fn repeated_covers_keep_separate_paths_and_the_correct_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut audio = Vec::new();
+        for _ in 0..40 {
+            let start = audio.len();
+            audio.extend([0xff, 0xfb, 0x90, 0x64]);
+            audio.resize(start + 417, 0);
+        }
+        let cover = |pixel| {
+            let rgb = image::RgbImage::from_pixel(120, 80, image::Rgb(pixel));
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb).unwrap();
+            jpeg
+        };
+        let red = cover([220, 20, 10]);
+        let blue = cover([10, 20, 220]);
+        let covers = [&red, &red, &blue, &red];
+        let tracks: Vec<_> = covers.iter().enumerate().map(|(index, bytes)| {
+            let path = dir.path().join(format!("track-{index}.mp3"));
+            std::fs::write(&path, &audio).unwrap();
+            let mut tag = Tag::new(TagType::Id3v2);
+            tag.push_picture(Picture::new_unchecked(
+                PictureType::CoverFront, Some(MimeType::Jpeg), None, bytes.to_vec(),
+            ));
+            tag.save_to_path(&path, WriteOptions::default()).unwrap();
+            path
+        }).collect();
+
+        let location = crate::fixture::build(&dir.path().join("library"), Default::default()).unwrap();
+        let share = location.share_root.clone();
+        let mut writer = Writer::open(location, dir.path().join("backups")).unwrap();
+        writer.disable_automatic_backups();
+        let outcomes = writer.import_files(&tracks).unwrap();
+        let mut paths = Vec::new();
+        let mut previews = Vec::new();
+        for (outcome, expected) in outcomes.iter().zip(covers) {
+            let ImportOutcome::Added(id) = outcome else {
+                panic!("fixture track was not imported");
+            };
+            let relative: String = writer.library().connection().query_row(
+                "SELECT ImagePath FROM djmdContent WHERE ID = ?1", [id], |row| row.get(0),
+            ).unwrap();
+            let path = rbl_anlz::resolve(&share, &relative);
+            assert_eq!(&std::fs::read(&path).unwrap(), expected);
+            assert!(!paths.contains(&path));
+            let mut bytes = Vec::new();
+            for (name, size) in ARTWORK_SIZES {
+                let jpeg = std::fs::read(path.with_file_name(name)).unwrap();
+                let thumb = image::load_from_memory(&jpeg).unwrap();
+                assert_eq!((thumb.width(), thumb.height()), (size, size));
+                bytes.push(jpeg);
+            }
+            paths.push(path);
+            previews.push(bytes);
+        }
+        assert_eq!(paths.len(), tracks.len());
+        assert_eq!(previews[0], previews[1]);
+        assert_ne!(previews[0], previews[2]);
+        assert_eq!(previews[0], previews[3]);
+        assert!(writer.import_files(&tracks).unwrap().iter().all(|result| matches!(result, ImportOutcome::Existing(_))));
     }
 }
