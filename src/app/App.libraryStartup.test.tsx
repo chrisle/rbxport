@@ -66,6 +66,13 @@ const { App } = await import("./App");
 let host: HTMLDivElement;
 let root: Root;
 
+function actAndFlush(update: () => void) {
+  return act(() => {
+    update();
+    return Promise.resolve();
+  });
+}
+
 beforeEach(() => {
   stubNativeTransport();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -83,7 +90,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(async () => { root.unmount(); });
+  await actAndFlush(() => { root.unmount(); });
   host.remove();
   held.backend = null;
   localStorage.clear();
@@ -101,16 +108,14 @@ const problem: LibraryProblem = { kind: "failed", message: "The library could no
 async function mountLibrary(backend: Pick<Backend, "playlistTreeSnapshot" | "librarySummary" | "libraryProblem">) {
   held.backend = {
     ...createMockBackend({ trackCount: 1 }),
-    onLibraryReady: native.onLibraryReady,
-    onLibraryProblem: native.onLibraryProblem,
+    onLibraryReady: (listener) => native.onLibraryReady(listener),
+    onLibraryProblem: (listener) => native.onLibraryProblem(listener),
     ...backend,
   };
-  await act(async () => { root.render(<App />); });
-  await act(async () => {
-    await vi.waitFor(() => {
-      expect([...pending.keys()]).toEqual(expect.arrayContaining(["library:ready", "library:problem"]));
-    });
-  });
+  await actAndFlush(() => { root.render(<App />); });
+  await act(() => vi.waitFor(() => {
+    expect([...pending.keys()]).toEqual(expect.arrayContaining(["library:ready", "library:problem"]));
+  }));
 }
 
 function register(event: string) {
@@ -141,12 +146,12 @@ describe("native library startup", () => {
     expect(status?.textContent).toContain("Loading the library…");
 
     if (problemFirst) {
-      await act(async () => {
+      await actAndFlush(() => {
         register("library:problem");
         emit("library:problem", problem);
       });
     }
-    await act(async () => {
+    await actAndFlush(() => {
       libraryReady = true;
       expect(registered.get("library:ready")?.size ?? 0).toBe(0);
       emit("library:ready");
@@ -176,13 +181,13 @@ describe("native library startup", () => {
     });
     expect(readProblem).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
+    await actAndFlush(() => {
       libraryReady = true;
       expect(registered.get("library:ready")?.size ?? 0).toBe(0);
       emit("library:ready");
       registerAll();
     });
-    await act(async () => { completeProblem(); });
+    await actAndFlush(() => { completeProblem(); });
 
     expect(host.textContent).toContain(playlist.name);
     expect(host.querySelector("footer")?.textContent).toContain("Library read-only");
@@ -199,7 +204,7 @@ describe("native library startup", () => {
     expect(registered.get("library:ready")?.size ?? 0).toBe(0);
     expect(host.textContent).toContain(playlist.name);
     expect(readSummary).toHaveBeenCalledTimes(1);
-    await act(async () => { registerAll(); });
+    await actAndFlush(() => { registerAll(); });
     expect(readSummary).toHaveBeenCalledTimes(1);
   });
 
@@ -218,13 +223,13 @@ describe("native library startup", () => {
     });
     expect(readSummary).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
+    await actAndFlush(() => {
       register("library:ready");
       emit("library:ready");
       registerAll();
     });
     expect(readSummary).toHaveBeenCalledTimes(2);
-    await act(async () => { completeSnapshot(); });
+    await actAndFlush(() => { completeSnapshot(); });
     expect(host.textContent).toContain(playlist.name);
     expect(readSummary).toHaveBeenCalledTimes(2);
   });
@@ -240,11 +245,11 @@ describe("native library startup", () => {
       librarySummary: readSummary,
       libraryProblem: () => Promise.resolve(null),
     });
-    await act(async () => { registerAll(); });
+    await actAndFlush(() => { registerAll(); });
     expect(readSummary).toHaveBeenCalled();
-    await act(async () => { emit("library:problem", problem); });
+    await actAndFlush(() => { emit("library:problem", problem); });
     expect(host.querySelector("footer")?.textContent).toContain(problem.message);
-    await act(async () => { completeSnapshot(); });
+    await actAndFlush(() => { completeSnapshot(); });
 
     expect(host.querySelector("footer")?.textContent).toContain(problem.message);
     expect(host.textContent).not.toContain(playlist.name);
