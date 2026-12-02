@@ -1699,6 +1699,28 @@ fn export_cancellable_inner(
     // Artwork by where it comes from: two tracks of one album share one
     // image, and the stick carries it once.
     let mut artwork = Intern::default();
+    // Reconciled tracks may still refer to all four files of an existing
+    // cover even when the stick has no prior sync receipt.
+    let mut carried_artwork = BTreeMap::new();
+    for track in tracks.iter().filter(|t| t.device.as_ref().is_some_and(|d| d.preserve)) {
+        if let Some(image) = track.artwork.as_deref().filter(|p| p.is_file()) {
+            if let Some(id) = device_artwork_id(destination, root_name, image) {
+                artwork.keep(&image.to_string_lossy(), id);
+                carried_artwork.insert(image, id);
+            }
+        }
+    }
+    let mut shared_artwork = BTreeMap::new();
+    for track in tracks.iter().filter(|t| t.device.as_ref().is_some_and(|d| !d.preserve)) {
+        let Some(image) = track.artwork.as_deref().filter(|p| p.is_file()) else { continue };
+        if shared_artwork.contains_key(image) { continue; }
+        let Some(carried) = track.fallback.as_ref().and_then(|t| t.artwork.as_deref()) else { continue };
+        let Some(&id) = carried_artwork.get(carried) else { continue };
+        if cancelled() { return Err(ExportError::Cancelled); }
+        if artwork_matches(destination, root_name, id, image)? {
+            shared_artwork.insert(image, id);
+        }
+    }
     // A cover keeps the id it had on the stick. Numbered afresh, one new
     // cover early in the selection moved every later one to another file,
     // and a sync of a few tracks rewrote the whole library's artwork (#626).
@@ -1707,7 +1729,9 @@ fn export_cancellable_inner(
         // Only an image the loop below will write, or its id stays held by a
         // cover the stick no longer gets.
         if let (Some(image), Some(entry)) = (track.artwork.as_deref().filter(|p| p.is_file()), stale.get(&key)) {
-            artwork.keep(&image.to_string_lossy(), artwork_id_from_path(&entry.artwork));
+            if !shared_artwork.contains_key(image) && !carried_artwork.contains_key(image) {
+                artwork.keep(&image.to_string_lossy(), artwork_id_from_path(&entry.artwork));
+            }
         }
     }
 
@@ -2123,17 +2147,29 @@ fn export_cancellable_inner(
         // The artwork, written once per image: a second track of the same
         // album finds its id already taken and its files already there.
         let artwork_id = match track.artwork.as_deref().filter(|p| p.is_file()) {
+            Some(image) if shared_artwork.contains_key(image) => shared_artwork[image],
             Some(image) => {
-                let id = artwork.id(&image.to_string_lossy());
-                let stamp = incremental::digest(&artwork_names(id).iter().map(|(_, medium)| {
-                    let source = artwork_source(image, *medium);
-                    Ok((source.clone(), incremental::revision(&source)?))
+                let carried_id = carried_artwork.get(image).copied();
+                let id = carried_id.unwrap_or_else(|| artwork.id(&image.to_string_lossy()));
+                let mut variants = Vec::with_capacity(4);
+                for (name, medium) in artwork_names(id) {
+                    let name = name.replacen("/PIONEER/", &format!("/{root_name}/"), 1);
+                    let source = if carried_id.is_some() {
+                        let existing = checked_under(destination, &name)?;
+                        if existing.is_file() { existing } else { artwork_source(image, medium) }
+                    } else {
+                        artwork_source(image, medium)
+                    };
+                    variants.push((name, source));
+                }
+                let stamp = incremental::digest(&variants.iter().map(|(_, source)| {
+                    Ok((source, incremental::revision(source)?))
                 }).collect::<std::io::Result<Vec<_>>>()?)?;
                 let art_key = format!("{root_name}/Artwork/{id}");
                 let reuse = previous.as_ref().and_then(|m| m.generation.as_ref())
                     .is_some_and(|g| g.artwork_recipes.get(&art_key) == Some(&stamp))
-                    && artwork_names(id).iter().all(|(p, _)| trusted.contains(&p.trim_start_matches('/').replacen("PIONEER/", &format!("{root_name}/"), 1)));
-                if !reuse { report.artwork_files += write_artwork(publication.stage(), destination, root_name, id, image)?; }
+                    && variants.iter().all(|(name, _)| trusted.contains(name.trim_start_matches('/')));
+                if !reuse { report.artwork_files += write_artwork(publication.stage(), destination, &variants)?; }
                 artwork_recipes.insert(art_key, stamp);
                 id
             }
@@ -2621,6 +2657,13 @@ fn export_cancellable_inner(
         tracing::warn!(input_role, "USB sync input changed");
         return Err(ExportError::Conflict("The device changed during sync. Close other writers and retry.".into()));
     }
+    for (image, id) in shared_artwork {
+        if cancelled() { return Err(ExportError::Cancelled); }
+        // Aliases planned without a prior receipt also need a live recheck.
+        if !artwork_matches(destination, root_name, id, image)? {
+            return Err(ExportError::Conflict("Exported media changed during sync. Retry after closing other writers.".into()));
+        }
+    }
     if cancelled() { return Err(ExportError::Cancelled); }
     progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     let seed_history = seed_history && before.history.is_empty() && before.legacy_history.is_empty()
@@ -3009,21 +3052,38 @@ fn artwork_source(image: &Path, medium: bool) -> PathBuf {
     if sibling.is_file() { sibling } else { image.to_path_buf() }
 }
 
-/// Copies an image to its four places, skipping any already there at the
-/// same size. Returns how many files were written.
-fn write_artwork(destination: &Path, existing: &Path, root_name: &str, id: u32, image: &Path) -> Result<usize> {
-    let mut written = 0;
+/// The on-device id is meaningful only for a standard artwork path.
+fn device_artwork_id(destination: &Path, root_name: &str, image: &Path) -> Option<u32> {
+    let id = artwork_id_from_path(image.to_str()?);
+    (id != 0 && artwork_names(id).iter().any(|(name, _)| {
+        image == under(destination, &name.replacen("/PIONEER/", &format!("/{root_name}/"), 1))
+    })).then_some(id)
+}
+
+/// Reuse requires each rendered file to match, including both medium files.
+fn artwork_matches(destination: &Path, root_name: &str, id: u32, image: &Path) -> Result<bool> {
     for (name, medium) in artwork_names(id) {
-        let source = artwork_source(image, medium);
-        let name = name.replacen("/PIONEER/", &format!("/{root_name}/"), 1);
-        let target = under(destination, &name);
-        if files_equal(&source, &target)? || files_equal(&source, &under(existing, &name))? {
+        let path = checked_under(destination, &name.replacen("/PIONEER/", &format!("/{root_name}/"), 1))?;
+        if !files_equal(&artwork_source(image, medium), &path)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Copies each variant, skipping the live file itself or byte-identical files.
+fn write_artwork(destination: &Path, existing: &Path, variants: &[(String, PathBuf)]) -> Result<usize> {
+    let mut written = 0;
+    for (name, source) in variants {
+        let target = under(destination, name);
+        let live = under(existing, name);
+        if source == &live || files_equal(source, &target)? || files_equal(source, &live)? {
             continue;
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match copy_staged(&source, &target) {
+        match copy_staged(source, &target) {
             Ok(_) => written += 1,
             Err(e) if is_device_gone(&e) => return Err(ExportError::DeviceGone),
             Err(e) => return Err(e.into()),
@@ -3487,6 +3547,117 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[test]
+    fn first_sync_reuses_identical_artwork_shared_with_a_carried_track() {
+        shared_artwork_on_first_sync(false);
+    }
+
+    #[test]
+    fn first_sync_keeps_carried_artwork_when_only_the_selected_medium_changes() {
+        shared_artwork_on_first_sync(true);
+    }
+
+    fn shared_artwork_on_first_sync(change_medium: bool) {
+        use super::{ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, export_with_options};
+        use rbl_pdb::PageType;
+        use std::{collections::BTreeMap, fs};
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let original = source.path().join("artwork.jpg");
+        for (name, size) in [("artwork.jpg", 320), ("artwork_s.jpg", 80), ("artwork_m.jpg", 240)] {
+            image::RgbImage::from_pixel(size, size, image::Rgb([42_u8, 117, 205]))
+                .save(source.path().join(name)).unwrap();
+        }
+        let mut tracks = [(101, "Selected"), (102, "Carried")].map(|(id, title)| {
+            let audio = source.path().join(format!("{title}.mp3"));
+            fs::write(&audio, [u8::try_from(id).unwrap(); 4096]).unwrap();
+            SourceTrack {
+                id,
+                source_path: audio,
+                title: title.into(),
+                artwork: Some(original.clone()),
+                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/fixture.mp3").finish())],
+                ..Default::default()
+            }
+        });
+        let existing = [SourcePlaylist {
+            id: 11, name: "Already on USB".into(), track_indices: vec![0, 1],
+            ..Default::default()
+        }];
+        let requested = [SourcePlaylist {
+            id: 10, name: "Requested".into(), track_indices: vec![0],
+            ..Default::default()
+        }];
+        let sync = SyncSource { db_id: 4242, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        let run = |tracks: &[SourceTrack], playlists: &[SourcePlaylist]| {
+            export_with_options(root, tracks, playlists, &[], &options, &mut |_| {}).unwrap()
+        };
+        let cover_root = root.join("PIONEER/Artwork/00001");
+        let fingerprint = |path| {
+            let bytes = fs::read(path).unwrap();
+            (bytes.len(), blake3::hash(&bytes))
+        };
+        let artwork = || -> BTreeMap<_, _> {
+            fs::read_dir(&cover_root).unwrap().map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name().into_string().unwrap(), fingerprint(entry.path()))
+            }).collect()
+        };
+        let links = || -> (BTreeMap<String, u32>, BTreeMap<String, u32>) {
+            let databases = root.join("PIONEER/rekordbox");
+            let bytes = fs::read(databases.join("export.pdb")).unwrap();
+            let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+            let legacy = pdb.track_rows(pdb.table(PageType::Tracks).unwrap())
+                .into_iter().map(|track| (track.title, track.artwork_id)).collect();
+            let one = rbl_onelibrary::ExportLibrary::open_read_only(&databases.join("exportLibrary.db")).unwrap();
+            let mut rows = one.connection().prepare("SELECT title, image_id FROM content").unwrap();
+            let one = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            (legacy, one)
+        };
+        let thumbnails = |dir: &std::path::Path, id| {
+            let small = fingerprint(dir.join("artwork_s.jpg"));
+            let medium = fingerprint(dir.join("artwork_m.jpg"));
+            assert_ne!(small, medium);
+            [(format!("a{id}.jpg"), small), (format!("a{id}_m.jpg"), medium),
+             (format!("b{id}.jpg"), small), (format!("b{id}_m.jpg"), medium)]
+        };
+
+        assert!(run(&tracks, &existing).verified);
+        let mut expected_artwork = BTreeMap::from(thumbnails(source.path(), 1));
+        let mut expected_links = BTreeMap::from([("Carried".to_owned(), 1), ("Selected".to_owned(), 1)]);
+        assert_eq!(artwork(), expected_artwork);
+        assert_eq!(links(), (expected_links.clone(), expected_links.clone()));
+        fs::remove_file(Manifest::path(root)).unwrap();
+        assert!(Manifest::load(root).is_none());
+
+        if change_medium {
+            let replacement = source.path().join("replacement");
+            fs::create_dir(&replacement).unwrap();
+            for name in ["artwork.jpg", "artwork_s.jpg"] {
+                fs::copy(source.path().join(name), replacement.join(name)).unwrap();
+            }
+            image::RgbImage::from_pixel(240, 240, image::Rgb([205_u8, 117, 42]))
+                .save(replacement.join("artwork_m.jpg")).unwrap();
+            tracks[0].artwork = Some(replacement.join("artwork.jpg"));
+            expected_artwork.extend(thumbnails(&replacement, 2));
+            expected_links.insert("Selected".to_owned(), 2);
+        }
+        let report = run(&tracks[..1], &requested);
+        assert!(report.verified);
+        assert_eq!((report.tracks, report.playlists, report.bytes_copied), (2, 2, 0));
+        assert_eq!(report.artwork_files, if change_medium { 4 } else { 0 });
+        assert_eq!(artwork(), expected_artwork);
+        assert_eq!(links(), (expected_links.clone(), expected_links));
+        let repeat = run(&tracks[..1], &requested);
+        assert!(repeat.verified && repeat.up_to_date);
+        assert_eq!(repeat.artwork_files, 0);
+        assert_eq!(artwork(), expected_artwork);
+    }
+
     #[test]
     fn direct_copies_write_the_source_catalog_size_to_both_libraries() {
         use super::{ExportOptions, Manifest, SourceTrack, SyncSource, export_with_options};
