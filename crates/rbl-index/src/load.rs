@@ -31,7 +31,7 @@ fn text(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>>
     })
 }
 
-fn text_or_default(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
+pub(crate) fn text_or_default(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
     Ok(text(row, idx)?.unwrap_or_default())
 }
 

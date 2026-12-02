@@ -247,6 +247,12 @@ struct OpenView {
     tag_list: bool,
 }
 
+pub(crate) struct XmlExportSnapshot {
+    pub(crate) library: Arc<Library>,
+    master_db: std::path::PathBuf,
+    file: Option<rbl_core::durable::FileIdentity>,
+}
+
 #[derive(Default)]
 struct Inner {
     library: Option<Arc<Library>>,
@@ -429,6 +435,59 @@ impl AppState {
         let inner = self.inner.read();
         inner.playlist_deletion_session == context && file.is_some() && file == inner.library_file
             && inner.location.as_ref().is_some_and(|location| location.master_db == master)
+    }
+
+    /// Keep the index and its master owner together while XML work is queued.
+    pub(crate) fn xml_export_snapshot(&self) -> AppResult<XmlExportSnapshot> {
+        let inner = self.inner.read();
+        let library = inner.library.clone().ok_or_else(|| {
+            AppError::new(ErrorKind::NotFound, "The library has not finished loading yet.")
+        })?;
+        let location = inner.location.as_ref().ok_or_else(|| {
+            AppError::new(ErrorKind::NotFound, "The library has not finished loading yet.")
+        })?;
+        Ok(XmlExportSnapshot {
+            library,
+            master_db: location.master_db.clone(),
+            file: inner.library_file,
+        })
+    }
+
+    /// Use the current committed keys of the exact master whose rows we captured.
+    pub(crate) fn xml_export_keys(
+        &self,
+        snapshot: &XmlExportSnapshot,
+    ) -> Result<HashMap<u64, String>, rbl_db::DbError> {
+        // An index loaded without an identity can still be exported on its own.
+        let Some(file) = snapshot.file else { return Ok(HashMap::new()) };
+        let _gate = self.edit_gate.lock();
+        let changed = || {
+            rbl_db::DbError::Conflict(
+                "The library database changed. Reload the library before exporting.".into(),
+            )
+        };
+        let same_file = || rbl_core::durable::file_identity_at(&snapshot.master_db).ok() == Some(file);
+        {
+            let inner = self.inner.read();
+            if inner.library_file != Some(file)
+                || !inner.location.as_ref().is_some_and(|location| location.master_db == snapshot.master_db)
+            {
+                return Err(changed());
+            }
+        }
+        if !same_file() {
+            return Err(changed());
+        }
+        self.read_db(|db| {
+            if db.location().master_db != snapshot.master_db || db.opened_file() != Some(file) {
+                return Err(changed());
+            }
+            let keys = rbl_index::xml_export::read_committed_keys(db)?;
+            if !same_file() {
+                return Err(changed());
+            }
+            Ok(keys)
+        })
     }
 
     /// Where the loaded library is.

@@ -4952,9 +4952,12 @@ fn playlist_txt(library: &rbl_index::Library, rows: &[u32]) -> String {
 /// tracks it holds.
 #[tauri::command]
 pub async fn export_xml(state: State<'_, Arc<AppState>>, path: String) -> AppResult<u32> {
-    let library = state.library()?;
+    let snapshot = state.xml_export_snapshot()?;
+    let state = Arc::clone(&state);
     blocking("export_xml", move || {
-        let text = rbl_index::export_xml(&library);
+        let keys = state.xml_export_keys(&snapshot).map_err(write_error)?;
+        let library = snapshot.library;
+        let text = rbl_index::xml_export::export_xml_with_keys(&library, &keys);
         std::fs::write(&path, text).map_err(|e| {
             AppError::new(ErrorKind::Internal, "The XML could not be written.").with_detail(e.to_string())
         })?;
