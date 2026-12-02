@@ -3534,7 +3534,7 @@ mod tests {
                             Argument::Number(if preview.is_some() { 0 } else { 0x32 }),
                             Argument::Number(u32::try_from(data.len()).unwrap()),
                             Argument::Blob(data),
-                            Argument::Number(1),
+                            Argument::Number(u32::from(preview.is_some())),
                         ],
                         "track {id}, tag {tag:?}",
                     );

@@ -1389,7 +1389,11 @@ impl LinkSession {
                     fourcc,
                     extension: [ext[0], ext[1], ext[2]],
                 };
-                self.analysis(message, track, &what, kind::ANLZ_TAG_REPLY, Some(1))
+                let blob = self.catalog.analysis(track, &what);
+                // Export's atom reply ends with the number of returned atoms.
+                // A refused request carries neither bytes nor atoms.
+                let atoms = u32::from(blob.as_ref().is_some_and(|bytes| !bytes.is_empty()));
+                Self::blob(message, kind::ANLZ_TAG_REPLY, blob, Some(atoms))
             }
             _ => Vec::new(),
         }

@@ -1140,7 +1140,7 @@ fn artwork_and_tags_come_back_as_blobs_or_as_the_no_art_reply() {
         0x198,
         &[0x0108_0301, TRACK, 0x3656_5750, 0x58_4532],
     ));
-    assert_eq!(args(&missing[0]), "0x2d04, 0x32, 0x0, blob[0], 0x1");
+    assert_eq!(args(&missing[0]), "0x2d04, 0x32, 0x0, blob[0], 0x0");
     let grid = s.handle(&numbers(kind::BEAT_GRID, 0x199, &[0x0108_0301, TRACK]));
     assert_eq!(args(&grid[0]), "0x2204, 0x32, 0x0, blob[0], 0x0");
 }
