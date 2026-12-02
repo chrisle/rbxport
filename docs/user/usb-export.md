@@ -33,13 +33,22 @@ history or ratings, and rekordbox must be closed to import play history or
 ratings; a kind that cannot be imported for either reason is left out and the
 status line says why.
 
-History plays are matched through the USB database that recorded them. A
-session is left on the USB if any play cannot be matched, or if its two
-catalogs disagree about which collection tracks the grouped session names.
+RBXport matches each play using the USB database that recorded it. On an
+RBXport export with verified history tracking, Import adds the matched plays
+and increases each track's **DJ Play Count** once per newly imported play, up
+to the play-count limit. A later import can add a newly matched play to the
+same verified session. Repeating an unchanged import leaves the counts
+unchanged.
 
-This matches rekordbox, which brings device edits back into its collection
-only when you ask (**Update Collection** on the device, or the device-to-
-rekordbox arrow in its Sync Manager), not as part of a sync.
+On a USB export without verified history tracking, Import can add fully matched
+sessions to **Histories** while leaving **DJ Play Count** unchanged. A session
+stays on the USB if the two catalogs disagree about the tracks it contains.
+Without verified history tracking, a session also stays on the USB if any of
+its plays cannot be matched.
+
+Like rekordbox, RBXport brings device edits back only when you ask.
+In rekordbox, choose **Update Collection** on the device or use the
+device-to-rekordbox arrow in Sync Manager.
 
 SYNC goes from your library to the device, so for the tracks it writes your
 library's cues and beat grids win: a cue or beat grid changed on a player is
