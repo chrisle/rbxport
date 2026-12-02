@@ -86,7 +86,7 @@ mod macos {
         Ok((metadata.dev(), metadata.ino()))
     }
 
-    /// Whether the stage is on FAT (`msdos`, kernel or FSKit driver). exFAT
+    /// Whether the stage is on FAT (`msdos`, kernel or `FSKit` driver). exFAT
     /// and everything else keep the serial path.
     pub(super) fn is_msdos(stage: &File) -> io::Result<bool> {
         let stats = rustix::fs::fstatfs(stage)?;
