@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { INITIAL_SYNC, deckStartedPlaying, isFollowing, pressMaster, toggleBeatSync } from "./syncMaster";
+import { INITIAL_SYNC, deckStartedPlaying, isFollowing, masterOutputOnAir, pressMaster, selectSyncMaster, toggleBeatSync } from "./syncMaster";
+import { KNOB_TOP, knobToGain } from "./volume";
 
 describe("two-deck sync master (#615)", () => {
   it("names no master until a deck plays, then the first to play", () => {
@@ -46,5 +47,39 @@ describe("two-deck sync master (#615)", () => {
     expect(isFollowing(s, "b")).toBe(false);
     s = deckStartedPlaying(s, "a");
     expect(isFollowing(s, "b")).toBe(true);
+  });
+});
+
+describe("automatic two-deck handoff (#625)", () => {
+  const air = { a: true, b: true };
+  const older = { order: 1, gridReady: false };
+  const first = { a: { order: 2, gridReady: true }, b: older };
+
+  it("elects the first confirmed start even before its grid is ready", () => {
+    expect(selectSyncMaster(INITIAL_SYNC, first, air).master).toBe("b");
+    expect(selectSyncMaster(INITIAL_SYNC, { a: null, b: null }, air)).toBe(INITIAL_SYNC);
+  });
+
+  it("gates automatic pairing at the stock master slider cutoff", () => {
+    const boundary = KNOB_TOP * 22.5 / 1023;
+    expect(masterOutputOnAir(0)).toBe(false);
+    expect(masterOutputOnAir(knobToGain(boundary - 0.0001))).toBe(false);
+    expect(masterOutputOnAir(knobToGain(boundary))).toBe(false);
+    expect(masterOutputOnAir(knobToGain(boundary + 0.0001))).toBe(true);
+    expect(masterOutputOnAir(knobToGain(11))).toBe(true);
+  });
+
+  it("retains a qualified incumbent and only hands off to a playing on-air deck with a grid", () => {
+    const a = toggleBeatSync(pressMaster(INITIAL_SYNC, "a"), "b");
+    const both = { a: first.a, b: { ...older, gridReady: true } };
+    const onlyB = { a: null, b: both.b };
+    expect(selectSyncMaster(a, both, air)).toBe(a);
+    expect(selectSyncMaster(a, { a: null, b: older }, air)).toBe(a);
+    expect(selectSyncMaster(a, onlyB, { a: true, b: false })).toBe(a);
+    expect(selectSyncMaster(a, onlyB, { a: false, b: false })).toBe(a);
+    const b = selectSyncMaster(a, onlyB, air);
+    expect(b.master).toBe("b");
+    expect(b.on).toBe(a.on);
+    expect(isFollowing(b, "b")).toBe(false);
   });
 });

@@ -18,6 +18,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DeckId, EqBand } from "@/ipc/types";
 import { getBackend } from "@/ipc/client";
+import { crossfaderAirReporter } from "@/lib/syncMaster";
 import { keyMap } from "@/lib/keyPresets";
 import { detectPlatform, dispatchBinding, eqKillBand } from "@/lib/shortcuts";
 import { runCommand, type CommandInput } from "@/lib/commands";
@@ -74,9 +75,10 @@ function trimLabel(trim: number): string {
 
 /** One deck's half of the strip: the gain block and the three kill buttons. */
 const Channel = memo(function Channel({
-  deck, flipped,
+  deck, flipped, onTrimMute,
 }: {
   deck: DeckId;
+  onTrimMute?: ((deck: DeckId, muted: boolean) => void) | undefined;
   /** Deck B's half is the mirror of deck A's, as the capture has it. */
   flipped?: boolean;
 }) {
@@ -90,6 +92,9 @@ const Channel = memo(function Channel({
     flatten(deck);
     return () => flatten(deck);
   }, [deck]);
+  const muted = trim === 0;
+  useEffect(() => { onTrimMute?.(deck, muted); }, [deck, muted, onTrimMute]);
+  useEffect(() => () => onTrimMute?.(deck, false), [deck, onTrimMute]);
 
   const send = useCallback(
     (next: number) => {
@@ -227,11 +232,13 @@ const Channel = memo(function Channel({
 export interface MixerStripProps {
   /** Told, so the app can keep the fader across a layout change. */
   onCrossfade?: (position: number) => void;
+  onOffAirChange?: (deck: DeckId | null) => void;
+  onTrimMute?: (deck: DeckId, muted: boolean) => void;
   /** Where the fader starts: 0 is deck A alone, 1 is deck B alone. */
   crossfade?: number;
 }
 
-export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
+export function MixerStrip({ crossfade = 0.5, onCrossfade, onOffAirChange, onTrimMute }: MixerStripProps) {
   const [at, setAt] = useState(crossfade);
   const track = useRef<HTMLDivElement>(null);
 
@@ -242,6 +249,20 @@ export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
     })().catch(() => {});
     onCrossfade?.(at);
   }, [at, onCrossfade]);
+
+  const position = useRef(crossfade);
+  const air = useMemo(() => onOffAirChange && crossfaderAirReporter(onOffAirChange), [onOffAirChange]);
+  useEffect(() => {
+    air?.move(position.current);
+    return () => air?.reset();
+  }, [air]);
+  const changePosition = useCallback((next: number) => {
+    if (position.current === next) return;
+    position.current = next;
+    // A control move cancels an endpoint hold before React commits its repaint.
+    air?.move(next);
+    setAt(next);
+  }, [air]);
 
   // Gone with the strip, for the same reason the channels flatten: a fader
   // left at B would keep deck A silent in a layout with no fader to move.
@@ -259,12 +280,12 @@ export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
     const clamped = Math.min(Math.max(raw, 0), 1);
     // The detent, in the fader's own units.
     const snap = DETENT / box.height;
-    setAt(Math.abs(clamped - 0.5) < snap ? 0.5 : clamped);
-  }, []);
+    changePosition(Math.abs(clamped - 0.5) < snap ? 0.5 : clamped);
+  }, [changePosition]);
 
   return (
     <div className={styles.strip} role="group" aria-label="Mixer">
-      <Channel deck="a" />
+      <Channel deck="a" onTrimMute={onTrimMute} />
       <div className={styles.fader}>
         <span className={styles.deckLabel}>A</span>
         <div
@@ -286,17 +307,17 @@ export function MixerStrip({ crossfade = 0.5, onCrossfade }: MixerStripProps) {
             if (event.buttons === 0) return;
             move(event.clientY);
           }}
-          onDoubleClick={() => setAt(0.5)}
+          onDoubleClick={() => changePosition(0.5)}
           onKeyDown={(event) => {
-            if (event.key === "ArrowUp") setAt((v) => Math.max(v - 0.05, 0));
-            if (event.key === "ArrowDown") setAt((v) => Math.min(v + 0.05, 1));
+            if (event.key === "ArrowUp") changePosition(Math.max(position.current - 0.05, 0));
+            if (event.key === "ArrowDown") changePosition(Math.min(position.current + 0.05, 1));
           }}
         >
           <span className={styles.faderHandle} style={{ top: `${at * 100}%` }} aria-hidden />
         </div>
         <span className={styles.deckLabel}>B</span>
       </div>
-      <Channel deck="b" flipped />
+      <Channel deck="b" flipped onTrimMute={onTrimMute} />
     </div>
   );
 }

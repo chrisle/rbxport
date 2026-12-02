@@ -8,7 +8,7 @@ import { dropFolders, type FolderClashAnswer } from "@/lib/folderDrop";
 import { importCollection } from "@/lib/xmlImport";
 import { JobQueue, slices, type JobView } from "@/lib/jobQueue";
 import { importInSlices, removeInSlices } from "@/lib/bulkJobs";
-import { INITIAL_SYNC, deckStartedPlaying, isFollowing, pressMaster, toggleBeatSync, type SyncState } from "@/lib/syncMaster";
+import { INITIAL_SYNC, deckStartedPlaying, isFollowing, masterOutputOnAir, pressMaster, selectSyncMaster, toggleBeatSync, type MasterPlayback, type SyncState } from "@/lib/syncMaster";
 import { skippedTail } from "@/lib/importSkips";
 import { useBackupProgress } from "@/store/useBackupProgress";
 import { useExportProgress } from "@/store/useExportProgress";
@@ -320,10 +320,9 @@ function AppBody() {
   /**
    * Which deck the other syncs to, and each deck's BEAT SYNC.
    *
-   * No deck is the master until one plays; the first to play takes it, as
-   * rekordbox's EXPORT mode does. BEAT SYNC is each deck's own toggle, the
-   * master's included; a lit deck follows only while the other deck is the
-   * master. See `@/lib/syncMaster` for the evidence.
+   * Two-deck selection follows playback and On Air eligibility. BEAT SYNC
+   * is each deck's own toggle, including the master's. A lit deck follows
+   * only while the other deck is master.
    */
   const [sync, setSync] = useState<SyncState>(INITIAL_SYNC);
   const syncMaster = sync.master;
@@ -335,13 +334,14 @@ function AppBody() {
     }),
     [],
   );
-  const startedPlaying = useMemo(
-    () => ({
-      a: () => setSync((s) => deckStartedPlaying(s, "a")),
-      b: () => setSync((s) => deckStartedPlaying(s, "b")),
-    }),
-    [],
-  );
+  const startedPlayingA = useCallback(() => setSync((s) => deckStartedPlaying(s, "a")), []);
+  const [masterPlaybackA, setMasterPlaybackA] = useState<MasterPlayback | null>(null);
+  const [masterPlaybackB, setMasterPlaybackB] = useState<MasterPlayback | null>(null);
+  const [trimMuted, setTrimMuted] = useState({ a: false, b: false });
+  const reportTrimMute = useCallback((deck: DeckId, muted: boolean) => {
+    setTrimMuted(current => current[deck] === muted ? current : { ...current, [deck]: muted });
+  }, []);
+  const [offAir, setOffAir] = useState<DeckId | null>(null);
   /**
    * What each deck is playing at — its file's BPM times its tempo — so the
    * synced deck can be handed the master's and re-match when it moves.
@@ -637,6 +637,14 @@ function AppBody() {
   const trafficTrack = trafficDeck === "b" ? playerTrackB : playerTrack;
   const trafficKey = trafficTrack ? transposeKey(trafficTrack.key, keyShift[trafficDeck]) : null;
   const master = useMasterControls();
+  const outputOnAir = masterOutputOnAir(master.level);
+  useEffect(() => {
+    if (!twoDecks) return;
+    setSync(state => selectSyncMaster(state, { a: masterPlaybackA, b: masterPlaybackB }, {
+      a: outputOnAir && !trimMuted.a && offAir !== "a",
+      b: outputOnAir && !trimMuted.b && offAir !== "b",
+    }));
+  }, [twoDecks, masterPlaybackA, masterPlaybackB, offAir, outputOnAir, trimMuted]);
   // Read at start so the remembered setting reaches the engine before the
   // first thing plays, not when Settings is next opened.
   const limiter = useLimiter();
@@ -3527,7 +3535,7 @@ function AppBody() {
           {/* Only with two decks. The one-player layout has no mixer and no
               crossfader, which is what rekordbox does — and what keeps a deck
               nobody has touched a fader for playing at the level of its file. */}
-          {deckCount(layout) > 1 ? <MixerStrip /> : null}
+          {deckCount(layout) > 1 ? <MixerStrip onOffAirChange={setOffAir} onTrimMute={reportTrimMute} /> : null}
           <Player
             track={playerTrack}
             loadIntent={loadIntents.a}
@@ -3559,7 +3567,8 @@ function AppBody() {
             synced={isFollowing(sync, "a")}
             syncOn={sync.on.a}
             onLoadedTrack={reportLoaded.a}
-            onStartPlaying={startedPlaying.a}
+            onStartPlaying={twoDecks ? undefined : startedPlayingA}
+            onMasterPlayback={twoDecks ? setMasterPlaybackA : undefined}
             onSyncToggle={deckCount(layout) > 1 ? toggleSync.a : undefined}
             leaderBpmX100={syncMaster === "a" ? null : leaderBpmX100}
             onPlayingBpm={reportPlayingBpm.a}
@@ -3601,7 +3610,7 @@ function AppBody() {
               synced={isFollowing(sync, "b")}
               syncOn={sync.on.b}
               onLoadedTrack={reportLoaded.b}
-              onStartPlaying={startedPlaying.b}
+              onMasterPlayback={setMasterPlaybackB}
               onSyncToggle={toggleSync.b}
               leaderBpmX100={syncMaster === "b" ? null : leaderBpmX100}
               onPlayingBpm={reportPlayingBpm.b}

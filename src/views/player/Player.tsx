@@ -1,3 +1,4 @@
+import type { MasterPlayback } from "@/lib/syncMaster";
 import { HoverTarget } from "@/components/HoverTarget";
 import type { LoadedTrack } from "@/ipc/types";
 /**
@@ -258,6 +259,8 @@ export interface PlayerProps {
   onSyncToggle?: (() => void) | undefined;
   /** This deck started playing: the first deck to play takes MASTER. */
   onStartPlaying?: (() => void) | undefined;
+  /** Accepted ordinary playback and current-grid eligibility for MASTER. */
+  onMasterPlayback?: ((playing: MasterPlayback | null) => void) | undefined;
   onLoadedTrack?: ((id: LoadedTrack | null) => void) | undefined;
   /**
    * The tempo the master is playing at, in hundredths of a BPM, or null
@@ -895,7 +898,7 @@ export const Player = memo(function Player({
   dragging = false, deck = "a", loadIntent = 0,
   simple = false, transportSlot, flipped = false, dual = false, publishZoom, onWheelZoom,
   bars: linkedBars, onBars, jumpSize: linkedJump, onJumpSize,
-  publishSync, peerSync, isMaster = false, onMaster, synced = false, syncOn = synced, onSyncToggle, onStartPlaying, onLoadedTrack,
+  publishSync, peerSync, isMaster = false, onMaster, synced = false, syncOn = synced, onSyncToggle, onStartPlaying, onMasterPlayback, onLoadedTrack,
   leaderBpmX100 = null, onPlayingBpm, onKeyShift, onGridNudge, publishGridFollow, readOnly = false,
   drawing = false,
 }: PlayerProps) {
@@ -1383,7 +1386,12 @@ export const Player = memo(function Player({
    * on the cue point, set the cue point anywhere else. `pressCue` decides
    * which; this only carries it out and remembers whether a preview is running.
    */
-  const previewing = useRef(false);
+  const previewing = useRef<number | null>(null);
+  const [cuePreviewLoadId, setCuePreviewLoadId] = useState<number | null>(null);
+  const markCuePreview = useCallback((loadId: number | null) => {
+    previewing.current = loadId;
+    setCuePreviewLoadId(loadId);
+  }, []);
   /**
    * A track loaded while playing, still to be put on the master's beat once
    * it is ready: see the effect after `togglePlay`. A CUE or a PLAY before
@@ -1403,15 +1411,16 @@ export const Player = memo(function Player({
       playback.playing,
       quantize ? quantizeGrid : null,
     );
-    previewing.current = action.playing;
+    markCuePreview(action.playing ? playback.currentLoadId() : null);
     if (action.cuePoint !== cuePoint) setCuePoint(action.cuePoint);
     if (action.seekTo !== null) playback.seek(action.seekTo);
     if (action.playing !== playback.playing) playback.toggle();
-  }, [playback, cuePoint, quantize, quantizeGrid, setCuePoint]);
+  }, [playback, cuePoint, quantize, quantizeGrid, setCuePoint, markCuePreview]);
 
   const dropCue = useCallback(() => {
-    const action = releaseCue(previewing.current, cuePoint);
-    previewing.current = false;
+    const heldLoad = previewing.current;
+    previewing.current = null;
+    const action = releaseCue(heldLoad !== null && heldLoad === playback.currentLoadId(), cuePoint);
     if (!action) return;
     playback.seek(action.seekTo ?? cuePoint);
     if (playback.playing) playback.toggle();
@@ -1787,10 +1796,14 @@ export const Player = memo(function Player({
     // PLAY lines the deck up itself, so a load still waiting to be is done.
     alignAfterLoad.current = null;
     globalThis.clearTimeout(alignTimer.current);
-    if (previewing.current) {
-      previewing.current = false;
-      if (playback.playing) return;
+    if (previewing.current !== null && previewing.current === playback.currentLoadId()) {
+      markCuePreview(null);
+      if (playback.playing) {
+        playback.promoteCuePlayback();
+        return;
+      }
     }
+    if (!playback.playing) markCuePreview(null);
     if (!playback.playing && synced) {
       const leader = peerSync?.();
       const follower = syncState.current();
@@ -1810,7 +1823,7 @@ export const Player = memo(function Player({
       }
     }
     playback.toggle();
-  }, [playback, synced, peerSync, grid]);
+  }, [playback, synced, peerSync, grid, markCuePreview]);
 
   /*
    * A track loaded while PLAY is engaged starts as soon as it is ready (see
@@ -2021,6 +2034,14 @@ export const Player = memo(function Player({
   useEffect(() => {
     if (playback.playing) onStartPlaying?.();
   }, [playback.playing, onStartPlaying]);
+
+  const masterPlayOrder = cuePreviewLoadId !== playback.loadedTrack?.[1] && playback.loadedTrack?.[0] === track?.id
+    ? playback.confirmedPlayOrder : null;
+  const masterGridReady = loadReady && savedGrid.times.length > 0;
+  useEffect(() => {
+    onMasterPlayback?.(masterPlayOrder === null ? null : { order: masterPlayOrder, gridReady: masterGridReady });
+  }, [onMasterPlayback, masterPlayOrder, masterGridReady]);
+  useEffect(() => () => onMasterPlayback?.(null), [onMasterPlayback]);
 
   // Following: the tempo alone, with the bar left where the press put it.
   // The master's BPM arrives from the shell rather than being read through

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { __setBackend } from "@/ipc/client";
 import type { Backend, DeckEvent, Tick } from "@/ipc/types";
+import { INITIAL_SYNC, selectSyncMaster } from "@/lib/syncMaster";
 import { confirmedLoads, useLoadedTracks } from "./useLoadedTracks";
 import { usePlayback, type Playback } from "./usePlayback";
 import { registerDeck, setPlaying as setScriptPlaying } from "@/lib/scripting";
@@ -37,6 +38,7 @@ let track: string | null = "track-a";
 let engineState: Tick = emptyTick;
 let intent = 0;
 let loaded: (event: DeckEvent) => void;
+let loadListeners: Set<(event: DeckEvent) => void>;
 let tick: (value: Tick) => void;
 let reset: () => void;
 let loads: { track: string; id: number; deck: "a" | "b" }[];
@@ -58,8 +60,8 @@ function backend(): Backend {
       return () => undefined;
     },
     onDeckEvent: (listener: (event: DeckEvent) => void) => {
-      loaded = listener;
-      return () => undefined;
+      loadListeners.add(listener);
+      return () => { loadListeners.delete(listener); };
     },
     onDeckReset: (listener: () => void) => {
       resetListeners.add(listener);
@@ -112,6 +114,8 @@ beforeEach(async () => {
   sent = [];
   tempoWrites = [];
   tempoResult = done;
+  loadListeners = new Set();
+  loaded = event => { for (const listener of loadListeners) listener(event); };
   resetListeners = new Set();
   reset = () => { for (const listener of resetListeners) listener(); };
   track = `track-a-${Math.random()}`;
@@ -1050,4 +1054,80 @@ it("reconciles a real held-load mismatch for a newly committed selection and kee
   await act(async () => { root.render(<Probe />); await done(); });
   expect(loads).toHaveLength(3);
   expect(deck.loadedTrack).toEqual(["committed-B", restored.id]);
+});
+
+
+it("only publishes MASTER playback from the current, sounding native load", async () => {
+  const first = loads[0]!;
+  act(() => deck.toggle());
+  expect(deck.playing).toBe(true);
+  expect(deck.confirmedPlayOrder).toBeNull();
+  finish(first);
+  await settle();
+  expect(deck.confirmedPlayOrder).toBeNull();
+
+  const current = { ...emptyDeck, loadId: first.id, loaded: true, generation: 8,
+    frames: RATE, totalFrames: RATE * 300, playing: true };
+  act(() => tick({ ...emptyTick, b: { ...current, loadId: first.id + 100 } }));
+  expect(deck.confirmedPlayOrder).toBeNull();
+  act(() => tick({ ...emptyTick, b: { ...current, startInFrames: RATE / 5 } }));
+  expect(deck.confirmedPlayOrder).toBeNull();
+  act(() => tick({ ...emptyTick, b: current }));
+  const firstOrder = deck.confirmedPlayOrder;
+  expect(firstOrder).toBeGreaterThan(0);
+  act(() => deck.promoteCuePlayback());
+  expect(deck.confirmedPlayOrder).toBeGreaterThan(firstOrder!);
+
+  act(() => tick({ ...emptyTick, b: { ...current, ended: true, playing: false } }));
+  expect(deck.confirmedPlayOrder).toBeNull();
+  act(() => tick({ ...emptyTick, b: current }));
+  expect(deck.confirmedPlayOrder).toBeGreaterThan(firstOrder!);
+  act(() => tick({ ...emptyTick, b: { ...current, playing: false } }));
+  expect(deck.confirmedPlayOrder).toBeNull();
+  await select("a-new-track");
+  act(() => tick({ ...emptyTick, b: current }));
+  expect(deck.confirmedPlayOrder).toBeNull();
+});
+
+
+it("orders distinct native starts across a batched render and ties on a shared snapshot", async () => {
+  let a!: Playback;
+  let b!: Playback;
+  function BothDecks() {
+    a = usePlayback("two-deck-A", "a");
+    b = usePlayback("two-deck-B", "b");
+    return null;
+  }
+  const earlierSubscriptions = tickSubscriptions;
+  await act(async () => { root.render(<BothDecks />); await done(); });
+  expect(tickSubscriptions - earlierSubscriptions).toBe(1);
+  const idA = loads.find(load => load.track === "two-deck-A")!.id;
+  const idB = loads.find(load => load.track === "two-deck-B")!.id;
+  const complete = (deck: "a" | "b", loadId: number) =>
+    loaded({ deck, loadId, totalFrames: RATE * 300, sampleRate: RATE, message: null });
+  await act(async () => { complete("a", idA); complete("b", idB); await done(); });
+  const ready = (loadId: number) => ({ ...emptyDeck, loadId, loaded: true, generation: 8, totalFrames: RATE * 300 });
+  const send = (stateA: Partial<Tick["a"]>, stateB: Partial<Tick["b"]>) =>
+    tick({ ...emptyTick, a: { ...ready(idA), ...stateA }, b: { ...ready(idB), ...stateB } });
+  act(() => send({}, {}));
+
+  await act(async () => { a.playAfter(200); b.toggle(); await done(); });
+  act(() => {
+    // A was asked to play first, but B sounds in the earlier snapshot.
+    send({ playing: true, startInFrames: RATE / 5 }, { playing: true, frames: RATE });
+    send({ playing: true, frames: RATE }, { playing: true, frames: 2 * RATE });
+  });
+  expect(b.confirmedPlayOrder).toBeGreaterThan(0);
+  expect(a.confirmedPlayOrder).toBeGreaterThan(b.confirmedPlayOrder!);
+
+  act(() => send({}, {}));
+  await act(async () => { b.toggle(); a.toggle(); await done(); });
+  act(() => send({ playing: true, frames: RATE }, { playing: true, frames: RATE }));
+  expect(a.confirmedPlayOrder).toBeGreaterThan(0);
+  expect(a.confirmedPlayOrder).toBe(b.confirmedPlayOrder);
+  const master = selectSyncMaster(INITIAL_SYNC, {
+    a: { order: a.confirmedPlayOrder!, gridReady: true },
+    b: { order: b.confirmedPlayOrder!, gridReady: true },
+  }, { a: true, b: true });
+  expect(master.master).toBe("a");
 });

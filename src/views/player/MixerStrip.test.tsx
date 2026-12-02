@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runCommand } from "@/lib/commands";
 import { DEFAULT_PREFERENCES } from "@/lib/preferences";
 import { PreferencesProvider } from "@/store/usePreferences";
-import { MixerStrip } from "./MixerStrip";
+import { MixerStrip, type MixerStripProps } from "./MixerStrip";
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean; }
 
@@ -20,11 +20,11 @@ vi.mock("@/ipc/client", () => ({
 let host: HTMLDivElement;
 let root: Root;
 
-function render(overrides: Record<string, { key: string; shiftKey?: boolean }>, strip = true) {
+function render(overrides: Record<string, { key: string; shiftKey?: boolean }>, strip = true, props: MixerStripProps = {}) {
   const preferences = { ...DEFAULT_PREFERENCES, keyboard: { ...DEFAULT_PREFERENCES.keyboard, overrides } };
   act(() => root.render(
     <PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}>
-      {strip ? <MixerStrip /> : null}
+      {strip ? <MixerStrip {...props} /> : null}
     </PreferencesProvider>,
   ));
 }
@@ -132,4 +132,62 @@ it("starts the engine flat with the strip, whatever an earlier strip left", asyn
   expect(setChannelKill.mock.calls.every(([, , killed]) => killed === false)).toBe(true);
   expect(setChannelTrim).toHaveBeenCalledWith("a", 1);
   expect(setChannelTrim).toHaveBeenCalledWith("b", 1);
+});
+
+
+it("reports rounded crossfader endpoints, the delay, a second move and teardown", () => {
+  vi.useFakeTimers();
+  const onOffAirChange = vi.fn();
+  try {
+    render({}, true, { onOffAirChange });
+    const slider = host.querySelector<HTMLElement>('[aria-label="Crossfader"]')!;
+    Object.defineProperty(slider, "setPointerCapture", { value: vi.fn(), configurable: true });
+    vi.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 10, 1_023));
+    const move = (step: number) => act(() => {
+      slider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: step }));
+    });
+
+    move(4);
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(onOffAirChange).toHaveBeenLastCalledWith(null);
+    move(3);
+    act(() => { vi.advanceTimersByTime(299); });
+    expect(onOffAirChange).toHaveBeenLastCalledWith(null);
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(onOffAirChange).toHaveBeenLastCalledWith("b");
+    move(1019);
+    expect(onOffAirChange).toHaveBeenLastCalledWith(null);
+    move(1020);
+    expect(onOffAirChange).toHaveBeenLastCalledWith(null);
+    move(1021);
+    expect(onOffAirChange).toHaveBeenLastCalledWith("a");
+    move(512);
+    move(1020);
+    move(512);
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(onOffAirChange).toHaveBeenLastCalledWith(null);
+    move(1020);
+    render({}, false);
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(onOffAirChange).toHaveBeenLastCalledWith(null);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("reports hard trim mute and clears it when the strip goes away", async () => {
+  const onTrimMute = vi.fn();
+  render({}, true, { onTrimMute });
+  const knob = host.querySelector<HTMLElement>('[aria-label="Deck A gain"]')!;
+  Object.defineProperty(knob, "setPointerCapture", { value: vi.fn(), configurable: true });
+  await act(() => {
+    knob.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientY: 0 }));
+    knob.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientY: 120 }));
+    return Promise.resolve();
+  });
+  expect(setChannelTrim).toHaveBeenCalledWith("a", 0);
+  expect(onTrimMute).toHaveBeenCalledWith("a", true);
+  onTrimMute.mockClear();
+  render({}, false);
+  expect(onTrimMute).toHaveBeenCalledWith("a", false);
 });

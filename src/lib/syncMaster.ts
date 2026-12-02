@@ -20,12 +20,13 @@
  *   the other deck's [OBS rekordbox-b1.png].
  * - A deck only follows while some other deck is the master.
  *
- * [UNKNOWN] whether rekordbox moves MASTER when the master pauses, and what a
- * BEAT SYNC pressed before either deck plays does beyond lighting; here the
- * master stays put and the lit deck follows once the other deck takes MASTER.
+ * Automatic handoff prefers an on-air deck playing with a beat grid.
+ * An equally eligible incumbent keeps MASTER. With no eligible on-air
+ * candidate, the current assignment is retained.
  */
 
 import type { DeckId } from "@/ipc/types";
+import { gainToKnob, KNOB_TOP } from "./volume";
 
 export interface SyncState {
   /** The sync master, or null before either deck has played. */
@@ -39,6 +40,72 @@ export const INITIAL_SYNC: SyncState = { master: null, on: { a: false, b: false 
 /** A deck started playing: the first to do so takes MASTER. */
 export function deckStartedPlaying(state: SyncState, deck: DeckId): SyncState {
   return state.master === null ? { ...state, master: deck } : state;
+}
+
+/** The stock mixer's rounded 10-bit endpoint bands. */
+export function fadedOutDeck(position: number): DeckId | null {
+  const step = Math.round(position * 1023);
+  if (step <= 3) return "b";
+  if (step >= 1020) return "a";
+  return null;
+}
+
+/** The mixer keeps the faded deck on air during its first endpoint hold. */
+export function crossfaderAirReporter(report: (offAir: DeckId | null) => void) {
+  let hold: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    clearTimeout(hold);
+    hold = undefined;
+  };
+  return {
+    move(position: number) {
+      const faded = fadedOutDeck(position);
+      if (hold !== undefined || faded === null) {
+        stop();
+        report(faded);
+        return;
+      }
+      report(null);
+      hold = setTimeout(() => {
+        hold = undefined;
+        report(faded);
+      }, 300);
+    },
+    reset() {
+      stop();
+      report(null);
+    },
+  };
+}
+
+/** Stock On Air uses the normalized slider coordinate, before the gain taper. */
+export function masterOutputOnAir(gain: number): boolean {
+  const position = Math.min(gainToKnob(gain) / KNOB_TOP, 1);
+  // Stock rounds to nearest even. 22.5 still belongs to step 22, off air.
+  return Math.fround(Math.fround(position) * 1023) > 22.5;
+}
+
+export interface MasterPlayback {
+  order: number;
+  gridReady: boolean;
+}
+
+/** Preserve first play, then reconsider MASTER when its playback or routing changes. */
+export function selectSyncMaster(
+  state: SyncState,
+  playing: Readonly<Record<DeckId, MasterPlayback | null>>,
+  onAir: Readonly<Record<DeckId, boolean>>,
+): SyncState {
+  if (state.master === null) {
+    const a = playing.a?.order ?? Infinity;
+    const b = playing.b?.order ?? Infinity;
+    // One snapshot cannot establish intra-tick order. Prefer A on that tie.
+    if (Number.isFinite(Math.min(a, b))) return pressMaster(state, a <= b ? "a" : "b");
+    return state;
+  }
+  if (playing[state.master]?.gridReady && onAir[state.master]) return state;
+  const other = state.master === "a" ? "b" : "a";
+  return playing[other]?.gridReady && onAir[other] ? pressMaster(state, other) : state;
 }
 
 /** MASTER pressed on a deck. Neither deck's BEAT SYNC changes. */

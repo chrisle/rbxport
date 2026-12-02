@@ -19,9 +19,38 @@ import type { LoadedTrack, AppErrorDto, Backend, DeckId, Tick } from "@/ipc/type
 import { canPlay } from "@/ipc/audio";
 import { extrapolate, follow, NO_ANCHOR, pinned, SNAP_SECONDS, type Anchor } from "@/lib/clock";
 
+let nextPlayOrder = 0;
+type TickListener = (tick: Tick, order: number) => void;
+const playbackTicks = new WeakMap<Backend, { listeners: Set<TickListener>; stop: () => void }>();
+
+/** Both decks observe one native snapshot together, even if React batches multiple ticks. */
+function observePlaybackTicks(backend: Backend, listener: TickListener): () => void {
+  const existing = playbackTicks.get(backend);
+  const listeners = existing?.listeners ?? new Set<TickListener>();
+  listeners.add(listener);
+  const stop = existing?.stop ?? backend.onDeckTick(tick => {
+    const order = ++nextPlayOrder;
+    for (const receive of listeners) receive(tick, order);
+  });
+  if (!existing) playbackTicks.set(backend, { listeners, stop });
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      stop();
+      playbackTicks.delete(backend);
+    }
+  };
+}
+
 export interface Playback {
   /** True while audio is actually running. */
   playing: boolean;
+  /** Start order once the current engine load is audibly playing. */
+  confirmedPlayOrder: number | null;
+  /** The current request, including while its audio is still loading. */
+  currentLoadId: () => number | null;
+  /** Give PLAY promotion from CUE its own transport order. */
+  promoteCuePlayback: () => void;
   /** Confirmed audio owner, independent of transport state. */
   loadedTrack: LoadedTrack | null;
   /** Requested transport state, including Play preserved while a track opens. */
@@ -200,6 +229,8 @@ export function reasonFrom(error: unknown): string {
 
 export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK, renderPosition = true, loadIntent = 0): Playback {
   const [playing, setPlaying] = useState(false);
+  const [confirmedPlayOrder, setConfirmedPlayOrder] = useState<number | null>(null);
+  const enginePlaying = useRef(false);
   const [loadedTrack, setLoadedTrack] = useState<LoadedTrack | null>(confirmedLoads.get(DECK) ?? null);
   const publishOwner = useCallback((owner: LoadedTrack | null) => {
     confirmedLoads.set(DECK, owner);
@@ -236,6 +267,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     return () => { if (selectedLoad.current === selected) selectedLoad.current = null; };
   }, [trackId, loadIntent, DECK]);
   const targetLoad = useRef<HeldLoad | null>(held.get(DECK) ?? null);
+  const currentLoadId = useCallback(() => targetLoad.current?.loadId ?? null, []);
   const readyLoad = useRef(0);
   const loadPending = useRef(false);
   const applyingLoad = useRef(0);
@@ -247,6 +279,15 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   /** The fresh load and first authoritative generation of an ordinary ready start. */
   const readyStart = useRef<{ loadId: number; generation: number | null; waiting: boolean } | null>(null);
   const transportVersion = useRef(0);
+  const confirmEnginePlaying = useCallback((order: number | null) => {
+    const next = order !== null;
+    if (enginePlaying.current === next) return;
+    enginePlaying.current = next;
+    setConfirmedPlayOrder(order);
+  }, []);
+  const promoteCuePlayback = useCallback(() => {
+    if (enginePlaying.current) setConfirmedPlayOrder(++nextPlayOrder);
+  }, []);
   const deferredSeek = useRef<number | null>(null);
   const engineTempo = useRef(1);
   // Ticks still describe the audio clock while a new tempo is in flight.
@@ -344,6 +385,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     const previousOwner = confirmedLoads.get(DECK) ?? null;
     const request = { trackId: nextTrack, loadId: allocateLoadId(), intent: selected.intent };
     publishOwner(null);
+    confirmEnginePlaying(null);
     targetLoad.current = request;
     held.set(DECK, request);
     readyLoad.current = 0;
@@ -386,11 +428,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
         }
       }
     })();
-  }, [currentLoad, DECK, emit, setPosition, publishOwner]);
+  }, [currentLoad, DECK, emit, setPosition, publishOwner, confirmEnginePlaying]);
 
   /** Takes a tick as the truth about where the deck is. */
   const anchorOn = useCallback(
-    (tick: Tick) => {
+    (tick: Tick, order = ++nextPlayOrder) => {
       const deck = DECK === "b" ? tick.b : tick.a;
       const target = targetLoad.current;
       if (target !== null && deck.loadId !== undefined && deck.loadId !== target.loadId) return;
@@ -431,6 +473,10 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       if (deck.frames !== 0 || deck.playing) readyStart.current = null;
       setPlaying(deck.playing);
       desiredPlaying.current = deck.playing;
+      if (!scrubbing.current && landing.current === null) {
+        const sounding = target !== null && deck.loaded && deck.playing && deck.startInFrames === 0 && !deck.ended;
+        confirmEnginePlaying(sounding ? order : null);
+      }
       setDuration(rate > 0 ? deck.totalFrames / rate : 0);
       // Follow the engine's display once it reflects this request. The
       // deck's tempo is f32, so compare the requested value at that precision.
@@ -510,7 +556,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
         emit(at);
       }
     },
-    [completeLoad, emit, DECK, setPosition, publishOwner],
+    [completeLoad, emit, DECK, setPosition, publishOwner, confirmEnginePlaying],
   );
 
   // The deck reports itself loaded, or says why it could not be.
@@ -520,8 +566,8 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     let stop: (() => void) | undefined;
     void (async () => {
       const backend = await getBackend();
-      const unlistenTick = backend.onDeckTick((tick) => {
-        if (live) anchorOn(tick);
+      const unlistenTick = observePlaybackTicks(backend, (tick, order) => {
+        if (live) anchorOn(tick, order);
       });
       const unlistenEvent = backend.onDeckEvent((event) => {
         if (!live || event.deck !== DECK) return;
@@ -538,6 +584,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
           readyStart.current = null;
           desiredPlaying.current = false;
           setPlaying(false);
+          confirmEnginePlaying(null);
           setError(event.message.trim() === "" ? FALLBACK : event.message);
           return;
         }
@@ -581,7 +628,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
       live = false;
       stop?.();
     };
-  }, [anchorOn, beginLoad, completeLoad, DECK, publishOwner]);
+  }, [anchorOn, beginLoad, completeLoad, DECK, publishOwner, confirmEnginePlaying]);
 
   // Point the deck at the selected track. Loading does not start playback:
   // choosing a track in the browser should not make noise.
@@ -619,11 +666,12 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     setPosition(0);
     setDuration(0);
     setPlaying(false);
+    confirmEnginePlaying(null);
     setLoopState(null);
     setError(null);
     emit(0);
     void getBackend().then((backend) => backend.deckUnload(DECK)).catch((failure) => setError(reasonFrom(failure)));
-  }, [trackId, loadIntent, beginLoad, emit, DECK, setPosition, publishOwner]);
+  }, [trackId, loadIntent, beginLoad, emit, DECK, setPosition, publishOwner, confirmEnginePlaying]);
 
   // One frame loop for the whole player, running only while audio is, so an
   // idle window schedules nothing.
@@ -1089,11 +1137,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   }, [loopCall, DECK]);
 
   return useMemo(() => ({
-    playing, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
+    playing, confirmedPlayOrder, currentLoadId, promoteCuePlayback, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
     scrubBegin, scrubTo, scrubEnd, isScrubbing, positionRef, positionNow, subscribe,
     tempo, masterTempo, keyShift, shiftsKey, setKeyShift, setTempo, nudgeTempo, setMasterTempo,
     loop, currentLoop, setLoop, moveLoop, setLoopActive, clearLoop,
-  }), [playing, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
+  }), [playing, confirmedPlayOrder, currentLoadId, promoteCuePlayback, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
     scrubBegin, scrubTo, scrubEnd, isScrubbing, positionNow, subscribe, tempo, masterTempo, keyShift, shiftsKey,
     setKeyShift, setTempo, nudgeTempo, setMasterTempo, loop, currentLoop, setLoop, moveLoop, setLoopActive, clearLoop]);
 }
