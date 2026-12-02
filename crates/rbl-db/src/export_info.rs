@@ -236,6 +236,33 @@ fn whole(value: rusqlite::types::ValueRef<'_>) -> i64 {
     }
 }
 
+/// A whole number from a column that may hold an integer, a real or text, or
+/// `None` when it holds no number: NULL, a blob or text that is not one
+/// (#834). For a column whose absence has its own meaning, such as no colour.
+fn number(value: rusqlite::types::ValueRef<'_>) -> Option<i64> {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Text(t) => std::str::from_utf8(t)
+            .ok()
+            .and_then(|t| t.trim().parse().ok()),
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        other => Some(whole(other)),
+    }
+}
+
+/// Text from a column that may hold text, a blob or a number, as the library
+/// index reads it, so a row the library loads does not stop the export
+/// (#834); `None` for NULL.
+fn text(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => None,
+        ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Integer(v) => Some(v.to_string()),
+        ValueRef::Real(v) => Some(v.to_string()),
+    }
+}
+
 /// A column that is a count, position or small code, as an unsigned type:
 /// a negative value reads as 0 and one beyond `largest` as `largest`, rather
 /// than failing the query (#781: a cue `InMsec` of -121 stopped every sync).
@@ -273,9 +300,9 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
             let master_song = u32::try_from(whole(r.get_ref(14)?)).unwrap_or(0);
             let origin = (master_db, master_song);
             Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                text(r.get_ref(0)?).unwrap_or_default(),
+                text(r.get_ref(1)?).unwrap_or_default(),
+                text(r.get_ref(2)?).unwrap_or_default(),
                 (origin != (0, 0)).then_some(origin),
                 rbl_core::ExportMetadata {
                     audio_file_type: (whole(r.get_ref(12)?) == 6).then_some(6),
@@ -284,9 +311,9 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
                     bit_depth: unsigned(r.get_ref(5)?, i64::from(u16::MAX)),
                     play_count: unsigned(r.get_ref(6)?, i64::from(u32::MAX)),
                     analysed: unsigned(r.get_ref(7)?, i64::from(u32::MAX)),
-                    hot_cue_auto_load: r.get::<_, Option<String>>(8)?.is_some_and(|v| v == "on"),
-                    date_created: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                    isrc: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    hot_cue_auto_load: text(r.get_ref(8)?).is_some_and(|v| v == "on"),
+                    date_created: text(r.get_ref(9)?).unwrap_or_default(),
+                    isrc: text(r.get_ref(10)?).unwrap_or_default(),
                     // A NULL link exports as rekordbox exports an
                     // in-memory 0 (#640).
                     content_link: rbl_core::device_content_link(
@@ -325,13 +352,13 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
                 )
             };
             Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                text(r.get_ref(0)?).unwrap_or_default(),
                 AnalysisFacts {
-                    analysis_path: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    analysis_path: text(r.get_ref(1)?).unwrap_or_default(),
                     bpm_x100: count(2)?,
                     length_sec: count(3)?,
-                    key: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    artwork_path: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    key: text(r.get_ref(4)?).unwrap_or_default(),
+                    artwork_path: text(r.get_ref(5)?).unwrap_or_default(),
                 },
             ))
         })?;
@@ -353,8 +380,8 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
             ))?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 let kind: u8 = unsigned(r.get_ref(1)?, i64::from(u8::MAX));
-                let color = r.get::<_, Option<i64>>(4)?.unwrap_or(255);
-                let end = r.get::<_, Option<i64>>(3)?.unwrap_or(-1);
+                let color = number(r.get_ref(4)?).unwrap_or(255);
+                let end = number(r.get_ref(3)?).unwrap_or(-1);
                 let beats: u32 = unsigned(r.get_ref(8)?, i64::from(u32::MAX));
                 // Negative in some libraries (#781, -121): the track's start.
                 let time_ms: u32 = unsigned(r.get_ref(2)?, i64::from(u32::MAX));
@@ -372,8 +399,8 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
                             0
                         },
                         color_code: unsigned(r.get_ref(5)?, i64::from(u8::MAX)),
-                        comment: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                        active_loop: kind == 4 || r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
+                        comment: text(r.get_ref(6)?).unwrap_or_default(),
+                        active_loop: kind == 4 || number(r.get_ref(7)?).is_some_and(|on| on != 0),
                         loop_numerator: u16::try_from(beats >> 16).unwrap_or(0),
                         loop_denominator: u16::try_from(beats & 0xffff).unwrap_or(0),
                     },
@@ -725,6 +752,63 @@ mod tests {
             (0, 0, 0, 0),
             "negative counts read as none"
         );
+    }
+
+    /// #834: the library index reads any storage class in these columns, so
+    /// a track whose cue holds a fraction or text where rekordbox writes an
+    /// integer, or whose text column holds a blob, loads and can be put in a
+    /// playlist. The export read rejected the same row and stopped every
+    /// estimate and sync of a playlist holding it. It reads as a value now.
+    #[test]
+    fn a_row_the_library_loads_does_not_stop_the_export_for_its_storage_class() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdContent (
+                ID TEXT PRIMARY KEY, rb_LocalFolderPath TEXT, OrgFolderPath TEXT,
+                TrackNo INTEGER, DiscNo INTEGER, BitDepth INTEGER, DJPlayCount INTEGER,
+                Analysed INTEGER, HotCueAutoLoad TEXT, DateCreated TEXT, ISRC TEXT, ContentLink INTEGER, BPM INTEGER,
+                AnalysisDataPath TEXT, Length INTEGER, KeyID TEXT, ImagePath TEXT
+             );
+             CREATE TABLE djmdCue (
+                ContentID TEXT, Kind INTEGER, InMsec INTEGER, OutMsec INTEGER,
+                Color INTEGER, ColorTableIndex INTEGER, Comment TEXT, ActiveLoop INTEGER,
+                BeatLoopSize INTEGER, rb_local_deleted INTEGER
+             );
+             INSERT INTO djmdContent (ID, BPM, rb_LocalFolderPath, HotCueAutoLoad, ISRC, AnalysisDataPath)
+                VALUES ('9', 12800, CAST('/Music/a.mp3' AS BLOB), CAST('on' AS BLOB), X'00', CAST('/PIONEER/a.DAT' AS BLOB));
+             INSERT INTO djmdCue VALUES
+                ('9', 0, 1000, 'none', 'n/a', 0, CAST('Drop' AS BLOB), 'x', 0, 0),
+                ('9', 4, 2000, 2500.5, 2.5, 0, '', 0, 0, 0),
+                ('9', 1, 3000, -1, -1, 21, '', 1.5, 0, 0);",
+        )
+        .unwrap();
+
+        let extras = track_extras(&conn, &["9".to_owned()]).unwrap();
+        let track = &extras["9"];
+        assert_eq!(track.alternate_paths, ["/Music/a.mp3"]);
+        assert!(track.metadata.hot_cue_auto_load);
+        assert_eq!(
+            track.analysis.as_ref().unwrap().analysis_path,
+            "/PIONEER/a.DAT"
+        );
+        let cue = |at: u32| track.cues.iter().find(|cue| cue.time_ms == at).unwrap();
+        assert_eq!(track.cues.len(), 3, "no cue is dropped for its storage");
+        assert_eq!(
+            (
+                cue(1000).loop_time_ms,
+                cue(1000).color_id,
+                cue(1000).active_loop,
+                cue(1000).comment.as_str()
+            ),
+            (None, 0, false, "Drop"),
+            "unreadable text is no end, no colour and no Active Loop"
+        );
+        assert_eq!(
+            (cue(2000).loop_time_ms, cue(2000).color_id),
+            (Some(2500), 3),
+            "a fraction is its whole part"
+        );
+        assert!(cue(3000).active_loop, "an ActiveLoop of 1.5 is on");
     }
 
     #[test]
