@@ -183,8 +183,11 @@ fn finish_grid(samples:&[f32],sample_rate:u32,options:&AnalysisOptions,onsets:&o
     // on the first question too, but the phrase structure is the better
     // judge: on the golden playlist it tells the beat from the midpoint on
     // 153 of 155 rekordbox grids, the kick detector on 150 — the misses
-    // being off-beat claps with a sharper transient than the kick.
-    let grid = downbeat::grid_phase_from(frames, sample_rate, &beat_secs);
+    // being off-beat claps with a sharper transient than the kick. Where
+    // the kick band's own hits say decisively which half they are on,
+    // they keep it: a pad entering half a beat before each section put
+    // every novelty peak on the off-beat and moved a grid off clean kicks.
+    let grid = downbeat::grid_phase_with_kicks(frames, sample_rate, &beat_secs, kicks);
     if grid.half_beat_off {
         for segment in &mut tempo.segments {
             *segment = segment.shifted_half_beat();
@@ -203,7 +206,7 @@ fn finish_grid(samples:&[f32],sample_rate:u32,options:&AnalysisOptions,onsets:&o
     let downbeat_secs = match tempo.segments.first() {
         Some(first) if tempo.segments.len() > 1 && first.beats() >= downbeat::MIN_BEATS_FOR_OWN_PHASE => {
             let own: Vec<f64> = tempo::beats_of(&tempo.segments[..1], 0).iter().map(|b| f64::from(b.time_ms) / 1000.0).collect();
-            downbeat::grid_phase_from(frames, sample_rate, &own).downbeat_secs
+            downbeat::grid_phase_with_kicks(frames, sample_rate, &own, kicks).downbeat_secs
         }
         _ => grid.downbeat_secs,
     };
