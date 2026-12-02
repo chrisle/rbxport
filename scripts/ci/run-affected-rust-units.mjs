@@ -31,7 +31,19 @@ const appUnitScopes = new Map([
   ["src-tauri/src/link.rs", ["link::"]],
 ]);
 
-function linkUnitPlan(changes) {
+function linkUnitPlan(changes, affectedPackages) {
+  const sourceChanges = changes.filter(({ path }) => !isCompanionPath(path));
+  const previewSources = ["crates/rbl-link/src/blobs.rs", "crates/rbl-link/src/catalog.rs"];
+  // Preview encoding and selection reach the desktop through its LINK bridge.
+  // A new downstream package or a wider edit needs the default package plan.
+  if (affectedPackages?.join(",") === "rbl-link,rbxport" && sourceChanges.length > 0
+      && sourceChanges.every(({ status, path }) => status === "M" && previewSources.includes(path))) {
+    return { passes: [
+      { packages: ["rbl-link"] },
+      { scopes: appUnitScopes.get("src-tauri/src/link.rs") },
+    ] };
+  }
+
   const packages = new Set();
   const integrationFixtures = new Set();
   let linkBridgeChanged = false;
@@ -124,7 +136,7 @@ export function readNameStatus(input) {
 export function rustUnitPlan(metadata, changes) {
   const scopes = new Set();
   const packages = affectedRustPackages(metadata, changes.map(({ path }) => path), { unitOnly: true });
-  const focused = linkUnitPlan(changes) ?? usbExportUnitPlan(changes);
+  const focused = linkUnitPlan(changes, packages) ?? usbExportUnitPlan(changes);
   if (focused && focused.passes[0].packages.every(pkg => packages?.includes(pkg))) return focused;
   if (packages?.length === 1 && packages[0] === "rbxport") {
     for (const { status, path } of changes) {
