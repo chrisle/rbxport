@@ -62,12 +62,45 @@ grid on the beat at all?".
 6. **Move if needed.** An odd position means the music changes on the
    midpoints — the grid was built on the off-beat. Every tempo segment is
    shifted by half a period.
+   When the kick band decides the half (below), only the positions on
+   that half compete, and each also collects the score of the half beat
+   before it.
 7. **Number.** The winner's time is the downbeat. Whichever beat is nearest
    it becomes 1 and the count runs on from there through every segment.
 8. **First tempo.** When a multi-tempo track's first segment has at least
    32 beats, choose its bar position from its own music. Later tempos must
    not outvote the opening section. The chosen 1–4 count then carries
    through every later segment, including individual ramp intervals.
+
+## Kick-band check on the half beat
+
+Structure alone can be fooled when parts consistently enter half a beat
+before the downbeat. A pad, lead or vocal pickup that starts on the
+off-beat before each section puts every novelty peak on that off-beat. In
+the generated #635 control, a 135 BPM track with clean kicks scored 3.31
+at position 7 and 0.10 at position 0, and the whole grid moved 221 ms off
+the kicks. That is the size of the offset in the report.
+
+`grid_phase_with_kicks` therefore checks the kick band first. That band is
+the 0–200 Hz flux envelope the tempo stage already computes. For every
+beat, it takes the highest kick-band peak within a tenth of a beat of the
+beat and of the midpoint after it (`kick_half`). When one half collects
+more than `KICK_DECISIVE` (4×) the other, and at least `KICK_FLOOR` (0.15)
+a beat on average, that half is kept. Structure then chooses only which
+of its four beats is beat 1. A position on the other half counts as a
+pickup to the beat after it. Its phrase peaks start phrases on that beat.
+When neither half is decisive, the structure decides both, as before.
+When there is no measurable structure, decisive kicks still choose the
+half.
+
+[OBS] Clean four-on-the-floor kicks in generated signals collect about
+50× more on the beat than between beats. An off-beat sub-bass hit lowers
+this to about 3×, below the threshold, so the structure still decides.
+[ASSUME] The 4× margin keeps hardstyle-style off-beat low-band energy from
+overruling the structure, as the 0–200 Hz band alone picks the off-beat on
+some reference tracks. This margin has not been re-measured on the
+reference playlist. [ASSUME] A change on the other half is early, as in a
+pickup, rather than late.
 
 ## Recorded evaluation
 

@@ -92,7 +92,9 @@ does not increase a phase's score on its own. The phrase-structure stage
 ([Downbeat](downbeat.md)) still has the last word on which half
 of the beat the kicks are on: it is right on 153 of the 155 reference
 grids where the kick alone is right on 150, the kick's misses being
-off-beat claps with a sharper transient than the kick.
+off-beat claps with a sharper transient than the kick. When the kick band
+itself is decisive, it keeps its half of the beat against the structure
+([Downbeat — Kick-band check](downbeat.md#kick-band-check-on-the-half-beat)).
 
 ## 4. Fit and extend
 

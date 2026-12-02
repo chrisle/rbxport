@@ -28,6 +28,8 @@
 
 use realfft::RealFftPlanner;
 
+use crate::onset::OnsetEnvelope;
+
 /// Frame and hop of the spectral profiles: ~46 ms and ~12 ms at 44.1 kHz,
 /// coarse enough that a beat holds several frames and cheap enough that a
 /// whole track costs tens of milliseconds.
@@ -85,6 +87,96 @@ pub fn grid_phase(samples: &[f32], sample_rate: u32, beat_secs: &[f64]) -> GridP
 /// [`band_frames`], which cost most of the stage and do not depend on the
 /// grid, so a caller can take them while the grid is still being found.
 pub fn grid_phase_from(frames: &[[f64; BANDS]], sample_rate: u32, beat_secs: &[f64]) -> GridPhase {
+    grid_phase_with_kicks(frames, sample_rate, beat_secs, None)
+}
+
+/// The kick band's hits must collect this many times as much on one half
+/// of the beat as on the other before they, rather than the structure,
+/// say which half the beat is on. The tempo stage's 1.5 judges a stretch
+/// against a neighbour; here the kicks overrule the whole track's
+/// structure, so the margin is wider.
+///
+/// [ASSUME] The value is set from generated signals, not the reference
+/// playlist. A clean four-on-the-floor kick collects 50 times more on its
+/// beats than between them; off-beat sub-bass hits bring that down to
+/// about 3, where the structure still decides.
+const KICK_DECISIVE: f64 = 4.0;
+
+/// The mean kick-band peak a beat must collect before the kick band is
+/// heard at all, on the band's own 0–1 scale: a track with a few kicks
+/// in its intro is not a four-on-the-floor track.
+const KICK_FLOOR: f64 = 0.15;
+
+/// Which half of the beat the kick band's hits are on, when they say so
+/// decisively: `Some(false)` on `beat_secs`, `Some(true)` on the midpoints
+/// between them, `None` without a kick band or a clear margin.
+///
+/// The structure stage alone moved a grid that sat on clean kicks by half
+/// a beat when each section's pad or lead came in a half beat early: the
+/// novelty peaks then all land on the half beat before the downbeat. The
+/// kick band (0–200 Hz flux) does not hear the pad or a hat, and its own
+/// hits answer the half-beat question directly.
+pub fn kick_half(kicks: &OnsetEnvelope, beat_secs: &[f64]) -> Option<bool> {
+    if kicks.rate <= 0.0 || kicks.values.is_empty() || beat_secs.len() < 2 {
+        return None;
+    }
+    let last = kicks.values.len() - 1;
+    let peak_near = |secs: f64, reach_secs: f64| -> f64 {
+        let x = (secs - kicks.origin_secs) * kicks.rate;
+        let reach = reach_secs * kicks.rate;
+        let lo = (x - reach).floor().max(0.0) as usize;
+        let hi = ((x + reach).ceil().max(0.0) as usize).min(last);
+        kicks.values.get(lo..=hi).map_or(0.0, |v| v.iter().copied().map(f64::from).fold(0.0, f64::max))
+    };
+    let (mut on, mut off, mut beats) = (0.0, 0.0, 0usize);
+    for pair in beat_secs.windows(2) {
+        let period = pair[1] - pair[0];
+        if period <= 0.0 {
+            continue;
+        }
+        // A tenth of a beat either side, as the tempo stage reads the kick.
+        on += peak_near(pair[0], period * 0.1);
+        off += peak_near(pair[0].midpoint(pair[1]), period * 0.1);
+        beats += 1;
+    }
+    if beats == 0 {
+        return None;
+    }
+    let floor = KICK_FLOOR * beats as f64;
+    if on >= floor && on > off * KICK_DECISIVE {
+        Some(false)
+    } else if off >= floor && off > on * KICK_DECISIVE {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// [`grid_phase_from`] with the kick band's envelope. Where its hits say
+/// decisively which half of the beat they are on ([`kick_half`]), that
+/// half is kept and the structure only chooses which of its four beats is
+/// beat 1. Otherwise, and without `kicks`, the structure decides both.
+pub fn grid_phase_with_kicks(
+    frames: &[[f64; BANDS]],
+    sample_rate: u32,
+    beat_secs: &[f64],
+    kicks: Option<&OnsetEnvelope>,
+) -> GridPhase {
+    let half = kicks.and_then(|k| kick_half(k, beat_secs));
+    let mut phase = structural_phase(frames, sample_rate, beat_secs, half);
+    // No structure to read: the first beat, or the midpoint after it when
+    // the kicks are there.
+    if half == Some(true) && !phase.half_beat_off {
+        if let [first, second, ..] = beat_secs {
+            phase = GridPhase { half_beat_off: true, downbeat_secs: first.midpoint(*second), phrase_starts: Vec::new() };
+        }
+    }
+    phase
+}
+
+/// The structure's answer, restricted to one half of the beat when `half`
+/// is given.
+fn structural_phase(frames: &[[f64; BANDS]], sample_rate: u32, beat_secs: &[f64], half: Option<bool>) -> GridPhase {
     let unshifted =
         GridPhase { half_beat_off: false, downbeat_secs: beat_secs.first().copied().unwrap_or(0.0), phrase_starts: Vec::new() };
     if beat_secs.len() < 8 || frames.is_empty() || sample_rate == 0 {
@@ -110,17 +202,34 @@ pub fn grid_phase_from(frames: &[[f64; BANDS]], sample_rate: u32, beat_secs: &[f
     let scores = position_scores(&profiles, POSITIONS, &SCALES);
     // The half-beat position, counted from the grid's first beat, that the
     // music most often changes on: the downbeat.
-    let best = scores
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+    // With the half of the beat fixed by the kicks, a position of the other
+    // half is a change that came early: a pickup half a beat before the
+    // downbeat, which is where its novelty peaks land. [ASSUME] Early, not
+    // late: a part entering on the off-beat after a downbeat would credit
+    // the beat before it.
+    let score = |i: usize| match half {
+        Some(odd) if (i % 2 == 1) == odd => scores[i] + scores[(i + POSITIONS - 1) % POSITIONS],
+        Some(_) => f64::NEG_INFINITY,
+        None => scores[i],
+    };
+    let best = (0..POSITIONS)
+        .map(|i| (i, score(i)))
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map_or(0, |(i, _)| i);
     // An odd position is a midpoint: the beats are there, not on the grid.
     // The downbeat is that position itself, as a time.
+    let mut starts = phrase_starts(&profiles, &halves, best);
+    if half.is_some() {
+        // The pickups' peaks start the phrases on the downbeat after them.
+        let pickup = (best + POSITIONS - 1) % POSITIONS;
+        starts.extend(phrase_peaks(&profiles, pickup).filter_map(|i| halves.get(i + 1).copied()));
+        starts.sort_by(f64::total_cmp);
+        starts.dedup();
+    }
     GridPhase {
         half_beat_off: best % 2 == 1,
         downbeat_secs: halves.get(best).copied().unwrap_or(0.0),
-        phrase_starts: phrase_starts(&profiles, &halves, best),
+        phrase_starts: starts,
     }
 }
 
@@ -132,14 +241,19 @@ pub fn grid_phase_from(frames: &[[f64; BANDS]], sample_rate: u32, beat_secs: &[f
 /// peak on a downbeat at least `MIN_PHRASE_PEAK` of the strongest peak.
 /// Returned as times in seconds, in order.
 pub fn phrase_starts(profiles: &[[f64; BANDS]], halves: &[f64], downbeat: usize) -> Vec<f64> {
+    phrase_peaks(profiles, downbeat).filter_map(|i| halves.get(i).copied()).collect()
+}
+
+/// The half-beat slots of the four-bar novelty peaks at `position` in the
+/// bar that reach `MIN_PHRASE_PEAK` of the strongest, in order.
+fn phrase_peaks(profiles: &[[f64; BANDS]], position: usize) -> impl Iterator<Item = usize> {
     const SCALE: usize = 32;
     let peaks = novelty_peaks(profiles, SCALE);
     let strongest = peaks.iter().map(|&(_, v)| v).fold(0.0_f64, f64::max);
     peaks
-        .iter()
-        .filter(|&&(i, v)| i % POSITIONS == downbeat && v >= strongest * MIN_PHRASE_PEAK)
-        .filter_map(|&(i, _)| halves.get(i).copied())
-        .collect()
+        .into_iter()
+        .filter(move |&(i, v)| i % POSITIONS == position && v >= strongest * MIN_PHRASE_PEAK)
+        .map(|(i, _)| i)
 }
 
 /// A novelty peak counts as a phrase start from this share of the
@@ -338,4 +452,51 @@ pub fn band_frames(samples: &[f32], sample_rate: u32) -> Vec<[f64; BANDS]> {
         frames.push(profile);
     }
     frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kick-band envelope at 100 Hz with `on` at each beat of `period`
+    /// seconds and `off` at each midpoint.
+    fn kicks(period: f64, beats: usize, on: f32, off: f32) -> (OnsetEnvelope, Vec<f64>) {
+        let rate = 100.0;
+        let mut values = vec![0.0_f32; ((period * beats as f64 + 1.0) * rate) as usize];
+        let beat_secs: Vec<f64> = (0..beats).map(|i| i as f64 * period).collect();
+        for &t in &beat_secs {
+            values[(t * rate).round() as usize] = on;
+            values[((t + period / 2.0) * rate).round() as usize] = off;
+        }
+        (OnsetEnvelope { values, rate, origin_secs: 0.0 }, beat_secs)
+    }
+
+    #[test]
+    fn the_kick_band_says_which_half_only_when_it_is_decisive() {
+        let (on_beat, beats) = kicks(0.5, 64, 1.0, 0.05);
+        assert_eq!(kick_half(&on_beat, &beats), Some(false));
+        let (between, beats) = kicks(0.5, 64, 0.05, 1.0);
+        assert_eq!(kick_half(&between, &beats), Some(true));
+        // An off-beat sub-bass as strong as a third of the kick: the
+        // structure decides.
+        let (bass, beats) = kicks(0.5, 64, 1.0, 0.33);
+        assert_eq!(kick_half(&bass, &beats), None);
+        // Too little kick to count, however lopsided.
+        let (faint, beats) = kicks(0.5, 64, 0.1, 0.0);
+        assert_eq!(kick_half(&faint, &beats), None);
+        let empty = OnsetEnvelope { values: Vec::new(), rate: 100.0, origin_secs: 0.0 };
+        assert_eq!(kick_half(&empty, &beats), None);
+    }
+
+    #[test]
+    fn without_structure_decisive_kicks_still_choose_the_half() {
+        let (between, beats) = kicks(0.5, 64, 0.05, 1.0);
+        let silent = vec![[0.0_f64; BANDS]; 3000];
+        let phase = grid_phase_with_kicks(&silent, 44_100, &beats, Some(&between));
+        assert!(phase.half_beat_off);
+        assert!((phase.downbeat_secs - 0.25).abs() < 1e-9);
+        let structural = grid_phase_with_kicks(&silent, 44_100, &beats, None);
+        assert_eq!(structural, grid_phase_from(&silent, 44_100, &beats));
+        assert!(!structural.half_beat_off);
+    }
 }
