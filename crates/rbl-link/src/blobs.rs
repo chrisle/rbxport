@@ -316,7 +316,6 @@ impl Analysis<'_> {
         };
         let section = file.section(fourcc)?;
         if matches!((fourcc, extension), (b"PWV4", b"EXT") | (b"PWV6", b"2EX"))
-            && !section.payload.is_empty()
             && !complete_colour_preview(section)
         {
             return None;

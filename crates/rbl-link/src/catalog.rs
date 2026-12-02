@@ -3304,21 +3304,17 @@ mod tests {
                 let mut builder = rbl_anlz::AnlzBuilder::new();
                 builder.beat_grid(&beats).waveform_preview(b"PWAV", &[9]);
                 std::fs::write(&dat, builder.finish()).unwrap();
-                let initial_reply = match initial {
-                    Initial::Absent => None,
+                match initial {
+                    Initial::Absent => {}
                     Initial::Tagless => {
                         std::fs::write(&companion, rbl_anlz::AnlzBuilder::new().path("/track.mp3").finish()).unwrap();
-                        None
                     }
                     Initial::Empty => {
                         let mut builder = rbl_anlz::AnlzBuilder::new();
                         builder.waveform_scroll(&fourcc, stride, &[]);
-                        let bytes = builder.finish();
-                        let file = rbl_anlz::parse(&bytes).unwrap();
-                        std::fs::write(&companion, bytes).unwrap();
-                        Some(blobs::tag_blob(file.section(&fourcc).unwrap()))
+                        std::fs::write(&companion, builder.finish()).unwrap();
                     }
-                };
+                }
 
                 let library = analysis_library("/track.DAT");
                 let source = AnalysisSource {
@@ -3329,7 +3325,7 @@ mod tests {
                 let preview = Wanted::Tag { fourcc, extension };
                 let other_tag = Wanted::Tag { fourcc: *b"PPTH", extension: other_extension.as_bytes().try_into().unwrap() };
                 let other = catalog.analysis(10, &other_tag).unwrap();
-                assert_eq!(catalog.analysis(10, &preview), initial_reply);
+                assert_eq!(catalog.analysis(10, &preview), None, "{preview:?}, {initial:?}");
 
                 // A failed retry reads only the intended companion. Simulate
                 // bounded-cache eviction while the retry is in flight.
@@ -3340,7 +3336,7 @@ mod tests {
                     catalog.analysis.lock().entries.clear();
                     None
                 }).unwrap();
-                assert_eq!(catalog.analysis(10, &preview), initial_reply);
+                assert_eq!(catalog.analysis(10, &preview), None, "{preview:?}, {initial:?}");
                 assert_eq!(catalog.analysis(10, &Wanted::BeatGrid), Some(blobs::beat_grid_blob(&beats)));
                 assert_eq!(catalog.analysis(10, &other_tag), Some(other));
 
@@ -3366,19 +3362,44 @@ mod tests {
     }
 
     #[test]
-    fn playlist_colour_previews_retry_incomplete_geometry_at_the_same_path() {
+    fn nested_playlist_colour_previews_retry_empty_and_incomplete_tags_at_the_same_path() {
         use rbl_dbserver::net::Handler;
         use rbl_dbserver::{kind, setup_request, Argument, Message};
 
         const CONTEXT: u32 = 0x0101_0301;
+        enum Geometry {
+            Empty,
+            Incomplete,
+            Complete,
+        }
+
         let root = tempfile::tempdir().unwrap();
         let mut library = library_from(&[
-            TestTrack { id: 10, ..TestTrack::default() },
-            TestTrack { id: 20, ..TestTrack::default() },
+            TestTrack {
+                id: 10,
+                ..TestTrack::default()
+            },
+            TestTrack {
+                id: 20,
+                ..TestTrack::default()
+            },
+            TestTrack {
+                id: 30,
+                ..TestTrack::default()
+            },
         ]);
-        let playlist_row = add_playlist(&mut library, "Colour preview geometry", &[0, 1]);
-        let playlist = u32::try_from(library.playlists().ids[playlist_row]).unwrap();
-        let paths = ["/first.DAT", "/control.DAT"];
+        let shows = add_folder(&mut library, "Shows");
+        let year = add_folder(&mut library, "2026");
+        let venue = add_folder(&mut library, "Venue");
+        let playlist_row = add_playlist(&mut library, "Colour previews", &[0, 1, 2]);
+        let mut tree = (*library.playlists()).clone();
+        for (parent, child) in [(shows, year), (year, venue), (venue, playlist_row)] {
+            tree.parent[child] = u32::try_from(parent).unwrap();
+        }
+        let ids =
+            [shows, year, venue, playlist_row].map(|row| u32::try_from(tree.ids[row]).unwrap());
+        library.set_playlists(tree);
+        let paths = ["/empty.DAT", "/incomplete.DAT", "/control.DAT"];
         library.analysis_path = rbl_index::strings::StrColumn::default();
         for path in paths {
             library.analysis_path.push(path);
@@ -3389,29 +3410,41 @@ mod tests {
             (kind::ANLZ_TAG, *b"PWV4", *b"EXT", 6, 12),
             (kind::ANLZ_TAG_2EX, *b"PWV6", *b"2EX", 3, 8),
         ];
-        let write_colour = |path: &str, mode, incomplete: bool, value| {
-            let (_, tag, extension, stride, header_size): (u16, [u8; 4], [u8; 3], u32, usize) = mode;
+        let write_colour = |path: &str, mode, geometry, value| {
+            let (_, tag, extension, stride, header_size): (u16, [u8; 4], [u8; 3], u32, usize) =
+                mode;
             let dat = rbl_anlz::resolve(root.path(), path);
             let file = rbl_anlz::sibling(&dat, std::str::from_utf8(&extension).unwrap());
             let payload = vec![value; stride as usize * 1200];
             let mut builder = rbl_anlz::AnlzBuilder::new();
-            if incomplete {
-                let mut header = vec![0; header_size];
-                let (width, count) = if tag == *b"PWV4" { (stride - 1, 1200_u32) } else { (stride, 1201_u32) };
-                header[..4].copy_from_slice(&width.to_be_bytes());
-                header[4..8].copy_from_slice(&count.to_be_bytes());
-                builder.copy_section(&rbl_anlz::Section::new(&tag, header, payload));
-            } else {
-                builder.waveform_scroll(&tag, stride, &payload);
+            match geometry {
+                Geometry::Empty => {
+                    builder.waveform_scroll(&tag, stride, &[]);
+                }
+                Geometry::Incomplete => {
+                    let mut header = vec![0; header_size];
+                    let (width, count) = if tag == *b"PWV4" {
+                        (stride - 1, 1200_u32)
+                    } else {
+                        (stride, 1201_u32)
+                    };
+                    header[..4].copy_from_slice(&width.to_be_bytes());
+                    header[4..8].copy_from_slice(&count.to_be_bytes());
+                    builder.copy_section(&rbl_anlz::Section::new(&tag, header, payload));
+                }
+                Geometry::Complete => {
+                    builder.waveform_scroll(&tag, stride, &payload);
+                }
             }
             let bytes = builder.finish();
             std::fs::write(file, &bytes).unwrap();
             let analysis = rbl_anlz::parse(&bytes).unwrap();
             blobs::tag_blob(analysis.section(&tag).unwrap())
         };
-        let controls = modes.map(|mode| write_colour(paths[1], mode, false, 19));
+        let controls = modes.map(|mode| write_colour(paths[2], mode, Geometry::Complete, 19));
         for mode in modes {
-            write_colour(paths[0], mode, true, 3);
+            write_colour(paths[0], mode, Geometry::Empty, 0);
+            write_colour(paths[1], mode, Geometry::Incomplete, 3);
         }
 
         let source = AnalysisSource {
@@ -3421,46 +3454,81 @@ mod tests {
         let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(IndexCatalog::new(
             Arc::new(source),
             Played::default(),
-        ))).open();
+        )))
+        .open();
         session.handle(&setup_request(1));
-        let request = |transaction, kind, args: &[u32]| Message::new(
-            transaction, kind, args.iter().copied().map(Argument::Number).collect(),
-        );
+        let request = |transaction, kind, args: &[u32]| {
+            Message::new(
+                transaction,
+                kind,
+                args.iter().copied().map(Argument::Number).collect(),
+            )
+        };
 
-        let mut visit = |transaction, repaired: Option<&[Vec<u8>; 2]>| {
-            session.handle(&request(transaction, kind::PLAYLIST_MENU, &[CONTEXT, 0, 0, 1]));
-            let selected = session.handle(&request(transaction + 1, kind::PLAYLIST_MENU, &[CONTEXT, 0, playlist, 0]));
-            assert_eq!(selected[0].arguments[1], Argument::Number(2));
-            let rendered = session.handle(&request(transaction + 2, kind::RENDER, &[CONTEXT, 0, 2, 0, 2, 0xc, 1, 0]));
-            let ids: Vec<_> = rendered.iter().filter(|row| row.kind == kind::MENU_ITEM)
-                .map(|row| {
-                    let Argument::Number(id) = row.arguments[1] else { panic!("missing track ID") };
-                    id
-                }).collect();
-            assert_eq!(ids, [10, 20]);
-            for (row, id) in ids.into_iter().enumerate() {
-                let mono = session.handle(&request(
-                    transaction + 3 + row as u32, kind::WAVEFORM_PREVIEW, &[CONTEXT, 0, id, 0],
-                ));
+        let mut visit = |mut transaction, repaired: Option<&[[Vec<u8>; 2]; 2]>| {
+            let mut send = |command, args: &[u32]| {
+                transaction += 1;
+                let replies = session.handle(&request(transaction, command, args));
+                assert!(replies.iter().all(|reply| reply.transaction == transaction));
+                replies
+            };
+            let menu_ids = |items: Vec<Message>| -> Vec<u32> {
+                items
+                    .into_iter()
+                    .filter(|row| row.kind == kind::MENU_ITEM)
+                    .map(|row| {
+                        let Argument::Number(id) = row.arguments[1] else {
+                            panic!("missing menu ID")
+                        };
+                        id
+                    })
+                    .collect()
+            };
+            let mut folder = 0;
+            for child in ids {
+                let selected = send(kind::PLAYLIST_MENU, &[CONTEXT, 0, folder, 1]);
+                assert_eq!(selected[0].arguments[1], Argument::Number(1));
+                let displayed = send(kind::RENDER, &[CONTEXT, 0, 1, 0, 1, 0xc, 1, 0]);
+                assert_eq!(menu_ids(displayed), [child]);
+                folder = child;
+            }
+            let selected = send(kind::PLAYLIST_MENU, &[CONTEXT, 0, folder, 0]);
+            assert_eq!(selected[0].arguments[1], Argument::Number(3));
+            let displayed = send(kind::RENDER, &[CONTEXT, 0, 3, 0, 3, 0xc, 1, 0]);
+            let tracks = menu_ids(displayed);
+            assert_eq!(tracks, [10, 20, 30]);
+            for (row, id) in tracks.into_iter().enumerate() {
+                let mono = send(kind::WAVEFORM_PREVIEW, &[CONTEXT, 0, id, 0]);
                 assert_eq!(mono[0].kind, kind::WAVEFORM_PREVIEW_REPLY);
                 assert_eq!(mono[0].arguments[1], Argument::Number(0));
-                assert_eq!(mono[0].arguments[3], Argument::Blob(blobs::waveform_preview_blob(&[9], &[])));
+                assert_eq!(
+                    mono[0].arguments[3],
+                    Argument::Blob(blobs::waveform_preview_blob(&[9], &[]))
+                );
 
                 for (index, (command, tag, extension, _, _)) in modes.into_iter().enumerate() {
-                    let tx = transaction + 5 + (row * 2 + index) as u32;
-                    let replies = session.handle(&request(tx, command, &[
-                        CONTEXT,
-                        id,
-                        u32::from_le_bytes(tag),
-                        u32::from_le_bytes([extension[0], extension[1], extension[2], 0]),
-                    ]));
+                    let replies = send(
+                        command,
+                        &[
+                            CONTEXT,
+                            id,
+                            u32::from_le_bytes(tag),
+                            u32::from_le_bytes([extension[0], extension[1], extension[2], 0]),
+                        ],
+                    );
                     assert_eq!(replies.len(), 1);
-                    assert_eq!(replies[0].transaction, tx);
-                    assert_eq!(replies[0].kind, kind::ANLZ_TAG_REPLY);
-                    let preview = if row == 0 { repaired.map(|set| &set[index]) } else { Some(&controls[index]) };
+                    let wire = replies[0].encode();
+                    let (reply, consumed) = Message::decode(&wire).unwrap();
+                    assert_eq!(consumed, wire.len());
+                    assert_eq!(reply.kind, kind::ANLZ_TAG_REPLY);
+                    let preview = if row == 2 {
+                        Some(&controls[index])
+                    } else {
+                        repaired.map(|set| &set[row][index])
+                    };
                     let data = preview.cloned().unwrap_or_default();
                     assert_eq!(
-                        replies[0].arguments,
+                        reply.arguments,
                         [
                             Argument::Number(u32::from(command)),
                             Argument::Number(if preview.is_some() { 0 } else { 0x32 }),
@@ -3474,9 +3542,11 @@ mod tests {
             }
         };
         visit(10, None);
-        let repaired = modes.map(|mode| write_colour(paths[0], mode, false, 7));
-        visit(20, Some(&repaired));
-        visit(30, Some(&repaired));
+        let repaired = [(0, 7), (1, 8)].map(|(row, value)| {
+            modes.map(|mode| write_colour(paths[row], mode, Geometry::Complete, value))
+        });
+        visit(40, Some(&repaired));
+        visit(70, Some(&repaired));
     }
 
     #[test]
