@@ -297,17 +297,34 @@ fn analyse_and_save_notated(
     let _files_guard = state.analysis_write.lock();
     let location = state.location()?;
     crate::file_journal::recover(state.backup_dir(), &location)?;
-    state.write(|writer| writer.import_artwork(track_id)).map_err(write_error)?;
-    // The files: where the row already points, or the UUID-derived place
-    // rekordbox uses for desktop-library analysis [OBS: rbl-db::write].
-    let relative = {
-        let current = state.analysis_path_of(library, row, track_id);
-        if current.is_empty() {
-            state.write(|writer| writer.analysis_data_path_for(track_id)).map_err(write_error)?
-        } else {
-            current
+    let found_key = settings.key.then(|| analysis.key.as_ref().map(detected)).flatten();
+    let detected_key = found_key.as_ref().map(|k| k.name_for(notation).to_owned());
+    let master_identity = || rbl_core::durable::file_identity_at(&location.master_db)
+        .map_err(rbl_db::DbError::from);
+    let master = master_identity().map_err(write_error)?;
+    let check_master = || {
+        if master_identity()? != master {
+            return Err(rbl_db::DbError::WriteRefused("The library database changed during analysis preparation.".into()));
         }
+        Ok(())
     };
+    let relative = state.write(|writer| {
+        if writer.library().location().master_db != location.master_db {
+            return Err(rbl_db::DbError::WriteRefused("The selected library changed during analysis preparation.".into()));
+        }
+        check_master()?;
+        writer.import_artwork(track_id)?;
+        // Artwork may read and write files before we reuse this DB handle.
+        check_master()?;
+        // Keep the current association or derive the desktop path from the UUID.
+        let current = state.analysis_path_of(library, row, track_id);
+        let relative = if current.is_empty() { writer.analysis_data_path_for(track_id)? } else { current };
+        // Sparse libraries need the detected lookup key before registering the analysis.
+        if let Some(key) = &detected_key {
+            writer.ensure_detected_key(key)?;
+        }
+        Ok(relative)
+    }).map_err(write_error)?;
     let dat = rbl_anlz::resolve(share, &relative);
     let existing = [
         rbl_anlz::Anlz::read(&dat).ok(),
@@ -334,13 +351,12 @@ fn analyse_and_save_notated(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped into 0..=u32::MAX on the line above")]
     let to_u32 = |v: f64| v.round().clamp(0.0, f64::from(u32::MAX)) as u32;
     let bpm_x100 = to_u32(analysis.tempo.bpm * 100.0);
-    let found_key = settings.key.then(|| analysis.key.as_ref().map(detected)).flatten();
-    let detected_key = found_key.as_ref().map(|k| k.name_for(notation).to_owned());
     let key = detected_key.clone().unwrap_or_else(|| library.keys.name(library.key.get(row).copied().unwrap_or(0)).to_owned());
     let duration_sec = to_u32(duration_secs);
     // The whole file was decoded, however long, so this is its length.
     let length_sec = Some(duration_sec);
 
+    check_master().map_err(write_error)?;
     save_analysis_files(state, &location, track_id, &dat, files, bpm_x100, detected_key.as_deref(), &relative, length_sec, editor)?;
     state.note_analysis(track_id, &relative, &dat);
     let added_first_beat_cue = match beats.first() {
@@ -621,12 +637,6 @@ fn save_analysis_files(
     length_sec: Option<u32>,
     editor: &crate::grid::GridEditor,
 ) -> AppResult<()> {
-    // A newly created or sparsely imported library has no `djmdKey` rows.
-    // Keep the analyser's canonical result instead of silently leaving the
-    // track blank just because this is the first occurrence of that key.
-    if let Some(key) = detected_key {
-        state.write(|writer| writer.ensure_detected_key(key)).map_err(write_error)?;
-    }
     let journal = crate::file_journal::FileJournal::prepare(state.backup_dir(), location, track_id,
         bpm_x100, Some(relative.to_owned()), true, &[
             (dat.to_owned(), files.dat), (rbl_anlz::sibling(dat, "EXT"), files.ext),
@@ -969,6 +979,16 @@ mod tests {
         let location = fixture::build(dir.path(), Shape::default()).expect("build the fixture");
         let audio = dir.path().join("click.wav");
         write_click_wav(&audio, 20, 0.5);
+        // Keep the click onsets and add an A-minor chord for key detection.
+        let mut wav = std::fs::read(&audio).unwrap();
+        for (frame, sample) in (0_u32..).zip(wav[44..].chunks_exact_mut(2)) {
+            let time = f64::from(frame) / 22_050.0;
+            let chord: f64 = [220.0, 261.63, 329.63].iter()
+                .map(|frequency| (std::f64::consts::TAU * frequency * time).sin()).sum();
+            let click = i16::from_le_bytes([sample[0], sample[1]]);
+            sample.copy_from_slice(&(click + (chord * 3_200.0) as i16).to_le_bytes());
+        }
+        std::fs::write(&audio, wav).unwrap();
         fixture::point_at_audio(&location, 0, audio.to_str().unwrap(), 20).unwrap();
         {
             let db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
@@ -987,7 +1007,10 @@ mod tests {
 
         let editor = crate::grid::GridEditor::at(&dir.path().join("editor"));
         let settings = AnalysisSettings::default();
+        let opens = state.writer_opens();
         let result = analyse_and_save(&state, &library, &share, &track_id(0), rbl_analysis::AnalysisPreset::Rbxport, &settings, &editor, None).expect("analysed");
+        assert!(result.detected_key.is_some(), "the first pass exercised key registration");
+        assert_eq!(state.writer_opens() - opens, 2, "one preparation writer and one journal registration writer");
         assert_eq!(result.track_id, track_id(0));
         assert_eq!(result.analysed, 105);
         assert_eq!(
@@ -1032,6 +1055,11 @@ mod tests {
         assert_eq!(analysed, rbl_db::write::ANALYSED_BY_THIS_APP);
         assert_eq!(length, 20);
         assert_eq!(updated, "1");
+        let stored_key: String = db.connection().query_row(
+            "SELECT k.ScaleName FROM djmdContent c JOIN djmdKey k ON k.ID = c.KeyID WHERE c.ID = ?1",
+            [track_id(0)], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(stored_key, result.key);
         let link: i64 = db.connection().query_row("SELECT ContentLink FROM djmdContent WHERE ID = ?1", [track_id(0)], |r| r.get(0)).unwrap();
         assert_eq!(link, 0x002c_0600, "rekordbox needs the track registration to display its preview");
 

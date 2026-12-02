@@ -369,6 +369,18 @@ pub fn file_identity(_file: &std::fs::File) -> std::io::Result<FileIdentity> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "file identity unavailable"))
 }
 
+/// Identify the file at a path without opening another descriptor on Unix,
+/// where closing it could release SQLite's process-owned file locks.
+#[cfg(unix)]
+pub fn file_identity_at(path: &Path) -> std::io::Result<FileIdentity> {
+    Ok(unix_file_identity(&std::fs::metadata(path)?))
+}
+
+#[cfg(not(unix))]
+pub fn file_identity_at(path: &Path) -> std::io::Result<FileIdentity> {
+    file_identity(&std::fs::File::open(path)?)
+}
+
 /// Observe a file and its creation time together. On Unix this uses stat
 /// without opening another descriptor to a file SQLite may have locked.
 #[cfg(unix)]
