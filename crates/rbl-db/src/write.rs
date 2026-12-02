@@ -7418,14 +7418,41 @@ fn write_artwork_original(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn encode_artwork_thumbnails(decoded: &image::DynamicImage) -> ArtworkThumbnails {
-    let side = decoded.width().min(decoded.height());
-    let square = decoded.crop_imm((decoded.width() - side) / 2, (decoded.height() - side) / 2, side, side);
-    ARTWORK_SIZES.map(|(_, size)| {
-        let small = square.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgb8();
-        let mut out = Vec::new();
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-        encoder.encode_image(&small).ok().map(|()| out)
-    })
+    let (width, height) = (decoded.width(), decoded.height());
+    let side = width.min(height);
+    let crop;
+    let source = if width == height {
+        decoded
+    } else {
+        crop = decoded.crop_imm((width - side) / 2, (height - side) / 2, side, side);
+        &crop
+    };
+    // Limit overlap to bound the extra scratch space used by the second resize.
+    if (512..=2048).contains(&side)
+        && std::thread::available_parallelism().is_ok_and(|cores| cores.get() > 1)
+    {
+        let [(_, medium), (_, small)] = ARTWORK_SIZES;
+        return std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || encode_artwork_thumbnail(source, small));
+            let medium = encode_artwork_thumbnail(source, medium);
+            let small = match worker {
+                Ok(worker) => worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(_) => encode_artwork_thumbnail(source, small),
+            };
+            [medium, small]
+        });
+    }
+    ARTWORK_SIZES.map(|(_, size)| encode_artwork_thumbnail(source, size))
+}
+
+fn encode_artwork_thumbnail(square: &image::DynamicImage, size: u32) -> Option<Vec<u8>> {
+    let small = square
+        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+        .into_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    encoder.encode_image(&small).ok().map(|()| out)
 }
 
 fn write_artwork_thumbnails(target: &Path, thumbnails: &ArtworkThumbnails) -> Result<()> {
@@ -8175,6 +8202,33 @@ mod embedded_artwork_tests {
         config::WriteOptions, picture::{MimeType, Picture, PictureType},
         prelude::TagExt, tag::{Tag, TagType},
     };
+
+    #[test]
+    fn optimized_artwork_encoding_preserves_thumbnail_bytes() {
+        let square_rgb = image::DynamicImage::from(image::RgbImage::from_fn(640, 640, |x, y| {
+            image::Rgb([x.to_le_bytes()[0], y.to_le_bytes()[0], (x ^ y).to_le_bytes()[0]])
+        }));
+        let portrait_rgba = image::DynamicImage::from(image::RgbaImage::from_fn(513, 620, |x, y| {
+            image::Rgba([
+                x.to_le_bytes()[0], y.to_le_bytes()[0],
+                (x ^ y).to_le_bytes()[0], x.wrapping_add(y).to_le_bytes()[0],
+            ])
+        }));
+        let landscape = image::DynamicImage::from(image::RgbImage::from_fn(420, 300, |x, y| {
+            image::Rgb([x.to_le_bytes()[0], y.to_le_bytes()[0], (x ^ y).to_le_bytes()[0]])
+        }));
+        for input in [square_rgb, portrait_rgba, landscape] {
+            let side = input.width().min(input.height());
+            let center = input.crop_imm((input.width() - side) / 2, (input.height() - side) / 2, side, side);
+            let expected = ARTWORK_SIZES.map(|(_, size)| {
+                let rgb = center.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgb8();
+                let mut bytes = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&rgb).unwrap();
+                Some(bytes)
+            });
+            assert_eq!(encode_artwork_thumbnails(&input), expected);
+        }
+    }
 
     #[test]
     fn repeated_covers_keep_separate_paths_and_the_correct_pixels() {
