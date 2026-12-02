@@ -1738,7 +1738,14 @@ fn track_export_selection(
         return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
     }
     let (playlists, automatic) = held_on_stick(state, library, stick);
-    let mut loose = rbl_export::Manifest::load(stick).map(|m| m.loose).unwrap_or_default();
+    // Another library's record names its own content IDs, as in `held_on_stick`.
+    let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap_or(0);
+    let mut loose = rbl_export::Manifest::load(stick)
+        .and_then(|mut manifest| {
+            manifest.verify_legacy_owner(stick, db_id);
+            (manifest.db_id == db_id).then_some(manifest.loose)
+        })
+        .unwrap_or_default();
     for id in tracks.iter().filter_map(|t| t.parse::<u64>().ok()) {
         if !loose.contains(&id) {
             loose.push(id);
@@ -6228,6 +6235,39 @@ mod tests {
 
         export_playlist_to(&state, &location, &stick, &b);
         assert_eq!(on_stick(&stick), [(a, false), (b, false)]);
+    }
+
+    /// Export Track carries the stick's loose tracks only from this library's
+    /// record: another library's content IDs name other tracks here (#842).
+    #[test]
+    fn export_track_keeps_loose_tracks_only_from_this_librarys_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path();
+        let (earlier, added) = (rbl_db::fixture::track_id(39), rbl_db::fixture::track_id(38));
+        let library = state.library().unwrap();
+        let select = |tracks: &[String]| super::track_export_selection(
+            &state, &library, &location.share_root, stick, tracks,
+        ).unwrap();
+        // Writes the disposable stick directly, as the duplicate-origin unit
+        // does, so a running rekordbox does not stop the fixture.
+        let first = select(std::slice::from_ref(&earlier));
+        let options = rbl_export::ExportOptions {
+            sync: Some(&first.sync), keep_unlisted: first.keep_unlisted, ..Default::default()
+        };
+        assert!(rbl_export::export_with_options(
+            stick, &first.tracks, &first.playlists, &first.my_tags, &options, &mut |_| {},
+        ).unwrap().verified);
+        let loose = || {
+            select(std::slice::from_ref(&added)).tracks.iter().map(|track| track.id.to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(loose(), [earlier, added.clone()].into());
+
+        let mut manifest = rbl_export::Manifest::load(stick).unwrap();
+        manifest.db_id += 1;
+        manifest.save(stick).unwrap();
+        assert_eq!(loose(), [added.clone()].into());
     }
 
     #[test]

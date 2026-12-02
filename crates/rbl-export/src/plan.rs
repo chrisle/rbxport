@@ -27,7 +27,8 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     if destination.join(crate::PUBLICATION).exists() {
         return Err(crate::ExportError::Conflict("This USB requires recovery before its space can be estimated. Sync it to recover.".into()));
     }
-    let mut previous = Manifest::load(destination);
+    let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
+    let mut previous = Manifest::load(destination).filter(|m| !m.superseded_by(destination, db_id));
     crate::r1::protect(destination, previous.as_ref())?;
     let signatures = incremental::databases(destination)?;
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
@@ -44,7 +45,6 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
             approximate: false, unknown_size: false, kept_existing: manifest.generation.as_ref().map_or(0, |g| g.kept_existing),
             device_additions: std::collections::BTreeSet::new() });
     }
-    let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
     let mut before = if previous.is_none() {
         Snapshot::read_for_first_sync(destination, db_id)?
     } else {
@@ -363,9 +363,33 @@ mod tests {
         unverified(estimate(123).unwrap_err());
         assert!(!record.exists());
         std::fs::write(&record, &before[1]).unwrap();
+        // #842: RBXport exported from 456, then rekordbox synced the USB from 123.
         Manifest { db_id: 456, ..manifest }.save(root.path()).unwrap();
+        std::fs::write(&classic_record, b"<Sync DBID=\"456\" AutomaticSync=\"0\"></Sync>").unwrap();
         unverified(estimate(123).unwrap_err());
-        assert_eq!(Manifest::load(root.path()).unwrap().db_id, 456);
+        std::fs::write(&classic_record, &before[1]).unwrap();
+        let paths = [&catalog, &classic_record, &record, &receipt, &copy];
+        let unchanged = paths.map(|path| std::fs::read(path).unwrap());
+        let foreign = crate::SyncSource { db_id: 789, ..Default::default() };
+        unverified(estimate(789).unwrap_err());
+        unverified(crate::export_with_options(root.path(), &tracks, &selected, &[], &ExportOptions {
+            sync: Some(&foreign), ..Default::default()
+        }, &mut |_| {}).unwrap_err());
+        let plan = estimate(123).unwrap();
+        assert_eq!(plan.playlists[0].device_id, 1, "the rekordbox receipt still maps the playlist");
+        assert_eq!(plan.estimate.reuse_bytes, 0, "the earlier owner's receipt is not adopted");
+        assert_eq!(paths.map(|path| std::fs::read(path).unwrap()), unchanged);
+
+        let report = crate::export_with_options(root.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap();
+        assert!(report.verified);
+        let owned = Manifest::load(root.path()).unwrap();
+        assert_eq!(owned.db_id, 123);
+        // The device row names no master ID, so the sync keeps it as the device's.
+        let kept: Vec<_> = owned.tracks.iter().map(|track| (track.library_id, track.preserved)).collect();
+        assert_eq!(kept, [(42, Some(false)), (0, Some(true))]);
+        assert!(owned.tracks.iter().any(|track| track.audio == audio), "{kept:?}");
+        assert_eq!(std::fs::read(&copy).unwrap(), unchanged[4]);
+        assert_eq!(crate::sync_record::read_for_owner(root.path(), 123).unwrap().db_id, 123);
     }
 
     #[test]
