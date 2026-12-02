@@ -890,11 +890,13 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                 : result.histories
                   ? t("{device}: imported {count} play-history entries.", { device: device.name, count: result.histories })
                   : t("{device}: no new play-history entries.", { device: device.name }));
-              else if (kind === "ratings") results.push(result.ratings === 1
-                ? t("{device}: imported {count} track rating.", { device: device.name, count: result.ratings })
-                : result.ratings
-                  ? t("{device}: imported {count} track ratings.", { device: device.name, count: result.ratings })
-                  : t("{device}: no new track ratings.", { device: device.name }));
+              else if (kind === "ratings") {
+                if (result.ratings || !result.warnings?.length) results.push(result.ratings === 1
+                  ? t("{device}: imported {count} track rating.", { device: device.name, count: result.ratings })
+                  : result.ratings
+                    ? t("{device}: imported {count} track ratings.", { device: device.name, count: result.ratings })
+                    : t("{device}: no new track ratings.", { device: device.name }));
+              }
               // Kept as RBXport's My Settings: a stick synced later that has
               // none of its own is given them, as rekordbox's imported My
               // Settings go to the sticks it writes. Nothing in the library

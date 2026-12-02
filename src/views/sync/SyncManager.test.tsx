@@ -1259,6 +1259,18 @@ it("reports cleared ratings and a stick with no rating changes", async () => {
   expect(status()).toContain("USB A: no new track ratings.");
 });
 
+it("reports that ratings were skipped when the USB has no verified baseline", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: false, importButtonSettings: false, importButtonRatings: true });
+  click(box("USB A"));
+  await settle();
+  const warning = "Track ratings were not imported: no export baseline for this library was found. Sync this USB to create one.";
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0, warnings: [warning] });
+  click(importButton());
+  await settle();
+  expect(status()).toContain(`USB A: ${warning}`);
+  expect(status()).not.toContain("USB A: no new track ratings.");
+});
+
 it("reports the desktop ratings a device rating replaced", async () => {
   await renderWith({ importButtonCues: false, importButtonHistory: false, importButtonSettings: false, importButtonRatings: true });
   click(box("USB A"));
