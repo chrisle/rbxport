@@ -46,7 +46,7 @@ async function mount(myTagComments: boolean, selection: string[] = ["t1", "t2"],
   await act(async () => {
     root.render(
       <PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}>
-        <MyTagPanel selection={selection} readOnly={false} libraryGeneration={0} onEdit={edit} />
+        <MyTagPanel selection={selection} readOnly={false} libraryReady libraryGeneration={0} onEdit={edit} />
       </PreferencesProvider>,
     );
     for (let i = 0; i < 6; i++) await Promise.resolve();

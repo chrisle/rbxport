@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Backend, LibraryProblem, LibrarySummary, TreeNode } from "@/ipc/types";
 import { PREFERENCES_KEY } from "@/lib/preferences";
+import { loadSession, saveSession } from "@/lib/session";
 
 const { held, pending, registered } = vi.hoisted(() => ({
   held: { backend: null as Backend | null },
@@ -105,7 +106,7 @@ const playlist: TreeNode = { id: "startup-playlist", name: "Recovered startup pl
 const summary: LibrarySummary = { trackCount: 1, playlistCount: 1, readOnly: true, dbVersion: 6000 };
 const problem: LibraryProblem = { kind: "failed", message: "The library could not be read" };
 
-async function mountLibrary(backend: Pick<Backend, "playlistTreeSnapshot" | "librarySummary" | "libraryProblem">) {
+async function mountLibrary(backend: Pick<Backend, "playlistTreeSnapshot" | "librarySummary" | "libraryProblem"> & Partial<Pick<Backend, "trackLookups">>) {
   held.backend = {
     ...createMockBackend({ trackCount: 1 }),
     onLibraryReady: (listener) => native.onLibraryReady(listener),
@@ -132,6 +133,44 @@ function emit(event: string, payload?: LibraryProblem) {
 }
 
 describe("native library startup", () => {
+  it("populates a restored My Tag panel when the library becomes ready", async () => {
+    saveSession({ ...loadSession(), myTagOpen: true });
+    let libraryReady = false;
+    const read = <T,>(data: T) => libraryReady
+      ? Promise.resolve(data)
+      : Promise.reject(new Error("library is still loading"));
+    const trackLookups = vi.fn(() => read({
+      keys: [],
+      genres: [],
+      myTagCategories: [{ id: "1", name: "Situation", tags: [
+        { id: "10", name: "Peak" },
+        { id: "11", name: "Warm-up" },
+      ] }],
+    }));
+    await mountLibrary({
+      playlistTreeSnapshot: () => read({ nodes: [playlist], context: "startup" }),
+      librarySummary: () => read(summary),
+      libraryProblem: () => Promise.resolve(null),
+      trackLookups,
+    });
+    const panel = host.querySelector('section[aria-label="My Tag"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.querySelector('[role="checkbox"]')).toBeNull();
+    const putMyTag = vi.spyOn(held.backend!.edits, "putMyTag");
+
+    await actAndFlush(() => {
+      registerAll();
+      libraryReady = true;
+      emit("library:ready");
+    });
+
+    const tags = [...panel!.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+    expect(tags.map(tag => tag.getAttribute("aria-label"))).toEqual(["Peak", "Warm-up"]);
+    expect(tags.every(tag => tag.disabled)).toBe(true);
+    await actAndFlush(() => { tags[0]?.click(); });
+    expect(putMyTag).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("takes a current snapshot after a missed ready event (problem first: %s)", async (problemFirst) => {
     let libraryReady = false;
     const read = <T,>(data: T) => libraryReady

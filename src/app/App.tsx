@@ -3833,6 +3833,7 @@ function AppBody() {
           <MyTagPanel
             selection={infoSelection}
             readOnly={readOnly}
+            libraryReady={sessionReady}
             libraryGeneration={libraryGeneration}
             onEdit={runEdit}
           />

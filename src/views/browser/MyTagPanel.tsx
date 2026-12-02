@@ -59,13 +59,15 @@ export interface MyTagPanelProps {
   selection: readonly string[];
   /** rekordbox holds the library, or Library Protection is on. */
   readOnly: boolean;
+  /** The startup library snapshot is available. */
+  libraryReady: boolean;
   /** Bumped by every library change: the tags and ticks are read again. */
   libraryGeneration: number;
   /** Runs one write and reports it, or why it was refused. */
   onEdit: (what: string, edit: (b: Backend) => Promise<unknown>) => Promise<void>;
 }
 
-export function MyTagPanel({ className, selection, readOnly, libraryGeneration, onEdit }: MyTagPanelProps) {
+export function MyTagPanel({ className, selection, readOnly, libraryReady, libraryGeneration, onEdit }: MyTagPanelProps) {
   const tip = useTooltip();
   const myTagComments = usePreferences().advanced.myTagComments;
   const [categories, setCategories] = useState<Categories>([]);
@@ -75,13 +77,14 @@ export function MyTagPanel({ className, selection, readOnly, libraryGeneration, 
   const [menu, setMenu] = useState<{ x: number; y: number; tag: string } | null>(null);
 
   useEffect(() => {
+    if (!libraryReady) return;
     let live = true;
     void getBackend()
       .then((b) => b.trackLookups())
       .then((l) => { if (live) setCategories(l.myTagCategories); })
       .catch(() => { if (live) setCategories([]); });
     return () => { live = false; };
-  }, [libraryGeneration]);
+  }, [libraryReady, libraryGeneration]);
 
   const tracks = selection.filter((id) => !isLooseId(id));
   const selectionKey = tracks.join("\n");
@@ -89,6 +92,7 @@ export function MyTagPanel({ className, selection, readOnly, libraryGeneration, 
   const ticked = loaded?.key === stateKey ? loaded.ids : null;
   const tickable = !readOnly && selection.length > 0 && tracks.length === selection.length && ticked !== null && !loaded?.writing;
   useEffect(() => {
+    if (!libraryReady) return;
     let live = true;
     if (selectionKey === "") {
       setLoaded({ key: stateKey, ids: new Set(), writing: false });
@@ -99,7 +103,7 @@ export function MyTagPanel({ className, selection, readOnly, libraryGeneration, 
       .then((ids) => { if (live) setLoaded({ key: stateKey, ids: new Set(ids), writing: false }); })
       .catch(() => { if (live) setLoaded(null); });
     return () => { live = false; };
-  }, [selectionKey, stateKey]);
+  }, [libraryReady, selectionKey, stateKey]);
 
   const tick = useCallback(
     (tag: string, on: boolean) => {
