@@ -26,8 +26,7 @@ interface LoadedWaveform {
   trackId: string;
   bytes: Uint8Array;
 }
-/** Tag bytes with the palette whose layout they are in, which is not the
- * chosen palette when the overview fell back to the `.DAT`'s preview. */
+/** Tag bytes with the palette whose layout they are in, including Blue fallback. */
 interface LoadedTag extends LoadedWaveform {
   palette: WavePalette;
 }
@@ -55,13 +54,17 @@ interface PcmBuffer extends LoadedWaveform {
  * `.2EX`, or an RGB `PWV4`) shows the `.DAT`'s 400-column `PWAV` in blue, as
  * rekordbox's deck does: `UiPlayer::updateTrackData` and
  * `UiPlayer::repaintWidgetPlayer` (7.2.19) use the 3-band or colour overview
- * only when it was loaded, and otherwise the `PWAV` one (#372). The detail
- * has no such fallback here.
+ * only when it was loaded, and otherwise the `PWAV` one (#372).
+ * Three Band detail can fall back to Classic `PWV3` at the same column rate.
  */
-async function loadTag(trackId: string, palette: WavePalette, detail: boolean, retryPendingMiss?: () => boolean): Promise<LoadedTag> {
+async function loadTag(
+  trackId: string, palette: WavePalette, detail: boolean, isCurrent: () => boolean, retryPendingMiss: () => boolean,
+): Promise<LoadedTag> {
   const bytes = await loadDetailWaveform(trackId, waveformKindOf(palette, detail), retryPendingMiss);
-  if (bytes.length > 0 || detail || palette === "blue") return { trackId, bytes, palette };
-  return { trackId, bytes: await loadDetailWaveform(trackId, waveformKindOf("blue", false), retryPendingMiss), palette: "blue" };
+  if (bytes.length > 0 || palette === "blue" || (detail && palette !== "3band") || !isCurrent()) {
+    return { trackId, bytes, palette };
+  }
+  return { trackId, bytes: await loadDetailWaveform(trackId, waveformKindOf("blue", detail), retryPendingMiss), palette: "blue" };
 }
 
 export interface WaveformDetailProps {
@@ -139,16 +142,17 @@ export const WaveformDetail = memo(function WaveformDetail({
     let live = true;
     let retry = previous !== null && previous.trackId === trackId && previous.loadIntent !== loadIntent
       && previous.detail === detail && previous.palette === palette && previous.revision === revision && !previous.pcmMode;
+    const isCurrent = () => live && committed.current === request;
     const retryPendingMiss = () => {
-      if (!live || committed.current !== request || !retry) return false;
+      if (!isCurrent() || !retry) return false;
       retry = false;
       return true;
     };
     const what = `${trackId}:${detail}:${palette}`;
     if (shown.current !== what) setData(null);
     shown.current = what;
-    void loadTag(trackId, palette, detail, retryPendingMiss).then(async (loaded) => {
-      if (!live || committed.current !== request) return;
+    void loadTag(trackId, palette, detail, isCurrent, retryPendingMiss).then(async (loaded) => {
+      if (!isCurrent()) return;
       const tag = { ...loaded, requestedPalette: palette, detail, loadIntent };
       const attackColumn = detail ? detailWaveAttackColumn(loaded.bytes, loaded.palette) : null;
       if (attackColumn === null) {
@@ -173,7 +177,7 @@ export const WaveformDetail = memo(function WaveformDetail({
       // A new or remounted renderer can show the tag before PCM is ready.
       setData({ ...tag, originMs: 0 });
       const attackMs = await opening.attack;
-      if (live && committed.current === request) setData({ ...tag, originMs: detailWaveOriginMs(tagAttack, attackMs) });
+      if (isCurrent()) setData({ ...tag, originMs: detailWaveOriginMs(tagAttack, attackMs) });
     });
     return () => { live = false; };
   }, [request, sourceOpening]);
@@ -281,8 +285,7 @@ export const WaveformDetail = memo(function WaveformDetail({
     // edge. The overhang is drawn as nothing rather than as a stretched copy
     // of the first bar. Both tags cover the whole track, so a window into one
     // is a slice of its columns rather than a second fetch.
-    // The bytes' own palette: the chosen one, or blue for the overview's
-    // `PWAV` fallback, whose layout differs.
+    // Use the tag's own layout when falling back to Blue.
     const stride = strideOf(data.palette, detail);
     const originMs = data.loadIntent === loadIntent ? data.originMs : 0;
     const timed = detailWaveWindow(progress, span, durationMs, Math.floor(data.bytes.length / stride), originMs);
