@@ -772,8 +772,8 @@ function AppBody() {
 
   useEffect(() => {
     let cancelled = false;
-    let stopReady: (() => void) | undefined;
-    let stopProblem: (() => void) | undefined;
+    let stopReady: ReturnType<Backend["onLibraryReady"]> | undefined;
+    let stopProblem: ReturnType<Backend["onLibraryProblem"]> | undefined;
     let stopWaveforms: (() => void) | undefined;
     let revision = 0;
 
@@ -819,9 +819,6 @@ function AppBody() {
       const backend = await getBackend();
       if (cancelled) return;
       stopWaveforms = watchDetailWaveforms(backend);
-      // Subscribed before the first attempt, not after. The library can become
-      // ready in the gap between a failed attempt and a later subscription,
-      // and that gap is exactly where the window used to get stuck.
       stopReady = backend.onLibraryReady(() => {
         revision += 1;
         libraryReadyEpoch.current++;
@@ -840,6 +837,10 @@ function AppBody() {
         }
       };
       stopProblem = backend.onLibraryProblem(applyProblem);
+      // Native subscriptions register asynchronously. A snapshot taken before
+      // registration could miss both the library state and its ready event.
+      await Promise.allSettled([stopReady.ready, stopProblem.ready]);
+      if (cancelled || revision !== 0) return;
       // Asked as well: with no library at all the backend gives up before
       // this window has subscribed, and the event is gone.
       const initial = revision;
