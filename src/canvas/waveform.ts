@@ -694,14 +694,18 @@ export function drawPreviewCues(
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   for (const [letter, positionMs, colour] of cues) {
-    const at = Math.min(Math.max(positionMs / durationMs, 0), 1);
-    // Whole device pixels, so the square has a crisp edge at every DPR.
-    const x = Math.round(Math.min(at * width, width - size));
+    const x = previewBadgePixelLeft(positionMs, durationMs, width, size);
     ctx.fillStyle = colour ?? CUE_HOT;
     ctx.fillRect(x, 0, size, size);
     ctx.fillStyle = CUE_HOT_TEXT;
     ctx.fillText(letter, x + size / 2, size / 2);
   }
+}
+
+/** The hot badge starts on a whole device pixel and stays inside the strip. */
+function previewBadgePixelLeft(positionMs: number, durationMs: number, width: number, size: number): number {
+  const fraction = Math.min(Math.max(positionMs / durationMs, 0), 1);
+  return Math.round(Math.min(fraction * width, width - size));
 }
 
 /**
@@ -742,20 +746,30 @@ export function previewClickMs(
  */
 export function drawPreviewMemoryCues(
   ctx: CanvasRenderingContext2D, positions: readonly number[], durationMs: number, width: number, dpr: number,
-  colours: readonly number[] = [],
+  colours: readonly number[] = [], deviceHotCues?: readonly PreviewCue[],
 ): void {
   if (durationMs <= 0 || width <= 0 || positions.length === 0) return;
   const half = 3 * dpr;
   const height = 4 * dpr;
+  const badgeSize = PREVIEW_BADGE * dpr;
+  // USB catalogs can truncate the duration while storing cue times in milliseconds.
+  const endOfFractionalSecond = durationMs + 1000;
   for (const [index, position] of positions.entries()) {
-    if (position < 0 || position > durationMs || !Number.isFinite(position)) continue;
+    if (!Number.isFinite(position) || position < 0) continue;
+    const pastDuration = position > durationMs;
+    if (pastDuration && (!deviceHotCues || position >= endOfFractionalSecond)) continue;
     const own = memoryCueListColour(colours[index]);
     ctx.fillStyle = own ? memoryCueMarkerColour(own) : theme.color.cueHead.value;
-    const x = Math.round(position / durationMs * width);
+    const x = pastDuration ? Math.max(0, width - half) : Math.round(position / durationMs * width);
+    // A late hot cue can cover the entire right-edge triangle. Keep its
+    // badge in place and use the clear band below for the fractional cue.
+    const overlap = pastDuration && deviceHotCues?.some(([, at]) =>
+      previewBadgePixelLeft(at, durationMs, width, badgeSize) + badgeSize > x - half);
+    const y = overlap ? badgeSize : 0;
     ctx.beginPath();
-    ctx.moveTo(x - half, 0);
-    ctx.lineTo(x + half, 0);
-    ctx.lineTo(x, height);
+    ctx.moveTo(x - half, y);
+    ctx.lineTo(x + half, y);
+    ctx.lineTo(x, y + height);
     ctx.closePath();
     ctx.fill();
   }

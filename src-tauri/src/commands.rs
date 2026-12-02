@@ -2176,6 +2176,7 @@ fn source_track(
         cues: Some(extra.cues.clone()),
         metadata: extra.metadata.clone(),
         device: None,
+        master_origin: extra.master_origin,
         // The content id is how a second export to the same stick
         // recognises a track it has already written.
         id: library.ids.get(i).copied().unwrap_or(0),
@@ -5904,6 +5905,86 @@ mod tests {
         let library = state.library().unwrap();
         let selection = super::track_export_selection(state, &library, &location.share_root, stick, &[track.to_owned()]).unwrap();
         super::write_export(stick, &selection, None, None, None, false, false, &mut |_| {}, &|| false).unwrap();
+    }
+
+    #[test]
+    fn direct_export_keeps_the_stock_duplicate_origin_in_both_catalogs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path();
+        let db_id = 321_u32;
+        let ids = [0, 1, 2, 3].map(rbl_db::fixture::track_id);
+        let local_ids = ids.each_ref().map(|id| id.parse::<u32>().unwrap());
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        let conn = db.connection();
+        conn.execute("UPDATE djmdProperty SET DBID = ?1", [db_id.to_string()]).unwrap();
+        let origins = [(777, 991), (0, 0), (0, 992), (778, 0)];
+        for (id, (master_db, master_song)) in ids.iter().zip(origins) {
+            conn.execute(
+                "UPDATE djmdContent SET MasterDBID = ?1, MasterSongID = ?2, BitRate = 192, \
+                 BitDepth = 0, SampleRate = 44100, FileSize = 64 WHERE ID = ?3",
+                [master_db.to_string(), master_song.to_string(), id.clone()],
+            ).unwrap();
+        }
+        drop(db);
+        reload(&state, &location);
+
+        let publish = || {
+            let library = state.library().unwrap();
+            let selection = super::track_export_selection(&state, &library, &location.share_root, stick, &ids).unwrap();
+            // Use the normal selection and catalog writer directly. The app
+            // wrapper's process guard protects real sticks, and this unit
+            // writes only to its disposable test directory.
+            let options = rbl_export::ExportOptions {
+                sync: Some(&selection.sync),
+                keep_unlisted: selection.keep_unlisted,
+                invalid_playlist_timestamps: Some(&selection.invalid_playlist_timestamps),
+                ..Default::default()
+            };
+            let report = rbl_export::export_with_options(
+                stick, &selection.tracks, &selection.playlists, &selection.my_tags, &options, &mut |_| {},
+            ).unwrap();
+            assert!(report.verified);
+        };
+        publish();
+        let catalog = stick.join("PIONEER/rekordbox");
+        let verify = || {
+            let manifest = rbl_export::Manifest::load(stick).unwrap();
+            assert_eq!(manifest.db_id, u64::from(db_id));
+            assert_eq!(manifest.tracks.len(), ids.len());
+            let bytes = std::fs::read(catalog.join("export.pdb")).unwrap();
+            let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+            let classic = pdb.track_rows(pdb.table(rbl_pdb::PageType::Tracks).unwrap());
+            let one = rbl_onelibrary::ExportLibrary::open_read_only(&catalog.join("exportLibrary.db")).unwrap();
+            let expected = [(777, 991), (db_id, local_ids[1]), (db_id, 992), (778, local_ids[3])];
+            let exported = local_ids.map(|local_id| manifest.tracks.iter()
+                .find(|track| track.library_id == u64::from(local_id)).unwrap().export_id);
+            for (id, (master_db, master_song)) in exported.into_iter().zip(expected) {
+                let row = classic.iter().find(|row| row.id == id).unwrap();
+                let fields = [row.master_db_id, row.master_content_id, u32::from(row.duration_sec),
+                    row.bitrate, u32::from(row.sample_depth), u32::from(row.audio_file_type), row.file_size, row.sample_rate];
+                let expected = [master_db, master_song, 20, 192, 0, 1, 64, 44_100];
+                assert_eq!(fields, expected, "Classic duplicate fields for exported row {id}");
+                let fields: [u32; 8] = one.connection().query_row(
+                    "SELECT masterDbId, masterContentId, length, bitrate, bitDepth, fileType, fileSize, samplingRate \
+                     FROM content WHERE content_id = ?1",
+                    [id],
+                    |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?]),
+                ).unwrap();
+                assert_eq!(fields, expected, "OneLibrary duplicate fields for exported row {id}");
+            }
+            exported
+        };
+        let exported = verify();
+
+        // A later collection edit must keep the same local manifest and
+        // device row identities while republishing its original master pair.
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        db.connection().execute("UPDATE djmdContent SET Title = 'Origin edit' WHERE ID = ?1", [&ids[0]]).unwrap();
+        drop(db);
+        reload(&state, &location);
+        publish();
+        assert_eq!(verify(), exported);
     }
 
     /// Export Playlist from the tree adds the playlist to what the stick

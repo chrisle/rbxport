@@ -144,6 +144,10 @@ pub struct SourceTrack {
     pub cues: Option<Vec<rbl_anlz::cues::ExportCue>>,
     /// Existing device identity, supplied by reconciliation rather than callers.
     pub device: Option<DeviceTrack>,
+    /// Original collection IDs used in the exported catalog rows. A zero field
+    /// uses its local value. Reconciliation uses `id` and the device receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_origin: Option<(u32, u32)>,
     /// `djmdContent.ID`, or 0 for a file that is not in the library. This is
     /// how a sync recognises a track it has already written.
     pub id: u64,
@@ -1655,8 +1659,10 @@ fn export_cancellable_inner(
                             full_source_hashes.insert(fallback.source_path.clone(), receipt.audio_hash);
                         }
                         let id = track.id;
+                        let master_origin = track.master_origin;
                         *track = *fallback;
                         track.id = id;
+                        track.master_origin = master_origin;
                         track.source_unavailable = true;
                         track.retained_reason = Some(error.to_string());
                         if let Some(device) = &mut track.device { device.preserve = true; device.master_db_id = db_id; device.master_content_id = id; device.exported = old.is_some_and(|c| c.preserved != Some(true)); }
@@ -2238,8 +2244,19 @@ fn export_cancellable_inner(
         // cannot disagree about a path or a size.
         let mut metadata = track.metadata.clone();
         if conversion.is_some() { metadata.bit_depth = 16; }
-        let library_id = track.device.as_ref().map_or(track.id, |d| d.master_content_id);
-        let master_db_id = track.device.as_ref().map_or(db_id, |d| d.master_db_id);
+        let mut library_id = track.device.as_ref().map_or(track.id, |d| d.master_content_id);
+        let mut master_db_id = track.device.as_ref().map_or(db_id, |d| d.master_db_id);
+        // Stock export and duplicate detection both prefer the collection's
+        // stored origin, falling back independently for either zero field
+        // (rekordbox 7.2.19 RowDataTrack master-ID getters).
+        if let Some((origin_db, origin_song)) = track.master_origin {
+            if origin_db != 0 {
+                master_db_id = u64::from(origin_db);
+            }
+            if origin_song != 0 {
+                library_id = u64::from(origin_song);
+            }
+        }
         // Rekordbox uses the collection size when matching a direct export
         // back to its source. Keep actual bytes in the separate copy receipt.
         let catalog_size = if conversion.is_some() { output_size }

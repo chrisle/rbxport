@@ -487,8 +487,10 @@ fn identify_tracks(
                 let unavailable = !track.source_path.is_file() || (source_changed && std::fs::File::open(&track.source_path).is_err());
                 if unavailable && source.source_path.is_file() {
                     let master_id = track.id;
+                    let master_origin = track.master_origin;
                     *track = source.clone();
                     track.id = master_id;
+                    track.master_origin = master_origin;
                     track.source_unavailable = true;
                     if let Some(device) = &mut track.device {
                         device.master_db_id = db_id;

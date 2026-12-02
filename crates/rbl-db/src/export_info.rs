@@ -183,6 +183,8 @@ pub struct PlaylistEntryChanges {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackExtras {
     pub metadata: rbl_core::ExportMetadata,
+    /// The stored (`MasterDBID`, `MasterSongID`), where either zero uses the local value.
+    pub master_origin: Option<(u32, u32)>,
     pub cues: Vec<rbl_anlz::cues::ExportCue>,
     /// Other places the file may be, after `FolderPath`: the local copy of a
     /// cloud-synced track (`rb_LocalFolderPath`) and where it was imported
@@ -248,24 +250,33 @@ fn unsigned<T: TryFrom<i64> + Default>(value: rusqlite::types::ValueRef<'_>, lar
 pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String, TrackExtras>> {
     let mut out: HashMap<String, TrackExtras> = HashMap::with_capacity(ids.len());
     let tagged = has_table(conn, "djmdSongMyTag");
-    // Older/minimal schemas may lack this optional refinement. Inspect once,
-    // not per row, and keep unrelated SQL failures observable.
-    let has_file_type: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('djmdContent') WHERE name='FileType' COLLATE NOCASE)",
-        [], |row| row.get(0),
+    // Older/minimal schemas may lack optional metadata columns. Inspect once
+    // so unavailable columns do not prevent exporting the rest of the row.
+    let (has_file_type, has_master_db, has_master_song): (bool, bool, bool) = conn.query_row(
+        "SELECT COALESCE(MAX(name='FileType' COLLATE NOCASE),0),
+                COALESCE(MAX(name='MasterDBID' COLLATE NOCASE),0),
+                COALESCE(MAX(name='MasterSongID' COLLATE NOCASE),0)
+         FROM pragma_table_info('djmdContent')",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let file_type = if has_file_type { "FileType" } else { "NULL" };
+    let master_db = if has_master_db { "MasterDBID" } else { "NULL" };
+    let master_song = if has_master_song { "MasterSongID" } else { "NULL" };
     for chunk in ids.chunks(900) {
         let marks = vec!["?"; chunk.len()].join(",");
         let params = rusqlite::params_from_iter(chunk.iter());
         let mut stmt = conn.prepare(&format!(
-            "SELECT ID, rb_LocalFolderPath, OrgFolderPath, TrackNo, DiscNo, BitDepth, DJPlayCount, Analysed, HotCueAutoLoad, DateCreated, ISRC, ContentLink, {file_type} FROM djmdContent WHERE ID IN ({marks})"
+            "SELECT ID, rb_LocalFolderPath, OrgFolderPath, TrackNo, DiscNo, BitDepth, DJPlayCount, Analysed, HotCueAutoLoad, DateCreated, ISRC, ContentLink, {file_type}, {master_db}, {master_song} FROM djmdContent WHERE ID IN ({marks})"
         ))?;
         let rows = stmt.query_map(params, |r| {
+            let master_db = u32::try_from(whole(r.get_ref(13)?)).unwrap_or(0);
+            let master_song = u32::try_from(whole(r.get_ref(14)?)).unwrap_or(0);
+            let origin = (master_db, master_song);
             Ok((
                 r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                (origin != (0, 0)).then_some(origin),
                 rbl_core::ExportMetadata {
                     audio_file_type: (whole(r.get_ref(12)?) == 6).then_some(6),
                     track_number: unsigned(r.get_ref(3)?, i64::from(u32::MAX)),
@@ -285,8 +296,9 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
             ))
         })?;
         for row in rows {
-            let (id, local, org, metadata) = row?;
+            let (id, local, org, master_origin, metadata) = row?;
             let extras = out.entry(id).or_default();
+            extras.master_origin = master_origin;
             extras.metadata = metadata;
             for path in [local, org] {
                 if !path.is_empty() && !extras.alternate_paths.contains(&path) {
