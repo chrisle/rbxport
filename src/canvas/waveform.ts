@@ -742,16 +742,20 @@ export function previewClickMs(
  */
 export function drawPreviewMemoryCues(
   ctx: CanvasRenderingContext2D, positions: readonly number[], durationMs: number, width: number, dpr: number,
-  colours: readonly number[] = [],
+  colours: readonly number[] = [], wholeSecondDuration = false,
 ): void {
   if (durationMs <= 0 || width <= 0 || positions.length === 0) return;
   const half = 3 * dpr;
   const height = 4 * dpr;
+  // USB catalogs can truncate the duration while storing cue times in milliseconds.
+  const endOfFractionalSecond = durationMs + 1000;
   for (const [index, position] of positions.entries()) {
-    if (position < 0 || position > durationMs || !Number.isFinite(position)) continue;
+    if (!Number.isFinite(position) || position < 0) continue;
+    const pastDuration = position > durationMs;
+    if (pastDuration && (!wholeSecondDuration || position >= endOfFractionalSecond)) continue;
     const own = memoryCueListColour(colours[index]);
     ctx.fillStyle = own ? memoryCueMarkerColour(own) : theme.color.cueHead.value;
-    const x = Math.round(position / durationMs * width);
+    const x = pastDuration ? Math.max(0, width - half) : Math.round(position / durationMs * width);
     ctx.beginPath();
     ctx.moveTo(x - half, 0);
     ctx.lineTo(x + half, 0);

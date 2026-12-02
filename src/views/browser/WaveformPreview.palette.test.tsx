@@ -16,6 +16,7 @@ interface MarkerFixture {
   device?: boolean;
   enabled?: boolean;
   duration?: number;
+  memoryPositions?: readonly number[];
   startupCache?: boolean;
 }
 let showMarkers: (id: string, letter: string, fixture?: MarkerFixture) => void;
@@ -83,11 +84,11 @@ beforeEach(async () => {
       {sizes.map((height, i) => <WaveformPreview key={i} trackId="same-source" width={120} height={height} hotCues={[]} durationSec={300} />)}
     </PreferencesProvider>,
   ));
-  showMarkers = (id, letter, { device = true, enabled = true, duration = 300, startupCache = false } = {}) => act(() => root.render(
+  showMarkers = (id, letter, { device = true, enabled = true, duration = 300, memoryPositions = [4_000], startupCache = false } = {}) => act(() => root.render(
     <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES,
       view: { ...DEFAULT_PREFERENCES.view, waveformColor: "rgb" } }, update: vi.fn(), reset: vi.fn() }}>
       <WaveformPreview trackId={id} width={120} height={20} device={device} durationSec={duration} startupCache={startupCache}
-        hotCues={enabled ? [[letter, 3_000, null]] : []} memoryCues={enabled ? [4_000] : []} />
+        hotCues={enabled ? [[letter, 3_000, null]] : []} memoryCues={enabled ? memoryPositions : []} />
     </PreferencesProvider>,
   ));
 });
@@ -149,6 +150,20 @@ it("preserves only the current device row's markers and respects the preference 
     expect(letters).toEqual([]);
     expect(memoryMarkers).toBe(0);
   }
+});
+
+it("shows a memory cue in the final fractional second of a USB preview", async () => {
+  const fixture = { duration: 4, memoryPositions: [4_250, 5_000] };
+  read.mockResolvedValueOnce(new Uint8Array());
+  showMarkers("fractional-usb", "A", fixture);
+  await drain();
+  expect(drawn).toBeNull();
+  expect(memoryMarkers).toBe(1);
+
+  showMarkers("fractional-collection", "A", { ...fixture, device: false });
+  await drain();
+  expect(drawn).not.toBeNull();
+  expect(memoryMarkers).toBe(0);
 });
 
 it("replaces and clears marker-only pixels before a same-key waveform read settles", async () => {
