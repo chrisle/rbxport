@@ -14,19 +14,26 @@ ticket, so nothing here was observed live by this work.
 
 The report describes having to locate each missing track manually. The
 October 13 triage recorded that Auto Relocate was hidden at the time. At
-dev commit `17b48e3`, the source shows an **Auto Relocate** button in the
-Missing File Manager and a command in a missing track's context menu. This
-source check does not establish why the reporter's tracks were missed.
+dev commit `fd13f4b`, **Auto Relocate** is available in the Missing File
+Manager and in a missing track's context menu. Its search-folder controls
+are hidden in Preferences. The default folder search looks for the stored
+filename under Music, Movies/Videos, and Desktop. Auto Relocate can also
+use a stored file ID on supported macOS volumes and search from the folder
+of the last match in the current run. A file outside the search locations
+can therefore stay missing, for example after moving a library to an
+external drive. The cause of the reported misses is unknown.
 
 To use manual relocation, open **File → Display All Missing Files**, select
 the missing tracks, and click **Relocate**. You can also choose **Relocate**
 from a missing track's context menu. Choose the new file for the first
 missing track. With more missing tracks selected, RBXport asks whether to
 find the others using that file's location. Choose **Yes** to look for the
-remaining selected tracks at their corresponding paths under the new
-location. This helps when a folder tree moved together. Run Relocate again
-for tracks still missing, or choose **No** at the prompt to pick the next
-file yourself. Canceling the file chooser ends the current run.
+remaining selected tracks by filename at the inferred destination root or
+at their corresponding paths under that root. This helps when a folder
+tree moved together. Tracks without a usable match remain in the list.
+Run Relocate again for those tracks, or choose **No** at the prompt to pick
+the next file yourself. Canceling the file chooser ends the current run,
+and files already relocated stay linked at their new paths.
 
 ## What rekordbox does
 
