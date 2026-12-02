@@ -9,7 +9,9 @@ import { locateLoadedTrack } from "@/lib/locateLoaded";
 import { hasCommand, runCommand } from "@/lib/commands";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { DuplicateTracksDialog } from "@/components/DuplicateTracksDialog";
 
 import type { RowDto, ViewSpec } from "@/ipc/types";
 import { __setBackend } from "@/ipc/client";
@@ -41,6 +43,8 @@ const settle = async () => {
 
 interface Props {
   spec?: ViewSpec;
+  keyboard?: typeof DEFAULT_PREFERENCES.keyboard;
+  duplicateDialog?: boolean;
   libraryGeneration?: number;
   pendingEdits?: Map<string, { rating: number }>;
   deckTrackIds?: readonly (string | null)[];
@@ -52,7 +56,7 @@ interface Props {
 function render(props: Props) {
   act(() => {
     root.render(
-      <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: noop, reset: noop }}>
+      <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, keyboard: props.keyboard ?? DEFAULT_PREFERENCES.keyboard }, update: noop, reset: noop }}>
         <TrackTable
           spec={props.spec ?? COLLECTION}
           onSortChange={noop}
@@ -73,6 +77,7 @@ function render(props: Props) {
           {...(props.onShowCollection ? { onShowCollection: props.onShowCollection } : {})}
           {...(props.onSelectedRow ? { onSelectedRow: props.onSelectedRow } : {})}
         />
+        {props.duplicateDialog ? <DuplicateTracksDialog playlist="Playlist" duplicates={1} total={1} onAnswer={noop} /> : null}
       </PreferencesProvider>,
     );
   });
@@ -166,12 +171,70 @@ describe("TrackTable scroll position per list", () => {
 
 describe("Locate track loaded on deck (command + L)", () => {
   const ROW_H = 24;
-  const press = () => {
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "l", code: "KeyL", ctrlKey: true, bubbles: true }));
-    });
+  const defaultChord = { key: "l", code: "KeyL", ctrlKey: true };
+  const press = (chord: KeyboardEventInit = defaultChord, target: EventTarget = window) => {
+    const event = new KeyboardEvent("keydown", { ...chord, bubbles: true, cancelable: true });
+    act(() => { target.dispatchEvent(event); });
+    return event;
   };
   const selected = () => [...host.querySelectorAll('[role="row"][aria-selected="true"]')].length;
+
+  it.each([
+    { platform: "MacIntel", modifier: { metaKey: true } },
+    { platform: "Linux x86_64", modifier: { ctrlKey: true } },
+    { platform: "Win32", modifier: { ctrlKey: true } },
+  ])("uses the default and customized chord on $platform", async ({ platform, modifier }) => {
+    const navigatorPlatform = vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const rows: (RowDto | null)[] = [];
+    const onSelectedRow = (row: RowDto | null) => rows.push(row);
+    const chord = { key: "l", code: "KeyL", ...modifier };
+    try {
+      render({ deckTrackIds: ["100003", null], onSelectedRow });
+      await settle();
+      expect(press(chord).defaultPrevented).toBe(true);
+      await settle();
+      expect(rows.at(-1)?.id).toBe("100003");
+
+      render({ deckTrackIds: ["100005", null], onSelectedRow,
+        keyboard: { preset: "export", overrides: { locateLoaded: { key: "j", metaKey: true, shiftKey: true } } } });
+      expect(press(chord).defaultPrevented).toBe(false);
+      expect(rows.at(-1)?.id).toBe("100003");
+      expect(press({ key: "j", code: "KeyJ", shiftKey: true, ...modifier }).defaultPrevented).toBe(true);
+      await settle();
+      expect(rows.at(-1)?.id).toBe("100005");
+    } finally {
+      navigatorPlatform.mockRestore();
+    }
+  });
+
+  it("leaves the loaded track alone when a control already handled the key", async () => {
+    render({ deckTrackIds: ["100003", null] });
+    await settle();
+    const control = document.createElement("button");
+    control.addEventListener("keydown", (event) => event.preventDefault(), { once: true });
+    host.append(control);
+    expect(press(defaultChord, control).defaultPrevented).toBe(true);
+    await settle();
+    expect(selected()).toBe(0);
+  });
+
+  it("leaves a customized Locate chord alone while the duplicate dialog has focus", async () => {
+    render({ deckTrackIds: ["100003", null], duplicateDialog: true,
+      keyboard: { preset: "export", overrides: { locateLoaded: { key: "j", metaKey: true, shiftKey: true } } } });
+    await settle();
+    const focused = document.activeElement;
+    expect(focused?.closest('[role="alertdialog"]')).not.toBeNull();
+    const event = press({ key: "j", code: "KeyJ", shiftKey: true, ctrlKey: true }, focused ?? window);
+    await settle();
+    expect(selected()).toBe(0);
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("does not consume Locate from a table that does not own the decks", async () => {
+    render({});
+    await settle();
+    expect(press().defaultPrevented).toBe(false);
+  });
 
   it("selects the deck's track and scrolls it to the middle when it is off screen", async () => {
     const rows: (RowDto | null)[] = [];
