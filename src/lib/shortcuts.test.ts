@@ -74,7 +74,7 @@ describe("actionFor", () => {
       { key: "q", metaKey: true },
       { key: "Tab" },
       { key: "z" },
-      { key: "F5" },
+      { key: "F8" },
       { key: "a", metaKey: true, altKey: true },
     ]) {
       expect(actionFor(chord, MAC)).toBeNull();
@@ -272,6 +272,12 @@ describe("rekordbox's own Export key map", () => {
     expect(actionFor({ key: "F2" }, mac)).toBe("masterTempo");
     expect(actionFor({ key: "F3" }, mac)).toBe("tempoReset");
     expect(actionFor({ key: "F9" }, mac)).toBe("metronomeSound");
+    // Pitch Bend + and - (#622): F5 and F4, with shift for Player B, as the
+    // Export preset binds them.
+    expect(matchBinding({ key: "F5" }, mac)).toMatchObject({ action: "pitchBendUp", deck: "a", command: "304f" });
+    expect(matchBinding({ key: "F4" }, mac)).toMatchObject({ action: "pitchBendDown", deck: "a", command: "3050" });
+    expect(matchBinding({ key: "F5", shiftKey: true }, mac)).toMatchObject({ action: "pitchBendUp", deck: "b", command: "314f" });
+    expect(matchBinding({ key: "F4", shiftKey: true }, mac)).toMatchObject({ action: "pitchBendDown", deck: "b", command: "3150" });
     // Analysis moved off A to make room, to shift + command + A.
     expect(actionFor({ key: "a", metaKey: true, shiftKey: true }, mac)).toBe("analyseSelection");
   });

@@ -128,11 +128,14 @@ export type Action =
   | "clearHotCueF"
   | "clearHotCueG"
   | "clearHotCueH"
-  // The tempo: F1 SYNC, F2 MASTER TEMPO, F3 resets the slider, F6 and F7
-  // step it, F9 changes the metronome's sound.
+  // The tempo: F1 SYNC, F2 MASTER TEMPO, F3 resets the slider, F4 and F5
+  // bend it while held (see `pitchBend.ts`), F6 and F7 step it, F9 changes
+  // the metronome's sound.
   | "sync"
   | "masterTempo"
   | "tempoReset"
+  | "pitchBendUp"
+  | "pitchBendDown"
   | "bpmUp"
   | "bpmDown"
   | "metronomeSound"
@@ -588,6 +591,8 @@ const PLAYER_A: readonly Omit<Binding, "id" | "group" | "deck">[] = [
   { label: "SYNC", chord: { key: "F1" }, action: "sync", command: "304b" },
   { label: "Master Tempo", chord: { key: "F2" }, action: "masterTempo", command: "304d" },
   { label: "Tempo Reset", chord: { key: "F3" }, action: "tempoReset", command: "304e" },
+  { label: "Pitch Bend +", chord: { key: "F5" }, action: "pitchBendUp", command: "304f" },
+  { label: "Pitch Bend -", chord: { key: "F4" }, action: "pitchBendDown", command: "3050" },
   { label: "BPM +", chord: { key: "F7" }, action: "bpmUp", command: "3051" },
   { label: "BPM -", chord: { key: "F6" }, action: "bpmDown", command: "3052" },
   { label: "Adjust BPM/BeatGrid", chord: { key: "g", metaKey: true }, action: "adjustGrid", command: "303e" },
