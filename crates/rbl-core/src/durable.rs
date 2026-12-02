@@ -39,7 +39,23 @@ pub fn sync_dir(path: &Path) -> std::io::Result<()> {
 /// SQLite falls back to `fsync` there [OBS `unixSync`/`full_fsync` in the
 /// bundled `sqlite3.c`: "failure indicates that FULLFSYNC isn't supported
 /// for this file system"], and so does this. The data still reaches the
-/// device; only the drive-cache barrier is lost. Every other error stays.
+/// device; only the drive-cache barrier is lost.
+///
+/// On Apple platforms the file is first flushed with a plain `fsync`, and any
+/// error there fails: that is the data failing to reach the device. Only
+/// then is `F_FULLFSYNC` asked for the drive-cache barrier. The kernel FAT
+/// driver macOS used before `FSKit` (macOS 13 and earlier) implements
+/// `F_FULLFSYNC` as its fsync followed by `DKIOCSYNCHRONIZECACHE` to the
+/// drive, returning that ioctl's error as is [OBS `msdosfs_vnop_ioctl`,
+/// msdosfs-720.80.2]. A USB stick that reports a write cache but rejects
+/// SCSI SYNCHRONIZE CACHE makes the storage driver answer `kIOReturnError`
+/// [OBS `IOSCSIBlockCommandsDevice::SynchronizeCache`,
+/// IOSCSIArchitectureModelFamily-139.0.2], which reaches the caller as EIO
+/// [OBS `IOService::errnoFromReturn`, xnu-8792.41.9]. After a successful
+/// `fsync` nothing of the file is left to write, so an EIO from
+/// `F_FULLFSYNC` is that rejected barrier and is treated as unsupported, as
+/// SQLite treats every `F_FULLFSYNC` failure (#525). Every other error
+/// stays, and so does an EIO from the `fsync`.
 pub fn flush(file: &std::fs::File) -> std::io::Result<()> {
     flush_with(file, std::fs::File::sync_all)
 }
@@ -49,12 +65,23 @@ pub fn flush(file: &std::fs::File) -> std::io::Result<()> {
 fn flush_with(file: &std::fs::File, full: impl FnOnce(&std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
-        finish_apple_flush(full(file), || rustix::fs::fsync(file))
+        apple_flush(|| rustix::fs::fsync(file), || full(file))
     }
     #[cfg(not(target_vendor = "apple"))]
     {
         full(file)
     }
+}
+
+/// `plain` (`fsync`) until it is not interrupted, failing on its error, then
+/// `full` (`F_FULLFSYNC`); see [`flush`].
+#[cfg(target_vendor = "apple")]
+fn apple_flush(
+    mut plain: impl FnMut() -> rustix::io::Result<()>,
+    full: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    rustix::io::retry_on_intr(&mut plain).map_err(std::io::Error::from)?;
+    finish_apple_flush(full(), plain)
 }
 
 #[cfg(target_vendor = "apple")]
@@ -63,9 +90,18 @@ fn finish_apple_flush(
     plain: impl FnMut() -> rustix::io::Result<()>,
 ) -> std::io::Result<()> {
     match full {
-        Err(error) if unsupported(&error) => rustix::io::retry_on_intr(plain).map_err(std::io::Error::from),
+        Err(error) if unsupported(&error) || barrier_rejected(&error) => {
+            rustix::io::retry_on_intr(plain).map_err(std::io::Error::from)
+        }
         other => other,
     }
+}
+
+/// EIO from `F_FULLFSYNC`, which [`apple_flush`] only asks for after a
+/// successful `fsync`: the drive rejected the cache flush; see [`flush`].
+#[cfg(target_vendor = "apple")]
+fn barrier_rejected(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
 }
 
 /// Whether the filesystem rejected an operation it does not implement
@@ -1752,10 +1788,90 @@ mod tests {
     fn a_file_flush_that_fails_otherwise_still_fails() {
         let dir = tempfile::tempdir().unwrap();
         let file = std::fs::File::create(dir.path().join("exportLibrary.db")).unwrap();
-        // EIO: the device failed the write; that is never papered over.
-        let error = flush_with(&file, |_| Err(std::io::Error::from_raw_os_error(5))).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(5));
+        // EPERM and ENXIO (the drive went away) are not a missing barrier.
+        for code in [1, 6] {
+            let error = flush_with(&file, |_| Err(os_error(code))).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
         flush(&file).unwrap();
+    }
+
+    fn os_error(code: i32) -> std::io::Error {
+        std::io::Error::from_raw_os_error(code)
+    }
+
+    /// Without the `fsync` first, an EIO from `F_FULLFSYNC` cannot tell a
+    /// failed write from a rejected barrier, so it fails the flush.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn a_full_flush_io_error_fails_without_an_fsync_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("exportLibrary.db")).unwrap();
+        let error = flush_with(&file, |_| Err(os_error(5))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+    }
+
+    /// EIO from the `fsync`: the device failed the write, and that is never
+    /// papered over; `F_FULLFSYNC` is not even asked (#525).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn an_io_error_writing_the_data_still_fails() {
+        use rustix::io::Errno;
+        let mut plain = [Err(Errno::INTR), Err(Errno::IO)].into_iter();
+        let mut asked = false;
+        let error = apple_flush(
+            || plain.next().unwrap(),
+            || {
+                asked = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(Errno::IO.raw_os_error()));
+        assert!(!asked, "F_FULLFSYNC must not run after the write failed");
+        assert!(plain.next().is_none());
+    }
+
+    /// A stick on the pre-FSKit FAT driver that rejects SYNCHRONIZE CACHE
+    /// fails `F_FULLFSYNC` with EIO after its data was written. With the
+    /// data already flushed by `fsync`, that is a missing barrier, as
+    /// ENOTSUP is, and the database write completes (#525).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_rejected_drive_cache_flush_after_fsync_falls_back() {
+        use rustix::io::Errno;
+        let eio = Errno::IO.raw_os_error();
+        let mut plain = [Ok(()), Err(Errno::INTR), Ok(())].into_iter();
+        apple_flush(|| plain.next().unwrap(), || Err(os_error(eio))).unwrap();
+        assert!(plain.next().is_none(), "fsync before and after the barrier");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("exportLibrary.db")).unwrap();
+        flush_with(&file, |_| Err(os_error(eio))).unwrap();
+    }
+
+    /// The fallback after a rejected barrier keeps a real error from the
+    /// second `fsync`, as the ENOTSUP fallback does.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_rejected_barrier_keeps_a_later_fsync_error() {
+        use rustix::io::Errno;
+        let eio = Errno::IO.raw_os_error();
+        let mut plain = [Ok(()), Err(Errno::IO)].into_iter();
+        let error = apple_flush(|| plain.next().unwrap(), || Err(os_error(eio))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(eio));
+    }
+
+    /// Any other `F_FULLFSYNC` failure still fails the flush: the drive went
+    /// away (ENXIO) or stopped responding (EBUSY).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_missing_drive_during_the_barrier_still_fails() {
+        for code in [rustix::io::Errno::NXIO, rustix::io::Errno::BUSY] {
+            let code = code.raw_os_error();
+            let error = apple_flush(|| Ok(()), || Err(os_error(code))).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
     }
 
     #[test]
