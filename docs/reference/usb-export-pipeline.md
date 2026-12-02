@@ -845,6 +845,7 @@ No code path branches on FAT32 versus exFAT. What the code does:
 | macOS FAT32/exFAT drivers list names in NFD | `staged_files` maps each listed name back to the NFC name the databases use. `durable::rename` and `remove_tree` retry with the other normalization form (`name_forms`, `in_stored_form`). [OBS 2026-10-08, from the comments in `durable.rs`] |
 | No exclusive rename (FAT32 msdosfs, exFAT on macOS 26) | `durable::persist_new` checks that the target is absent, then does a plain rename. |
 | No `F_FULLFSYNC` on exFAT | Every flush goes through `durable::flush`, which falls back to `fsync` on macOS when the filesystem rejects the full flush (#283; `tests/stick_flush.rs`). |
+| Drive rejects the cache flush (#525, hypothesis) | On macOS `durable::flush` runs `fsync` first and fails on any error from it. Only then is `F_FULLFSYNC` asked, and an EIO from it is a missing drive-cache barrier, like ENOTSUP: the pre-FSKit `msdosfs` driver returns a rejected `DKIOCSYNCHRONIZECACHE` as EIO. The rule lives in `durable::full_sync_after_fsync`, shared with the batched staging barrier below. |
 | AppleDouble `._` files | Data-only copies; `Publication::commit` and `finish` skip `._` paths. |
 | FAT time resolution and time zone | `published_at` adds 2 s of grace. A run's own commit skips the external-change check entirely (see below). Output receipts are taken from the stick after publication, so they record the filesystem's own precision. |
 | HFS+ | `ExportRoot::for_file_system` chooses `.PIONEER` on a blank volume [OBS, as recorded in [Root selection](usb-export-db.md#root-selection)]. |
@@ -929,7 +930,7 @@ step 1 then issues an `F_FULLFSYNC` (a whole drive-cache flush) for every
 staged file and directory. On a stage whose `fstatfs` type is `msdos`
 (kernel or FSKit FAT driver), export instead gives each of them a blocking
 `fsync`, files then directories (children before parents, the stage last),
-followed by one `F_FULLFSYNC` on the held stage directory, all before
+followed by an `fsync` and one `F_FULLFSYNC` on the held stage directory, all before
 `publication.json` is written. Apple documents `F_FULLFSYNC` as an `fsync`
 followed by a flush of everything the drive has buffered, so the one barrier
 covers every `fsync` before it on the device.
@@ -942,8 +943,13 @@ covers every `fsync` before it on the device.
   file or directory whose identity changes between admission and its `fsync`
   falls back to the serial flushes in full. FAT derives inode numbers, so a
   changed identity falls back rather than failing the export.
+- If the final `F_FULLFSYNC` answers EIO right after the stage's own `fsync`
+  succeeded, the drive rejected the cache flush (#525). The batch does not
+  count that as a barrier: it falls back to the serial flushes in full, which
+  apply the same `durable::full_sync_after_fsync` rule to each file.
 - Any other `fsync` or `F_FULLFSYNC` error stops publication before intent
-  and names the path. Both calls retry `EINTR`.
+  and names the path; an EIO from a per-entry `fsync` always does. Both calls
+  retry `EINTR`.
 - After batched barriers, the stage's image set and `.moves.json` must be
   unchanged, and every expected-absent destination must still be free.
 

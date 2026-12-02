@@ -202,11 +202,23 @@ mod macos {
         }))
     }
 
+    /// A sync call on one descriptor: `fsync` or `F_FULLFSYNC`.
+    type Call<'a> = &'a dyn Fn(&File) -> rustix::io::Result<()>;
+
     impl Batch {
-        /// `fsync` each admitted entry, then one `F_FULLFSYNC`. A changed
+        /// `fsync` each admitted entry, then the stage's barrier
+        /// ([`drive_barrier`]). A changed
         /// identity (FAT derives its inode numbers) falls back rather than
         /// failing the export; I/O errors fail it, naming the path.
         pub(super) fn sync(&self) -> io::Result<bool> {
+            self.sync_with(&|file| rustix::fs::fsync(file), &|file| {
+                rustix::fs::fcntl_fullfsync(file)
+            })
+        }
+
+        /// [`Self::sync`] with the `fsync` and `F_FULLFSYNC` calls supplied,
+        /// so a test can stand in for a stick that fails either.
+        fn sync_with(&self, fsync: Call<'_>, full: Call<'_>) -> io::Result<bool> {
             let at = |path: &Path| self.stage_path.join(path);
             super::sequence(
                 &self.files,
@@ -222,12 +234,9 @@ mod macos {
                     if self.expected.get(&(path.to_owned(), directory)) != Some(&current) {
                         return Ok(Step::Fallback);
                     }
-                    barrier(
-                        |file| rustix::fs::fsync(file),
-                        &file,
-                        "sync staged",
-                        &at(path),
-                    )
+                    // Any error but "unsupported" fails, EIO included: this
+                    // is the staged data not reaching the device.
+                    barrier(fsync, &file, "sync staged", &at(path))
                 },
                 || {
                     let anchor = open(&self.root, Path::new(&self.stage_name), true, self.device)
@@ -239,12 +248,7 @@ mod macos {
                     if anchor != Some(self.stage_identity) {
                         return Ok(Step::Fallback);
                     }
-                    barrier(
-                        |file| rustix::fs::fcntl_fullfsync(file),
-                        &self.stage,
-                        "flush staged",
-                        &self.stage_path,
-                    )
+                    drive_barrier(fsync, full, &self.stage, &self.stage_path)
                 },
             )
         }
@@ -252,16 +256,36 @@ mod macos {
 
     /// Runs one sync, retrying EINTR as `File::sync_all` does. "Unsupported"
     /// is a fallback, checked before path context hides the OS error code.
-    fn barrier(
-        call: fn(&File) -> rustix::io::Result<()>,
-        file: &File,
-        action: &'static str,
-        path: &Path,
-    ) -> io::Result<Step> {
+    fn barrier(call: Call<'_>, file: &File, action: &'static str, path: &Path) -> io::Result<Step> {
         match rustix::io::retry_on_intr(|| call(file)).map_err(io::Error::from) {
             Ok(()) => Ok(Step::Done),
             Err(error) if super::super::unsupported(&error) => Ok(Step::Fallback),
             Err(error) => Err(super::super::at(action, path)(error)),
+        }
+    }
+
+    /// The final drive-cache barrier on the stage, under the shared rule in
+    /// [`super::super::full_sync_after_fsync`]: `fsync` of the stage, then
+    /// `F_FULLFSYNC` of the same descriptor, so the EIO rule's precondition
+    /// holds here and not just because an earlier step happened to sync the
+    /// stage. A missing barrier (unsupported, or rejected by the drive, #525)
+    /// is a [`Step::Fallback`], not a success: the batch never claims a
+    /// barrier it did not get, and the serial path then re-runs every
+    /// per-entry `fsync` and applies the same rule to each `F_FULLFSYNC`.
+    /// An error from the `fsync` fails as a per-entry one does; every other
+    /// `F_FULLFSYNC` error fails as before.
+    fn drive_barrier(
+        fsync: Call<'_>,
+        full: Call<'_>,
+        stage: &File,
+        path: &Path,
+    ) -> io::Result<Step> {
+        let full = || rustix::io::retry_on_intr(|| full(stage)).map_err(io::Error::from);
+        match super::super::full_sync_after_fsync(|| fsync(stage), full) {
+            Ok(super::super::DriveBarrier::Done) => Ok(Step::Done),
+            Ok(super::super::DriveBarrier::Missing) => Ok(Step::Fallback),
+            Err(error) if super::super::unsupported(&error) => Ok(Step::Fallback),
+            Err(error) => Err(super::super::at("flush staged", path)(error)),
         }
     }
 
@@ -415,24 +439,153 @@ mod macos {
                 })
             }
             assert_eq!(
-                barrier(twice_interrupted, &file, "sync staged", Path::new("x")).unwrap(),
+                barrier(&twice_interrupted, &file, "sync staged", Path::new("x")).unwrap(),
                 Step::Done
             );
             assert_eq!(CALLS.with(std::cell::Cell::get), 3);
             let unsupported: fn(&File) -> rustix::io::Result<()> =
                 |_| Err(rustix::io::Errno::NOTSUP);
             assert_eq!(
-                barrier(unsupported, &file, "flush staged", Path::new("x")).unwrap(),
+                barrier(&unsupported, &file, "flush staged", Path::new("x")).unwrap(),
                 Step::Fallback
             );
             let failing: fn(&File) -> rustix::io::Result<()> = |_| Err(rustix::io::Errno::IO);
-            let error = barrier(failing, &file, "flush staged", Path::new("stage/x")).unwrap_err();
+            let error = barrier(&failing, &file, "flush staged", Path::new("stage/x")).unwrap_err();
             assert!(error.to_string().contains("stage/x"), "{error}");
             let source = std::error::Error::source(error.get_ref().unwrap()).unwrap();
             assert_eq!(
                 source.downcast_ref::<io::Error>().unwrap().raw_os_error(),
                 Some(5)
             );
+        }
+
+        fn os_error_of(error: &io::Error) -> Option<i32> {
+            error
+                .get_ref()
+                .and_then(|inner| std::error::Error::source(inner))
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .map_or(error.raw_os_error(), io::Error::raw_os_error)
+        }
+
+        /// A stick on the pre-FSKit FAT driver that rejects SYNCHRONIZE
+        /// CACHE fails the final `F_FULLFSYNC` with EIO after every staged
+        /// entry and the stage itself were `fsync`ed (#525). The batch does
+        /// not claim that barrier: it falls back, the serial path re-runs
+        /// every flush, and the generation is published.
+        #[test]
+        fn staged_barrier_falls_back_when_the_drive_rejects_the_final_cache_flush() {
+            use std::cell::RefCell;
+            let root = tempfile::tempdir().unwrap();
+            let (publication, files, directories) = staged(root.path());
+            let events = RefCell::new(Vec::new());
+            let fsync = |file: &File| {
+                events.borrow_mut().push("fsync");
+                rustix::fs::fsync(file)
+            };
+            let rejected = |_: &File| {
+                events.borrow_mut().push("full");
+                Err(rustix::io::Errno::IO)
+            };
+            let batch = prepare(&publication, &files, &directories, |_| Ok(true))
+                .unwrap()
+                .unwrap();
+            assert!(
+                !batch.sync_with(&fsync, &rejected).unwrap(),
+                "fallback, not done"
+            );
+            // Five entries, then the stage's own fsync just before the barrier.
+            let entries = files.len() + directories.len();
+            assert_eq!(events.borrow().len(), entries + 2);
+            assert_eq!(events.borrow()[entries..], ["fsync", "full"]);
+
+            // Through the commit: the rejected barrier leaves the serial path
+            // to publish, and the batch reports that it did not.
+            let paths = [PathBuf::from("a/b/one"), PathBuf::from("two")];
+            std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+            let synced = publication
+                .commit_with_staged_sync(
+                    &paths,
+                    &std::collections::BTreeSet::default(),
+                    |owner, images, dirs| {
+                        prepare(owner, images, dirs, |_| Ok(true))?
+                            .unwrap()
+                            .sync_with(&fsync, &rejected)
+                    },
+                )
+                .unwrap();
+            assert!(!synced);
+            assert_eq!(std::fs::read(root.path().join("a/b/one")).unwrap(), b"one");
+            assert_eq!(std::fs::read(root.path().join("two")).unwrap(), b"two");
+
+            // Only EIO (and "unsupported") is a missing barrier: the drive
+            // going away or staying busy still fails, naming the stage.
+            for code in [rustix::io::Errno::NXIO, rustix::io::Errno::BUSY] {
+                let root = tempfile::tempdir().unwrap();
+                let (publication, files, directories) = staged(root.path());
+                let batch = prepare(&publication, &files, &directories, |_| Ok(true))
+                    .unwrap()
+                    .unwrap();
+                let error = batch
+                    .sync_with(&|file| rustix::fs::fsync(file), &|_| Err(code))
+                    .unwrap_err();
+                assert_eq!(os_error_of(&error), Some(code.raw_os_error()), "{error}");
+                assert!(error.to_string().contains("flush staged"), "{error}");
+            }
+        }
+
+        /// An EIO from a per-entry `fsync` is the staged data not reaching
+        /// the device: it fails the commit before intent, naming the path,
+        /// and `F_FULLFSYNC` is never asked. The rejected-barrier rule does
+        /// not apply to it.
+        #[test]
+        fn staged_barrier_per_entry_fsync_io_error_stays_fatal() {
+            use std::cell::Cell;
+            for failing in 0..6 {
+                let root = tempfile::tempdir().unwrap();
+                let (publication, files, directories) = staged(root.path());
+                let calls = Cell::new(0);
+                let asked = Cell::new(false);
+                let fsync = |file: &File| {
+                    let index = calls.get();
+                    calls.set(index + 1);
+                    if index == failing {
+                        Err(rustix::io::Errno::IO)
+                    } else {
+                        rustix::fs::fsync(file)
+                    }
+                };
+                let full = |file: &File| {
+                    asked.set(true);
+                    rustix::fs::fcntl_fullfsync(file)
+                };
+                let batch = prepare(&publication, &files, &directories, |_| Ok(true))
+                    .unwrap()
+                    .unwrap();
+                let error = batch.sync_with(&fsync, &full).unwrap_err();
+                assert_eq!(os_error_of(&error), Some(5), "{error}");
+                assert!(!asked.get(), "no barrier after a failed write");
+                assert_eq!(calls.get(), failing + 1, "nothing runs after the failure");
+                // Entries name their path; the sixth call is the stage's own
+                // fsync before the barrier.
+                let expected = ["a/b/one", "two", "a/b", "a", "sync staged", "flush staged"];
+                assert!(error.to_string().contains(expected[failing]), "{error}");
+
+                // Through the commit: no intent, destination untouched.
+                let result = publication.commit_with_staged_sync(
+                    &[PathBuf::from("a/b/one"), PathBuf::from("two")],
+                    &std::collections::BTreeSet::default(),
+                    |owner, images, dirs| {
+                        calls.set(0);
+                        prepare(owner, images, dirs, |_| Ok(true))?
+                            .unwrap()
+                            .sync_with(&fsync, &full)
+                    },
+                );
+                assert_eq!(os_error_of(&result.unwrap_err()), Some(5));
+                assert!(!root.path().join(".journal").exists());
+                assert!(!publication.stage().join("publication.json").exists());
+                assert!(!root.path().join("two").exists());
+            }
         }
     }
 }
