@@ -481,9 +481,8 @@ fn add_rows<'a, R: Runtime>(
     Ok(menu)
 }
 
-/// The Track menu, and after it Locate track loaded on deck on command + L
-/// (b139), which rekordbox keeps out of its menu bar. The frontend runs the
-/// same command each item's key or context-menu entry runs.
+/// The Track menu, including Locate track loaded on deck (b139).
+/// The frontend dispatches its shortcut so it honors presets and overrides.
 fn track_menu<R: Runtime>(app: &AppHandle<R>, labels: &Labels) -> tauri::Result<Submenu<R>> {
     add_rows(
         app,
@@ -497,7 +496,6 @@ fn track_menu<R: Runtime>(app: &AppHandle<R>, labels: &Labels) -> tauri::Result<
             "locate-loaded",
             label(labels, "Locate track loaded on deck"),
         )
-        .accelerator("CmdOrCtrl+L")
         .build(app)?,
     )
     .build()
