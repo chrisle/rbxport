@@ -186,6 +186,21 @@ impl Manifest {
         }
     }
 
+    /// Whether rekordbox synced the USB from `db_id` after this record's
+    /// master library exported to it.
+    ///
+    /// Every RBXport export rewrites both sync receipts with the manifest's
+    /// DBID. When the readable receipts all name the selected master and this
+    /// record names another, a later rekordbox sync replaced the owner. That
+    /// is how the user resolves the ownership refusal in rekordbox (#842). The
+    /// record's IDs still belong to the earlier library, so callers drop the
+    /// record instead of adopting it. The sync then runs as on a rekordbox USB
+    /// with no record and keeps the earlier content as the device holds it.
+    #[must_use]
+    pub fn superseded_by(&self, destination: &Path, db_id: u64) -> bool {
+        self.db_id != 0 && self.db_id != db_id && crate::sync_record::read_for_owner(destination, db_id).is_some()
+    }
+
     /// Writes the record, replacing any previous one.
     ///
     /// Written to a temporary name and renamed, so a stick pulled mid-write

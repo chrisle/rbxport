@@ -1491,8 +1491,8 @@ fn export_cancellable_inner(
     recover(destination)?;
     let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
-    let mut previous = Manifest::load(destination);
     let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
+    let mut previous = Manifest::load(destination).filter(|m| !m.superseded_by(destination, db_id));
     let managed_owner = sync.is_some_and(|source| db_id != 0 && source.db_id == db_id);
     let history_epoch = previous.as_ref()
         .and_then(|manifest| manifest.history_epoch(db_id)).map(str::to_owned);
