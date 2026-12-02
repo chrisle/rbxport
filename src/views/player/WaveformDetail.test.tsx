@@ -577,6 +577,125 @@ it("draws Classic detail with Three Band selected and automatic analysis off", a
   expect(fetchPcm).not.toHaveBeenCalled();
 });
 
+describe("Three Band detail fallback reads by kind (#766)", () => {
+  const classic = new Uint8Array(150).fill(0x35);
+  const bands = new Uint8Array(300).fill(20);
+  const withColor = (color: "3band" | "rgb" | "blue", trackId: string, loadIntent = 0) => act(() => root.render(
+    <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, waveformColor: color } }, update: () => {}, reset: () => {} }}>
+      <WaveformDetail trackId={trackId} loadIntent={loadIntent} progress={0.5} span={1} width={400} height={80} detail />
+    </PreferencesProvider>,
+  ));
+  const quiet = { onAnalysisChanged: () => () => {}, onAnalysisProgress: () => () => {} };
+
+  it("does not read Classic when the Three Band detail is present", async () => {
+    const asked = serveTags({ bandsDetail: bands, monoDetail: classic });
+    withColor("3band", "fallback-bands-present");
+    await settle();
+    expect(asked).toEqual(["bandsDetail"]);
+    expect(drawn.wave).toHaveBeenLastCalledWith(expect.anything(), bands, expect.any(Number), expect.any(Number), "3band", true, false, expect.anything());
+  });
+
+  it("reads each kind once and stays blank when both are absent", async () => {
+    const asked = serveTags({});
+    withColor("3band", "fallback-both-absent");
+    await settle();
+    expect(asked).toEqual(["bandsDetail", "monoDetail"]);
+    expect(drawn.wave).not.toHaveBeenCalled();
+  });
+
+  it.each([["rgb", "colourDetail"], ["blue", "monoDetail"]] as const)("%s reads only its own detail kind", async (color, kind) => {
+    const asked = serveTags({ bandsDetail: bands, monoDetail: classic, colourDetail: new Uint8Array(200) });
+    withColor(color, `fallback-${color}`);
+    await settle();
+    expect(asked).toEqual([kind]);
+  });
+
+  it("an explicit reload re-reads both kinds once, then Three Band wins without a Classic read", async () => {
+    const tags: Partial<Record<string, Uint8Array>> = {};
+    const asked: string[] = [];
+    __setBackend({
+      trackWaveform: (_t: string, kind: string) => { asked.push(kind); return Promise.resolve(tags[kind] ?? new Uint8Array()); },
+      ...quiet,
+    } as unknown as Backend);
+    withColor("3band", "fallback-reload", 1); await settle();
+    expect(asked).toEqual(["bandsDetail", "monoDetail"]);
+    withColor("3band", "fallback-reload", 2); await settle();
+    expect(asked).toEqual(["bandsDetail", "monoDetail", "bandsDetail", "monoDetail"]);
+    tags.bandsDetail = bands;
+    withColor("3band", "fallback-reload", 3); await settle();
+    expect(asked.slice(4)).toEqual(["bandsDetail"]);
+    expect(drawn.wave).toHaveBeenLastCalledWith(expect.anything(), bands, expect.any(Number), expect.any(Number), "3band", true, false, expect.anything());
+  });
+
+  it("spends the pending-miss retry once across the Three Band read and its Classic fallback", async () => {
+    const oldBands = deferred<Uint8Array>();
+    const oldMono = deferred<Uint8Array>();
+    const asked: string[] = [];
+    let bandReads = 0;
+    let monoReads = 0;
+    __setBackend({
+      trackWaveform: (_t: string, kind: string) => {
+        asked.push(kind);
+        if (kind === "bandsDetail" && ++bandReads === 1) return oldBands.promise;
+        // The sibling's first Classic read stays pending, so a fallback retry would be a visible second read.
+        if (kind === "monoDetail" && ++monoReads === 1) return oldMono.promise;
+        return Promise.resolve(new Uint8Array());
+      },
+      ...quiet,
+    } as unknown as Backend);
+    const render = (loadIntent: number) => act(() => root.render(
+      <>
+        <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, waveformColor: "blue" } }, update: () => {}, reset: () => {} }}>
+          <WaveformDetail trackId="fallback-pending" progress={0.5} span={1} width={400} height={80} detail />
+        </PreferencesProvider>
+        <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, waveformColor: "3band" } }, update: () => {}, reset: () => {} }}>
+          <WaveformDetail trackId="fallback-pending" loadIntent={loadIntent} progress={0.5} span={1} width={400} height={80} detail />
+        </PreferencesProvider>
+      </>,
+    ));
+    try {
+      render(1); await settle();
+      render(2); await settle();
+      oldBands.resolve(new Uint8Array()); await settle();
+      oldMono.resolve(new Uint8Array()); await settle();
+      expect(asked.filter(k => k === "bandsDetail")).toHaveLength(2);
+      expect(asked.filter(k => k === "monoDetail")).toHaveLength(1);
+      expect(drawn.wave).not.toHaveBeenCalled();
+    } finally {
+      oldBands.resolve(new Uint8Array());
+      oldMono.resolve(new Uint8Array());
+    }
+  });
+
+  it.each([
+    ["track", "fallback-stale-track-b", "bandsDetail"],
+    ["palette", "fallback-stale-palette-a", "colourDetail"],
+  ] as const)("a %s change while Three Band is pending never starts the old Classic fallback", async (change, newId, newKind) => {
+    const oldId = change === "track" ? "fallback-stale-track-a" : "fallback-stale-palette-a";
+    const old = deferred<Uint8Array>();
+    const asked: Array<[string, string]> = [];
+    __setBackend({
+      trackWaveform: (id: string, kind: string) => {
+        asked.push([id, kind]);
+        return id === oldId && kind === "bandsDetail" ? old.promise : Promise.resolve(new Uint8Array());
+      },
+      ...quiet,
+    } as unknown as Backend);
+    try {
+      withColor("3band", oldId); await settle();
+      expect(asked).toEqual([[oldId, "bandsDetail"]]);
+      if (change === "track") withColor("3band", newId);
+      else withColor("rgb", newId);
+      await settle();
+      expect(asked).toContainEqual([newId, newKind]);
+      old.resolve(new Uint8Array()); await settle();
+      expect(asked.filter(([id, kind]) => id === oldId && kind === "monoDetail")).toEqual([]);
+    } finally {
+      old.resolve(new Uint8Array());
+    }
+  });
+});
+
 describe("a waveform being drawn by an analysis", () => {
   it("fetches again at each step and keeps the part already drawn until the next arrives", async () => {
     let step: (trackId: string) => void = () => {};
@@ -647,14 +766,13 @@ it.each(["empty", "rejected", "valid"] as const)("waveform remount recovery: %s 
 });
 
 it("keeps an unavailable waveform blank without retrying on ordinary renders", async () => {
-  const read = vi.fn().mockResolvedValue(new Uint8Array());
-  __setBackend({ trackWaveform: read, onAnalysisChanged: () => () => {}, onAnalysisProgress: () => () => {} } as unknown as Backend);
+  const asked = serveTags({});
   const show = (progress: number) => act(() => root.render(<WaveformDetail trackId="generated-still-missing" progress={progress} span={1} width={400} height={80} detail />));
   show(0.5);
   await settle();
   show(0.6);
   await settle();
-  expect(read).toHaveBeenCalledTimes(2);
+  expect(asked).toEqual(["bandsDetail", "monoDetail"]);
   expect(drawn.wave).not.toHaveBeenCalled();
 });
 
