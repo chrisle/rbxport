@@ -1721,7 +1721,12 @@ mod tests {
     fn mark_newer(path: &Path) {
         let times = std::fs::FileTimes::new()
             .set_modified(std::time::SystemTime::now() + Duration::from_secs(10));
-        std::fs::File::open(path).unwrap().set_times(times).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
     }
     #[test]
     fn failed_publication_replays_retained_images_and_deletions() {
@@ -2226,12 +2231,20 @@ mod tests {
         assert_eq!(std::fs::read(journal.join(path)).unwrap(), b"staged db");
     }
 
+    fn unsupported_operation_error() -> std::io::Error {
+        match std::env::consts::OS {
+            "macos" => std::io::Error::from_raw_os_error(45), // ENOTSUP
+            "linux" => std::io::Error::from_raw_os_error(95), // EOPNOTSUPP
+            _ => std::io::Error::from(std::io::ErrorKind::Unsupported),
+        }
+    }
+
     #[test]
     fn filesystems_without_an_operation_are_told_apart_from_failures() {
         // ENOTSUP from renameatx_np(RENAME_EXCL) on a macOS FAT32/exFAT
         // stick, which made exportLibrary.db unwritable (#122).
-        let code = if cfg!(target_vendor = "apple") { 45 } else { 95 };
-        assert!(unsupported(&std::io::Error::from_raw_os_error(code)));
+        let error = unsupported_operation_error();
+        assert!(unsupported(&error));
         assert!(!unsupported(&std::io::Error::from_raw_os_error(2)));
         assert!(!unsupported(&std::io::Error::from_raw_os_error(13)));
     }
@@ -2254,9 +2267,11 @@ mod tests {
     /// still never over an existing one.
     #[test]
     fn persisting_falls_back_where_the_exclusive_rename_is_unsupported() {
-        let code = if cfg!(target_vendor = "apple") { 45 } else { 95 };
         let unsupported_here = |temp: tempfile::TempPath, _: &Path| {
-            Err(tempfile::PathPersistError { error: std::io::Error::from_raw_os_error(code), path: temp })
+            Err(tempfile::PathPersistError {
+                error: unsupported_operation_error(),
+                path: temp,
+            })
         };
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("exportLibrary.db");
