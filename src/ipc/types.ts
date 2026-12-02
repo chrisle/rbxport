@@ -405,8 +405,9 @@ export interface Backend {
   /**
    * Fires after a cue edit with the id of the track whose cues changed.
    * A deck showing that track refetches its cues; nothing else has to move.
+   * Native registrations expose readiness so the initial read sees earlier edits.
    */
-  onCuesChanged(listener: (trackId: string) => void): () => void;
+  onCuesChanged(listener: (trackId: string) => void): (() => void) & { ready?: Promise<void> };
 
   /**
    * Fires after a grid edit, undo or redo with the id of the track whose

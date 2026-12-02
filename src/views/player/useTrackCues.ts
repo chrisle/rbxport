@@ -66,15 +66,17 @@ export function useTrackCues(
     void (async () => {
       const backend = await getBackend();
       if (!live) return;
-      // Subscribed before the first fetch lands, so an edit made in the gap
-      // is not missed.
-      stopCues = backend.onCuesChanged((changed) => {
+      const subscription = backend.onCuesChanged((changed) => {
         if (changed === id) void fetch();
       });
+      stopCues = subscription;
       stopLibrary = backend.onLibraryChanged(() => {
         void fetch();
       });
-      await fetch();
+      // An edit may already have committed when native registration finishes.
+      // Read after it is ready, and still read if registration failed.
+      await subscription.ready?.catch(() => undefined);
+      if (live) await fetch();
     })();
 
     return () => {
