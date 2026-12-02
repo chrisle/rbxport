@@ -255,6 +255,17 @@ pub fn write_refusal_reason(
     test_mode: bool,
     rekordbox_running: bool,
 ) -> Option<&'static str> {
+    write_refusal_reason_with_process_check(
+        is_real_install, test_mode, unsafe_writes_enabled(), || rekordbox_running,
+    )
+}
+
+fn write_refusal_reason_with_process_check(
+    is_real_install: bool,
+    test_mode: bool,
+    allow_running: bool,
+    rekordbox_running: impl FnOnce() -> bool,
+) -> Option<&'static str> {
     // Both rules protect the *installed* library. A fixture in a temp directory
     // is a different file that rekordbox has never heard of, so refusing to
     // write it while rekordbox runs protects nothing and makes the write tests
@@ -265,7 +276,7 @@ pub fn write_refusal_reason(
     if test_mode {
         return Some("RBXPORT_TEST is set and this is the real library; tests must copy a fixture first");
     }
-    if rekordbox_running && !unsafe_writes_enabled() {
+    if !allow_running && rekordbox_running() {
         return Some("rekordbox is running. Quit it before making changes.");
     }
     None
@@ -297,10 +308,11 @@ impl Library {
         expected_file: Option<rbl_core::durable::FileIdentity>,
     ) -> Result<Self> {
         if mode == OpenMode::ReadWrite {
-            if let Some(reason) = write_refusal_reason(
+            if let Some(reason) = write_refusal_reason_with_process_check(
                 location.is_real_install,
                 test_mode(),
-                is_rekordbox_running(),
+                unsafe_writes_enabled(),
+                is_rekordbox_running,
             ) {
                 return Err(DbError::WriteRefused(reason.into()));
             }
@@ -883,6 +895,22 @@ mod tests {
         assert!(write_refusal_reason(false, true, false).is_none());
         assert!(write_refusal_reason(false, false, true).is_none());
         assert!(write_refusal_reason(false, true, true).is_none());
+    }
+
+    #[test]
+    fn writer_guard_only_scans_processes_when_needed() {
+        let scanned = std::cell::Cell::new(false);
+        let process_check = || {
+            scanned.set(true);
+            true
+        };
+        assert!(write_refusal_reason_with_process_check(false, false, false, process_check).is_none());
+        assert!(write_refusal_reason_with_process_check(true, true, true, process_check).is_some());
+        assert!(write_refusal_reason_with_process_check(true, false, true, process_check).is_none());
+        assert!(!scanned.get());
+        assert!(write_refusal_reason_with_process_check(true, false, false, process_check).is_some());
+        assert!(scanned.get());
+        assert!(write_refusal_reason_with_process_check(true, false, false, || false).is_none());
     }
 }
 
