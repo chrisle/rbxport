@@ -34,13 +34,13 @@ const appUnitScopes = new Map([
 function linkUnitPlan(changes, affectedPackages) {
   const sourceChanges = changes.filter(({ path }) => !isCompanionPath(path));
   const previewSources = ["crates/rbl-link/src/blobs.rs", "crates/rbl-link/src/catalog.rs"];
-  // Preview encoding and selection reach the desktop through its LINK bridge.
+  // The desktop LINK bridge consumes preview data, and app state uses the catalog's Played type.
   // A new downstream package or a wider edit needs the default package plan.
   if (affectedPackages?.join(",") === "rbl-link,rbxport" && sourceChanges.length > 0
       && sourceChanges.every(({ status, path }) => status === "M" && previewSources.includes(path))) {
     return { passes: [
       { packages: ["rbl-link"] },
-      { scopes: appUnitScopes.get("src-tauri/src/link.rs") },
+      { scopes: [...appUnitScopes.get("src-tauri/src/link.rs"), "state::played_tests::"] },
     ] };
   }
 

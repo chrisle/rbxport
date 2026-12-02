@@ -118,7 +118,7 @@ test("LINK bridge and protocol changes run the owning crate units and desktop LI
   const preview = rustUnitPlan(linkMetadata, previewChanges);
   assert.deepEqual(commands(preview), [
     ["test", "--locked", "-p", "rbl-link", "--lib", "--bins"],
-    ["test", "--locked", "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", "link::"],
+    ["test", "--locked", "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", "link::", "state::played_tests::"],
   ]);
   assert.deepEqual(rustUnitPlan(linkMetadata, [
     ...previewChanges, { status: "M", path: "crates/rbl-link/src/peer.rs" },
