@@ -120,14 +120,14 @@ describe("a Performance preset's keys on this app's decks (#412)", () => {
     expect(answered.performance1?.sort()).toEqual([
       "3006", "3007", "3008", "3009", "300a", "300b", "300c", "3012", "3013", "3014", "3015", "3018", "3019",
       "301e", "301f", "3020", "3021", "3022", "3023", "3024", "3039", "303a", "303b", "3043", "3044", "3045",
-      "304b", "304d", "3054", "3055", "3106", "3107", "3108", "3109", "310a", "310b", "310c", "3112", "3113", "3114", "3115", "3118", "3119", "311e",
+      "304b", "304d", "304f", "3050", "3054", "3055", "3106", "3107", "3108", "3109", "310a", "310b", "310c", "3112", "3113", "3114", "3115", "3118", "3119", "311e",
       "311f", "3120", "3121", "3122", "3123", "3124", "3139", "313a", "313b", "3143", "3144", "3145", "314b",
-      "314d", "3154", "3155", "500a", "7003", "b129", "b12a", "b139",
+      "314d", "314f", "3150", "3154", "3155", "500a", "7003", "b129", "b12a", "b139",
     ]);
     expect(answered.performance2?.sort()).toEqual([
       "3006", "3007", "300a", "300b", "300c", "3012", "3013", "301e", "301f", "3020", "3021", "3022", "3023",
-      "304d", "3054", "3055", "307f", "308b", "3106", "3107", "310a", "310b", "310c", "3112", "3113", "311e",
-      "311f", "3120", "3121", "3122", "3123", "314d", "3154", "3155", "317f", "318b", "400d", "7003", "b12d", "b12e", "b139",
+      "304d", "304f", "3050", "3054", "3055", "307f", "308b", "3106", "3107", "310a", "310b", "310c", "3112", "3113", "311e",
+      "311f", "3120", "3121", "3122", "3123", "314d", "314f", "3150", "3154", "3155", "317f", "318b", "400d", "7003", "b12d", "b12e", "b139",
     ]);
     // Performance 1 reclaims command + O, 7, 8, 9 and 0 for Deck 2.
     expect(shell.performance1).toEqual([]);
@@ -162,6 +162,21 @@ describe("a Performance preset's keys on this app's decks (#412)", () => {
     expect(matchBinding({ key: "4", code: "Digit4", altKey: true }, WIN, p2)).toMatchObject({ action: "beatLoop1", deck: "a" });
     expect(matchBinding({ key: "0" }, MAC, p2)).toMatchObject({ action: "hotCueE", deck: "b" });
     expect(matchBinding({ key: "F10" }, MAC, p2)).toMatchObject({ action: "masterTempo", deck: "b" });
+  });
+
+  it("bends on each Performance preset's Pitch Bend keys, never on a loop (#622)", () => {
+    // [OBS static, rekordbox 7.2.19] Performance 1: E and W for Deck 1, I and U
+    // for Deck 2. Performance 2: Y and T, then H and G.
+    const cases = [
+      ["performance1", "e", "pitchBendUp", "a"], ["performance1", "w", "pitchBendDown", "a"],
+      ["performance1", "i", "pitchBendUp", "b"], ["performance1", "u", "pitchBendDown", "b"],
+      ["performance2", "y", "pitchBendUp", "a"], ["performance2", "t", "pitchBendDown", "a"],
+      ["performance2", "h", "pitchBendUp", "b"], ["performance2", "g", "pitchBendDown", "b"],
+    ] as const;
+    for (const [preset, key, action, deck] of cases) {
+      const keys = keyMap({ preset, overrides: {} });
+      expect(matchBinding({ key }, MAC, keys), `${preset} ${key}`).toMatchObject({ action, deck });
+    }
   });
 
   it("keeps this app's own keys and the menu's in every preset, and None takes rekordbox's away", () => {

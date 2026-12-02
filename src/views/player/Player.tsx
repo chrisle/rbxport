@@ -99,6 +99,7 @@ import {
   beatNudgeFor, beatWait, inPhaseAt, MAX_TEMPO, MIN_TEMPO, syncTo, tempoFor, type Deck as SyncDeck,
 } from "@/lib/sync";
 import { detectPlatform, dispatchBinding, FIXED_JUMPS, matchBinding, type Action } from "@/lib/shortcuts";
+import { bendKeyOf, endBend, startBend, steadyTempo, type Bend } from "@/lib/pitchBend";
 import { runCommand, type CommandHandler, type CommandHandlers, type CommandInput } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
 import { keyMap } from "@/lib/keyPresets";
@@ -906,6 +907,38 @@ export const Player = memo(function Player({
 }: PlayerProps) {
   const playback = usePlayback(track?.id ?? null, deck, false, loadIntent);
   useEffect(() => { onLoadedTrack?.(playback.loadedTrack); }, [onLoadedTrack, playback.loadedTrack]);
+  /*
+   * Pitch Bend + and - (#622): the speed moves while the key is down and
+   * goes back when it comes up (see `pitchBend.ts`). The ref is for the key
+   * handlers and the state is for the sync effects below. `bendKey` is the
+   * physical key that started the bend, so letting go of it ends the bend
+   * even if shift was released first.
+   */
+  const [bend, setBendState] = useState<Bend | null>(null);
+  const bendRef = useRef<Bend | null>(null);
+  const bendKey = useRef<string | null>(null);
+  const setBend = useCallback((next: Bend | null) => {
+    bendRef.current = next;
+    setBendState(next);
+  }, []);
+  const pressBend = useEventCallback((direction: 1 | -1) => {
+    const next = startBend(playback.tempo, direction, bendRef.current);
+    setBend(next);
+    playback.setTempo(next.bent);
+  });
+  const releaseBend = useEventCallback(() => {
+    const held = bendRef.current;
+    bendKey.current = null;
+    if (held === null) return;
+    const { bend: next, restore } = endBend(held, held.direction, playback.tempo);
+    setBend(next);
+    if (restore !== null) playback.setTempo(restore);
+  });
+  // A new track, or the deck going away, ends a bend whose key-up will not come here.
+  const bentTrack = track?.id ?? null;
+  useEffect(() => () => releaseBend(), [bentTrack, releaseBend]);
+  /** The tempo the other deck syncs to and MASTER reports: the one without the bend. */
+  const syncTempo = steadyTempo(playback.tempo, bend);
   const t = useTranslation();
   // A waveform to draw: the analysis's, or one an analysis is drawing now.
   const hasWaveform = track !== null && (track.analysed > 0 || drawing);
@@ -1308,7 +1341,7 @@ export const Player = memo(function Player({
     track
       ? {
           bpmX100,
-          tempo: playback.tempo,
+          tempo: syncTempo,
           playing: playback.playing,
           position: playback.positionNow(),
           grid,
@@ -1987,7 +2020,7 @@ export const Player = memo(function Player({
 
   // What this deck is playing at, for a synced deck to follow: the file's
   // tempo times the deck's. Reported when either changes and nothing else.
-  const playingBpmX100 = track && bpmX100 > 0 ? Math.round(bpmX100 * playback.tempo) : null;
+  const playingBpmX100 = track && bpmX100 > 0 ? Math.round(bpmX100 * syncTempo) : null;
   useEffect(() => {
     onPlayingBpm?.(playingBpmX100);
   }, [onPlayingBpm, playingBpmX100]);
@@ -2051,14 +2084,16 @@ export const Player = memo(function Player({
   // frame.
   const fileBpmX100 = bpmX100;
   useEffect(() => {
-    if (!synced || leaderBpmX100 === null || leaderBpmX100 <= 0 || fileBpmX100 <= 0) return;
+    // A held pitch bend is meant to move this deck off the master's speed,
+    // so the follow waits until the key comes up.
+    if (!synced || bend !== null || leaderBpmX100 === null || leaderBpmX100 <= 0 || fileBpmX100 <= 0) return;
     const tempo = tempoFor(
       { bpmX100: leaderBpmX100, position: 0, grid: NO_BEATS },
       { bpmX100: fileBpmX100, position: 0, grid: NO_BEATS },
       { doubleHalf: advancedPrefs.syncDoubleHalf },
     );
     if (Math.abs(tempo - playback.tempo) > 1e-4) playback.setTempo(tempo);
-  }, [synced, leaderBpmX100, fileBpmX100, advancedPrefs.syncDoubleHalf, playback]);
+  }, [synced, bend, leaderBpmX100, fileBpmX100, advancedPrefs.syncDoubleHalf, playback]);
 
   // The metronome clicks on the grid the deck shows: a shift press at once,
   // the saved grid when the save comes back. The first grid is the load's,
@@ -2212,6 +2247,9 @@ export const Player = memo(function Player({
     // A tenth of a percent a press [ASSUME]: the fader's finest step.
     bpmUp: live(() => stepTempo(1)),
     bpmDown: live(() => stepTempo(-1)),
+    // Held, as `cue` is: the key down bends, and `onDeckKeyUp` lets go.
+    pitchBendUp: once(() => pressBend(1)),
+    pitchBendDown: once(() => pressBend(-1)),
     // The GRID panel's keys: `Adjust BPM/BeatGrid` opens the panel, the
     // arrows with the modifier shift the grid a millisecond (a held key
     // repeats, one write at a time), and `Shift Beatgrid to the center` puts
@@ -2256,13 +2294,22 @@ export const Player = memo(function Player({
     if (hit.deck !== undefined && hit.deck !== deck) return;
     // A command that applies takes its key: Space would scroll the page,
     // command + digit switch tabs, option + \ type a character.
-    if (runCommand(hit.action, { scope: deck, repeat: event.repeat })) event.preventDefault();
+    if (runCommand(hit.action, { scope: deck, repeat: event.repeat })) {
+      event.preventDefault();
+      if ((hit.action === "pitchBendUp" || hit.action === "pitchBendDown") && !event.repeat) {
+        bendKey.current = bendKeyOf(event);
+      }
+    }
   });
   const onDeckKeyUp = useEventCallback((event: KeyboardEvent) => {
+    if (bendKey.current !== null && bendKey.current === bendKeyOf(event)) releaseBend();
     const hit = matchBinding(event, platform, keyOverrides);
     if (hit?.action === "cue" && hit.deck === deck) dropCue();
   });
-  const onDeckBlur = useEventCallback(() => dropCue());
+  const onDeckBlur = useEventCallback(() => {
+    releaseBend();
+    dropCue();
+  });
   useEffect(() => {
     /**
      * Letting go of CUE.
