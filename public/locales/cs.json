@@ -120,6 +120,7 @@
   "Up": "Nahoru",
   "Down": "Dolů",
   "Default right column": "Výchozí nastavení pro 2. stanoviště CDJ/XDJ",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Vyberte položku, která se zobrazí vedle názvu stopy na CDJ/XDJ",
   "Not Specified": "Nespecifikováno",
   "Customize Color Comments": "Přizpůsobit barevné komentáře",

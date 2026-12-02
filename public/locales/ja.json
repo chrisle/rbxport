@@ -138,6 +138,7 @@
   "Up": "上へ",
   "Down": "下へ",
   "Default right column": "CDJ/XDJの副カラム用初期設定",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "CDJ/XDJ上でトラック名の横に表示する項目を選択してください",
   "Not Specified": "未設定",
   "Customize Color Comments": "カラーコメントをカスタマイズ",

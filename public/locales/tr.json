@@ -123,6 +123,7 @@
   "Up": "Yukarı",
   "Down": "Aşağı",
   "Default right column": "CDJ/XDJ'de 2. sütun için Varsayılan Ayar",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "CDJ/XDJ üzerinde parça adının yanında gösterilen öğeyi seç",
   "Not Specified": "Belirtilmemiş",
   "Customize Color Comments": "Renk Açıklamalarını Özelleştir",

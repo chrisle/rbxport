@@ -126,6 +126,7 @@
   "Up": "Fel",
   "Down": "Le",
   "Default right column": "Alapbeállítás a CDJ/XDJ második oszlopánál",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Válassza ki a CDJ/XDJ-n látható zeneszám neve mellett megjelenő elemet",
   "Not Specified": "Meghatározatlan",
   "Customize Color Comments": "Szín-megjegyzések beállítása",

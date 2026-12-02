@@ -120,6 +120,7 @@
   "Up": "Höher",
   "Down": "Niedriger",
   "Default right column": "Standardeinstellung für 2. Spalte auf CDJ/XDJ",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Wählen Sie das Element aus, das neben dem Tracknamen in CDJ/XDJ angezeigt wird",
   "Not Specified": "Unspezifiziert",
   "Customize Color Comments": "Farbkommentare anpassen",

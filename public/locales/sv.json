@@ -116,6 +116,7 @@
   "Up": "Upp",
   "Down": "Ner",
   "Default right column": "Default-inställningar för 2:a kolumn på CDJ/XDJ",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Välj vilken post som visas bredvid spårnamnet på CDJ/XDJ",
   "Not Specified": "Ospecificerat",
   "Customize Color Comments": "Anpassa färgkommentarer",

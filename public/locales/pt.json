@@ -133,6 +133,7 @@
   "Up": "Cima",
   "Down": "Baixo",
   "Default right column": "Predefinição para a 2ª coluna no CDJ/XDJ",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Seleccione o item apresentado junto do nome da faixa no CDJ/XDJ ",
   "Not Specified": "Não especificado",
   "Customize Color Comments": "Personalizar Comentários de Cor",

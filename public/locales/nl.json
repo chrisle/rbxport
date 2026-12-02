@@ -130,6 +130,7 @@
   "Up": "Omhoog",
   "Down": "Omlaag",
   "Default right column": "Standaardinstelling voor 2e kolom op CDJ/XDJ",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Item om weer te geven naast Track titel op CDJ/XDJ",
   "Not Specified": "Niet gespecificeerd",
   "Customize Color Comments": "Kleuropmerkingen aanpassen",

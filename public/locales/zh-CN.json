@@ -134,6 +134,7 @@
   "Up": "向上",
   "Down": "向下",
   "Default right column": "CDJ/XDJ上第2栏的默认设定",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "在CDJ/XDJ上选择曲目名称旁边显示的项目",
   "Not Specified": "未指定",
   "Customize Color Comments": "定制彩色备注",

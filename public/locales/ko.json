@@ -749,6 +749,7 @@
   "button": "버튼",
   "[data-col=preview]": "[데이터-열=미리보기]",
   "Default right column": "기본 오른쪽 열",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Device settings": "장치 설정",
   "category": "카테고리",
   "sort": "정렬",

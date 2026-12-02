@@ -128,6 +128,7 @@
   "Up": "Вверх",
   "Down": "Вниз",
   "Default right column": "Настройка по умолчанию для 2-ой колонны на CDJ/XDJ",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Выберите тип информации, отображаемой рядом с названием композиции на CDJ/XDJ",
   "Not Specified": "Не указан",
   "Customize Color Comments": "Настроить цветовые комментарии",

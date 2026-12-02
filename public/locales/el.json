@@ -126,6 +126,7 @@
   "Up": "Πάνω",
   "Down": "Κάτω",
   "Default right column": "Προεπιλεγμένη ρύθμιση για τη 2η στήλη στο CDJ/XDJ",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.": "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "Select item which is shown next to track name on CDJ/XDJ": "Επιλέξτε το στοιχείο που εμφανίζεται δίπλα στο όνομα του κομματιού στο CDJ/XDJ",
   "Not Specified": "Απροσδιόριστο",
   "Customize Color Comments": "Προσαρμογή έγχρωμων σχολίων",

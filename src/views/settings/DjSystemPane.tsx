@@ -17,12 +17,14 @@
  */
 import { useEffect, useMemo, useState } from "react";
 
+import { useTranslation } from "@/i18n";
 import { getBackend } from "@/ipc/client";
 import type { MenuSlot } from "@/ipc/types";
 import { displayName, isFixed } from "@/lib/deviceSettings";
 import { usePreferencesContext } from "@/store/usePreferences";
 import { JogImageControls } from "@/views/devices/JogImageControls";
 import { ListPairTab } from "@/views/devices/ListPairTab";
+import layout from "./PaneLayout.module.css";
 import styles from "./Preferences.module.css";
 import { Radios, Section, Select, Sub } from "./controls";
 
@@ -56,6 +58,7 @@ function useReferenceRows(): { categories: MenuSlot[]; sorts: MenuSlot[] } | nul
 }
 
 export function DjSystemPane({ tab }: { tab: DjSystemTab }) {
+  const t = useTranslation();
   const { preferences, update } = usePreferencesContext();
   const dj = preferences.djSystem;
   const set = (patch: Partial<typeof dj>) => update("djSystem", patch);
@@ -63,25 +66,25 @@ export function DjSystemPane({ tab }: { tab: DjSystemTab }) {
   const categories = dj.categories ?? reference?.categories ?? [];
   const sorts = dj.sorts ?? reference?.sorts ?? [];
 
-  if (tab === "category" || tab === "sort") {
+  if (tab !== "general") {
     return (
-      <Section title={tab === "category" ? "Category" : "Sort"}>
-        <div className={styles.pairHost}>
-          <ListPairTab
-            kind={tab}
-            slots={tab === "category" ? categories : sorts}
-            disabled={reference === null && (tab === "category" ? dj.categories : dj.sorts) === null}
-            onChange={(slots) => set(tab === "category" ? { categories: slots } : { sorts: slots })}
-          />
-        </div>
+      <Section title={tab === "column" ? "Column" : tab === "category" ? "Category" : "Sort"}>
+        <p className={layout.help}>{t("These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.", { devices: t("Devices") })}</p>
+        {tab === "column" ? (
+          <ColumnSettings sorts={sorts} subColumn={dj.subColumn} onChange={(subColumn) => set({ subColumn })} />
+        ) : (
+          <div className={styles.pairHost}>
+            <ListPairTab
+              kind={tab}
+              slots={tab === "category" ? categories : sorts}
+              disabled={reference === null && (tab === "category" ? dj.categories : dj.sorts) === null}
+              onChange={(slots) => set(tab === "category" ? { categories: slots } : { sorts: slots })}
+            />
+          </div>
+        )}
       </Section>
     );
   }
-
-  if (tab === "column") {
-    return <ColumnSection sorts={sorts} subColumn={dj.subColumn} onChange={(subColumn) => set({ subColumn })} />;
-  }
-
 
   return (
     <>
@@ -143,7 +146,7 @@ export function DjSystemPane({ tab }: { tab: DjSystemTab }) {
   );
 }
 
-function ColumnSection({ sorts, subColumn, onChange }: {
+function ColumnSettings({ sorts, subColumn, onChange }: {
   sorts: readonly MenuSlot[];
   subColumn: number | null;
   onChange: (subColumn: number | null) => void;
@@ -161,7 +164,7 @@ function ColumnSection({ sorts, subColumn, onChange }: {
     [sorts],
   );
   return (
-    <Section title="Column">
+    <>
       <Sub>Select item which is shown next to track name on CDJ/XDJ</Sub>
       <Select
         label="Default right column"
@@ -170,6 +173,6 @@ function ColumnSection({ sorts, subColumn, onChange }: {
         choices={choices}
         onChange={(value) => onChange(value === "" ? null : Number(value))}
       />
-    </Section>
+    </>
   );
 }

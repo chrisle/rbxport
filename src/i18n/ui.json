@@ -1305,6 +1305,7 @@
   "There is not enough free space to copy the music files.",
   "There is nowhere to keep the update.",
   "These music files will be copied to this computer.",
+  "These settings are defaults for new USB libraries. To change an existing USB, select it under {devices} and open the same tab.",
   "These tracks could not be analysed; the run carried on past them",
   "This USB belongs to a different or older unverified master library. Import its contents in rekordbox before changing its ownership.",
   "This USB history changed since its last import; it was left unchanged.",
