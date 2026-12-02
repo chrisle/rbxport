@@ -2742,7 +2742,11 @@ fn export_cancellable_inner(
     progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     let seed_history = seed_history && before.history.is_empty() && before.legacy_history.is_empty()
         && empty_history_export_tree(destination, root_name).unwrap_or(false);
-    if let Err(error) = save_phase("publication", || publication.commit_retained_with_absent(&files, &new_ordinary_audio)) {
+    let published = save_phase("publication", || publication.commit_retained_staged_with_absent(&files, &new_ordinary_audio));
+    if let Ok(staged_synced) = published {
+        tracing::info!(staged_synced, "USB publication staging barriers");
+    }
+    if let Err(error) = published {
         if rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) {
             if let Err(rollback) = publication.rollback() {
                 return Err(PublicationError::CommitRecoveryRequired { cause: error, rollback }.into());

@@ -891,7 +891,11 @@ final names on the stick.
 1. `commit_retained` writes `.verification-required` into the stage, then
    `commit` checks the root's device and inode and validates the relative
    paths. It flushes every staged file, then every staged directory
-   (children before parents).
+   (children before parents). A destination the exporter found free
+   (`commit_retained_with_absent`) must still be free here, and again just
+   before intent is written. Export uses
+   `commit_retained_staged_with_absent`, which may batch these flushes on
+   macOS FAT (below).
 2. It writes `publication.json`, listing each path, whether a new image (or
    a staged move from `.moves.json`) exists, and whether a target existed.
    It renames the stage to `.rbxport-publication` (the journal) and flushes
@@ -917,6 +921,74 @@ retired, the next run completes or rolls it back. A stick pulled during the
 publication interval can hold a mixed generation until that happens. The
 format reference states the same limit under
 [Staging and publication](usb-export-db.md#staging-and-publication).
+
+#### Batched staging barriers on macOS FAT
+
+Staged audio, analysis and artwork are written without flushing. Serially,
+step 1 then issues an `F_FULLFSYNC` (a whole drive-cache flush) for every
+staged file and directory. On a stage whose `fstatfs` type is `msdos`
+(kernel or FSKit FAT driver), export instead gives each of them a blocking
+`fsync`, files then directories (children before parents, the stage last),
+followed by one `F_FULLFSYNC` on the held stage directory, all before
+`publication.json` is written. Apple documents `F_FULLFSYNC` as an `fsync`
+followed by a flush of everything the drive has buffered, so the one barrier
+covers every `fsync` before it on the device.
+
+- Paths are opened one component at a time relative to the held stage, never
+  following a symlink, and each must be a file or directory on the stage's
+  device. The images synchronized are exactly the ones intent records.
+- An empty stage, any other filesystem (exFAT and APFS included), other
+  platforms, a path that cannot be admitted, an "unsupported" answer, or a
+  file or directory whose identity changes between admission and its `fsync`
+  falls back to the serial flushes in full. FAT derives inode numbers, so a
+  changed identity falls back rather than failing the export.
+- Any other `fsync` or `F_FULLFSYNC` error stops publication before intent
+  and names the path. Both calls retry `EINTR`.
+- After batched barriers, the stage's image set and `.moves.json` must be
+  unchanged, and every expected-absent destination must still be free.
+
+Journal intent, the stage rename, every flush in `finish`, recovery,
+verification, rollback, finalize and retirement are unchanged. `commit` and
+`commit_retained` stay serial. Export logs `USB publication staging
+barriers` with `staged_synced` next to the `publication` save-phase timing.
+
+On a disposable `hdiutil` FAT32 image on macOS 26 (FSKit `msdos` driver),
+`fsync` and `F_FULLFSYNC` both succeed on files and directories, and inode
+numbers are stable across reopens, so the batch is admitted there
+(`staged_synced=true` in every batched round of the ignored
+`staged_barrier_fat_observation` test).
+
+What the serial barriers cost scales with how long one `F_FULLFSYNC` takes,
+since serial issues one per staged file and directory and the batch issues
+one in total. Two synthetic measurements, both with 300 staged files on
+disposable `hdiutil` FAT32 images, bracket it [OBS]:
+
+| Image (full-flush latency) | Serial barriers | Batched barriers |
+|---|---|---|
+| Cheap flush, about 0.1 ms | 64–76 ms warm (594 ms cold) | 127–134 ms |
+| Image on a RAID volume, about 0.5 s | 207 s and 247 s | 0.8 s and 1.9 s |
+
+With cheap flushes, the batch's extra descriptor walks cost about 60 ms more
+than they save, and the barriers were only 1–2% of a 4.5–7 s publication.
+That share belongs to that image, not to the change. Where each flush is
+slow, the serial barriers dominate and batching removes nearly all of them.
+No physical USB stick has been measured, so where a real stick's flush
+latency falls in this range, and therefore whether batching helps on real
+hardware, is [UNKNOWN].
+
+A crash check on fresh FAT32 images ran the batched sequence (310 staged
+files and 156 directories, plain `fsync`s, one `F_FULLFSYNC`). It then
+SIGKILLed the image's `diskimages-helper` and FSKit `msdos` instance with no
+further sync or unmount. After reattaching, all 310 files matched their
+recorded checksums in each of 3 rounds, and `fsck_msdos -n` found no errors
+beyond the expected dirty flag [OBS]. The check cannot tell a plain `fsync`
+apart from no sync at all: on this driver and image, data written without
+any sync, even from a still-open descriptor, was already in the image's
+backing file within a second, and it also survived the kill. It also cannot
+show what a real drive's cache keeps after power loss, because the backing
+file sits in the host's page cache. So whether FSKit's plain `fsync` reaches
+a physical device before returning remains [UNKNOWN]; correctness relies on
+POSIX `fsync` semantics plus the final `F_FULLFSYNC`.
 
 ### Recovery of an interrupted publication
 

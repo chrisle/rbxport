@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod staged_sync;
+
 /// Flushes a directory's entries to the device, with [`flush`].
 ///
 /// Where `F_FULLFSYNC` is unsupported, [`flush`] first tries a plain `fsync`
@@ -629,6 +631,19 @@ impl Publication {
         self.commit_with_absent(paths, expected_absent)
     }
 
+    /// [`Self::commit_retained_with_absent`], letting a private stage on
+    /// macOS FAT batch its pre-intent barriers: a blocking `fsync` per staged
+    /// file and directory, then one `F_FULLFSYNC`, instead of an
+    /// `F_FULLFSYNC` for each. Everywhere else, and whenever the batch cannot
+    /// vouch for the stage, the serial barriers run unchanged. Every barrier
+    /// from publication intent on is the same either way.
+    ///
+    /// Returns whether the batched barriers were used.
+    pub fn commit_retained_staged_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<bool> {
+        write(&self.stage.path().join(".verification-required"), b"1")?;
+        self.commit_with_staged_sync(paths, expected_absent, staged_sync::flush)
+    }
+
     /// Mark independently verified files committed before reclaiming old images.
     pub fn finalize(&self) -> std::io::Result<()> {
         self.check_root()?;
@@ -805,12 +820,37 @@ impl Publication {
     }
 
     fn commit_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
+        self.commit_with_staged_sync(paths, expected_absent, |_, _, _| Ok(false)).map(|_| ())
+    }
+
+    /// Refuse to start if a destination the caller found free is occupied.
+    fn check_absent(&self, path: &Path) -> std::io::Result<()> {
+        if path_entry_exists(&self.root.join(path))? {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!(
+                "Publication target appeared at {}; publication was not started", path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// `sync` may issue every pre-intent staging barrier itself, given the
+    /// staged files and directories (children before parents, the stage last)
+    /// relative to the stage. It returns `false` to leave them all to the
+    /// serial flushes here.
+    fn commit_with_staged_sync(
+        &self,
+        paths: &[PathBuf],
+        expected_absent: &std::collections::BTreeSet<PathBuf>,
+        sync: impl FnOnce(&Self, &[PathBuf], &[PathBuf]) -> std::io::Result<bool>,
+    ) -> std::io::Result<bool> {
         self.check_root()?;
         validate_paths(paths)?;
         self.prepare_overlapping_moves(paths)?;
         let moves = Self::moves(self.stage.path())?;
         let mut entries = Vec::with_capacity(paths.len());
+        let mut images = Vec::new();
         let mut directories = std::collections::BTreeSet::new();
+        let mut inspected = std::collections::BTreeSet::new();
         for path in paths {
             // macOS creates AppleDouble companions on removable filesystems.
             // They are metadata, not part of the exported library, and can
@@ -822,19 +862,11 @@ impl Publication {
             let image_present = image.try_exists()?;
             let present = image_present || moves.contains_key(path);
             if image_present {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&image)
-                    .and_then(|file| flush(&file))
-                    .map_err(at("flush", &image))?;
+                images.push(path.clone());
             }
             let target = self.root.join(path);
             let had_target = if expected_absent.contains(path) {
-                if path_entry_exists(&target)? {
-                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!(
-                        "Publication target appeared at {}; publication was not started", path.display()
-                    )));
-                }
+                self.check_absent(path)?;
                 false
             } else {
                 target.try_exists()? && std::fs::metadata(&target)?.is_file()
@@ -845,17 +877,49 @@ impl Publication {
                 had_target: Some(had_target),
                 exact: true,
             });
-            let mut parent = image.parent();
-            while let Some(dir) = parent.filter(|p| p.starts_with(self.stage.path())) {
-                if dir.try_exists()? {
+            let mut parent = path.parent();
+            while let Some(dir) = parent {
+                if inspected.insert(dir.to_path_buf()) && self.stage.path().join(dir).try_exists()? {
                     directories.insert(dir.to_path_buf());
                 }
                 parent = dir.parent();
             }
         }
-        // Flush each directory once, children before parents.
-        for directory in directories.iter().rev() {
-            sync_dir(directory)?;
+        // Children before parents; the stage itself (the empty path) last.
+        let directories: Vec<PathBuf> = directories.into_iter().rev().collect();
+        // The images recorded in intent are exactly those synchronized.
+        let staged_synced = sync(self, &images, &directories)?;
+        if !staged_synced {
+            for path in &images {
+                let image = self.stage.path().join(path);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&image)
+                    .and_then(|file| flush(&file))
+                    .map_err(at("flush", &image))?;
+            }
+            for directory in &directories {
+                sync_dir(&self.stage.path().join(directory))?;
+            }
+        }
+        self.check_root()?;
+        if staged_synced {
+            // The batch synchronized the images it was given: nothing may
+            // have appeared, gone or moved in the stage since they were read.
+            let captured: std::collections::BTreeSet<_> = images.iter().collect();
+            for entry in &entries {
+                if self.stage.path().join(&entry.path).try_exists()? != captured.contains(&entry.path) {
+                    return Err(std::io::Error::other("Staged publication image presence changed before intent"));
+                }
+            }
+            if Self::moves(self.stage.path())? != moves {
+                return Err(std::io::Error::other("Staged relocation changed before intent"));
+            }
+        }
+        // The barriers above take time: hold every new destination to the
+        // caller's absence check up to the moment intent is written.
+        for path in paths.iter().filter(|path| expected_absent.contains(*path) && !is_appledouble(path)) {
+            self.check_absent(path)?;
         }
         write(
             &self.stage.path().join("publication.json"),
@@ -866,7 +930,7 @@ impl Publication {
         // This run wrote the journal and holds the lock: nothing else can
         // have changed the device since, and a file that looks newer only
         // has a clock ahead of this one (FAT keeps local time with no zone).
-        Self::finish(&self.root, &self.journal, false)
+        Self::finish(&self.root, &self.journal, false).map(|()| staged_synced)
     }
 
     pub fn recover(root: &Path, name: &str) -> std::io::Result<()> {
@@ -2818,4 +2882,386 @@ mod tests {
         assert_eq!(std::fs::read(root.path().join("track.bin")).unwrap(), b"new");
     }
 
+    /// A test that could not check what it claims says so in ordinary test
+    /// output: written straight to stderr, which the harness does not capture.
+    fn report_skip(test: &str, reason: &str) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "NOT VERIFIED: {test}: {reason}");
+    }
+
+    /// Restores write permission on drop, so a failing assertion cannot
+    /// leave a read-only directory behind in the temp dir.
+    #[cfg(unix)]
+    struct DirLock(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for DirLock {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// Makes `dir` refuse new entries and removals, so the next rename into
+    /// or out of it fails inside `finish`. `None`, reported as a skip, where
+    /// permissions are not enforced (running as root): the caller must
+    /// return, and the test has verified nothing.
+    #[cfg(unix)]
+    fn lock_directory(test: &str, dir: &Path) -> Option<DirLock> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let lock = DirLock(dir.to_path_buf());
+        let probe = dir.join(".probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(probe);
+            report_skip(test, "directory permissions are not enforced here; skipped");
+            return None;
+        }
+        Some(lock)
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn publication_failing_midway_needs_unix_permissions() {
+        report_skip("publication_failing_*", "mid-publication failures are injected with Unix directory permissions");
+    }
+
+    const MIXED_DB: &str = "PIONEER/rekordbox/exportLibrary.db";
+    const MIXED_PDB: &str = "PIONEER/rekordbox/export.pdb";
+    const MIXED_ANLZ: &str = "PIONEER/USBANLZ/P001/0001/ANLZ0000.DAT";
+    const MIXED_NEW: &str = "PIONEER/USBANLZ/P002/0002/ANLZ0000.DAT";
+    const MIXED_GONE: &str = "Contents/gone.mp3";
+
+    /// A publication in publish order: replacements of the database and an
+    /// analysis file, a relocation, a new file, a second replacement in the
+    /// database's directory, then a deletion.
+    fn mixed_publication(root: &Path) -> (Publication, Vec<PathBuf>) {
+        for path in [MIXED_DB, MIXED_PDB, MIXED_ANLZ, MIXED_GONE] {
+            write_file(&root.join(path), b"old");
+        }
+        write_file(&root.join("Contents/a.mp3"), b"audio");
+        std::fs::create_dir_all(root.join("PIONEER/USBANLZ/P002/0002")).unwrap();
+        let publication = Publication::new(root, ".journal").unwrap();
+        for path in [MIXED_DB, MIXED_PDB, MIXED_ANLZ, MIXED_NEW] {
+            write_file(&publication.stage().join(path), b"new");
+        }
+        publication.stage_move(Path::new("Contents/a.mp3"), Path::new("Contents/b.mp3")).unwrap();
+        let paths = [MIXED_DB, MIXED_ANLZ, "Contents/b.mp3", MIXED_NEW, MIXED_PDB, MIXED_GONE].map(PathBuf::from).to_vec();
+        (publication, paths)
+    }
+
+    /// Every path holds its old or its new file. At most the entry whose
+    /// rename failed may be in between, so a reader never meets a missing
+    /// database or analysis file that this publication had not reached.
+    #[cfg(unix)]
+    fn assert_each_target_is_old_or_new(root: &Path) {
+        for path in [MIXED_DB, MIXED_PDB, MIXED_ANLZ] {
+            let bytes = std::fs::read(root.join(path)).unwrap_or_else(|_| panic!("{path} is missing"));
+            assert!(bytes == b"old" || bytes == b"new", "{path}");
+        }
+        assert!(root.join("Contents/a.mp3").is_file() != root.join("Contents/b.mp3").is_file());
+        assert!(!root.join(MIXED_NEW).exists() || std::fs::read(root.join(MIXED_NEW)).unwrap() == b"new");
+    }
+
+    fn assert_mixed_new_generation(root: &Path) {
+        for path in [MIXED_DB, MIXED_PDB, MIXED_ANLZ, MIXED_NEW] {
+            assert_eq!(std::fs::read(root.join(path)).unwrap(), b"new", "{path}");
+        }
+        assert!(!root.join("Contents/a.mp3").exists());
+        assert_eq!(std::fs::read(root.join("Contents/b.mp3")).unwrap(), b"audio");
+        assert!(!root.join(MIXED_GONE).exists());
+        assert!(!root.join(".journal").exists());
+    }
+
+    fn assert_mixed_old_generation(root: &Path) {
+        for path in [MIXED_DB, MIXED_PDB, MIXED_ANLZ, MIXED_GONE] {
+            assert_eq!(std::fs::read(root.join(path)).unwrap(), b"old", "{path}");
+        }
+        assert_eq!(std::fs::read(root.join("Contents/a.mp3")).unwrap(), b"audio");
+        assert!(!root.join("Contents/b.mp3").exists());
+        assert!(!root.join(MIXED_NEW).exists());
+        assert!(!root.join(".journal").exists());
+    }
+
+    /// A publish rename that fails (a stick pulled, a full directory) stops
+    /// the publication with every file it had not reached still in place,
+    /// then replays to the new generation.
+    #[cfg(unix)]
+    #[test]
+    fn publication_failing_at_a_new_file_leaves_later_replacements_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let (publication, paths) = mixed_publication(root.path());
+        let test = "publication_failing_at_a_new_file_leaves_later_replacements_in_place";
+        let Some(lock) = lock_directory(test, &root.path().join("PIONEER/USBANLZ/P002/0002")) else { return };
+        let error = publication.commit(&paths).unwrap_err();
+        drop(publication);
+        drop(lock);
+        assert!(error.to_string().contains(MIXED_NEW), "{error}");
+        assert_each_target_is_old_or_new(root.path());
+        assert_eq!(std::fs::read(root.path().join(MIXED_DB)).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.path().join(MIXED_PDB)).unwrap(), b"old");
+        Publication::recover(root.path(), ".journal").unwrap();
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_mixed_new_generation(root.path());
+    }
+
+    /// A set-aside rename that fails stops with earlier entries published
+    /// and later ones untouched, never with earlier targets moved away.
+    #[cfg(unix)]
+    #[test]
+    fn publication_failing_at_a_replacement_leaves_no_target_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let (publication, paths) = mixed_publication(root.path());
+        let test = "publication_failing_at_a_replacement_leaves_no_target_missing";
+        let Some(lock) = lock_directory(test, &root.path().join("PIONEER/USBANLZ/P001/0001")) else { return };
+        let error = publication.commit(&paths).unwrap_err();
+        drop(publication);
+        assert!(error.to_string().contains(MIXED_ANLZ), "{error}");
+        assert_each_target_is_old_or_new(root.path());
+        assert_eq!(std::fs::read(root.path().join(MIXED_DB)).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.path().join(MIXED_PDB)).unwrap(), b"old");
+        // Replay meets the same refusal without moving anything else.
+        let error = Publication::recover(root.path(), ".journal").unwrap_err();
+        assert!(error.to_string().contains(MIXED_ANLZ), "{error}");
+        assert_each_target_is_old_or_new(root.path());
+        assert_eq!(std::fs::read(root.path().join(MIXED_PDB)).unwrap(), b"old");
+        drop(lock);
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_mixed_new_generation(root.path());
+    }
+
+    /// The retained path: a failed publication rolls the whole previous
+    /// generation back, including the relocation and the created file. The
+    /// batched-barrier entry point publishes and rolls back the same way.
+    #[cfg(unix)]
+    #[test]
+    fn retained_publication_failing_midway_rolls_back_every_entry() {
+        for staged in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (publication, paths) = mixed_publication(root.path());
+            let test = "retained_publication_failing_midway_rolls_back_every_entry";
+            let Some(lock) = lock_directory(test, &root.path().join("PIONEER/USBANLZ/P002/0002")) else { return };
+            let error = if staged {
+                publication.commit_retained_staged_with_absent(&paths, &BTreeSet::new()).unwrap_err()
+            } else {
+                publication.commit_retained(&paths).unwrap_err()
+            };
+            assert!(error.to_string().contains(MIXED_NEW), "{error}");
+            assert!(Publication::validation_pending(root.path(), ".journal"));
+            assert_each_target_is_old_or_new(root.path());
+            drop(lock);
+            publication.rollback().unwrap();
+            drop(publication);
+            assert_mixed_old_generation(root.path());
+        }
+    }
+
+    use std::collections::BTreeSet;
+
+    /// Barriers that never batch, as on any filesystem but macOS FAT.
+    fn serial(_: &Publication, _: &[PathBuf], _: &[PathBuf]) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// The batch receives exactly the staged images that intent records, and
+    /// every staged directory, children before parents and the stage last.
+    /// Whether it batches or falls back, the same generation is published.
+    #[test]
+    fn staged_barrier_receives_the_intent_images_and_publishes_either_way() {
+        for batched in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (publication, paths) = mixed_publication(root.path());
+            let seen = std::cell::RefCell::new(None);
+            let synced = publication
+                .commit_with_staged_sync(&paths, &BTreeSet::new(), |_, files, directories| {
+                    *seen.borrow_mut() = Some((files.to_vec(), directories.to_vec()));
+                    Ok(batched)
+                })
+                .unwrap();
+            assert_eq!(synced, batched);
+            let (files, directories) = seen.into_inner().unwrap();
+            assert_eq!(files, [MIXED_DB, MIXED_ANLZ, MIXED_NEW, MIXED_PDB].map(PathBuf::from));
+            for (index, directory) in directories.iter().enumerate() {
+                assert!(directories[index + 1..].iter().all(|later| !later.starts_with(directory)), "{directories:?}");
+            }
+            assert_eq!(directories.last(), Some(&PathBuf::new()));
+            assert!(directories.contains(&PathBuf::from("PIONEER/USBANLZ/P002/0002")));
+            assert_mixed_new_generation(root.path());
+        }
+    }
+
+    /// A batched barrier failure stops the commit before intent, leaving the
+    /// destination untouched, as a serial barrier failure does.
+    #[test]
+    fn staged_barrier_failure_never_publishes_intent_or_changes_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let (publication, paths) = mixed_publication(root.path());
+        let result = publication.commit_with_staged_sync(&paths, &BTreeSet::new(), |_, _, _| {
+            Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "injected"))
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert!(!root.path().join(".journal").exists());
+        assert!(!publication.stage().join("publication.json").exists());
+        drop(publication);
+        assert_mixed_old_generation(root.path());
+    }
+
+    /// After batched barriers, a staged image that appeared, vanished or
+    /// moved was not synchronized: refuse before intent.
+    #[test]
+    fn staged_barrier_rejects_presence_or_move_changes_before_intent() {
+        for change in ["appear", "disappear", "move"] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("file"), b"old").unwrap();
+            std::fs::write(root.path().join("source"), b"source").unwrap();
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            if change == "disappear" {
+                std::fs::write(publication.stage().join("file"), b"new").unwrap();
+            }
+            let result = publication.commit_with_staged_sync(&["file".into()], &BTreeSet::new(), |owner, _, _| {
+                match change {
+                    "appear" => std::fs::write(owner.stage().join("file"), b"new")?,
+                    "disappear" => std::fs::remove_file(owner.stage().join("file"))?,
+                    _ => owner.stage_move(Path::new("source"), Path::new("moved"))?,
+                }
+                Ok(true)
+            });
+            assert!(result.is_err(), "{change}");
+            assert_eq!(std::fs::read(root.path().join("file")).unwrap(), b"old");
+            assert_eq!(std::fs::read(root.path().join("source")).unwrap(), b"source");
+            assert!(!root.path().join("moved").exists());
+            assert!(!root.path().join(".journal").exists());
+            assert!(!publication.stage().join("publication.json").exists());
+        }
+    }
+
+    /// The occupied-path protection holds on the batched path: a new
+    /// destination that is occupied before the barriers, or becomes occupied
+    /// while they run, stops publication before intent, batched or not.
+    #[test]
+    fn staged_barrier_keeps_expected_absent_targets_protected() {
+        for (batched, during) in [(false, false), (true, false), (false, true), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            write_file(&publication.stage().join("Contents/new.mp3"), b"new");
+            let absent = BTreeSet::from([PathBuf::from("Contents/new.mp3")]);
+            let arrive = || write_file(&root.path().join("Contents/new.mp3"), b"arrived");
+            if !during {
+                arrive();
+            }
+            let called = std::cell::Cell::new(false);
+            let error = publication
+                .commit_with_staged_sync(&[PathBuf::from("Contents/new.mp3")], &absent, |_, _, _| {
+                    called.set(true);
+                    if during {
+                        arrive();
+                    }
+                    Ok(batched)
+                })
+                .unwrap_err();
+            assert_eq!(called.get(), during, "an occupied target refuses before any barrier");
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(error.to_string().contains("Publication target appeared"), "{error}");
+            assert_eq!(std::fs::read(root.path().join("Contents/new.mp3")).unwrap(), b"arrived");
+            assert!(!root.path().join(".journal").exists());
+            assert_eq!(std::fs::read(publication.stage().join("Contents/new.mp3")).unwrap(), b"new");
+        }
+        // The public entry point carries the same set.
+        let root = tempfile::tempdir().unwrap();
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        write_file(&publication.stage().join("Contents/new.mp3"), b"new");
+        write_file(&root.path().join("Contents/new.mp3"), b"arrived");
+        let absent = BTreeSet::from([PathBuf::from("Contents/new.mp3")]);
+        let error = publication
+            .commit_retained_staged_with_absent(&[PathBuf::from("Contents/new.mp3")], &absent)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!root.path().join(".journal").exists());
+    }
+
+    /// The opt-in entry point keeps the retained contract: validation is
+    /// pending after publication, and rollback restores the old generation.
+    #[test]
+    fn staged_barrier_opt_in_keeps_retained_verification_and_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let (publication, paths) = mixed_publication(root.path());
+        let staged_synced = publication.commit_retained_staged_with_absent(&paths, &BTreeSet::new()).unwrap();
+        if !staged_synced {
+            report_skip(
+                "staged_barrier_opt_in_keeps_retained_verification_and_rollback",
+                "batched barriers not admitted (temp dir is not macOS FAT); only the serial fallback was checked",
+            );
+        }
+        assert!(Publication::validation_pending(root.path(), ".journal"));
+        for path in [MIXED_DB, MIXED_PDB, MIXED_ANLZ, MIXED_NEW] {
+            assert_eq!(std::fs::read(root.path().join(path)).unwrap(), b"new", "{path}");
+        }
+        publication.rollback().unwrap();
+        drop(publication);
+        assert_mixed_old_generation(root.path());
+    }
+
+    /// Timing observation, not a test: run by hand with
+    /// `RBXPORT_FAT_OBSERVE=<dir on a disposable FAT image>` and
+    /// `--ignored --nocapture`. Publishes the same staged set serially and
+    /// batched, and reports whether the batch was admitted.
+    #[test]
+    #[ignore = "observation on a disposable FAT image; needs RBXPORT_FAT_OBSERVE"]
+    fn staged_barrier_fat_observation() {
+        let Some(base) = std::env::var_os("RBXPORT_FAT_OBSERVE").map(PathBuf::from) else {
+            report_skip("staged_barrier_fat_observation", "RBXPORT_FAT_OBSERVE is not set");
+            return;
+        };
+        let files: usize = std::env::var("RBXPORT_FAT_OBSERVE_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(300);
+        let rounds: usize = std::env::var("RBXPORT_FAT_OBSERVE_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+        let payload = vec![7u8; 64 * 1024];
+        for round in 0..rounds {
+            for batched in [false, true] {
+                let root = base.join(format!("observe-{round}-{batched}"));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                let publication = Publication::new(&root, ".journal").unwrap();
+                let paths: Vec<PathBuf> = (0..files)
+                    .map(|i| PathBuf::from(format!("PIONEER/USBANLZ/P{:03}/{:04}/ANLZ0000.DAT", i % 32, i)))
+                    .collect();
+                for path in &paths {
+                    write_file(&publication.stage().join(path), &payload);
+                }
+                // Times the pre-intent barriers alone. The serial arm issues
+                // the same flushes the serial path does, then reports them
+                // done so the commit does not repeat them.
+                let barrier_time = std::cell::Cell::new(Duration::ZERO);
+                let started = std::time::Instant::now();
+                let synced = publication
+                    .commit_with_staged_sync(&paths, &BTreeSet::new(), |owner, images, directories| {
+                        let barriers = std::time::Instant::now();
+                        let synced = if batched {
+                            staged_sync::flush(owner, images, directories)?
+                        } else {
+                            for image in images {
+                                flush(&std::fs::OpenOptions::new().write(true).open(owner.stage().join(image))?)?;
+                            }
+                            for directory in directories {
+                                sync_dir(&owner.stage().join(directory))?;
+                            }
+                            serial(owner, images, directories)?
+                        };
+                        barrier_time.set(barriers.elapsed());
+                        Ok(synced || !batched)
+                    })
+                    .unwrap();
+                let elapsed = started.elapsed();
+                drop(publication);
+                println!(
+                    "observation round={round} mode={} files={files} staged_synced={} barrier_ms={} publication_ms={}",
+                    if batched { "batched" } else { "serial" },
+                    synced && batched,
+                    barrier_time.get().as_millis(),
+                    elapsed.as_millis()
+                );
+                assert!(synced || !cfg!(target_os = "macos"), "batched path not admitted");
+                std::fs::remove_dir_all(&root).unwrap();
+            }
+        }
+    }
 }
