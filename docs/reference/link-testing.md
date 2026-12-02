@@ -108,6 +108,16 @@ reports an MP3 emergency loop, whose type value is unchanged by this fix;
 [#677](https://github.com/chrisle/rbxport/issues/677) has no established file
 format or matching reproduction. Neither issue is resolved by these tests.
 
+## Track-specific VBR data
+
+The `2504` analysis request returns `4502` with the track's DAT `PVBR` seek
+table and trailing sample count in little-endian order, as traced in
+rekordbox 7.2.19. The compact section supplies the count with a zero table.
+Missing or malformed analysis retains the existing 1,604-byte zero reply.
+A focused session test asserts the complete response using data from a
+captured XDJ-700 upload and the sample count from a normal rekordbox reply to
+a CDJ-3000. The reported CDJ-2000NXS2 Play request sequence remains unknown.
+
 ## Hardware behavior catalog
 
 “Expected on screen” comes from the manuals. “Automated oracle” is what RBX can prove without the physical display. All rows apply to all three devices unless the device column narrows them.

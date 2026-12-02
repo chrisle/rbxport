@@ -87,9 +87,8 @@ fn analysis_tags_match_the_capture_including_the_padding() {
 
 #[test]
 fn the_vbr_compatibility_placeholder_keeps_its_existing_bytes() {
-    // The old fixture normalized the final VBR scalar as alleged cue padding.
-    // It is not a vendor oracle. Assert the retained zero-filled compatibility
-    // policy directly, pending track-specific and unavailable-data evidence.
+    // Check the fallback directly. The old normalized capture lacks its
+    // original final sample-count word.
     assert_eq!(blobs::vbr_compatibility_blob(), vec![0; 1604]);
 }
 

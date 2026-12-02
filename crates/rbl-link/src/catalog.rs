@@ -1592,10 +1592,14 @@ impl Catalog for IndexCatalog {
         let library = self.source.library()?;
         let row = Self::row_of(&library, track)?;
         match what {
-            // [ASSUME] Preserve the existing VBR compatibility placeholder.
-            // Track-specific retrieval and unavailable/client behavior remain
-            // blocked in issue 13; this does not describe the track's cues.
-            Wanted::Vbr => Some(blobs::vbr_compatibility_blob()),
+            // VBR only needs the DAT. Keep the fallback read out of the
+            // shared cache so a missing or broken file can be repaired before
+            // the next VBR or grid request.
+            Wanted::Vbr => Some(self.source.analysis_file(&library, row)
+                .and_then(|path| Anlz::read(&path).ok())
+                .as_ref()
+                .and_then(blobs::vbr_blob)
+                .unwrap_or_else(blobs::vbr_compatibility_blob)),
             Wanted::ExtendedCueList => {
                 let cues: Vec<ExtendedCue> =
                     library.cues_of(row).iter().map(ExtendedCue::from).collect();
@@ -3684,6 +3688,111 @@ mod tests {
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 1, "the touched row remains cached");
         catalog.parsed_with_reader(&library, 1, None, read);
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 2, "the oldest untouched row was evicted");
+    }
+
+    fn write_vbr_analysis(path: &std::path::Path, payload: &[u8], beats: &[rbl_anlz::Beat]) {
+        let section = rbl_anlz::Section::new(b"PVBR", vec![0; 4], payload.to_vec());
+        let dat = rbl_anlz::AnlzBuilder::new()
+            .path("/generated.mp3")
+            .copy_section(&section)
+            .beat_grid(beats)
+            .waveform_preview(b"PWAV", &[1; 400])
+            .waveform_preview(b"PWV2", &[1; 100])
+            .cue_lists(false)
+            .finish();
+        std::fs::write(path, dat).unwrap();
+    }
+
+    #[test]
+    fn link_vbr_reply_carries_track_specific_seek_data() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{Argument, GREETING, Message, kind, setup_request};
+
+        // Values from an ordinary XDJ-700 VBR upload. The reply layout and
+        // byte order come from rekordbox's GetVbrInf implementation.
+        let capture = include_bytes!("../../rbl-dbserver/tests/corpus/xdj700-save-vbr.bin");
+        let (saved, used) = Message::decode(capture).unwrap();
+        assert_eq!(used, capture.len());
+        assert_eq!(saved.kind, kind::SAVE_VBR);
+        let Argument::Blob(table) = &saved.arguments[3] else { panic!("missing captured VBR table") };
+        assert_eq!(table.len(), 1604);
+        assert!(table.iter().any(|&byte| byte != 0));
+        let disk_table: Vec<u8> = table.chunks_exact(4)
+            .flat_map(|word| word.iter().rev().copied())
+            .collect();
+        // A real stock CDJ-3000 download has an empty seek table with a
+        // nonzero sample count. Keep the complete recorded reply as the oracle.
+        let stock = include_bytes!("../../rbl-dbserver/tests/corpus/link-export.rekordbox.bin");
+        let (stock_messages, used) = Message::decode_all(&stock[GREETING.len()..]);
+        assert_eq!(used + GREETING.len(), stock.len());
+        let compact = stock_messages.iter().find(|msg| msg.kind == kind::VBR_REPLY).unwrap();
+        let Argument::Blob(compact_reply) = &compact.arguments[3] else { panic!("missing stock VBR reply") };
+        assert_eq!(compact_reply.len(), 1604);
+        assert!(compact_reply[..1600].iter().all(|&byte| byte == 0));
+        assert!(compact_reply[1600..].iter().any(|&byte| byte != 0));
+        let sample_count: Vec<u8> = compact_reply[1600..].iter().rev().copied().collect();
+        let zero = vec![0; 1604];
+
+        for (label, disk_section, expected) in [
+            ("full table", Some(disk_table.as_slice()), table.as_slice()),
+            ("compact count", Some(sample_count.as_slice()), compact_reply.as_slice()),
+            ("malformed table", Some(&disk_table[..1600]), zero.as_slice()),
+            ("missing DAT", None, zero.as_slice()),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            if let Some(disk_section) = disk_section {
+                write_vbr_analysis(&root.path().join("track.DAT"), disk_section, &[]);
+            }
+            let source = AnalysisSource {
+                library: Mutex::new(analysis_library("/track.DAT")),
+                root: root.path().into(),
+            };
+            let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(IndexCatalog::new(
+                Arc::new(source), Played::default(),
+            ))).open();
+            session.handle(&setup_request(1));
+            let request = Message::new(2, kind::VBR, vec![Argument::Number(0x0c03_0401), Argument::Number(10)]);
+            let replies = session.handle(&request);
+            let response = Message::new(2, kind::VBR_REPLY, vec![
+                Argument::Number(u32::from(kind::VBR)), Argument::Number(0),
+                Argument::Number(1604), Argument::Blob(expected.to_vec()),
+            ]);
+            assert_eq!(replies.len(), 1, "{label}");
+            assert!(replies[0].encode() == response.encode(), "unexpected 4502 reply for {label}");
+        }
+    }
+
+    #[test]
+    fn vbr_fallback_leaves_later_vbr_and_beat_grid_reads_retryable() {
+        let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 250 }];
+        let samples = 44_100_u32;
+        let mut expected_vbr = vec![0; 1600];
+        expected_vbr.extend_from_slice(&samples.to_le_bytes());
+        let expected_grid = blobs::beat_grid_blob(&beats);
+
+        for unavailable in ["missing DAT", "broken DAT"] {
+            let root = tempfile::tempdir().unwrap();
+            let dat = root.path().join("track.DAT");
+            if unavailable == "broken DAT" {
+                std::fs::write(&dat, b"broken analysis").unwrap();
+            }
+            let source = AnalysisSource {
+                library: Mutex::new(analysis_library("/track.DAT")),
+                root: root.path().into(),
+            };
+            let catalog = IndexCatalog::new(Arc::new(source), Played::default());
+            assert_eq!(catalog.analysis(10, &Wanted::Vbr).unwrap(), vec![0; 1604]);
+
+            let staged = root.path().join("staged.DAT");
+            write_vbr_analysis(&staged, &samples.to_be_bytes(), &beats);
+            std::fs::rename(staged, dat).unwrap();
+
+            let vbr = catalog.analysis(10, &Wanted::Vbr);
+            let grid = catalog.analysis(10, &Wanted::BeatGrid);
+            assert_eq!((vbr.as_deref(), grid.as_deref()),
+                (Some(expected_vbr.as_slice()), Some(expected_grid.as_slice())),
+                "analysis published after {unavailable}");
+        }
     }
 
     #[test]
