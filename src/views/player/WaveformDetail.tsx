@@ -55,7 +55,7 @@ interface PcmBuffer extends LoadedWaveform {
  * rekordbox's deck does: `UiPlayer::updateTrackData` and
  * `UiPlayer::repaintWidgetPlayer` (7.2.19) use the 3-band or colour overview
  * only when it was loaded, and otherwise the `PWAV` one (#372).
- * Three Band detail can fall back to Classic `PWV3` at the same column rate.
+ * Three Band detail falls back to the Classic `PWV3` detail when it is absent.
  */
 async function loadTag(
   trackId: string, palette: WavePalette, detail: boolean, isCurrent: () => boolean, retryPendingMiss: () => boolean,
