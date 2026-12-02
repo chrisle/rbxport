@@ -2583,6 +2583,7 @@ fn export_cancellable_inner(
         // partial backfill this is different from the projected checkpoint.
         equivalent.then(|| (observed_main.clone(), observed_wal.clone()))
     });
+    if cancelled() { return Err(ExportError::Cancelled); }
     if checkpoint.is_some() {
         for path in [&one_library, &wal] {
             let initial = initial_databases.get(path).cloned().flatten();
@@ -4350,6 +4351,11 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_the_late_partial_checkpoint_projection_leaves_both_catalogs() {
+        check_one_library_wal_during_export(WalChange::CancelPartialProjection);
+    }
+
+    #[test]
     fn checkpoint_rechecks_the_live_main_after_sampling_the_wal() {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("exportLibrary.db");
@@ -4374,6 +4380,7 @@ mod tests {
         AlreadyCommittedWriterCloses { later_commit: bool },
         FullyBackfillsWithRetainedWal { later_commit: bool },
         PartiallyBackfillsWithRetainedWal { later_commit: bool },
+        CancelPartialProjection,
         ReaderOpens,
         WriterCloses { commit: bool },
         WriterCommits,
@@ -4393,14 +4400,23 @@ mod tests {
             ..Default::default()
         }];
         let root = destination.path();
+        let cancel_pending = std::cell::Cell::new(false);
+        let cancel_checks = std::cell::Cell::new(0_u32);
         let run = |name: &str, progress: &mut dyn FnMut(&super::ExportProgress)| {
             let playlist = super::SourcePlaylist {
                 id: 1, name: name.into(), track_indices: vec![0], ..Default::default()
             };
-            super::export_with_options(root, &tracks, &[playlist], &[], &super::ExportOptions {
+            super::export_cancellable_inner(root, &tracks, &[playlist], &[], &super::ExportOptions {
                 sync: Some(&super::SyncSource { db_id: 123, ..Default::default() }),
                 ..Default::default()
-            }, progress)
+            }, progress, &|| {
+                if cancel_pending.get() {
+                    cancel_checks.set(cancel_checks.get() + 1);
+                    true
+                } else {
+                    false
+                }
+            })
         };
         assert!(run("Before", &mut |_| {}).unwrap().verified);
         let manifest = super::Manifest::load(root).unwrap();
@@ -4413,7 +4429,8 @@ mod tests {
         let database = root.join("PIONEER/rekordbox/exportLibrary.db");
         let wal = database.with_extension("db-wal");
         let shm = database.with_extension("db-shm");
-        let partial = matches!(change, WalChange::PartiallyBackfillsWithRetainedWal { .. });
+        let cancel_projection = change == WalChange::CancelPartialProjection;
+        let partial = cancel_projection || matches!(change, WalChange::PartiallyBackfillsWithRetainedWal { .. });
         let assert_concurrent_edit = |connection: &rusqlite::Connection| {
             if partial {
                 let year: i64 = connection.query_row("SELECT releaseYear FROM content", [], |row| row.get(0)).unwrap();
@@ -4427,6 +4444,7 @@ mod tests {
             WalChange::AlreadyCommittedWriterCloses { later_commit } => Some((later_commit, false)),
             WalChange::FullyBackfillsWithRetainedWal { later_commit } |
             WalChange::PartiallyBackfillsWithRetainedWal { later_commit } => Some((later_commit, true)),
+            WalChange::CancelPartialProjection => Some((false, true)),
             _ => None,
         };
         let writer_closes = matches!(change, WalChange::WriterCloses { .. }) || checkpoint.is_some();
@@ -4545,6 +4563,7 @@ mod tests {
                     let name: String = reader.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
                     assert_eq!(name, "Checkpointed");
                 }
+                cancel_pending.set(cancel_projection);
                 return;
             }
             assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
@@ -4577,7 +4596,14 @@ mod tests {
         assert!(staged);
         assert_eq!(std::fs::read(&audio).unwrap(), original_audio);
         assert_eq!(std::fs::read(&cue).unwrap(), original_cue);
-        if change == WalChange::WriterCommits {
+        if cancel_projection {
+            assert!(!publishing);
+            assert!(cancel_checks.get() >= 2, "the proof copy and its caller both observed cancellation");
+            assert!(matches!(result, Err(super::ExportError::Cancelled)));
+            let current = super::snapshot::Snapshot::read(root).unwrap();
+            assert_eq!(current.legacy.unwrap().playlists[0].name, "Before");
+            assert_eq!(current.one.unwrap().playlists[0].name, "Before");
+        } else if change == WalChange::WriterCommits {
             assert!(!publishing);
             assert_eq!(
                 result.unwrap_err().to_string(),
