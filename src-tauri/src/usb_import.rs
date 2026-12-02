@@ -146,8 +146,15 @@ pub struct ImportReport {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ambiguous_history_order: Vec<String>,
+    /// Plays added to Histories from a USB without verified history
+    /// tracking. Their DJ Play Count is left unchanged (#581).
+    #[serde(skip_serializing_if = "is_zero")]
+    uncounted_history_plays: usize,
     #[serde(skip)] changed: Vec<String>,
 }
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
+fn is_zero(value: &usize) -> bool { *value == 0 }
 
 /// Explicit imports and Sync Manager imports share identity checks.
 #[tauri::command]
@@ -616,8 +623,12 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
             Some((session, entry.source, entry.aliases, matched))
         });
         if let Some(first) = sessions.next() {
-            let (imported, skipped, warnings) = state.write(|w| {
+            let (imported, uncounted, skipped, warnings) = state.write(|w| {
                 let mut imported = 0;
+                // Without a verified epoch, a history's name, number and
+                // ordered plays cannot tell a replay from a new session, so
+                // those imports leave DJ Play Count alone (#581).
+                let mut uncounted = 0;
                 let mut skipped = 0;
                 let mut warnings = Vec::new();
                 for (session, source, aliases, matched) in std::iter::once(first).chain(sessions) {
@@ -630,7 +641,10 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
                             db_id, &volume, persistent_volume.as_deref(), &session, &source, &tracks)
                     };
                     match result {
-                        Ok(count) => imported += count,
+                        Ok(count) => {
+                            imported += count;
+                            if store.is_none() { uncounted += count; }
+                        }
                         Err(rbl_db::DbError::Conflict(reason)) => {
                             skipped += matched.iter().flatten().count();
                             warnings.push(format!("History '{}': {reason}", session.name));
@@ -638,9 +652,10 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
                         Err(error) => return Err(error),
                     }
                 }
-                Ok((imported, skipped, warnings))
+                Ok((imported, uncounted, skipped, warnings))
             }).map_err(write_error)?;
             report.histories += imported;
+            report.uncounted_history_plays += uncounted;
             report.skipped += skipped;
             report.warnings.extend(warnings);
         }
@@ -1671,10 +1686,40 @@ mod tests {
         let initial = play_count();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let run = || import(&state, &editor, &usb, false, true, false, false).unwrap();
-        assert_eq!(run().histories, 1);
+        let first = run();
+        assert_eq!((first.histories, first.uncounted_history_plays), (1, 0));
         assert_eq!(play_count(), initial + 1);
         assert_eq!(run().histories, 0);
         assert_eq!(play_count(), initial + 1);
+    }
+
+    /// #581: a USB without verified history tracking cannot tell a replayed
+    /// or renamed session from a new one. Its plays go to Histories, DJ Play
+    /// Count stays unchanged, and the report says how many plays that was.
+    #[test]
+    fn unverified_history_import_reports_plays_left_out_of_play_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        write_history_sessions(&state, &usb, &[(1, "Stock set", &[1, 2, 1]), (2, "Second set", &[2])]);
+        let play_counts = || state.read_db(|db| {
+            let mut rows = db.connection().prepare("SELECT DJPlayCount FROM djmdContent ORDER BY ID")?;
+            let counts = rows.query_map([], |row| row.get::<_, Option<i64>>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(counts)
+        }).unwrap();
+        let initial_counts = play_counts();
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+
+        let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((report.histories, report.uncounted_history_plays, report.skipped), (4, 4, 0));
+        assert_eq!(imported_history_rows(&state, "Stock set").len(), 3);
+        assert_eq!(play_counts(), initial_counts);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(wire["uncountedHistoryPlays"], 4);
+
+        let repeat = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((repeat.histories, repeat.uncounted_history_plays), (0, 0));
+        assert!(serde_json::to_value(&repeat).unwrap().get("uncountedHistoryPlays").is_none());
+        assert_eq!(play_counts(), initial_counts);
     }
 
     #[test]
