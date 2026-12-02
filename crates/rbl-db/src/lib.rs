@@ -12,6 +12,7 @@
 //!   user's library even by mistake.
 
 pub mod cipher;
+pub use cipher::WriteKeyCache;
 pub mod details;
 pub mod dropbox;
 pub mod export_info;
@@ -276,6 +277,7 @@ pub struct Library {
     conn: Connection,
     mode: OpenMode,
     location: LibraryLocation,
+    opened_file: Option<rbl_core::durable::FileIdentity>,
     schema: SchemaProbe,
     /// This machine's Dropbox folder, found once per handle as rekordbox
     /// caches it ([`dropbox::local_public_path`]).
@@ -285,6 +287,15 @@ pub struct Library {
 impl Library {
     /// Opens the library. See the module docs for the write rules.
     pub fn open(location: LibraryLocation, mode: OpenMode) -> Result<Self> {
+        Self::open_inner(location, mode, None, None)
+    }
+
+    fn open_inner(
+        location: LibraryLocation,
+        mode: OpenMode,
+        mut cache: Option<&mut WriteKeyCache>,
+        expected_file: Option<rbl_core::durable::FileIdentity>,
+    ) -> Result<Self> {
         if mode == OpenMode::ReadWrite {
             if let Some(reason) = write_refusal_reason(
                 location.is_real_install,
@@ -300,6 +311,16 @@ impl Library {
             OpenMode::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         };
 
+        let current_file = match expected_file {
+            Some(file) => {
+                Self::check_writer_file(&location, Some(file), cache.as_deref_mut())?;
+                Some(file)
+            }
+            None if cache.is_some() || mode == OpenMode::ReadOnly => {
+                rbl_core::durable::file_identity_at(&location.master_db).ok()
+            }
+            None => None,
+        };
         let conn = Connection::open_with_flags(&location.master_db, flags)
             .map_err(|e| DbError::Open(format!("{}: {e}", location.master_db.display())))?;
 
@@ -308,6 +329,59 @@ impl Library {
         conn.pragma_update(None, "cipher", "sqlcipher")?;
         conn.pragma_update(None, "legacy", 4)?;
         conn.pragma_update(None, "key", &location.passphrase)?;
+        let using_raw = match (cache.as_deref_mut(), current_file) {
+            (Some(keys), Some(file)) => {
+                let Ok(using_raw) = keys.use_key(&conn, &location, file) else {
+                    drop(conn);
+                    keys.clear();
+                    return Self::open_inner(location, mode, None, current_file);
+                };
+                using_raw
+            }
+            (Some(keys), None) => {
+                keys.clear();
+                false
+            }
+            (None, _) => false,
+        };
+        Self::check_writer_file(&location, current_file, cache.as_deref_mut())?;
+        let opened = Self::finish_open(location.clone(), mode, conn, current_file);
+        Self::check_writer_file(&location, current_file, cache.as_deref_mut())?;
+        if using_raw && matches!(&opened,
+            Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                if error.code == rusqlite::ErrorCode::NotADatabase)
+        {
+            drop(opened);
+            if let Some(cache) = cache {
+                cache.clear();
+            }
+            return Self::open_inner(location, mode, None, current_file);
+        }
+        opened
+    }
+
+    fn check_writer_file(
+        location: &LibraryLocation,
+        file: Option<rbl_core::durable::FileIdentity>,
+        cache: Option<&mut WriteKeyCache>,
+    ) -> Result<()> {
+        if let Some(file) = file {
+            if rbl_core::durable::file_identity_at(&location.master_db).ok() != Some(file) {
+                if let Some(cache) = cache {
+                    cache.clear();
+                }
+                return Err(DbError::WriteRefused(
+                    "The library database changed. Reload the library before editing.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_open(
+        location: LibraryLocation, mode: OpenMode, conn: Connection,
+        opened_file: Option<rbl_core::durable::FileIdentity>,
+    ) -> Result<Self> {
         // Readers use committed snapshots. Writers explicitly require durable
         // journaling rather than depending on a connection's defaults.
         if mode == OpenMode::ReadWrite {
@@ -330,12 +404,17 @@ impl Library {
         }
         let schema = SchemaProbe::probe(&conn)?;
 
-        Ok(Self { conn, mode, location, schema, dropbox: std::sync::OnceLock::new() })
+        Ok(Self { conn, mode, location, opened_file, schema, dropbox: std::sync::OnceLock::new() })
     }
 
     /// Convenience: detect and open the installed library read-only.
     pub fn open_installed_read_only() -> Result<Self> {
         Self::open(detect()?, OpenMode::ReadOnly)
+    }
+
+    /// Identity checked around the fresh open, for publishing a loaded index.
+    pub fn opened_file(&self) -> Option<rbl_core::durable::FileIdentity> {
+        self.opened_file
     }
 
     pub fn schema(&self) -> &SchemaProbe {

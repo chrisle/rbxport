@@ -23,6 +23,9 @@ blowfish = "0.9"
 byteorder = "1"
 cipher = "0.4"
 base64 = "0.22"
+hex = "0.4"
+ring = "0.17"
+zeroize = "1"
 dirs = "5"
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 # Tag reading for import. Default features pull in every format; the library

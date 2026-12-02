@@ -28,10 +28,9 @@ pub struct AppState {
     /// tests run without one.
     history_changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     pub(crate) analysis_write: parking_lot::Mutex<()>,
-    /// How many times an edit has opened the library for writing. Each open
-    /// derives the key again (about 60 ms), so a loop that edits per track
-    /// is measured by this, not by the clock (#794).
+    /// How many times an edit opened a fresh writer (#794).
     writer_opens: std::sync::atomic::AtomicU64,
+    writer_key: parking_lot::Mutex<rbl_db::WriteKeyCache>,
     pub(crate) backup_progress: parking_lot::Mutex<crate::backups::BackupProgress>,
     pub(crate) backup_sizes: parking_lot::Mutex<crate::backup_sizes::SizeCache>,
     inner: RwLock<Inner>,
@@ -258,7 +257,7 @@ struct Inner {
     location: Option<rbl_db::LibraryLocation>,
     /// Opaque confirmation owner; ordinary same-file index refreshes retain it.
     playlist_deletion_session: String,
-    playlist_deletion_file: Option<rbl_core::durable::FileIdentity>,
+    library_file: Option<rbl_core::durable::FileIdentity>,
     read_only: bool,
     db_version: Option<i64>,
     load_ms: u64,
@@ -307,6 +306,7 @@ impl AppState {
             history_changed: std::sync::OnceLock::new(),
             analysis_write: parking_lot::Mutex::new(()),
             writer_opens: std::sync::atomic::AtomicU64::new(0),
+            writer_key: parking_lot::Mutex::new(rbl_db::WriteKeyCache::default()),
             backup_progress: parking_lot::Mutex::new(crate::backups::BackupProgress::default()),
             backup_sizes: parking_lot::Mutex::new(crate::backup_sizes::SizeCache::default()),
             inner: RwLock::new(Inner { next_view_id: 1, generation: 1, ..Inner::default() }),
@@ -396,6 +396,7 @@ impl AppState {
 
     /// Prevent point reads from reopening the file while a restore swaps it.
     pub fn with_closed_reader<T>(&self, work: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
+        self.writer_key.lock().clear();
         let mut reader = self.reader.lock();
         *reader = None;
         work()
@@ -407,7 +408,7 @@ impl AppState {
         let library = inner.library.clone().ok_or_else(|| {
             AppError::new(ErrorKind::NotFound, "The library has not finished loading yet.")
         })?;
-        let context = inner.playlist_deletion_file.as_ref()
+        let context = inner.library_file.as_ref()
             .map(|_| inner.playlist_deletion_session.clone());
         Ok((library, context))
     }
@@ -415,7 +416,7 @@ impl AppState {
     /// Stable only while the loaded master remains the same file/session.
     pub(crate) fn playlist_deletion_context(&self) -> AppResult<String> {
         let inner = self.inner.read();
-        if inner.library.is_none() || inner.playlist_deletion_file.is_none() {
+        if inner.library.is_none() || inner.library_file.is_none() {
             return Err(AppError::internal("The library has not finished loading yet."));
         }
         Ok(inner.playlist_deletion_session.clone())
@@ -426,7 +427,7 @@ impl AppState {
         let file = std::fs::File::open(master).ok()
             .and_then(|file| rbl_core::durable::file_identity(&file).ok());
         let inner = self.inner.read();
-        inner.playlist_deletion_session == context && file.is_some() && file == inner.playlist_deletion_file
+        inner.playlist_deletion_session == context && file.is_some() && file == inner.library_file
             && inner.location.as_ref().is_some_and(|location| location.master_db == master)
     }
 
@@ -517,12 +518,22 @@ impl AppState {
         refresh: impl FnOnce(&rbl_db::Library, T) -> Result<U, rbl_db::DbError>,
     ) -> Result<U, rbl_db::DbError> {
         let started = std::time::Instant::now();
+        let _gate = self.edit_gate.lock();
         let location = self
             .location()
             .map_err(|e| rbl_db::DbError::NotInstalled(e.message))?;
-        let _gate = self.edit_gate.lock();
         if crate::backups::pending(self.backup_dir()) {
+            self.writer_key.lock().clear();
             return Err(rbl_db::DbError::WriteRefused("A library restore is unfinished. Restart the app to recover it before editing.".into()));
+        }
+        let expected_file = self.inner.read().library_file;
+        if expected_file.is_some()
+            && rbl_core::durable::file_identity_at(&location.master_db).ok() != expected_file
+        {
+            self.writer_key.lock().clear();
+            return Err(rbl_db::DbError::WriteRefused(
+                "The library database changed. Reload the library before editing.".into(),
+            ));
         }
         // Grid/analysis edits hold this mutex while intentionally publishing
         // their own journal. Otherwise recover before another edit can change
@@ -532,7 +543,13 @@ impl AppState {
                 .map_err(|e| rbl_db::DbError::WriteRefused(e.to_string()))?;
         }
         let gate_ms = started.elapsed().as_millis();
-        let mut writer = rbl_db::write::Writer::open(location.clone(), self.backup_dir.clone())?;
+        let mut writer = if expected_file.is_some() {
+            rbl_db::write::Writer::open_cached(
+                location, self.backup_dir.clone(), &mut self.writer_key.lock(), expected_file,
+            )?
+        } else {
+            rbl_db::write::Writer::open(location, self.backup_dir.clone())?
+        };
         self.writer_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         writer.disable_automatic_backups();
         let open_ms = started.elapsed().as_millis();
@@ -593,14 +610,33 @@ impl AppState {
         outcome
     }
 
+    pub fn set_library_from_db(
+        &self, library: Library, read_only: bool, load_ms: u64, db: &rbl_db::Library,
+    ) -> AppResult<()> {
+        self.publish_library(
+            library, read_only, db.schema().db_version, load_ms, db.location().clone(), db.opened_file(),
+        )
+    }
+
+    #[cfg(test)]
     pub fn set_library(
-        &self,
-        library: Library,
-        read_only: bool,
-        db_version: Option<i64>,
-        load_ms: u64,
+        &self, library: Library, read_only: bool, db_version: Option<i64>, load_ms: u64,
         location: rbl_db::LibraryLocation,
     ) {
+        let file = rbl_core::durable::file_identity_at(&location.master_db).ok();
+        assert!(self.publish_library(library, read_only, db_version, load_ms, location, file).is_ok());
+    }
+
+    fn publish_library(
+        &self, library: Library, read_only: bool, db_version: Option<i64>, load_ms: u64,
+        location: rbl_db::LibraryLocation, file_identity: Option<rbl_core::durable::FileIdentity>,
+    ) -> AppResult<()> {
+        let _gate = self.edit_gate.lock();
+        if file_identity.is_some()
+            && rbl_core::durable::file_identity_at(&location.master_db).ok() != file_identity
+        {
+            return Err(AppError::internal("The library database changed while loading. Reload the library before editing."));
+        }
         // The reader is a handle to wherever the previous library was. Dropped
         // before `inner` is taken: `read_db` holds the reader while it opens,
         // and opening reads `inner`, so taking them the other way round here
@@ -610,15 +646,14 @@ impl AppState {
         // readers take these locks in the same order, without file IO.
         // A replacement at the same pathname must not inherit an old prompt.
         // A valid replacement simply requires confirmation again.
-        let file_identity = std::fs::File::open(&location.master_db).ok()
-            .and_then(|file| rbl_core::durable::file_identity(&file).ok());
+        self.writer_key.lock().retain_for(&location, file_identity);
         let mut fresh = self.fresh_analysis.lock();
         let mut inner = self.inner.write();
         let same_master = inner.location.as_ref().is_some_and(|old| old.master_db == location.master_db);
-        if !same_master || file_identity.is_none() || inner.playlist_deletion_file != file_identity {
+        if !same_master || file_identity.is_none() || inner.library_file != file_identity {
             inner.playlist_deletion_session = uuid::Uuid::new_v4().to_string();
         }
-        inner.playlist_deletion_file = file_identity;
+        inner.library_file = file_identity;
         // A same-master analysis that landed after this index read stays;
         // another master can reuse the ID but never its pending association.
         fresh.retain(|track, _| same_master
@@ -651,6 +686,7 @@ impl AppState {
         if let Some(session) = inner.link.as_ref() {
             session.analysis_changed();
         }
+        Ok(())
     }
 
     /// A track's share-relative analysis `.DAT`, empty when it has none: the
@@ -1329,6 +1365,51 @@ mod edit_refresh_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::commands::{refresh_after_edit, Touched};
+
+    #[test]
+    fn a_cached_writer_refuses_to_edit_a_replaced_library_until_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(&dir.path().join("active"), Default::default()).unwrap();
+        let incoming = rbl_db::fixture::build(&dir.path().join("incoming"), Default::default()).unwrap();
+        let state = AppState::with_backups(dir.path().join("backups"));
+        let load = || {
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            state.set_library_from_db(rbl_index::load(&db).unwrap().0, false, 0, &db).unwrap();
+        };
+        let saved_rating = || {
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            db.connection().query_row(
+                "SELECT Rating FROM djmdContent WHERE ID=?1",
+                [rbl_db::fixture::track_id(0)],
+                |row| row.get::<_, i64>(0),
+            ).unwrap()
+        };
+        load();
+        let track = rbl_db::fixture::track_id(0);
+        state.write(|writer| writer.set_rating(&track, 2)).unwrap();
+        assert_ne!(saved_rating(), 0);
+        assert_eq!(state.writer_opens(), 1);
+
+        let reader = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let stale_index = rbl_index::load(&reader).unwrap().0;
+        let stale_owner = reader.opened_file();
+        assert!(stale_owner.is_some());
+        drop(reader);
+        std::fs::rename(&location.master_db, location.master_db.with_extension("old")).unwrap();
+        std::fs::copy(&incoming.master_db, &location.master_db).unwrap();
+        assert!(state.publish_library(stale_index, false, None, 0, location.clone(), stale_owner).is_err());
+        assert!(matches!(
+            state.write(|writer| writer.set_rating(&track, 3)),
+            Err(rbl_db::DbError::WriteRefused(_)),
+        ));
+        assert_eq!(state.writer_opens(), 1);
+        assert_eq!(saved_rating(), 0);
+
+        load();
+        state.write(|writer| writer.set_rating(&track, 3)).unwrap();
+        assert_ne!(saved_rating(), 0);
+        assert_eq!(state.writer_opens(), 2);
+    }
 
     #[test]
     fn small_edits_refresh_and_persist() {

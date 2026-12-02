@@ -1089,7 +1089,8 @@ pub(crate) fn refresh_after_edit(state: &AppState, db: &rbl_db::Library, touched
             let started = std::time::Instant::now();
             let (library, _) = rbl_index::load(db)?;
             let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            state.set_library(library, rbl_db::is_rekordbox_running(), db.schema().db_version, load_ms, db.location().clone());
+            state.set_library_from_db(library, rbl_db::is_rekordbox_running(), load_ms, db)
+                .map_err(|e| rbl_db::DbError::Open(e.message))?;
             Ok(state.summary().3)
         }
         touched => {
@@ -1133,14 +1134,12 @@ pub(crate) async fn reload<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: A
     let generation = blocking("reload", move || {
         let _gate = state.edit_gate.lock();
         let db = state.open_read_only().map_err(write_error)?;
-        let db_version = db.schema().db_version;
-        let location = db.location().clone();
         let started = std::time::Instant::now();
         let (library, _) = rbl_index::load(&db)
             .map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
         let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let read_only = rbl_db::is_rekordbox_running();
-        state.set_library(library, read_only, db_version, load_ms, location);
+        state.set_library_from_db(library, read_only, load_ms, &db)?;
         Ok(state.summary().3)
     })
     .await?;

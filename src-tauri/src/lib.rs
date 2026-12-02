@@ -115,7 +115,6 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                     return;
                 }
                 let db_version = db.schema().db_version;
-                let location = db.location().clone();
                 let master_db = db.location().master_db.clone();
                 // Reading 38,681 rows out of SQLCipher is 543 ms of the 680 ms
                 // a start costs, and none of it gets faster — the work is the
@@ -149,16 +148,23 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                         tracing::debug!(tracks = library.len(), load_ms, "library from cache");
                         let read_only = rbl_db::is_rekordbox_running();
-                        app.state::<Arc<AppState>>().set_library(
-                            library, read_only, db_version, load_ms, location,
-                        );
+                        if let Err(e) = app.state::<Arc<AppState>>()
+                            .set_library_from_db(library, read_only, load_ms, &db)
+                        {
+                            report_problem(&app, dto::LibraryProblemDto::Failed { message: e.message });
+                            return;
+                        }
                         let _ = tauri::Emitter::emit(&app, "library:ready", ());
                         return;
                     }
                 }
                 // A second read-only handle allows cues to overlap metadata.
                 // Failure falls back to the single-connection loader.
-                let cue_reader = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).ok();
+                let cue_reader = db.opened_file().and_then(|owner| {
+                    rbl_db::Library::open(db.location().clone(), rbl_db::OpenMode::ReadOnly)
+                        .ok()
+                        .filter(|cue_reader| cue_reader.opened_file() == Some(owner))
+                });
                 match rbl_index::load_with_cue_reader(&db, cue_reader) {
                     Ok((library, stats)) => {
                         let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -172,8 +178,12 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                         // Writes are gated on rekordbox not running, which we
                         // re-check per transaction; the banner reflects it now.
                         let read_only = rbl_db::is_rekordbox_running();
-                        app.state::<Arc<AppState>>()
-                            .set_library(library, read_only, db_version, load_ms, location);
+                        if let Err(e) = app.state::<Arc<AppState>>()
+                            .set_library_from_db(library, read_only, load_ms, &db)
+                        {
+                            report_problem(&app, dto::LibraryProblemDto::Failed { message: e.message });
+                            return;
+                        }
                         let _ = tauri::Emitter::emit(&app, "library:ready", ());
 
                         // Written after the interface is live, and only if the

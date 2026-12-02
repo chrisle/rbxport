@@ -4017,10 +4017,12 @@ dependencies = [
  "byteorder",
  "cipher",
  "dirs 5.0.1",
+ "hex",
  "image",
  "lofty",
  "rbl-anlz",
  "rbl-core",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4030,6 +4032,7 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -1029,7 +1029,21 @@ impl Writer {
     /// Fails if rekordbox is running, or if this is the real library under
     /// `RBXPORT_TEST` — both enforced by [`Library::open`].
     pub fn open(location: crate::LibraryLocation, backup_dir: impl Into<PathBuf>) -> Result<Self> {
-        let library = Library::open(location, OpenMode::ReadWrite)?;
+        Self::with_library(Library::open(location, OpenMode::ReadWrite)?, backup_dir)
+    }
+
+    /// Opens a fresh guarded connection, reusing only the encryption key.
+    pub fn open_cached(
+        location: crate::LibraryLocation,
+        backup_dir: impl Into<PathBuf>,
+        cache: &mut crate::WriteKeyCache,
+        expected_file: Option<rbl_core::durable::FileIdentity>,
+    ) -> Result<Self> {
+        let library = Library::open_inner(location, OpenMode::ReadWrite, Some(cache), expected_file)?;
+        Self::with_library(library, backup_dir)
+    }
+
+    fn with_library(library: Library, backup_dir: impl Into<PathBuf>) -> Result<Self> {
         if let crate::SchemaSupport::Degraded { missing } = &library.schema().support {
             return Err(DbError::WriteRefused(format!(
                 "the schema is missing {}; writes are disabled rather than guessed",
