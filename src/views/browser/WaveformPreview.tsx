@@ -213,7 +213,7 @@ export const WaveformPreview = memo(function WaveformPreview({
       // default, as rekordbox's row preview does.
       const badges = hotCues.map(([letter, at, colour, loop]) =>
         [letter, at, hotCueColour(colour, letter, loop === true, hotCueColor)] as const);
-      drawPreviewMemoryCues(ctx, memoryCues ?? [], durationSec * 1000, canvas.width, dpr, memoryCueColours, device);
+      drawPreviewMemoryCues(ctx, memoryCues ?? [], durationSec * 1000, canvas.width, dpr, memoryCueColours, device ? badges : undefined);
       drawPreviewCues(ctx, badges, durationSec * 1000, canvas.width, dpr);
     };
 

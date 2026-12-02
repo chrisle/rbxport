@@ -2,14 +2,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { Backend, WaveformKind } from "@/ipc/types";
+import type { Backend, RowDto, ViewSpec, WaveformKind } from "@/ipc/types";
 
 let root: Root;
 let host: HTMLDivElement;
 let drawn: number | null;
 let drawnHeight: number | null;
 let letters: string[];
-let memoryMarkers: number;
+let memoryTriangles: Array<Array<[number, number]>>;
+let hotBadges: Array<[number, number, number, number]>;
 let renderedHeights: number[];
 let showHeights: (heights: readonly number[]) => void;
 interface MarkerFixture {
@@ -39,7 +40,9 @@ beforeEach(async () => {
   drawn = null;
   drawnHeight = null;
   letters = [];
-  memoryMarkers = 0;
+  memoryTriangles = [];
+  hotBadges = [];
+  let path: Array<[number, number]> = [];
   renderedHeights = [];
   read.mockReset().mockImplementation((_id, kind) => Promise.resolve(new Uint8Array([kind === "bands" ? 11 : 22])));
   const bitmaps = new WeakMap<HTMLCanvasElement, number>();
@@ -54,18 +57,23 @@ beforeEach(async () => {
     },
   }));
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-    clearRect: () => { drawn = null; letters = []; memoryMarkers = 0; },
+    clearRect: () => {
+      drawn = null;
+      letters = [];
+      memoryTriangles = [];
+      hotBadges = [];
+    },
     drawImage: (bitmap: HTMLCanvasElement) => {
       drawn = bitmaps.get(bitmap)!;
       drawnHeight = heights.get(bitmap)!;
     },
-    fillRect: vi.fn(),
+    fillRect: (x: number, y: number, w: number, h: number) => { hotBadges.push([x, y, w, h]); },
     fillText: (letter: string) => { letters.push(letter); },
-    beginPath: vi.fn(),
-    moveTo: vi.fn(),
-    lineTo: vi.fn(),
+    beginPath: () => { path = []; },
+    moveTo: (x: number, y: number) => { path.push([x, y]); },
+    lineTo: (x: number, y: number) => { path.push([x, y]); },
     closePath: vi.fn(),
-    fill: () => { memoryMarkers++; },
+    fill: () => { memoryTriangles.push(path); },
   } as unknown as CanvasRenderingContext2D);
   const { __setBackend } = await import("@/ipc/client");
   __setBackend({ trackWaveform: read, onAnalysisChanged: (listener: (id: string) => void) => { changed = listener; return () => {}; } } as unknown as Backend);
@@ -84,7 +92,10 @@ beforeEach(async () => {
       {sizes.map((height, i) => <WaveformPreview key={i} trackId="same-source" width={120} height={height} hotCues={[]} durationSec={300} />)}
     </PreferencesProvider>,
   ));
-  showMarkers = (id, letter, { device = true, enabled = true, duration = 300, memoryPositions = [4_000], startupCache = false } = {}) => act(() => root.render(
+  showMarkers = (id, letter, {
+    device = true, enabled = true, duration = 300,
+    memoryPositions = [4_000], startupCache = false,
+  } = {}) => act(() => root.render(
     <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES,
       view: { ...DEFAULT_PREFERENCES.view, waveformColor: "rgb" } }, update: vi.fn(), reset: vi.fn() }}>
       <WaveformPreview trackId={id} width={120} height={20} device={device} durationSec={duration} startupCache={startupCache}
@@ -93,7 +104,7 @@ beforeEach(async () => {
   ));
 });
 afterEach(() => {
-  act(() => root.unmount()); resetBackend(); vi.doUnmock("@/canvas"); vi.restoreAllMocks(); vi.useRealTimers();
+  act(() => root.unmount()); resetBackend(); vi.doUnmock("@/canvas"); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers();
 });
 
 it.each(["empty", "rejected"] as const)("clears the previous palette while its replacement waits and after %s", async result => {
@@ -123,7 +134,7 @@ it.each(["empty", "rejected"] as const)("draws device cue markers without a bitm
   await drain();
   expect(drawn).toBeNull();
   expect(letters).toEqual(["A"]);
-  expect(memoryMarkers).toBe(1);
+  expect(memoryTriangles.length).toBe(1);
 });
 
 it("preserves only the current device row's markers and respects the preference and duration", async () => {
@@ -136,53 +147,104 @@ it("preserves only the current device row's markers and respects the preference 
   await drain();
   pending.resolve(new Uint8Array()); await drain();
   expect(letters).toEqual(["B"]);
-  expect(memoryMarkers).toBe(1);
+  expect(memoryTriangles.length).toBe(1);
 
   read.mockResolvedValueOnce(new Uint8Array());
   showMarkers("next-device", "B", { enabled: false }); await drain();
   expect(letters).toEqual([]);
-  expect(memoryMarkers).toBe(0);
+  expect(memoryTriangles.length).toBe(0);
 
   for (const [id, fixture] of [["collection", { device: false }], ["unknown-length", { duration: 0 }],
     ["restored-device", { startupCache: true }]] as const) {
     read.mockResolvedValueOnce(new Uint8Array());
     showMarkers(id, "C", fixture); await drain();
     expect(letters).toEqual([]);
-    expect(memoryMarkers).toBe(0);
+    expect(memoryTriangles.length).toBe(0);
   }
 });
 
-it("shows a memory cue in the final fractional second of a USB preview", async () => {
-  const fixture = { duration: 4, memoryPositions: [4_250, 5_000] };
+it("puts a fractional USB memory cue inside the preview edge", async () => {
   read.mockResolvedValueOnce(new Uint8Array());
-  showMarkers("fractional-usb", "A", fixture);
+  showMarkers("fractional-usb", "A", { duration: 4, memoryPositions: [4_250] });
   await drain();
   expect(drawn).toBeNull();
-  expect(memoryMarkers).toBe(1);
+  expect(memoryTriangles).toEqual([[[114, 0], [120, 0], [117, 4]]]);
+});
 
-  showMarkers("fractional-collection", "A", { ...fixture, device: false });
+it("rejects the next full second and keeps the collection duration bound", async () => {
+  read.mockResolvedValueOnce(new Uint8Array());
+  showMarkers("next-full-usb-second", "A", { duration: 4, memoryPositions: [5_000] });
+  await drain();
+  expect(letters).toEqual(["A"]);
+  expect(memoryTriangles).toEqual([]);
+
+  showMarkers("fractional-collection", "A", { device: false, duration: 4, memoryPositions: [4_250] });
   await drain();
   expect(drawn).not.toBeNull();
-  expect(memoryMarkers).toBe(0);
+  expect(memoryTriangles).toEqual([]);
 });
+
+it.each([["deviceLibrary", 1], ["oneLibrary", 2]] as const)(
+  "keeps both markers visible through the normal %s playlist preview", async (format, dpr) => {
+    const { createMockBackend } = await import("@/ipc/backend-mock");
+    const { __setBackend } = await import("@/ipc/client");
+    const { PreferencesProvider } = await import("@/store/usePreferences");
+    const { DEFAULT_PREFERENCES } = await import("@/lib/preferences");
+    const { TrackTable } = await import("./TrackTable");
+    const source = { path: "/generated-stick", format, trackId: 42 };
+    const spec: ViewSpec = { source: { kind: "device", path: source.path, format, playlist: "18" },
+      sort: "trackNo", descending: false, query: "" };
+    const row: RowDto = {
+      id: "file:/generated-stick/short.wav", trackNo: 1, title: "Fractional cue fixture",
+      artist: "", album: "", genre: "", label: "", key: "", comment: "", bpmX100: 0,
+      durationSec: 4, rating: 0, analysed: 1, dateAdded: "", releaseDate: "", artworkHue: 0,
+      hasArtwork: false, hotCues: [["A", 3_950, null]], memoryCues: [4_250], deviceSource: source,
+    };
+    const openView = vi.fn(async () => ({ viewId: 42, len: 1, gen: 1 }));
+    const fetchRows = vi.fn(async () => [row]);
+    __setBackend({ ...createMockBackend({ trackCount: 1, latencyMs: 0 }), openView, fetchRows, trackWaveform: read });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1200);
+    vi.stubGlobal("devicePixelRatio", dpr);
+    read.mockResolvedValue(new Uint8Array());
+    const noop = () => {};
+    act(() => root.render(
+      <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view,
+        waveformColor: "rgb", browseLineSpace: 0, previewCueMarkers: true } }, update: noop, reset: noop }}>
+        <TrackTable spec={spec} onSortChange={noop} title="USB playlist" query="" onQueryChange={noop}
+          columns={[{ key: "preview", label: "Preview", width: 126, sortable: false }]}
+          onColumnMove={noop} onColumnResize={noop} onColumnToggle={noop} onColumnAutoSize={noop}
+          onColumnAutoSizeAll={noop} libraryGeneration={0} />
+      </PreferencesProvider>,
+    ));
+    await drain(); await drain(); await drain();
+    expect(openView).toHaveBeenCalledWith(spec);
+    expect(fetchRows).toHaveBeenCalled();
+    expect(host.querySelector<HTMLCanvasElement>("[data-preview-wave]")?.height).toBe(12 * dpr);
+    expect(drawn).toBeNull();
+    expect(letters).toEqual(["A"]);
+    expect(hotBadges).toEqual([[113 * dpr, 0, 7 * dpr, 7 * dpr]]);
+    expect(memoryTriangles).toEqual([[[114 * dpr, 7 * dpr], [120 * dpr, 7 * dpr], [117 * dpr, 11 * dpr]]]);
+  },
+);
 
 it("replaces and clears marker-only pixels before a same-key waveform read settles", async () => {
   const pending = deferred(); read.mockReturnValueOnce(pending.promise);
   showMarkers("pending-device", "A"); await drain();
   expect(drawn).toBeNull();
   expect(letters).toEqual(["A"]);
-  expect(memoryMarkers).toBe(1);
+  expect(memoryTriangles.length).toBe(1);
 
   showMarkers("pending-device", "B"); await drain();
   expect(letters).toEqual(["B"]);
   showMarkers("pending-device", "B", { enabled: false }); await drain();
   expect(letters).toEqual([]);
-  expect(memoryMarkers).toBe(0);
+  expect(memoryTriangles.length).toBe(0);
   expect(read).toHaveBeenCalledTimes(1);
 
   pending.resolve(new Uint8Array()); await drain();
   expect(letters).toEqual([]);
-  expect(memoryMarkers).toBe(0);
+  expect(memoryTriangles.length).toBe(0);
 });
 
 it("clears a completed same-format miss and can reuse the unaffected palette", async () => {
