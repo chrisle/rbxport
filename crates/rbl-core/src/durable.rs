@@ -73,32 +73,57 @@ fn flush_with(file: &std::fs::File, full: impl FnOnce(&std::fs::File) -> std::io
     }
 }
 
-/// `plain` (`fsync`) until it is not interrupted, failing on its error, then
-/// `full` (`F_FULLFSYNC`); see [`flush`].
+/// `fsync`, then `F_FULLFSYNC`; after a [`DriveBarrier::Missing`] barrier a
+/// second `fsync`, whose error is kept. See [`flush`].
 #[cfg(target_vendor = "apple")]
 fn apple_flush(
     mut plain: impl FnMut() -> rustix::io::Result<()>,
     full: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    rustix::io::retry_on_intr(&mut plain).map_err(std::io::Error::from)?;
-    finish_apple_flush(full(), plain)
-}
-
-#[cfg(target_vendor = "apple")]
-fn finish_apple_flush(
-    full: std::io::Result<()>,
-    plain: impl FnMut() -> rustix::io::Result<()>,
-) -> std::io::Result<()> {
-    match full {
-        Err(error) if unsupported(&error) || barrier_rejected(&error) => {
-            rustix::io::retry_on_intr(plain).map_err(std::io::Error::from)
-        }
-        other => other,
+    match full_sync_after_fsync(&mut plain, full)? {
+        DriveBarrier::Done => Ok(()),
+        DriveBarrier::Missing => rustix::io::retry_on_intr(plain).map_err(std::io::Error::from),
     }
 }
 
-/// EIO from `F_FULLFSYNC`, which [`apple_flush`] only asks for after a
-/// successful `fsync`: the drive rejected the cache flush; see [`flush`].
+/// What [`full_sync_after_fsync`] got from `F_FULLFSYNC`.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriveBarrier {
+    /// The drive cache was flushed.
+    Done,
+    /// The data reached the device but the drive-cache barrier did not
+    /// happen: `F_FULLFSYNC` is unsupported, or the drive rejected the cache
+    /// flush (EIO after a successful `fsync`, #525).
+    Missing,
+}
+
+/// The one place the Apple drive-cache barrier rule lives; every
+/// `F_FULLFSYNC` that may treat EIO as a missing barrier goes through here.
+///
+/// `plain` (`fsync` of the file) runs first, retried on EINTR, and **any**
+/// error from it fails, EIO included: that is the data not reaching the
+/// device. Only then is `full` (`F_FULLFSYNC` of the same file) asked. With
+/// the file's data already written by that `fsync`, an EIO from `full` can
+/// only be the drive rejecting the cache flush (see [`flush`] for the kernel
+/// FAT driver path), so it is [`DriveBarrier::Missing`], as ENOTSUP is.
+/// Every other `full` error (ENXIO, EBUSY, ...) is returned unchanged.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn full_sync_after_fsync(
+    plain: impl FnMut() -> rustix::io::Result<()>,
+    full: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<DriveBarrier> {
+    rustix::io::retry_on_intr(plain).map_err(std::io::Error::from)?;
+    match full() {
+        Ok(()) => Ok(DriveBarrier::Done),
+        Err(error) if unsupported(&error) || barrier_rejected(&error) => Ok(DriveBarrier::Missing),
+        Err(error) => Err(error),
+    }
+}
+
+/// EIO, read as a rejected drive-cache flush. Only meaningful for an
+/// `F_FULLFSYNC` that [`full_sync_after_fsync`] asked after a successful
+/// `fsync`; never call it on any other error.
 #[cfg(target_vendor = "apple")]
 fn barrier_rejected(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
@@ -1769,8 +1794,8 @@ mod tests {
     #[test]
     fn interrupted_plain_flush_retries_after_unsupported_full_flush() {
         use rustix::io::Errno;
-        let mut results = [Err(Errno::INTR), Ok(())].into_iter();
-        finish_apple_flush(Err(std::io::Error::from_raw_os_error(45)), || results.next().unwrap()).unwrap();
+        let mut results = [Ok(()), Err(Errno::INTR), Ok(())].into_iter();
+        apple_flush(|| results.next().unwrap(), || Err(os_error(45))).unwrap();
         assert!(results.next().is_none());
     }
 
@@ -1778,9 +1803,10 @@ mod tests {
     #[test]
     fn interrupted_plain_flush_keeps_a_later_io_error() {
         use rustix::io::Errno;
-        let mut results = [Err(Errno::INTR), Err(Errno::IO)].into_iter();
-        let result = finish_apple_flush(Err(std::io::Error::from_raw_os_error(45)), || results.next().unwrap());
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(Errno::IO.raw_os_error()));
+        let mut results = [Ok(()), Err(Errno::INTR), Err(Errno::IO)].into_iter();
+        let result = apple_flush(|| results.next().unwrap(), || Err(os_error(45)));
+        let code = Errno::IO.raw_os_error();
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
         assert!(results.next().is_none());
     }
 
