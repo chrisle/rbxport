@@ -130,6 +130,58 @@ test("LINK bridge and protocol changes run the owning crate units and desktop LI
   }
 });
 
+test("USB exporter changes run their database, device, and app caller units", () => {
+  const usbMetadata = structuredClone(metadata);
+  for (const [name, dependencies] of [
+    ["rbl-db", []],
+    ["rbl-export", []],
+    ["rbl-devices", ["rbl-export"]],
+    ["rbl-link", ["rbl-db"]],
+  ]) {
+    usbMetadata.workspace_members.push(name);
+    usbMetadata.packages.push({
+      id: name, name, manifest_path: `/repo/crates/${name}/Cargo.toml`,
+      dependencies: dependencies.map(name => ({ name })),
+    });
+  }
+  usbMetadata.packages[0].dependencies.push({ name: "rbl-db" }, { name: "rbl-devices" });
+  const exporter = { status: "M", path: "crates/rbl-export/src/lib.rs" };
+  const reconcile = { status: "M", path: "crates/rbl-export/src/reconcile.rs" };
+  const metadataRead = { status: "M", path: "crates/rbl-db/src/export_info.rs" };
+  const app = { status: "M", path: "src-tauri/src/commands.rs" };
+  const preview = { status: "M", path: "src/views/browser/WaveformPreview.tsx" };
+  const scoped = [
+    "analysis::tests::analysing_a_fixture_track_writes_its_files_and_registers_them", "analysis::tests::usb_source_",
+    "commands::tests::", "device_library::",
+    "device_settings::tests::", "grid::tests::device::", "usb_import::",
+  ];
+  const owning = ["rbl-devices", "rbl-export"];
+  const relatedChanges = [exporter, reconcile, metadataRead, app, preview];
+  assert.deepEqual(rustUnitPlan(usbMetadata, [exporter]), { passes: [
+    { packages: owning }, { scopes: scoped },
+  ] });
+  const combined = rustUnitPlan(usbMetadata, relatedChanges);
+  assert.deepEqual(combined, { passes: [
+    { packages: ["rbl-db", ...owning] }, { scopes: scoped },
+  ] });
+  assert.deepEqual(commands(combined), [
+    ["test", "--locked", "-p", "rbl-db", "-p", "rbl-devices", "-p", "rbl-export", "--lib", "--bins"],
+    ["test", "--locked", "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", ...scoped],
+  ]);
+  assert.deepEqual(rustUnitPlan(usbMetadata, [exporter, metadataRead]), {
+    packages: ["rbl-db", ...owning, "rbl-link", "rbxport"],
+  });
+  assert.deepEqual(rustUnitPlan(usbMetadata, [...relatedChanges, { status: "M", path: "Cargo.lock" }]), {
+    packages: null,
+  });
+  assert.deepEqual(rustUnitPlan(usbMetadata, [...relatedChanges, { status: "M", path: "src-tauri/src/state.rs" }]), {
+    packages: ["rbl-db", ...owning, "rbl-link", "rbxport"],
+  });
+  assert.deepEqual(rustUnitPlan(usbMetadata, [{ ...exporter, status: "D" }]), {
+    packages: [...owning, "rbxport"],
+  });
+});
+
 test("NUL-delimited name status preserves paths and rejects ambiguous records", () => {
   assert.deepEqual(readNameStatus("M\0src-tauri/src/analysis.rs\0D\0path with spaces\nnext.rs\0"), [
     { status: "M", path: analysis },

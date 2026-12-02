@@ -68,6 +68,35 @@ function linkUnitPlan(changes) {
   ] };
 }
 
+function usbExportUnitPlan(changes) {
+  const sourcePaths = changes.filter(({ path }) => !isCompanionPath(path));
+  const exporterFiles = ["crates/rbl-export/src/lib.rs", "crates/rbl-export/src/reconcile.rs"];
+  const metadataFile = "crates/rbl-db/src/export_info.rs";
+  const commandsFile = "src-tauri/src/commands.rs";
+  const supportedFiles = [...exporterFiles, metadataFile, commandsFile];
+  const hasPath = path => sourcePaths.some(change => change.path === path);
+  const hasExportMetadata = hasPath(metadataFile);
+  // A mixed edit only qualifies when it changes both sides of the device
+  // export call. Unknown modules, manifests, deletes and moves use the
+  // normal affected-package plan.
+  if (!exporterFiles.some(hasPath) || hasExportMetadata !== hasPath(commandsFile)
+      || sourcePaths.some(({ status, path }) => status !== "M" || !supportedFiles.includes(path))) return null;
+
+  const packages = hasExportMetadata ? ["rbl-db", "rbl-devices", "rbl-export"] : ["rbl-devices", "rbl-export"];
+  return { passes: [
+    { packages },
+    { scopes: [
+      "analysis::tests::analysing_a_fixture_track_writes_its_files_and_registers_them",
+      "analysis::tests::usb_source_",
+      "commands::tests::",
+      "device_library::",
+      "device_settings::tests::",
+      "grid::tests::device::",
+      "usb_import::",
+    ] },
+  ] };
+}
+
 function isCompanionPath(path) {
   return /^(README|CONTRIBUTING)\.md$/.test(path)
     || /^docs\/.+\.md$/.test(path)
@@ -95,8 +124,8 @@ export function readNameStatus(input) {
 export function rustUnitPlan(metadata, changes) {
   const scopes = new Set();
   const packages = affectedRustPackages(metadata, changes.map(({ path }) => path), { unitOnly: true });
-  const linkPlan = linkUnitPlan(changes);
-  if (linkPlan && linkPlan.passes[0].packages.every(pkg => packages?.includes(pkg))) return linkPlan;
+  const focused = linkUnitPlan(changes) ?? usbExportUnitPlan(changes);
+  if (focused && focused.passes[0].packages.every(pkg => packages?.includes(pkg))) return focused;
   if (packages?.length === 1 && packages[0] === "rbxport") {
     for (const { status, path } of changes) {
       if (isCompanionPath(path)) continue;
