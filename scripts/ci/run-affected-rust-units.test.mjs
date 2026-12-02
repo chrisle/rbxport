@@ -111,6 +111,21 @@ test("LINK bridge and protocol changes run the owning crate units and desktop LI
     { packages: ["rbl-db", "rbl-dbserver", "rbl-link"] },
     { scopes: ["link::"] },
   ] });
+  const previewChanges = [
+    { status: "M", path: "crates/rbl-link/src/blobs.rs" },
+    { status: "M", path: "crates/rbl-link/src/catalog.rs" },
+  ];
+  const preview = rustUnitPlan(linkMetadata, previewChanges);
+  assert.deepEqual(commands(preview), [
+    ["test", "--locked", "-p", "rbl-link", "--lib", "--bins"],
+    ["test", "--locked", "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", "link::"],
+  ]);
+  assert.deepEqual(rustUnitPlan(linkMetadata, [
+    ...previewChanges, { status: "M", path: "crates/rbl-link/src/peer.rs" },
+  ]), { packages: ["rbl-link", "rbxport"] });
+  const addedConsumer = structuredClone(linkMetadata);
+  addedConsumer.packages.find(pkg => pkg.name === "rbl-export").dependencies.push({ name: "rbl-link" });
+  assert.deepEqual(rustUnitPlan(addedConsumer, previewChanges), { packages: ["rbl-export", "rbl-link", "rbxport"] });
   assert.deepEqual(commands(focused), [
     ["test", "--locked", "-p", "rbl-db", "-p", "rbl-dbserver", "-p", "rbl-link", "--lib", "--bins"],
     ["test", "--locked", "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", "link::"],
