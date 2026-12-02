@@ -133,10 +133,12 @@ fn validate_references(
 /// Use `OneLibrary` IDs for paired recordings. A legacy track with no strong
 /// pairing keeps its old ID and goes through the ordinary first-sync checks.
 /// If a strong pair already claimed that ID, a demonstrably distinct legacy
-/// recording must move to a free ID instead of overwriting that `OneLibrary` row.
+/// recording must move to a free ID. Do the same for independent recordings
+/// whose complete owner records and distinct audio establish a disjoint pair.
 pub(super) fn align(
     snapshot: &mut Snapshot,
     root: &Path,
+    db_id: u64,
     legacy_history: &mut [ReadHistory],
     one_history: &[ReadHistory],
 ) -> Result<()> {
@@ -156,8 +158,8 @@ pub(super) fn align(
     let legacy_owners = owners(&snapshot.legacy_identity, &legacy_ids);
     let one_owners = owners(&snapshot.identity, &one_ids);
     let mut pairs: BTreeMap<u32, u32> = legacy_owners
-        .into_iter()
-        .filter_map(|(owner, legacy)| Some((legacy?, one_owners.get(&owner).copied().flatten()?)))
+        .iter()
+        .filter_map(|(owner, legacy)| Some(((*legacy)?, one_owners.get(owner).copied().flatten()?)))
         .collect();
     let mut claimed: BTreeSet<u32> = pairs.values().copied().collect();
 
@@ -198,15 +200,32 @@ pub(super) fn align(
         .copied()
         .max()
         .unwrap_or(0);
+    let distinct_recordings = |classic: &super::Track, plus: &super::Track| {
+        let Some(classic_owner) = snapshot.legacy_identity.get(&classic.id) else { return false };
+        let Some(plus_owner) = snapshot.identity.get(&plus.id) else { return false };
+        // Both catalogs must identify distinct recordings from the selected
+        // master, with neither recording present or ambiguous in the sibling.
+        if db_id == 0 || classic_owner.0 != db_id || plus_owner.0 != db_id
+            || legacy_owners.get(classic_owner) != Some(&Some(classic.id))
+            || one_owners.get(plus_owner) != Some(&Some(plus.id))
+            || one_owners.contains_key(classic_owner)
+            || legacy_owners.contains_key(plus_owner)
+        {
+            return false;
+        }
+        let Some(classic_file) = crate::existing_audio_file(root, &classic.path) else { return false };
+        let Some(plus_file) = crate::existing_audio_file(root, &plus.path) else { return false };
+        rbl_core::durable::same_root(&classic_file, &plus_file).is_ok_and(|same| !same)
+    };
     for track in &legacy.tracks {
-        if pairs.contains_key(&track.id) || !claimed.contains(&track.id) {
+        if pairs.contains_key(&track.id) {
             continue;
         }
-        if !one_tracks.get(&track.id).is_some_and(|other| {
-            snapshot
-                .track_identity_conflict(track, other, Some(root))
-                .is_some()
-        }) {
+        let Some(other) = one_tracks.get(&track.id) else { continue };
+        if !claimed.contains(&track.id) && !distinct_recordings(track, other) {
+            continue;
+        }
+        if snapshot.track_identity_conflict(track, other, Some(root)).is_none() {
             return Err(ExportError::Conflict(format!("The USB's two libraries cannot uniquely identify Device Library track {}. Reconcile the two device libraries in rekordbox before syncing again.", track.id)));
         }
         next = next.checked_add(1).ok_or_else(|| {
@@ -299,7 +318,7 @@ mod tests {
             identity: BTreeMap::from([(44, (42, 101)), (95, (42, 102))]),
             ..Default::default()
         };
-        align(&mut snapshot, root.path(), &mut [], &[]).unwrap();
+        align(&mut snapshot, root.path(), 42, &mut [], &[]).unwrap();
         let merged = snapshot.merged_library().unwrap();
         assert_eq!(merged.tracks, snapshot.one.as_ref().unwrap().tracks);
         assert_eq!(snapshot.legacy_track_id(1), 44);
@@ -348,7 +367,7 @@ mod tests {
             ..Default::default()
         }];
         let verify_first_sync = |snapshot: &mut Snapshot| {
-            align(snapshot, root.path(), &mut [], &[])?;
+            align(snapshot, root.path(), 42, &mut [], &[])?;
             let rewritten = crate::reconcile::rewritten(None, snapshot, None, &selected, &[], 42);
             snapshot.check_baseline_except_at(None, 42, &rewritten, Some(root.path()))
         };
@@ -439,7 +458,7 @@ mod tests {
 
         let mut unknown = snapshot.clone();
         unknown.legacy_identity.remove(&1);
-        assert!(align(&mut unknown, root.path(), &mut [], &[])
+        assert!(align(&mut unknown, root.path(), 42, &mut [], &[])
             .unwrap_err()
             .to_string()
             .contains("cannot uniquely identify"));
@@ -456,6 +475,7 @@ mod tests {
         assert!(align(
             &mut snapshot.clone(),
             root.path(),
+            42,
             &mut invalid_history,
             &[]
         )
@@ -463,7 +483,7 @@ mod tests {
         .to_string()
         .contains("missing track"));
 
-        align(&mut snapshot, root.path(), &mut history, &[]).unwrap();
+        align(&mut snapshot, root.path(), 42, &mut history, &[]).unwrap();
         assert_eq!(snapshot.legacy_track_id(1), 3);
         assert_eq!(snapshot.legacy_track_id(2), 1);
         assert_eq!(snapshot.identity[&3], (42, 101));
@@ -499,7 +519,7 @@ mod tests {
             identity: BTreeMap::from([(4, (42, 102))]),
             ..Default::default()
         };
-        align(&mut snapshot, root.path(), &mut [], &[]).unwrap();
+        align(&mut snapshot, root.path(), 42, &mut [], &[]).unwrap();
         assert!(snapshot
             .check_baseline(None, 42)
             .unwrap_err()
@@ -509,14 +529,14 @@ mod tests {
         let legacy = snapshot.legacy.as_mut().unwrap();
         legacy.tracks[0] = track(1, "First");
         snapshot.legacy_identity = BTreeMap::from([(1, (42, 101))]);
-        assert!(align(&mut snapshot, root.path(), &mut [], &[])
+        assert!(align(&mut snapshot, root.path(), 42, &mut [], &[])
             .unwrap_err()
             .to_string()
             .contains("conflicting master IDs"));
 
         snapshot.legacy.as_mut().unwrap().tracks[0].comment = "Device edit".into();
         snapshot.legacy_identity = BTreeMap::from([(1, (42, 102))]);
-        align(&mut snapshot, root.path(), &mut [], &[]).unwrap();
+        align(&mut snapshot, root.path(), 42, &mut [], &[]).unwrap();
         assert!(snapshot
             .check_baseline(None, 42)
             .unwrap_err()
@@ -538,7 +558,7 @@ mod tests {
             identity: BTreeMap::from([(4, (0, 102))]),
             ..Default::default()
         };
-        align(&mut partial, root.path(), &mut [], &[]).unwrap();
+        align(&mut partial, root.path(), 42, &mut [], &[]).unwrap();
         assert_eq!(partial.legacy_track_id(1), 4);
         assert_eq!(
             partial.identity[&4],
