@@ -791,6 +791,34 @@ impl AppState {
         self.registered_analysis(track).unwrap_or_default()
     }
 
+    fn link_analysis_path<'a>(
+        library: &'a Library, row: usize, fresh: &'a HashMap<String, String>,
+    ) -> Option<&'a str> {
+        let indexed = library.analysis_path.get(row);
+        if indexed.is_empty() {
+            fresh.get(&library.ids.get(row)?.to_string()).map(String::as_str)
+                .filter(|path| !path.is_empty())
+        } else {
+            Some(indexed)
+        }
+    }
+
+    /// Capture a LINK preview's index owner, row and path together. A
+    /// metadata refresh can replace the index without changing analysis.
+    pub(crate) fn link_preview_target(
+        &self, track: u32,
+    ) -> Option<(Arc<Library>, rbl_index::Row, std::path::PathBuf)> {
+        let (library, row, relative, share) = {
+            let fresh = self.fresh_analysis.lock();
+            let inner = self.inner.read();
+            let library = inner.library.as_ref()?;
+            let row = library.row_of_id(u64::from(track))?;
+            let relative = Self::link_analysis_path(library, row as usize, &fresh)?.to_owned();
+            (Arc::clone(library), row, relative, inner.location.as_ref()?.share_root.clone())
+        };
+        Some((library, row, rbl_anlz::resolve(&share, &relative)))
+    }
+
     /// Bind a LINK request's owner, association and root before releasing
     /// state locks. A retired snapshot must not read another library's files.
     pub(crate) fn analysis_file_for_snapshot(&self, library: &Arc<Library>, row: usize) -> Option<std::path::PathBuf> {
@@ -800,14 +828,11 @@ impl AppState {
             if !inner.library.as_ref().is_some_and(|current| Arc::ptr_eq(current, library)) {
                 return None;
             }
-            let indexed = library.analysis_path.get(row);
-            let relative = if indexed.is_empty() {
-                library.ids.get(row).and_then(|id| fresh.get(&id.to_string()))?.clone()
-            } else { indexed.to_owned() };
+            let relative = Self::link_analysis_path(library, row, &fresh)?.to_owned();
             (relative, inner.location.as_ref()?.share_root.clone())
         };
         // Pure path resolution; the caller reads it without either lock.
-        (!relative.is_empty()).then(|| rbl_anlz::resolve(&share, &relative))
+        Some(rbl_anlz::resolve(&share, &relative))
     }
 
     /// A track's analysis `.DAT` when it was registered after the index was

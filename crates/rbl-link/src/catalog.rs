@@ -54,6 +54,14 @@ pub trait Source: Send + Sync {
         let relative = library.analysis_path.get(row as usize);
         (!relative.is_empty()).then(|| rbl_anlz::resolve(&self.share_root(), relative))
     }
+    /// The preview row and its file. Mutable sources can acquire both in one
+    /// snapshot so a metadata-only refresh cannot retire the row mid-lookup.
+    fn preview_target(&self, track: u32) -> Option<(Arc<Library>, rbl_index::Row, PathBuf)> {
+        let library = self.library()?;
+        let row = library.row_of_id(u64::from(track))?;
+        let path = self.analysis_file(&library, row)?;
+        Some((library, row, path))
+    }
     fn key_notation(&self) -> KeyNotation {
         KeyNotation::Alphanumeric
     }
@@ -168,6 +176,11 @@ struct BrowseCache {
 struct AnalysisCache {
     epoch: u64,
     entries: Vec<Arc<Parsed>>,
+}
+
+struct CapturedPreview {
+    epoch: u64,
+    path: PathBuf,
 }
 
 /// The three analysis files of one track, parsed, or `None` where absent.
@@ -1178,8 +1191,9 @@ impl IndexCatalog {
         library: &Arc<Library>,
         row: rbl_index::Row,
         preview: Option<Preview>,
+        captured: Option<CapturedPreview>,
     ) -> Option<Arc<Parsed>> {
-        self.parsed_with_reader(library, row, preview, |path| {
+        self.parsed_with_reader(library, row, preview, captured, |path| {
             std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok())
         })
     }
@@ -1189,20 +1203,28 @@ impl IndexCatalog {
         library: &Arc<Library>,
         row: rbl_index::Row,
         preview: Option<Preview>,
+        captured: Option<CapturedPreview>,
         read: impl Fn(&std::path::Path) -> Option<Anlz>,
     ) -> Option<Arc<Parsed>> {
         let owner = Arc::downgrade(library);
         let (epoch, cached) = {
             let mut cache = self.analysis.lock();
-            let cached = cache.entries.iter().position(|p| p.row == row && p.library.ptr_eq(&owner));
+            let cached = cache.entries.iter().position(|p| {
+                p.row == row && p.library.ptr_eq(&owner)
+                    && captured.as_ref().is_none_or(|target| cache.epoch == target.epoch && p.path == target.path)
+            });
             if let Some(at) = cached.filter(|&at| preview.is_none_or(|preview| cache.entries[at].has_preview(preview))) {
                 let hit = cache.entries.remove(at);
                 cache.entries.push(Arc::clone(&hit));
                 return Some(hit);
             }
-            (cache.epoch, cached.map(|at| Arc::clone(&cache.entries[at])))
+            (captured.as_ref().map_or(cache.epoch, |target| target.epoch),
+                cached.map(|at| Arc::clone(&cache.entries[at])))
         };
-        let dat_path = self.source.analysis_file(library, row)?;
+        let dat_path = match captured {
+            Some(target) => target.path,
+            None => self.source.analysis_file(library, row)?,
+        };
         let track = *library.ids.get(row as usize)?;
         // A missing colour tag only needs its own companion re-read on the
         // same path. A cold entry or a changed path still loads all files.
@@ -1589,8 +1611,18 @@ impl Catalog for IndexCatalog {
     }
 
     fn analysis(&self, track: u32, what: &Wanted) -> Option<Vec<u8>> {
-        let library = self.source.library()?;
-        let row = Self::row_of(&library, track)?;
+        let preview = Preview::requested(what);
+        let (library, row, captured) = if preview.is_some() {
+            // A reload during target acquisition must also prevent a late
+            // parse from refilling the invalidated cache.
+            let epoch = self.analysis.lock().epoch;
+            let (library, row, path) = self.source.preview_target(track)?;
+            (library, row, Some(CapturedPreview { epoch, path }))
+        } else {
+            let library = self.source.library()?;
+            let row = Self::row_of(&library, track)?;
+            (library, row, None)
+        };
         match what {
             // VBR only needs the DAT. Keep the fallback read out of the
             // shared cache so a missing or broken file can be repaired before
@@ -1606,7 +1638,7 @@ impl Catalog for IndexCatalog {
                 Some(blobs::extended_cues_blob(&cues).0)
             }
             _ => {
-                let parsed = self.parsed(&library, row, Preview::requested(what))?;
+                let parsed = self.parsed(&library, row, preview, captured)?;
                 let analysis = Analysis {
                     dat: parsed.dat.as_deref(),
                     ext: parsed.ext.as_deref(),
@@ -1678,7 +1710,7 @@ impl Catalog for IndexCatalog {
     fn grid_offset(&self, track: u32) -> i16 {
         let offset = || {
             let library = self.source.library()?;
-            let parsed = self.parsed(&library, Self::row_of(&library, track)?, None)?;
+            let parsed = self.parsed(&library, Self::row_of(&library, track)?, None, None)?;
             parsed.dat.as_ref()?.grid_offset()
         };
         offset().unwrap_or(0)
@@ -3265,7 +3297,7 @@ mod tests {
         let (missed, waited) = mpsc::channel();
         let (resume, released) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            reader.parsed_with_reader(&library, 0, None, |path| {
+            reader.parsed_with_reader(&library, 0, None, None, |path| {
                 if path.extension().is_some_and(|ext| ext == "DAT") {
                     assert!(!path.exists());
                     missed.send(()).unwrap();
@@ -3331,7 +3363,7 @@ mod tests {
                 // bounded-cache eviction while the retry is in flight.
                 std::fs::remove_file(&dat).unwrap();
                 std::fs::remove_file(other_path).unwrap();
-                catalog.parsed_with_reader(&library, 0, Preview::requested(&preview), |path| {
+                catalog.parsed_with_reader(&library, 0, Preview::requested(&preview), None, |path| {
                     assert_eq!(path, companion);
                     catalog.analysis.lock().entries.clear();
                     None
@@ -3346,7 +3378,7 @@ mod tests {
                 let file = rbl_anlz::parse(&bytes).unwrap();
                 let expected = blobs::tag_blob(file.section(&fourcc).unwrap());
                 // A late failed read cannot replace a parallel usable result.
-                let recovered = catalog.parsed_with_reader(&library, 0, Preview::requested(&preview), |path| {
+                let recovered = catalog.parsed_with_reader(&library, 0, Preview::requested(&preview), None, |path| {
                     assert_eq!(path, companion);
                     std::fs::write(&companion, &bytes).unwrap();
                     assert_eq!(catalog.analysis(10, &preview), Some(expected.clone()), "{preview:?}, {initial:?}");
@@ -3664,7 +3696,7 @@ mod tests {
         let (entered, waiting) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            reader.parsed_with_reader(&old, 0, None, |path| {
+            reader.parsed_with_reader(&old, 0, None, None, |path| {
                 let result = std::fs::read(path).ok().and_then(|bytes| rbl_anlz::parse(&bytes).ok());
                 if path.extension().is_some_and(|ext| ext == "DAT") {
                     entered.send(()).unwrap();
@@ -3700,6 +3732,39 @@ mod tests {
     #[test]
     fn a_late_missing_read_cannot_hide_analysis_after_same_library_invalidation() {
         preview_after_late_read(false, true);
+    }
+
+    #[test]
+    fn a_preview_target_captured_before_invalidation_cannot_refill_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        write_preview(root.path(), "/old.DAT", 2);
+        let old = analysis_library("/old.DAT");
+        let source = Arc::new(AnalysisSource {
+            library: Mutex::new(old.clone()),
+            root: root.path().into(),
+        });
+        let catalog = IndexCatalog::new(source, Played::default());
+        let captured = || CapturedPreview {
+            epoch: catalog.analysis.lock().epoch,
+            path: root.path().join("old.DAT"),
+        };
+        let before_reload = captured();
+        let before_reanalysis = captured();
+        catalog.forget_analysis();
+        let parsed = catalog.parsed(&old, 0, Some(Preview::Mono), Some(before_reload)).unwrap();
+        assert!(parsed.has_preview(Preview::Mono));
+        assert!(catalog.analysis.lock().entries.is_empty());
+
+        write_preview(root.path(), "/new.DAT", 9);
+        let current = CapturedPreview {
+            epoch: catalog.analysis.lock().epoch,
+            path: root.path().join("new.DAT"),
+        };
+        let newer = catalog.parsed(&old, 0, Some(Preview::Mono), Some(current)).unwrap();
+        let delayed = catalog.parsed(&old, 0, Some(Preview::Mono), Some(before_reanalysis)).unwrap();
+        assert_eq!(delayed.path, root.path().join("old.DAT"));
+        assert_eq!(newer.path, root.path().join("new.DAT"));
+        assert!(Arc::ptr_eq(&catalog.analysis.lock().entries[0], &newer));
     }
 
     #[test]
@@ -3750,13 +3815,13 @@ mod tests {
             if path.extension().is_some_and(|ext| ext == "DAT") { reads.fetch_add(1, Ordering::Relaxed); }
             None
         };
-        for row in 0..ANALYSIS_CACHE { catalog.parsed_with_reader(&library, u32::try_from(row).unwrap(), None, read); }
+        for row in 0..ANALYSIS_CACHE { catalog.parsed_with_reader(&library, u32::try_from(row).unwrap(), None, None, read); }
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE);
-        catalog.parsed_with_reader(&library, 0, None, read);
-        catalog.parsed_with_reader(&library, u32::try_from(ANALYSIS_CACHE).unwrap(), None, read);
-        catalog.parsed_with_reader(&library, 0, None, read);
+        catalog.parsed_with_reader(&library, 0, None, None, read);
+        catalog.parsed_with_reader(&library, u32::try_from(ANALYSIS_CACHE).unwrap(), None, None, read);
+        catalog.parsed_with_reader(&library, 0, None, None, read);
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 1, "the touched row remains cached");
-        catalog.parsed_with_reader(&library, 1, None, read);
+        catalog.parsed_with_reader(&library, 1, None, None, read);
         assert_eq!(reads.load(Ordering::Relaxed), ANALYSIS_CACHE + 2, "the oldest untouched row was evicted");
     }
 

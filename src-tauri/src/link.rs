@@ -285,6 +285,12 @@ impl Source for StateSource {
         self.0.upgrade()?.analysis_file_for_snapshot(library, row as usize)
     }
 
+    fn preview_target(
+        &self, track: u32,
+    ) -> Option<(Arc<rbl_index::Library>, rbl_index::Row, std::path::PathBuf)> {
+        self.0.upgrade()?.link_preview_target(track)
+    }
+
     fn share_root(&self) -> std::path::PathBuf {
         self.0.upgrade().map(|state| state.share_root()).unwrap_or_default()
     }
@@ -1220,6 +1226,90 @@ mod history_tests {
         let error = run(crate::commands::redo_edit(app.handle().clone(), app.state())).unwrap_err();
         assert_eq!(error.kind, crate::error::ErrorKind::NotFound);
         assert_eq!(name(&state), original);
+    }
+
+    #[test]
+    fn a_metadata_refresh_does_not_hide_a_valid_link_preview() {
+        use rbl_dbserver::net::Handler;
+        use rbl_dbserver::{kind, setup_request, Argument, Message};
+
+        // Publish an ordinary metadata edit immediately after each version's
+        // initial source acquisition, before the request can read the file.
+        struct RefreshOnFirstRequest {
+            source: StateSource,
+            track: u32,
+            pending: AtomicBool,
+        }
+        impl RefreshOnFirstRequest {
+            fn publish_rating(&self) {
+                if self.pending.swap(false, Ordering::Relaxed) {
+                    assert!(self.source.edit(&rbl_link::Edit::Rating { track: self.track, stars: 4 }));
+                }
+            }
+        }
+        impl Source for RefreshOnFirstRequest {
+            fn library(&self) -> Option<Arc<rbl_index::Library>> {
+                let library = self.source.library()?;
+                self.publish_rating();
+                Some(library)
+            }
+            fn analysis_file(&self, library: &Arc<rbl_index::Library>, row: rbl_index::Row) -> Option<std::path::PathBuf> {
+                self.source.analysis_file(library, row)
+            }
+            fn preview_target(
+                &self, track: u32,
+            ) -> Option<(Arc<rbl_index::Library>, rbl_index::Row, std::path::PathBuf)> {
+                let target = self.source.preview_target(track)?;
+                self.publish_rating();
+                Some(target)
+            }
+            fn share_root(&self) -> std::path::PathBuf { self.source.share_root() }
+            fn details(&self, id: &str) -> Option<rbl_db::details::TrackDetails> { self.source.details(id) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let track = rbl_db::fixture::track_id(0);
+        let relative = "/preview/ANLZ0000.DAT";
+        rbl_db::fixture::set_analysis_path(&location, 0, relative).unwrap();
+        let dat = rbl_anlz::resolve(&location.share_root, relative);
+        std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+        let mut builder = rbl_anlz::AnlzBuilder::new();
+        builder.waveform_scroll(b"PWV4", 6, &[9; 7200]);
+        std::fs::write(rbl_anlz::sibling(&dat, "EXT"), builder.finish()).unwrap();
+
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        drop(db);
+        crate::backups::create(&state).unwrap();
+        let before = state.library().unwrap();
+        let numeric = track.parse().unwrap();
+        let source = RefreshOnFirstRequest {
+            source: StateSource(Arc::downgrade(&state), Arc::new(|_, _| {}),
+                rbl_prolink::DeviceSettings::default(), rbl_link::KeyOrder::Musical),
+            track: numeric,
+            pending: AtomicBool::new(true),
+        };
+        let catalog = rbl_link::IndexCatalog::new(Arc::new(source), rbl_link::Played::default());
+        let mut session = rbl_dbserver::session::CatalogHandler::new(Arc::new(catalog)).open();
+        session.handle(&setup_request(1));
+        let mut request = |transaction| {
+            let arguments = [0x0101_0301, numeric, u32::from_le_bytes(*b"PWV4"), u32::from_le_bytes(*b"EXT\0")];
+            let message = Message::new(transaction, kind::ANLZ_TAG, arguments.into_iter().map(Argument::Number).collect());
+            session.handle(&message).pop().unwrap()
+        };
+        let first = request(2);
+        let second = request(3);
+        let current = state.library().unwrap();
+        assert!(!Arc::ptr_eq(&before, &current));
+        assert_eq!(current.rating[current.row_of(&track).unwrap() as usize], 4);
+        assert_eq!(first.kind, kind::ANLZ_TAG_REPLY);
+        assert_eq!(second.kind, kind::ANLZ_TAG_REPLY);
+        assert_eq!(second.arguments[1], Argument::Number(0));
+        assert!(matches!(&second.arguments[3], Argument::Blob(bytes) if !bytes.is_empty()));
+        assert_eq!(first.arguments, second.arguments);
     }
 
     #[test]
