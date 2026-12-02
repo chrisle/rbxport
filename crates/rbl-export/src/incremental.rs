@@ -112,6 +112,8 @@ pub struct Generation {
     /// An epoch first admitted after a verified export to an empty device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::history_witness::deserialize_optional")]
+    pub history_ordinal_rewrite: Option<crate::history_witness::OrdinalRewrite>,
     /// Exact ownership/profile for Cbm databases and their dependent assets.
     #[serde(default)]
     pub r1_files: BTreeMap<String, String>,

@@ -76,6 +76,15 @@ pub struct HistorySource {
 }
 
 impl HistorySource {
+    /// The ordinal rewrite witness is only needed for an observed sparse stream.
+    #[must_use]
+    pub fn is_sparse(&self) -> bool {
+        self.format == HistoryFormat::OneLibrary && self.has_ordered_ordinals()
+            && self.plays.iter().enumerate().any(|(index, play)| {
+                i64::try_from(index + 1).ok() != play.ordinal
+            })
+    }
+
     #[must_use]
     pub fn has_ordered_ordinals(&self) -> bool {
         self.plays.iter().all(|play| play.ordinal.is_some_and(|n| n >= 0))
@@ -206,7 +215,11 @@ impl Snapshot {
     /// Histories are returned separately; the snapshot supplies each format's
     /// track rows and master identities without borrowing its sibling's IDs.
     pub fn read_history_import_with_snapshot(root: &Path) -> Result<(Self, Vec<HistoryImport>)> {
-        let (snapshot, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true, None)?;
+        Self::read_history_import_at(root, crate::export_root_name(root)?)
+    }
+
+    pub(crate) fn read_history_import_at(root: &Path, name: &str) -> Result<(Self, Vec<HistoryImport>)> {
+        let (snapshot, histories) = Self::read_with_history(root, name, true, None)?;
         let sessions = histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
             let mut sources = entry.sources.into_iter();
             Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })

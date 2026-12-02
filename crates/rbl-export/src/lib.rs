@@ -24,6 +24,7 @@ pub mod cache;
 pub mod plan;
 pub mod sync_record;
 pub mod snapshot;
+pub mod history_witness;
 mod playlist_order;
 mod prepared_audio;
 mod legacy_menus;
@@ -1552,6 +1553,13 @@ fn export_cancellable_inner(
         previous.as_ref().and_then(|m| m.baseline.clone()).map_or_else(|| snapshot::Snapshot::read(destination), Ok)?
     } else if previous.is_none() { snapshot::Snapshot::read_for_first_sync(destination, db_id)? }
     else { snapshot::Snapshot::read(destination)? };
+    let history_source = history_epoch.as_ref().and_then(|_| {
+        if generation_matches || before.history.is_empty() { return None; }
+        let image = history_witness::CatalogImage::from_signatures(root_name, &database_signatures)?;
+        let source = snapshot::Snapshot::read_history_import_with_snapshot(destination).ok()?;
+        source.1.iter().any(|entry| entry.source.is_sparse())
+            .then_some((image, source))
+    });
     let trusted = incremental::trusted_paths(destination, previous.as_ref())?;
     if let Some(old) = &mut previous {
         old.verify_legacy_owner(destination, db_id);
@@ -2434,6 +2442,11 @@ fn export_cancellable_inner(
     let named: Vec<String> = recorded.iter().map(|track| track.audio.clone()).collect();
     let after = snapshot::Snapshot::read_at(publication.stage(), root_name)?;
     before.check_retained_history(&after)?;
+    let history_rewrite = history_source.and_then(|(image, source)| {
+        let target = snapshot::Snapshot::read_history_import_at(publication.stage(), root_name).ok()?;
+        let after_image = history_witness::CatalogImage::read(publication.stage())?;
+        history_witness::OrdinalRewrite::capture(image, after_image, &source, &before, &target, db_id)
+    });
     before.check_changes_except(previous.as_ref(), &after, &device_additions)?;
     progress(&ExportProgress { stage: "verifying", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     let verified_reused: BTreeSet<String> = trusted.iter().filter(|p| !publication.stage().join(p).is_file()).cloned().collect();
@@ -2454,6 +2467,7 @@ fn export_cancellable_inner(
     let mut manifest = Manifest {
         generation: Some(incremental::Generation {
             history_epoch,
+            history_ordinal_rewrite: None,
             structure: String::new(),
             r1_files,
             device_sources: reconcile::capture_sources(publication.stage(), &after)?,
@@ -2649,6 +2663,10 @@ fn export_cancellable_inner(
                 if let Some(structure) = structure { g.structure = structure; }
                 g.outputs = incremental::output_revisions(destination, &manifest.tracks)?;
                 g.databases = incremental::databases(destination)?;
+                if let (Some(epoch), Some(rewrite)) = (&g.history_epoch, history_rewrite) {
+                    let image = history_witness::CatalogImage::from_signatures(root_name, &g.databases);
+                    g.history_ordinal_rewrite = rewrite.seal(image, epoch, &g.structure);
+                }
             }
             let bytes = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
             publication.seal(Path::new(&format!("{root_name}/rbxport/manifest.json")), &bytes)?;

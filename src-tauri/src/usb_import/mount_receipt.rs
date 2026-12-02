@@ -10,6 +10,8 @@ use rbl_db::{
 use rbl_export::snapshot::{History, HistoryFormat, HistorySource};
 use serde::{Deserialize, Serialize};
 
+use rbl_export::history_witness::{CatalogImage, OrdinalRewrite};
+
 use super::history::Recording;
 
 type SourceKey = (u8, i64);
@@ -23,6 +25,8 @@ pub(super) struct Store {
     epoch: String,
     scope: String,
     legacy_mount: String,
+    image: Option<CatalogImage>,
+    rewrite: Option<OrdinalRewrite>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,6 +38,8 @@ struct Receipt {
     issued: BTreeSet<String>,
     #[serde(default)]
     original_legacy_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_image: Option<CatalogImage>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,7 +95,15 @@ impl Store {
             epoch,
             scope,
             legacy_mount,
+            image: None,
+            rewrite: None,
         }
+    }
+
+    pub(super) fn with_catalog_image(mut self, image: CatalogImage, rewrite: Option<OrdinalRewrite>) -> Self {
+        self.image = Some(image);
+        self.rewrite = rewrite;
+        self
     }
 
     pub(super) fn import(
@@ -122,6 +136,7 @@ impl Store {
                 .iter()
                 .all(|(_, matched, _)| matched.is_some())
                 .then(|| legacy_uuid.clone()),
+            source_image: if source.is_sparse() { self.image.clone() } else { None },
         };
 
         let _lease = lock_collection(&self.collection_folder)?;
@@ -147,9 +162,18 @@ impl Store {
             if receipt.source != proposed.source
                 || receipt.uuid != proposed.uuid
                 || receipt.observed.is_empty()
-                || !proposed.observed.starts_with(&receipt.observed)
             {
                 return Err(conflict());
+            }
+            if !proposed.observed.starts_with(&receipt.observed) {
+                if !self.proves_rewrite(&receipt, &proposed, source, aliases) {
+                    return Err(conflict());
+                }
+                // The publication moved the positions, not the original slots.
+                // Preserve the old UUID seeds and let the native attempt
+                // protocol record only newly matched occurrences.
+                proposed.observed.clone_from(&receipt.observed);
+                slots = observed_slots(&receipt.uuid, &receipt.observed, tracks)?;
             }
             let extending = receipt.observed != proposed.observed;
             if extending && !legacy_append(&receipt, &proposed) {
@@ -169,6 +193,7 @@ impl Store {
             proposed
                 .original_legacy_uuid
                 .clone_from(&receipt.original_legacy_uuid);
+            proposed.source_image.clone_from(&receipt.source_image);
             let mode = if extending {
                 UsbHistoryWrite::Append {
                     existing_prefix: receipt.observed.len(),
@@ -246,6 +271,24 @@ impl Store {
             }
         }
         result
+    }
+
+    fn proves_rewrite(
+        &self, old: &Receipt, new: &Receipt, source: &HistorySource, aliases: &[Catalog<'_>],
+    ) -> bool {
+        let (Some(rewrite), Some(before_image)) = (&self.rewrite, &old.source_image) else {
+            return false;
+        };
+        if source.format != HistoryFormat::OneLibrary
+            || !matches!(aliases, [(alias, _)] if alias.format == HistoryFormat::DeviceLibrary)
+            || old.observed.len() != new.observed.len()
+            || !old.observed.iter().zip(&new.observed).all(|(a, b)| a.1 == b.1 && a.2.is_some() && a.2 == b.2)
+        {
+            return false;
+        }
+        let before = old.observed.iter().map(|play| play.0).collect::<Vec<_>>();
+        let after = new.observed.iter().map(|play| play.0).collect::<Vec<_>>();
+        rewrite.proves(before_image, source.session_id, &before, &after)
     }
 
     fn receipt_path(&self, key: SourceKey) -> PathBuf {
@@ -547,6 +590,7 @@ fn recover_attempt(writer: &Writer, path: &Path, expected_uuid: &str) -> Result<
         || receipt.as_ref().is_some_and(|prior| {
             prior.uuid != pending.receipt.uuid
                 || prior.source != pending.receipt.source
+                || prior.source_image != pending.receipt.source_image
                 || !pending.receipt.issued.is_superset(&prior.issued)
                 || !pending.receipt.observed.starts_with(&prior.observed)
         })
@@ -808,6 +852,7 @@ mod tests {
             observed: vec![(Some(1), 1, None)],
             issued: BTreeSet::from([slot.to_owned()]),
             original_legacy_uuid: None,
+            source_image: None,
         };
         let record = |before,
                       written,

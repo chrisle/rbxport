@@ -524,12 +524,26 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
         let volume = rbl_devices::volume_id(root);
         let persistent_volume = if db_id != 0 { volume_probe(root) } else { None };
         let epoch = manifest.as_ref().and_then(|manifest| manifest.history_epoch(db_id));
-        let store = epoch.map(|epoch| {
+        let mut store = epoch.map(|epoch| {
             mount_receipt::Store::new(state.backup_dir(), &location.master_db, db_id,
                 persistent_volume.as_deref(), epoch, volume.clone())
         });
-        let (catalogs, histories) = rbl_export::snapshot::Snapshot::read_history_import_with_snapshot(root)
-            .map_err(|e| err(format!("Could not read play history: {e}")))?;
+        let read_history = || rbl_export::snapshot::Snapshot::read_history_import_with_snapshot(root)
+            .map_err(|e| err(format!("Could not read play history: {e}")));
+        let (mut catalogs, mut histories) = read_history()?;
+        let has_rewrite = manifest.as_ref().and_then(|m| m.generation.as_ref())
+            .is_some_and(|g| g.history_ordinal_rewrite.is_some());
+        if store.is_some() && (has_rewrite || histories.iter().any(|entry| entry.source.is_sparse())) {
+            use rbl_export::history_witness::{CatalogImage, OrdinalRewrite};
+            if let Some(image) = CatalogImage::read(root) {
+                (catalogs, histories) = read_history()?;
+                if CatalogImage::read(root).as_ref() != Some(&image) {
+                    return Err(err("The USB history catalogs changed during import."));
+                }
+                let rewrite = manifest.as_ref().and_then(|m| OrdinalRewrite::verified(m, db_id, &image));
+                store = store.map(|store| store.with_catalog_image(image, rewrite.cloned()));
+            }
+        }
         let recordings = store.as_ref().map(|_| history::Recordings::from_catalogs(&catalogs, manifest.as_ref(), db_id));
         let history_tracks = state.read_db(|db| {
             let mapping = db.drive_mapping();
@@ -1714,6 +1728,157 @@ mod tests {
         assert_eq!(play_count(&first), initial_first_count + 2);
         assert_eq!(play_count(&middle), initial_middle_count + 1);
         assert_eq!(std::fs::read(one).unwrap(), original_usb);
+    }
+
+    #[test]
+    fn history_import_sparse_positions_across_managed_resync() {
+        verify_sparse_history_continuation(SparseHistoryRewrite::Managed);
+    }
+
+    #[test]
+    fn history_import_sparse_unwitnessed_recreation_keeps_existing_rows() {
+        verify_sparse_history_continuation(SparseHistoryRewrite::External);
+    }
+
+    #[test]
+    fn history_import_sparse_stale_catalog_witness_keeps_existing_rows() {
+        verify_sparse_history_continuation(SparseHistoryRewrite::Stale);
+    }
+
+    #[test]
+    fn history_import_sparse_invalid_optional_witness_keeps_managed_epoch() {
+        verify_sparse_history_continuation(SparseHistoryRewrite::Malformed);
+    }
+
+    #[derive(Clone, Copy)]
+    enum SparseHistoryRewrite {
+        Managed,
+        External,
+        Stale,
+        Malformed,
+    }
+
+    fn verify_sparse_history_continuation(case: SparseHistoryRewrite) {
+        use rbl_export::snapshot::Snapshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let contents = [rbl_db::fixture::track_id(0), rbl_db::fixture::track_id(1)];
+        let tracks = contents.each_ref().map(|content| {
+            let path = dir.path().join(format!("{content}.mp3"));
+            std::fs::write(&path, [7_u8; 128]).unwrap();
+            rbl_export::SourceTrack {
+                id: content.parse().unwrap(),
+                title: content.clone(),
+                source_path: path,
+                ..Default::default()
+            }
+        });
+        let sync = rbl_export::SyncSource { db_id, ..Default::default() };
+        let options = rbl_export::ExportOptions { sync: Some(&sync), ..Default::default() };
+        let export = || rbl_export::export_with_options(&usb, &tracks, &[], &[], &options, &mut |_| {}).unwrap();
+        assert!(export().verified);
+        let manifest = rbl_export::Manifest::load(&usb).unwrap();
+        let epoch = manifest.history_epoch(db_id).unwrap();
+        let [a, b] = tracks.each_ref().map(|track| {
+            manifest.tracks.iter().find(|item| item.library_id == track.id).unwrap().export_id
+        });
+        let one = usb.join("PIONEER/rekordbox/exportLibrary.db");
+        let edit = |sql: &str| rbl_onelibrary::playlists::open_read_write(&one).unwrap().execute_batch(sql).unwrap();
+        let session = format!(
+            "BEGIN;
+             INSERT INTO history VALUES (7, 1, 'Sparse', 0, NULL);
+             INSERT INTO history_content VALUES (7,{a},2),(7,{b},4),(7,{a},6);
+             COMMIT;"
+        );
+        edit(&session);
+        let read_source = || Snapshot::read_history_import(&usb).unwrap().remove(0).source;
+        let source = read_source();
+        assert_eq!(source.plays.iter().map(|play| play.ordinal).collect::<Vec<_>>(), [Some(2), Some(4), Some(6)]);
+        let make_b_available = |available: bool| {
+            assert_eq!(state.write(|writer| Ok(writer.library().connection().execute(
+                "UPDATE djmdContent SET rb_local_deleted=?1 WHERE ID=?2",
+                rusqlite::params![!available, &contents[1]],
+            )?)).unwrap(), 1);
+        };
+        let play_count = |id: &str| state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COALESCE(DJPlayCount, 0) FROM djmdContent WHERE ID=?1", [id],
+            |row| row.get::<_, i64>(0),
+        )?)).unwrap();
+        let [count_a, count_b] = contents.each_ref().map(|id| play_count(id));
+        make_b_available(false);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
+            MAX_IMPORT_STAGE_BYTES, |_| Some("host fixture volume".to_owned())).unwrap();
+        let report = run();
+        assert_eq!((report.histories, report.skipped), (2, 1), "{:?}", report.warnings);
+        let before = imported_history_rows(&state, "Sparse");
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|play| play.1 == contents[0]));
+
+        if !matches!(case, SparseHistoryRewrite::External) {
+            use rbl_export::history_witness::{CatalogImage, OrdinalRewrite};
+            let rewritten = export();
+            assert!(rewritten.verified && !rewritten.up_to_date);
+            let published = rbl_export::Manifest::load(&usb).unwrap();
+            assert_eq!(published.history_epoch(db_id), Some(epoch));
+            let image = CatalogImage::read(&usb).unwrap();
+            assert!(OrdinalRewrite::verified(&published, db_id, &image).is_some());
+            let compacted = read_source();
+            assert_eq!(compacted.session_id, source.session_id);
+            assert_eq!(compacted.plays.iter().map(|play| play.ordinal).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
+            assert_eq!(compacted.plays.iter().map(|play| play.content_id).collect::<Vec<_>>(), [a, b, a]);
+
+            if matches!(case, SparseHistoryRewrite::Stale) {
+                edit("UPDATE history SET sequenceNo=sequenceNo+8 WHERE history_id=7;");
+                assert_eq!(read_source(), compacted);
+                let changed = CatalogImage::read(&usb).unwrap();
+                assert_ne!(changed, image);
+                assert!(OrdinalRewrite::verified(&published, db_id, &changed).is_none());
+            }
+            if matches!(case, SparseHistoryRewrite::Malformed) {
+                let manifest_path = rbl_export::Manifest::path(&usb);
+                let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+                json["generation"]["history_ordinal_rewrite"] = serde_json::json!("malformed witness");
+                std::fs::write(manifest_path, serde_json::to_vec(&json).unwrap()).unwrap();
+                let reopened = rbl_export::Manifest::load(&usb).unwrap();
+                assert_eq!(reopened.history_epoch(db_id), Some(epoch));
+                assert!(OrdinalRewrite::verified(&reopened, db_id, &image).is_none());
+            }
+            let usb_before = std::fs::read(&one).unwrap();
+            make_b_available(true);
+            let filled = run();
+            assert_eq!(std::fs::read(&one).unwrap(), usb_before);
+            if !matches!(case, SparseHistoryRewrite::Managed) {
+                assert_eq!(filled.histories, 0);
+                assert_eq!(imported_history_rows(&state, "Sparse"), before);
+                assert_eq!(contents.each_ref().map(|id| play_count(id)), [count_a + 2, count_b]);
+                return;
+            }
+            assert_eq!(filled.histories, 1, "a witnessed resync should backfill only B: {:?}", filled.warnings);
+            let rows = imported_history_rows(&state, "Sparse");
+            assert_eq!(rows.iter().map(|play| (&play.1, play.2)).collect::<Vec<_>>(),
+                [(&contents[0], 1), (&contents[1], 2), (&contents[0], 3)]);
+            assert_eq!((&rows[0].0, &rows[0].3, &rows[2].3), (&before[0].0, &before[0].3, &before[1].3));
+            assert_eq!(run().histories, 0);
+            assert_eq!(imported_history_rows(&state, "Sparse"), rows);
+            assert_eq!(contents.each_ref().map(|id| play_count(id)), [count_a + 2, count_b + 1]);
+        } else {
+            edit("BEGIN; DELETE FROM history_content; DELETE FROM history; COMMIT;");
+            let compact_session = format!(
+                "BEGIN;
+                 INSERT INTO history VALUES (7, 1, 'Sparse', 0, NULL);
+                 INSERT INTO history_content VALUES (7,{a},1),(7,{b},2),(7,{a},3);
+                 COMMIT;"
+            );
+            edit(&compact_session);
+            make_b_available(true);
+            let replay = run();
+            assert_eq!(replay.histories, 0, "an unwitnessed rewrite must not backfill");
+            assert_eq!(imported_history_rows(&state, "Sparse"), before);
+            assert_eq!(contents.each_ref().map(|id| play_count(id)), [count_a + 2, count_b]);
+        }
     }
 
     #[test]
