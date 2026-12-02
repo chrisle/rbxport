@@ -361,12 +361,13 @@ export interface Backend {
    * there is anything to answer with. Without this the window sat on
    * "Loading…" forever, because the failed first attempt was never retried.
    *
-   * Returns an unsubscribe function.
+   * Returns an unsubscribe function. Native subscriptions also expose when
+   * the listener has registered.
    */
-  onLibraryReady(listener: () => void): () => void;
+  onLibraryReady(listener: () => void): (() => void) & { ready?: Promise<void> };
 
   /** Fires when the library could not be loaded, with the reason. */
-  onLibraryProblem(listener: (problem: LibraryProblem) => void): () => void;
+  onLibraryProblem(listener: (problem: LibraryProblem) => void): (() => void) & { ready?: Promise<void> };
 
   /**
    * Why the library did not load, or null while it is loading or loaded.

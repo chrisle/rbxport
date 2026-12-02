@@ -1,0 +1,252 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Backend, LibraryProblem, LibrarySummary, TreeNode } from "@/ipc/types";
+import { PREFERENCES_KEY } from "@/lib/preferences";
+
+const { held, pending, registered } = vi.hoisted(() => ({
+  held: { backend: null as Backend | null },
+  pending: new Map<string, (() => void)[]>(),
+  registered: new Map<string, Set<(event: { payload: unknown }) => void>>(),
+}));
+
+vi.mock("@/ipc/client", async importOriginal => ({
+  ...await importOriginal<typeof import("@/ipc/client")>(),
+  getBackend: () => Promise.resolve(held.backend),
+  subscribeNativeFileDrops: () => () => {},
+}));
+
+type EventListener = (event: { payload: unknown }) => void;
+const callbacks = new Map<number, EventListener>();
+let nextCallback = 0;
+
+function stubNativeTransport() {
+  vi.stubGlobal("__TAURI_INTERNALS__", {
+    transformCallback(listener: EventListener) {
+      const id = ++nextCallback;
+      callbacks.set(id, listener);
+      return id;
+    },
+    invoke(command: string, args: { event: string; handler: number }) {
+      if (command !== "plugin:event|listen") return Promise.resolve(undefined);
+      const { event, handler } = args;
+      const listener = callbacks.get(handler);
+      if (listener === undefined) throw new Error(`Unknown callback for ${event}`);
+      return new Promise<number>((resolve) => {
+        const registrations = pending.get(event) ?? [];
+        registrations.push(() => {
+          const listeners = registered.get(event) ?? new Set<EventListener>();
+          listeners.add(listener);
+          registered.set(event, listeners);
+          resolve(handler);
+        });
+        pending.set(event, registrations);
+      });
+    },
+  });
+  vi.stubGlobal("__TAURI_EVENT_PLUGIN_INTERNALS__", {
+    unregisterListener(event: string, id: number) {
+      const listener = callbacks.get(id);
+      if (listener !== undefined) registered.get(event)?.delete(listener);
+      callbacks.delete(id);
+    },
+  });
+}
+
+// Use the real subscribe() and Tauri event adapter. Keep other shell
+// consumers on an in-memory backend, including module-level subscriptions.
+stubNativeTransport();
+const { getBackend } = await vi.importActual<typeof import("@/ipc/client")>("@/ipc/client");
+const native = await getBackend();
+const { createMockBackend } = await import("@/ipc/backend-mock");
+held.backend = createMockBackend({ trackCount: 1 });
+const { App } = await import("./App");
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  stubNativeTransport();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  localStorage.clear();
+  localStorage.setItem(PREFERENCES_KEY, JSON.stringify({ advanced: { protectLibrary: false } }));
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => { root.unmount(); });
+  host.remove();
+  held.backend = null;
+  localStorage.clear();
+  pending.clear();
+  registered.clear();
+  callbacks.clear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const playlist: TreeNode = { id: "startup-playlist", name: "Recovered startup playlist", kind: "playlist", depth: 0 };
+const summary: LibrarySummary = { trackCount: 1, playlistCount: 1, readOnly: true, dbVersion: 6000 };
+const problem: LibraryProblem = { kind: "failed", message: "The library could not be read" };
+
+async function mountLibrary(backend: Pick<Backend, "playlistTreeSnapshot" | "librarySummary" | "libraryProblem">) {
+  held.backend = {
+    ...createMockBackend({ trackCount: 1 }),
+    onLibraryReady: native.onLibraryReady,
+    onLibraryProblem: native.onLibraryProblem,
+    ...backend,
+  };
+  await act(async () => { root.render(<App />); });
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect([...pending.keys()]).toEqual(expect.arrayContaining(["library:ready", "library:problem"]));
+    });
+  });
+}
+
+function register(event: string) {
+  pending.get(event)?.forEach((complete) => complete());
+  pending.delete(event);
+}
+
+function registerAll() {
+  for (const event of pending.keys()) register(event);
+}
+
+function emit(event: string, payload?: LibraryProblem) {
+  registered.get(event)?.forEach((listener) => listener({ payload }));
+}
+
+describe("native library startup", () => {
+  it.each([false, true])("takes a current snapshot after a missed ready event (problem first: %s)", async (problemFirst) => {
+    let libraryReady = false;
+    const read = <T,>(data: T) => libraryReady
+      ? Promise.resolve(data)
+      : Promise.reject(new Error("library is still loading"));
+    await mountLibrary({
+      playlistTreeSnapshot: () => read({ nodes: [playlist], context: "startup" }),
+      librarySummary: () => read(summary),
+      libraryProblem: () => Promise.resolve(null),
+    });
+    const status = host.querySelector("footer");
+    expect(status?.textContent).toContain("Loading the library…");
+
+    if (problemFirst) {
+      await act(async () => {
+        register("library:problem");
+        emit("library:problem", problem);
+      });
+    }
+    await act(async () => {
+      libraryReady = true;
+      expect(registered.get("library:ready")?.size ?? 0).toBe(0);
+      emit("library:ready");
+      registerAll();
+    });
+
+    expect(host.textContent).toContain(playlist.name);
+    expect(status?.textContent).toContain("Library read-only");
+    expect(status?.textContent).not.toContain("Loading the library…");
+    expect(status?.textContent).not.toContain(problem.message);
+  });
+
+  it("recovers a missed ready event after a delayed initial problem read", async () => {
+    let libraryReady = false;
+    let completeProblem = () => {};
+    const pendingProblem = new Promise<LibraryProblem>((resolve) => {
+      completeProblem = () => resolve(problem);
+    });
+    const readProblem = vi.fn(() => pendingProblem);
+    const read = <T,>(data: T) => libraryReady
+      ? Promise.resolve(data)
+      : Promise.reject(new Error("library is still loading"));
+    await mountLibrary({
+      playlistTreeSnapshot: () => read({ nodes: [playlist], context: "startup" }),
+      librarySummary: () => read(summary),
+      libraryProblem: readProblem,
+    });
+    expect(readProblem).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      libraryReady = true;
+      expect(registered.get("library:ready")?.size ?? 0).toBe(0);
+      emit("library:ready");
+      registerAll();
+    });
+    await act(async () => { completeProblem(); });
+
+    expect(host.textContent).toContain(playlist.name);
+    expect(host.querySelector("footer")?.textContent).toContain("Library read-only");
+    expect(host.querySelector("footer")?.textContent).not.toContain(problem.message);
+  });
+
+  it("opens an already readable library before native listener registration completes", async () => {
+    const readSummary = vi.fn().mockResolvedValue(summary);
+    await mountLibrary({
+      playlistTreeSnapshot: () => Promise.resolve({ nodes: [playlist], context: "startup" }),
+      librarySummary: readSummary,
+      libraryProblem: () => Promise.resolve(null),
+    });
+    expect(registered.get("library:ready")?.size ?? 0).toBe(0);
+    expect(host.textContent).toContain(playlist.name);
+    expect(readSummary).toHaveBeenCalledTimes(1);
+    await act(async () => { registerAll(); });
+    expect(readSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares the pending ready-event snapshot when listener registration completes", async () => {
+    let completeSnapshot = () => {};
+    const pendingSummary = new Promise<LibrarySummary>((resolve) => {
+      completeSnapshot = () => resolve(summary);
+    });
+    const readSummary = vi.fn()
+      .mockRejectedValueOnce(new Error("library is still loading"))
+      .mockImplementation(() => pendingSummary);
+    await mountLibrary({
+      playlistTreeSnapshot: () => Promise.resolve({ nodes: [playlist], context: "startup" }),
+      librarySummary: readSummary,
+      libraryProblem: () => Promise.resolve(null),
+    });
+    expect(readSummary).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      register("library:ready");
+      emit("library:ready");
+      registerAll();
+    });
+    expect(readSummary).toHaveBeenCalledTimes(2);
+    await act(async () => { completeSnapshot(); });
+    expect(host.textContent).toContain(playlist.name);
+    expect(readSummary).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a newer library problem when an older startup snapshot arrives", async () => {
+    let completeSnapshot = () => {};
+    const pendingSummary = new Promise<LibrarySummary>((resolve) => {
+      completeSnapshot = () => resolve(summary);
+    });
+    const readSummary = vi.fn(() => pendingSummary);
+    await mountLibrary({
+      playlistTreeSnapshot: () => Promise.resolve({ nodes: [playlist], context: "startup" }),
+      librarySummary: readSummary,
+      libraryProblem: () => Promise.resolve(null),
+    });
+    await act(async () => { registerAll(); });
+    expect(readSummary).toHaveBeenCalled();
+    await act(async () => { emit("library:problem", problem); });
+    expect(host.querySelector("footer")?.textContent).toContain(problem.message);
+    await act(async () => { completeSnapshot(); });
+
+    expect(host.querySelector("footer")?.textContent).toContain(problem.message);
+    expect(host.textContent).not.toContain(playlist.name);
+  });
+});

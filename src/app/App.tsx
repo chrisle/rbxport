@@ -779,13 +779,16 @@ function AppBody() {
 
   useEffect(() => {
     let cancelled = false;
-    let stopReady: (() => void) | undefined;
-    let stopProblem: (() => void) | undefined;
+    let stopReady: ReturnType<Backend["onLibraryReady"]> | undefined;
+    let stopProblem: ReturnType<Backend["onLibraryProblem"]> | undefined;
     let stopWaveforms: (() => void) | undefined;
     let revision = 0;
+    let latestNativeRevision = 0;
+    let loadedRevision: number | undefined;
+    let pendingSnapshot: { revision: number; result: Promise<boolean> } | undefined;
 
     /** One attempt at the first load. False means the library is not up yet. */
-    const attempt = async (backend: Backend, current = revision) => {
+    const readSnapshot = async (backend: Backend, current: number) => {
       try {
         // Devices are deliberately not in here. A stick that cannot be read
         // must not stop the collection from appearing, and it used to: this
@@ -797,6 +800,7 @@ function AppBody() {
           backend.librarySummary(),
         ]);
         if (cancelled || current !== revision) return true;
+        loadedRevision = current;
         setPlaylistTree({ nodes: withSources(nodes), context, epoch });
         setSummary(info);
         setLoadError(null);
@@ -822,21 +826,31 @@ function AppBody() {
       }
     };
 
+    const attempt = (backend: Backend) => {
+      const current = revision;
+      if (pendingSnapshot?.revision === current) return pendingSnapshot.result;
+      const result = readSnapshot(backend, current);
+      pendingSnapshot = { revision: current, result };
+      void result.then(() => {
+        if (pendingSnapshot?.result === result) pendingSnapshot = undefined;
+      });
+      return result;
+    };
+
     void (async () => {
       const backend = await getBackend();
       if (cancelled) return;
       stopWaveforms = watchDetailWaveforms(backend);
-      // Subscribed before the first attempt, not after. The library can become
-      // ready in the gap between a failed attempt and a later subscription,
-      // and that gap is exactly where the window used to get stuck.
       stopReady = backend.onLibraryReady(() => {
         revision += 1;
+        latestNativeRevision = revision;
         libraryReadyEpoch.current++;
         void attempt(backend);
       });
-      const applyProblem = (problem: LibraryProblem | null) => {
+      const applyProblem = (problem: LibraryProblem | null, nativeEvent = false) => {
         if (cancelled || problem === null) return;
         revision += 1;
+        if (nativeEvent) latestNativeRevision = revision;
         libraryReadyEpoch.current++;
         if (problem.kind === "failed") {
           // A library that is there and would not open is reported, not asked about.
@@ -846,14 +860,32 @@ function AppBody() {
           setMissingLibrary(problem);
         }
       };
-      stopProblem = backend.onLibraryProblem(applyProblem);
-      // Asked as well: with no library at all the backend gives up before
-      // this window has subscribed, and the event is gone.
-      const initial = revision;
-      if (!(await attempt(backend)) && initial === revision) {
-        const problem = await backend.libraryProblem().catch(() => null);
-        // A ready/problem event outranks an older startup snapshot.
-        if (initial === revision) applyProblem(problem);
+      stopProblem = backend.onLibraryProblem((problem) => applyProblem(problem, true));
+      const registered = stopReady.ready || stopProblem.ready
+        ? Promise.allSettled([stopReady.ready, stopProblem.ready])
+        : undefined;
+      const readCurrentState = async () => {
+        const current = revision;
+        if (!(await attempt(backend)) && current === revision) {
+          const problem = await backend.libraryProblem().catch(() => null);
+          // A ready/problem event outranks an older startup snapshot.
+          if (current === revision) applyProblem(problem);
+        }
+      };
+      // Load an already readable library without waiting on the transport.
+      const initialRevision = revision;
+      const initialRead = readCurrentState();
+      if (registered === undefined) {
+        await initialRead;
+        return;
+      }
+      await registered;
+      const registeredNativeRevision = latestNativeRevision;
+      if (revision === initialRevision) await initialRead;
+      // An event delivered after registration outranks recovery. The initial
+      // read's own problem snapshot can be stale if a ready event was missed.
+      if (!cancelled && registeredNativeRevision === latestNativeRevision && loadedRevision !== revision) {
+        await readCurrentState();
       }
     })();
 
