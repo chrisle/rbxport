@@ -2956,10 +2956,12 @@ mod tests {
     #[cfg(unix)]
     fn assert_each_target_is_old_or_new(root: &Path) {
         for path in [MIXED_DB, MIXED_PDB, MIXED_ANLZ] {
-            let bytes = std::fs::read(root.join(path)).unwrap_or_else(|_| panic!("{path} is missing"));
+            let bytes = std::fs::read(root.join(path));
+            assert!(bytes.is_ok(), "{path} is missing");
+            let bytes = bytes.unwrap();
             assert!(bytes == b"old" || bytes == b"new", "{path}");
         }
-        assert!(root.join("Contents/a.mp3").is_file() != root.join("Contents/b.mp3").is_file());
+        assert_ne!(root.join("Contents/a.mp3").is_file(), root.join("Contents/b.mp3").is_file());
         assert!(!root.join(MIXED_NEW).exists() || std::fs::read(root.join(MIXED_NEW)).unwrap() == b"new");
     }
 
@@ -3059,8 +3061,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Barriers that never batch, as on any filesystem but macOS FAT.
-    fn serial(_: &Publication, _: &[PathBuf], _: &[PathBuf]) -> std::io::Result<bool> {
-        Ok(false)
+    fn serial(_: &Publication, _: &[PathBuf], _: &[PathBuf]) -> bool {
+        false
     }
 
     /// The batch receives exactly the staged images that intent records, and
@@ -3208,6 +3210,7 @@ mod tests {
     #[test]
     #[ignore = "observation on a disposable FAT image; needs RBXPORT_FAT_OBSERVE"]
     fn staged_barrier_fat_observation() {
+        use std::io::Write as _;
         let Some(base) = std::env::var_os("RBXPORT_FAT_OBSERVE").map(PathBuf::from) else {
             report_skip("staged_barrier_fat_observation", "RBXPORT_FAT_OBSERVE is not set");
             return;
@@ -3244,7 +3247,7 @@ mod tests {
                             for directory in directories {
                                 sync_dir(&owner.stage().join(directory))?;
                             }
-                            serial(owner, images, directories)?
+                            serial(owner, images, directories)
                         };
                         barrier_time.set(barriers.elapsed());
                         Ok(synced || !batched)
@@ -3252,7 +3255,8 @@ mod tests {
                     .unwrap();
                 let elapsed = started.elapsed();
                 drop(publication);
-                println!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "observation round={round} mode={} files={files} staged_synced={} barrier_ms={} publication_ms={}",
                     if batched { "batched" } else { "serial" },
                     synced && batched,

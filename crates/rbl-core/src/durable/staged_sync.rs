@@ -516,7 +516,7 @@ mod tests {
                 let result = sequence(&["file".into()], &[PathBuf::new()], |_, _| step(), step);
                 match inject {
                     Inject::Kind(io::ErrorKind::Unsupported) | Inject::Fallback => {
-                        assert!(!result.unwrap())
+                        assert!(!result.unwrap());
                     }
                     Inject::Raw(code) if code == raw_unsupported => assert!(!result.unwrap()),
                     Inject::Raw(code) => assert_eq!(result.unwrap_err().raw_os_error(), Some(code)),
