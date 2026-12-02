@@ -42,6 +42,9 @@ export function SearchField<T extends string>({ value, onChange, scope, onScopeC
     <input ref={input} type="search" value={value} onChange={event => onChange(event.target.value)}
       aria-label={label} placeholder={label} autoComplete="off" spellCheck={false}
       onKeyDown={event => { if (event.key === "Escape") { onChange(""); setPosition(null); } event.stopPropagation(); }} />
+    {value ? <button type="button" className={styles.clear} aria-label="Clear search" title="Clear search"
+      onMouseDown={event => event.preventDefault()}
+      onClick={() => { onChange(""); input.current?.focus(); }}><span aria-hidden className={styles.x} /></button> : null}
     {position ? createPortal(<div ref={menu} role="menu" aria-label={scopeLabel} className={styles.menu}
       style={{ left: position.left, top: position.top, minWidth: menuWidth, maxHeight: `calc(100vh - ${position.top + 8}px)` }}
       onKeyDown={event => {
