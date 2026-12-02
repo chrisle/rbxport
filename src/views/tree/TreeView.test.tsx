@@ -187,3 +187,63 @@ describe("TreeView scoped Sort Items", () => {
     expect(sort).not.toHaveBeenCalled();
   });
 });
+
+describe("TreeView folder moves", () => {
+  const rootNode: TreeNode = { id: "playlists", name: "Playlists", kind: "collection", depth: 0 };
+  const source: TreeNode = { id: "source", name: "Source", kind: "folder", depth: 1 };
+  const carried: TreeNode = { id: "carried", name: "Carried", kind: "playlist", depth: 2 };
+  const target: TreeNode = { id: "target", name: "Target", kind: "folder", depth: 1 };
+  const existing: TreeNode = { id: "existing", name: "Existing", kind: "playlist", depth: 2 };
+
+  function row(name: string) {
+    const item = [...host.querySelectorAll('[role="treeitem"]')].find(candidate => candidate.textContent?.trim() === name);
+    if (!item) throw new Error(`Missing tree row ${name}`);
+    vi.spyOn(item, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 150, 30));
+    return item;
+  }
+
+  function drag(item: Element, type: string, clientY = 15) {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientY });
+    Object.defineProperty(event, "dataTransfer", { value: { types: [], setData: vi.fn(), dropEffect: "none" } });
+    act(() => { item.dispatchEvent(event); });
+    return event;
+  }
+
+  function startMove() {
+    const move = vi.fn();
+    act(() => root.render(<TreeView nodes={[rootNode, source, carried, target, existing]} selectedId={source.id}
+      onSelect={() => {}} onMoveNode={move} initialExpansion={{ expanded: [rootNode.id, source.id, target.id], collapsed: [] }} />));
+    drag(row(source.name), "dragstart");
+    return move;
+  }
+
+  it.each([rootNode, carried])("does not move a folder to a previously hovered row after dropping on $name", (unsupported) => {
+    const move = startMove();
+    const destination = row(target.name);
+    const ignored = row(unsupported.name);
+    drag(destination, "dragover");
+    expect(destination.getAttribute("data-move")).toBe("into");
+    const refused = drag(ignored, "dragover");
+    drag(ignored, "drop");
+    expect(move).not.toHaveBeenCalled();
+    expect(refused.defaultPrevented).toBe(false);
+    expect(destination.hasAttribute("data-move")).toBe(false);
+  });
+
+  it("uses the row and insertion edge at release", () => {
+    const move = startMove();
+    const destination = row(target.name);
+    drag(destination, "dragover", 15);
+    expect(destination.getAttribute("data-move")).toBe("into");
+    drag(destination, "drop", 28);
+    expect(move).toHaveBeenCalledExactlyOnceWith(source, "root", 1);
+  });
+
+  it("appends to a destination folder when dropped onto its middle", () => {
+    const move = startMove();
+    const destination = row(target.name);
+    drag(destination, "dragenter");
+    drag(destination, "drop");
+    expect(move).toHaveBeenCalledExactlyOnceWith(source, target.id, 1);
+  });
+});

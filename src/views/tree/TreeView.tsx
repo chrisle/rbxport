@@ -34,6 +34,8 @@ import { useTranslation } from "@/i18n";
  */
 const TREE_NODE_DRAG = "application/x-rbx-tree-node";
 
+type MoveEdge = "above" | "below" | "into";
+
 /**
  * The name, while it is being typed over.
  *
@@ -102,10 +104,10 @@ const Row = memo(function Row({
    * How this row would take the drop: a line above or below it for a place
    * among its siblings, `into` for a folder that would swallow it.
    */
-  moveEdge: "above" | "below" | "into" | null;
+  moveEdge: MoveEdge | null;
   onMoveStart: ((node: TreeNode) => void) | undefined;
-  onMoveOver: ((node: TreeNode, edge: "above" | "below" | "into") => void) | undefined;
-  onMoveDrop: (() => void) | undefined;
+  onMoveOver: ((node: TreeNode, edge: MoveEdge) => boolean) | undefined;
+  onMoveDrop: ((node: TreeNode, edge: MoveEdge) => boolean) | undefined;
   onMoveEnd: (() => void) | undefined;
   /** The playlist's track count, when Preferences asks for it on the tree. */
   count: number | undefined;
@@ -174,6 +176,13 @@ const Row = memo(function Row({
   /** A playlist or folder from either tree is in hand, and this stick takes it. */
   const takesNode = (e: React.DragEvent<HTMLDivElement>) =>
     playlistToDevice !== null && e.dataTransfer.types.includes(TREE_NODE_DRAG);
+  const moveEdgeAt = (e: React.DragEvent<HTMLDivElement>): MoveEdge => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const y = e.clientY - box.top;
+    // A folder's middle swallows the node; its edges place it alongside.
+    if (node.kind === "folder" && y > box.height / 3 && y < box.height * 2 / 3) return "into";
+    return y > box.height / 2 ? "below" : "above";
+  };
   const takeDrag = (e: React.DragEvent<HTMLDivElement>) => {
     // A stick exports what is dropped on it, as rekordbox's Devices tree
     // does; checked first, since a playlist picked up in this same tree is
@@ -187,18 +196,10 @@ const Row = memo(function Row({
     // A node being moved takes precedence: the same row is both a place to
     // put tracks and a place in the tree, and only one of those is in hand.
     if (onMoveOver) {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "move";
-      const box = e.currentTarget.getBoundingClientRect();
-      const third = box.height / 3;
-      // A folder's middle swallows the node; its edges place it alongside.
-      const edge =
-        node.kind === "folder" && e.clientY > box.top + third && e.clientY < box.bottom - third
-          ? "into"
-          : e.clientY > box.top + box.height / 2
-            ? "below"
-            : "above";
-      onMoveOver(node, edge);
+      if (onMoveOver(node, moveEdgeAt(e))) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+      }
       return;
     }
     // A file drag from outside the app: `dataTransfer.files` is empty
@@ -270,8 +271,7 @@ const Row = memo(function Row({
           return;
         }
         if (onMoveDrop) {
-          e.preventDefault();
-          onMoveDrop();
+          if (onMoveDrop(node, moveEdgeAt(e))) e.preventDefault();
           return;
         }
         if (!droppable && !deviceDroppable && fileDroppable && e.dataTransfer.files.length > 0) {
@@ -606,7 +606,7 @@ export const TreeView = memo(function TreeView({
   /** The node in hand while it is being dragged somewhere else in the tree. */
   const [moving, setMoving] = useState<TreeNode | null>(null);
   const [moveTo, setMoveTo] = useState<
-    { node: TreeNode; edge: "above" | "below" | "into" } | null
+    { node: TreeNode; edge: MoveEdge } | null
   >(null);
   const endMove = useCallback(() => {
     setMoving(null);
@@ -619,34 +619,38 @@ export const TreeView = memo(function TreeView({
     [moving, nodes],
   );
 
+  const canMoveTo = useCallback((node: TreeNode) => carriedIds !== null && !carriedIds.has(node.id)
+    && (node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder"), [carriedIds]);
+
   const onMoveOver = useCallback(
-    (node: TreeNode, edge: "above" | "below" | "into") => {
-      // Its own subtree is not a destination, and neither is anything that is
-      // not part of the playlists.
-      if (carriedIds?.has(node.id) === true) return;
-      if (node.kind !== "playlist" && node.kind !== "smartPlaylist" && node.kind !== "folder") return;
+    (node: TreeNode, edge: MoveEdge) => {
+      if (!canMoveTo(node)) {
+        setMoveTo(null);
+        return false;
+      }
       setMoveTo((at) => (at?.node.id === node.id && at.edge === edge ? at : { node, edge }));
+      return true;
     },
-    [carriedIds],
+    [canMoveTo],
   );
 
-  const onMoveDrop = useCallback(() => {
+  const onMoveDrop = useCallback((target: TreeNode, edge: MoveEdge) => {
     const node = moving;
-    const target = moveTo;
     endMove();
-    if (!onMoveNode || !node || !target) return;
-    if (target.edge === "into") {
+    if (!onMoveNode || !node || !canMoveTo(target)) return false;
+    if (edge === "into") {
       // A folder's middle says "in here", not where in here, so it appends.
-      onMoveNode(node, target.node.id, childrenOf(nodes, target.node.id).length);
-      return;
+      onMoveNode(node, target.id, childrenOf(nodes, target.id).length);
+      return true;
     }
-    const parent = containerOf(nodes, target.node);
+    const parent = containerOf(nodes, target);
     // Counted with the node lifted out, which is how the backend reads it.
     const siblings = childrenOf(nodes, parent).filter((n) => n.id !== node.id);
-    const at = siblings.findIndex((n) => n.id === target.node.id);
-    if (at < 0) return;
-    onMoveNode(node, parent, target.edge === "below" ? at + 1 : at);
-  }, [moving, moveTo, endMove, onMoveNode, nodes]);
+    const at = siblings.findIndex((n) => n.id === target.id);
+    if (at < 0) return false;
+    onMoveNode(node, parent, edge === "below" ? at + 1 : at);
+    return true;
+  }, [moving, canMoveTo, endMove, onMoveNode, nodes]);
 
   // A playlist or folder dropped on a stick: Export Playlist / Export Folder
   // to it. Found by id in this tree's nodes, which hold the playlists
