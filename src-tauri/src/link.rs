@@ -304,6 +304,10 @@ impl Source for StateSource {
         state.read_db(|db| rbl_db::details::hot_cue_bank_cues(db.connection(), bank)).unwrap_or_default()
     }
 
+    fn legacy_track_cues(&self, track: u32) -> Option<Vec<rbl_db::details::LegacyTrackCue>> {
+        self.0.upgrade()?.read_db(|db| rbl_db::details::legacy_track_cues(db.connection(), track)).ok()
+    }
+
     fn hot_cue_bank_track_ids(&self, bank: u32) -> Vec<u32> {
         let Some(state) = self.0.upgrade() else { return Vec::new() };
         state.read_db(|db| rbl_db::details::hot_cue_bank_track_ids(db.connection(), bank)).unwrap_or_default()

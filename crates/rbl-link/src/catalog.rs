@@ -20,7 +20,7 @@ use rbl_anlz::Anlz;
 use rbl_dbserver::catalog::{
     Analysis as Wanted, ArtistRole, ArtworkSize, Catalog, Edit, HotCueBank, HotCueBankCue, MyTag, Query, RootCategory, Row, Sort,
     TrackColumn,
-    TrackDetails, TrackScope, UsbCue,
+    LegacyTrackCue, TrackDetails, TrackScope, UsbCue,
 };
 use rbl_dbserver::item::TrackRow;
 use rbl_dbserver::keys;
@@ -96,6 +96,7 @@ pub trait Source: Send + Sync {
     fn hot_cue_banks(&self, _parent: Option<u32>) -> Vec<rbl_db::details::HotCueBank> { Vec::new() }
     fn hot_cue_bank_cues(&self, _bank: u32) -> Vec<rbl_db::details::HotCueBankCue> { Vec::new() }
     fn hot_cue_bank_track_ids(&self, _bank: u32) -> Vec<u32> { Vec::new() }
+    fn legacy_track_cues(&self, _track: u32) -> Option<Vec<rbl_db::details::LegacyTrackCue>> { None }
     /// The live `djmdMyTag` rows, categories and tags.
     fn my_tags(&self) -> Vec<rbl_db::export_info::MyTagRow> { Vec::new() }
     fn edit(&self, _edit: &Edit) -> bool {
@@ -1644,6 +1645,14 @@ impl Catalog for IndexCatalog {
         self.source.hot_cue_bank_track_ids(bank).into_iter()
             .filter_map(|id| self.track_row(id, None))
             .collect()
+    }
+
+    fn legacy_track_cues(&self, track: u32) -> Option<Vec<LegacyTrackCue>> {
+        let library = self.source.library()?;
+        Self::row_of(&library, track)?;
+        Some(self.source.legacy_track_cues(track)?.into_iter().map(|cue| LegacyTrackCue {
+            kind: cue.kind, in_ms: cue.in_ms, out_ms: cue.out_ms, mpeg_words: cue.mpeg_words,
+        }).collect())
     }
 
     fn usb_cues(&self, track: u32) -> Vec<UsbCue> {

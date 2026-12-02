@@ -2227,7 +2227,9 @@ struct AnalysisBoundaryCatalog {
 impl Catalog for AnalysisBoundaryCatalog {
     fn list(&self, query: &Query) -> Vec<Row> { Small(false).list(query) }
     fn track_row(&self, id: u32, column: Option<TrackColumn>) -> Option<TrackRow> {
-        Small(false).track_row(id, column)
+        Small(false).track_row(id, column).or_else(|| {
+            (id == TRACK + 1).then(|| TrackRow { id, ..the_track() })
+        })
     }
     fn track(&self, id: u32) -> Option<TrackDetails> { Small(false).track(id) }
     fn artwork(&self, id: u32, size: ArtworkSize) -> Option<Vec<u8>> { Small(false).artwork(id, size) }
@@ -2235,10 +2237,70 @@ impl Catalog for AnalysisBoundaryCatalog {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (track == TRACK && matches!(what, Analysis::Vbr)).then(|| vec![0; 1604])
     }
+    fn usb_cues(&self, track: u32) -> Vec<UsbCue> {
+        Small(false).usb_cues(track)
+    }
+    fn legacy_track_cues(&self, track: u32) -> Option<Vec<rbl_dbserver::catalog::LegacyTrackCue>> {
+        self.track_row(track, None)?;
+        Some(self.usb_cues(track).into_iter().map(|cue| rbl_dbserver::catalog::LegacyTrackCue {
+            kind: cue.slot, in_ms: cue.in_ms, out_ms: cue.out_ms, mpeg_words: [0; 4],
+        }).collect())
+    }
     fn edit(&self, _edit: &Edit) -> bool {
         self.edits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         false
     }
+}
+
+#[test]
+fn legacy_track_cue_read_returns_records_without_editing_the_library() {
+    let catalog = Arc::new(AnalysisBoundaryCatalog::default());
+    let handler = CatalogHandler::new(catalog.clone());
+    let mut session = handler.open();
+    session.handle(&setup_request(1));
+
+    let request = numbers(0x2104, 0x8136, &[CTX, TRACK]);
+    let reply = exchange_wire(&mut session, &request.encode());
+    let records = [
+        0x0000_0100_u32, 0, 0, 750, 0, 0, 0, 0, 0,
+        0x0001_0101, 0, 0, 450, 599, 0, 0, 0, 0,
+    ];
+    let timing = [5_000_u32, 5_000, 3_000, 4_000];
+    let expected = Message::new(
+        request.transaction,
+        0x4702,
+        vec![
+            Argument::Number(0x2104),
+            Argument::Number(0),
+            Argument::Number(72),
+            Argument::Blob(records.into_iter().flat_map(u32::to_le_bytes).collect()),
+            Argument::Number(36),
+            Argument::Number(1),
+            Argument::Number(1),
+            Argument::Number(16),
+            Argument::Blob(timing.into_iter().flat_map(u32::to_le_bytes).collect()),
+            Argument::Number(0),
+            Argument::Blob(Vec::new()),
+        ],
+    );
+    assert_eq!(reply, [expected.encode()]);
+
+    let uncued = session.handle(&numbers(0x2104, 0x8137, &[CTX, TRACK + 1]));
+    assert_eq!(uncued.len(), 1);
+    assert_eq!(uncued[0].kind, 0x4702);
+    assert_eq!(
+        args(&uncued[0]),
+        "0x2104, 0x1, 0x0, blob[0], 0x24, 0x0, 0x0, 0x0, blob[0], 0x0, blob[0]"
+    );
+
+    let missing = session.handle(&numbers(0x2104, 0x8138, &[CTX, u32::MAX]));
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].kind, 0x4702);
+    assert_eq!(
+        args(&missing[0]),
+        "0x2104, 0x32, 0x0, blob[0], 0x24, 0x0, 0x0, 0x0, blob[0], 0x0, blob[0]"
+    );
+    assert_eq!(catalog.edits.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 fn atom_write(command: u16, atom: &[u8; 4], extension: &[u8; 4], reserved: u32, length: u32) -> Message {

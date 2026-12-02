@@ -438,6 +438,16 @@ pub struct UsbCue {
     pub color_table_index: u32,
 }
 
+/// One source row for the legacy track-load cue read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyTrackCue {
+    pub kind: u8,
+    pub in_ms: u32,
+    pub out_ms: Option<u32>,
+    /// In MPEG frame, out MPEG frame, in MPEG absolute, out MPEG absolute.
+    pub mpeg_words: [u32; 4],
+}
+
 /// One live `djmdMyTag` row as a player sees it: a category (`parent` 0)
 /// or a tag under one.
 ///
@@ -558,6 +568,11 @@ pub trait Catalog: Send + Sync {
     /// Bank edit.  Only hot cues A-C fit this legacy representation.
     fn usb_cues(&self, _track: u32) -> Vec<UsbCue> {
         Vec::new()
+    }
+
+    /// A known track's source cues for the legacy track-load reply.
+    fn legacy_track_cues(&self, _track: u32) -> Option<Vec<LegacyTrackCue>> {
+        None
     }
 
     /// Signed millisecond correction, separate from the original beat times.
