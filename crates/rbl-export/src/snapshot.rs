@@ -183,17 +183,17 @@ impl Snapshot {
         Self::read_at(root, crate::export_root_name(root)?)
     }
     pub fn read_at(root: &Path, name: &str) -> Result<Self> {
-        Self::read_snapshot(root, name, false)
+        Self::read_snapshot(root, name, None)
     }
 
     /// The independent catalogs on an unmanaged device may have allocated
     /// different numeric track IDs. The first export needs one namespace.
-    pub(crate) fn read_for_first_sync(root: &Path) -> Result<Self> {
-        Self::read_snapshot(root, crate::export_root_name(root)?, true)
+    pub(crate) fn read_for_first_sync(root: &Path, db_id: u64) -> Result<Self> {
+        Self::read_snapshot(root, crate::export_root_name(root)?, Some(db_id))
     }
 
-    fn read_snapshot(root: &Path, name: &str, first_sync: bool) -> Result<Self> {
-        let (mut snapshot, histories) = Self::read_with_history(root, name, false, first_sync)?;
+    fn read_snapshot(root: &Path, name: &str, first_sync_db_id: Option<u64>) -> Result<Self> {
+        let (mut snapshot, histories) = Self::read_with_history(root, name, false, first_sync_db_id)?;
         snapshot.history = histories.into_iter().map(|entry| entry.history).collect();
         Ok(snapshot)
     }
@@ -206,7 +206,7 @@ impl Snapshot {
     /// Histories are returned separately; the snapshot supplies each format's
     /// track rows and master identities without borrowing its sibling's IDs.
     pub fn read_history_import_with_snapshot(root: &Path) -> Result<(Self, Vec<HistoryImport>)> {
-        let (snapshot, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true, false)?;
+        let (snapshot, histories) = Self::read_with_history(root, crate::export_root_name(root)?, true, None)?;
         let sessions = histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
             let mut sources = entry.sources.into_iter();
             Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })
@@ -214,7 +214,7 @@ impl Snapshot {
         Ok((snapshot, sessions))
     }
 
-    fn read_with_history(root: &Path, name: &str, preserve_sources: bool, first_sync: bool) -> Result<(Self, Vec<ReadHistory>)> {
+    fn read_with_history(root: &Path, name: &str, preserve_sources: bool, first_sync_db_id: Option<u64>) -> Result<(Self, Vec<ReadHistory>)> {
         let dir = root.join(name).join("rekordbox");
         let mut out = Self::default();
         let mut legacy_history = Vec::new();
@@ -230,8 +230,8 @@ impl Snapshot {
         if !preserve_sources {
             out.legacy_history = legacy_history.iter().map(|entry| entry.history.clone()).collect();
         }
-        if first_sync {
-            track_ids::align(&mut out, root, &mut legacy_history, &history)?;
+        if let Some(db_id) = first_sync_db_id {
+            track_ids::align(&mut out, root, db_id, &mut legacy_history, &history)?;
         }
         // Merge histories by full session contents. Equal numeric IDs alone
         // are insufficient when the stick was used by both generations of player.

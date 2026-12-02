@@ -1550,7 +1550,7 @@ fn export_cancellable_inner(
     if cancelled() { return Err(ExportError::Cancelled); }
     let mut before = if generation_matches {
         previous.as_ref().and_then(|m| m.baseline.clone()).map_or_else(|| snapshot::Snapshot::read(destination), Ok)?
-    } else if previous.is_none() { snapshot::Snapshot::read_for_first_sync(destination)? }
+    } else if previous.is_none() { snapshot::Snapshot::read_for_first_sync(destination, db_id)? }
     else { snapshot::Snapshot::read(destination)? };
     let trusted = incremental::trusted_paths(destination, previous.as_ref())?;
     if let Some(old) = &mut previous {
@@ -2565,18 +2565,23 @@ fn export_cancellable_inner(
             }
         }
     }
-    // A completed checkpoint moves pages already visible at the start of
-    // sync into the main file. The WAL may remain, but in that case every
-    // byte must still match the original signature as well.
+    // A checkpoint may backfill only part of the WAL while an older reader
+    // is active. With the same retained WAL, compare full checkpoints of
+    // private copies to prove the committed database has not changed.
     let checkpoint = checkpoint.as_deref().and_then(|expected| {
-        let observed_main = current_databases.get(&one_library)?;
+        let observed_main = current_databases.get(&one_library)?.as_ref()?;
         let observed_wal = current_databases.get(&wal)?;
         if observed_wal.is_some() && (initial_databases.get(&wal) != Some(observed_wal)
-            || initial_databases.get(&one_library) == Some(observed_main))
+            || initial_databases.get(&one_library).and_then(Option::as_ref) == Some(observed_main))
         {
             return None;
         }
-        (observed_main.as_deref() == Some(expected)).then(|| (expected, observed_wal.clone()))
+        let equivalent = observed_main == expected || (observed_wal.is_some()
+            && incremental::checkpointed_digest(destination, &one_library, &wal, &current_databases, cancelled)
+                .as_deref() == Some(expected));
+        // Recheck precisely the live input that was proved equivalent. For
+        // partial backfill this is different from the projected checkpoint.
+        equivalent.then(|| (observed_main.clone(), observed_wal.clone()))
     });
     if checkpoint.is_some() {
         for path in [&one_library, &wal] {
@@ -2590,8 +2595,8 @@ fn export_cancellable_inner(
         Some("analysis")
     } else if incremental::inputs(requested_tracks)? != source_revisions {
         Some("source")
-    } else if checkpoint.is_some_and(|(expected, retained_wal)| {
-        !incremental::checkpoint_still_matches(destination, &one_library, &wal, expected, retained_wal.as_deref())
+    } else if checkpoint.is_some_and(|(observed, retained_wal)| {
+        !incremental::checkpoint_still_matches(destination, &one_library, &wal, &observed, retained_wal.as_deref())
     }) {
         Some("databases")
     } else {
@@ -3862,6 +3867,115 @@ mod tests {
     }
 
     #[test]
+    fn first_sync_keeps_disjoint_recordings_with_the_same_usb_id() {
+        use super::{ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, export_with_options, snapshot::Snapshot};
+
+        let source = tempfile::tempdir().unwrap();
+        let classic = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let tracks = [(101, "Classic", 275), (102, "One", 530)].map(|(id, title, cue)| {
+            let path = source.path().join(format!("{title}.mp3"));
+            std::fs::write(&path, title.as_bytes()).unwrap();
+            SourceTrack {
+                id,
+                source_path: path,
+                title: title.into(),
+                cues: Some(vec![rbl_anlz::cues::ExportCue { time_ms: cue, ..Default::default() }]),
+                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/generated.mp3").finish())],
+                ..Default::default()
+            }
+        });
+        let sync = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), keep_unlisted: true, ..Default::default() };
+        for (index, (tree, playlist)) in [(classic.path(), "Classic list"), (root, "One list")].into_iter().enumerate() {
+            let selection = [SourcePlaylist { id: 31 + index as u64, name: playlist.into(), track_indices: vec![0, 0], ..Default::default() }];
+            assert!(export_with_options(tree, &tracks[index..=index], &selection, &[], &options, &mut |_| {}).unwrap().verified);
+        }
+
+        let classic_manifest = Manifest::load(classic.path()).unwrap();
+        let classic_track = &classic_manifest.tracks[0];
+        let one_manifest = Manifest::load(root).unwrap();
+        let one_track = &one_manifest.tracks[0];
+        let raw = classic_track.export_id;
+        assert_eq!(raw, one_track.export_id);
+        let pdb = root.join("PIONEER/rekordbox/export.pdb");
+        let staged_classic = classic.path().join("PIONEER/rekordbox");
+        for name in ["export.pdb", "exportExt.pdb"] {
+            let from = staged_classic.join(name);
+            if from.is_file() {
+                std::fs::copy(from, pdb.with_file_name(name)).unwrap();
+            }
+        }
+        let classic_audio = super::under(root, &classic_track.audio);
+        std::fs::create_dir_all(classic_audio.parent().unwrap()).unwrap();
+        std::fs::copy(super::under(classic.path(), &classic_track.audio), &classic_audio).unwrap();
+        let classic_analysis = super::under(root, &classic_track.anlz_dir);
+        std::fs::create_dir_all(&classic_analysis).unwrap();
+        for entry in std::fs::read_dir(super::under(classic.path(), &classic_track.anlz_dir)).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), classic_analysis.join(entry.file_name())).unwrap();
+        }
+        std::fs::remove_file(Manifest::path(root)).unwrap();
+        let database = root.join("PIONEER/rekordbox/exportLibrary.db");
+        {
+            let db = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+            db.execute("INSERT INTO history VALUES (7, 1, 'Played', 0, 0)", []).unwrap();
+            for position in [1, 2] {
+                db.execute("INSERT INTO history_content(history_id,content_id,sequenceNo) VALUES (7,?1,?2)", [raw, position]).unwrap();
+            }
+        }
+        let bytes = std::fs::read(&pdb).unwrap();
+        let bytes = rbl_pdb::build::replace_table(&bytes, 11, &[rbl_pdb::rows::simple_named_row(7, "Played")]).unwrap();
+        let plays = [1_u16, 2].map(|position| {
+            let mut row = raw.to_le_bytes().to_vec();
+            row.extend_from_slice(&7_u32.to_le_bytes());
+            row.extend_from_slice(&position.to_le_bytes());
+            row.extend_from_slice(&[0, 0]);
+            row
+        });
+        std::fs::write(&pdb, rbl_pdb::build::replace_table(&bytes, 12, &plays).unwrap()).unwrap();
+
+        let requested = [SourcePlaylist { id: 45, name: "Requested".into(), track_indices: vec![1], ..Default::default() }];
+        let run = || export_with_options(root, &tracks, &requested, &[], &options, &mut |_| {});
+        let old_pdb = std::fs::read(&pdb).unwrap();
+        let old_one = std::fs::read(&database).unwrap();
+        std::fs::remove_file(&classic_audio).unwrap();
+        let refused = run().unwrap_err().to_string();
+        assert!(refused.contains("conflicting master IDs"), "{refused}");
+        assert_eq!(std::fs::read(&pdb).unwrap(), old_pdb);
+        assert_eq!(std::fs::read(&database).unwrap(), old_one);
+        std::fs::copy(super::under(classic.path(), &classic_track.audio), &classic_audio).unwrap();
+
+        let raw_snapshot = Snapshot::read(root).unwrap();
+        assert_eq!(raw_snapshot.legacy_identity[&raw], (123, 101));
+        assert_eq!(raw_snapshot.identity[&raw], (123, 102));
+        assert_eq!(super::plan::preview(root, &tracks, &requested, &[], &options).unwrap().estimate.copy_bytes, 0);
+        assert!(run().unwrap().verified);
+        let output = Snapshot::read(root).unwrap();
+        let library = output.one.as_ref().unwrap();
+        assert_eq!(output.legacy.as_ref(), Some(library));
+        assert_eq!(library.tracks.len(), 2);
+        for (title, playlist, cue_ms, owner) in [("Classic", "Classic list", 275, 101), ("One", "One list", 530, 102)] {
+            let track = library.tracks.iter().find(|track| track.title == title).unwrap();
+            assert_eq!(output.identity[&track.id], (123, owner));
+            assert_eq!(output.legacy_identity[&track.id], (123, owner));
+            assert_eq!(std::fs::read(super::under(root, &track.path)).unwrap(), title.as_bytes());
+            let cues = rbl_anlz::Anlz::read(&super::under(root, &track.analysis)).unwrap();
+            assert_eq!(cues.legacy_cue_entries()[0].time_ms, cue_ms);
+            let playlist = library.playlists.iter().find(|entry| entry.name == playlist).unwrap();
+            assert_eq!(playlist.tracks, [track.id, track.id]);
+            for histories in [&output.history, &output.legacy_history] {
+                assert!(histories.iter().any(|entry| entry.name == "Played" && entry.tracks == [track.id, track.id]));
+            }
+        }
+        let repeat = run().unwrap();
+        assert!(repeat.verified);
+        assert_eq!(repeat.bytes_copied, 0);
+        assert_eq!(Snapshot::read(root).unwrap(), output);
+    }
+
+    #[test]
     fn independently_numbered_catalogs_keep_the_same_recordings_on_first_sync() {
         use super::{ExportOptions, Manifest, SourcePlaylist, SourceTrack, SyncSource, export_with_options, snapshot::Snapshot};
 
@@ -3927,7 +4041,7 @@ mod tests {
 
         let independently_numbered = Snapshot::read(root).unwrap();
         assert_eq!(independently_numbered.one.as_ref().unwrap().tracks.iter().find(|track| track.title == "First").unwrap().id, second);
-        let projected = Snapshot::read_for_first_sync(root).unwrap();
+        let projected = Snapshot::read_for_first_sync(root, sync.db_id).unwrap();
         assert_eq!(projected.identity[&first], (123, 42));
         let (carried, _) = super::reconcile::all(root, &projected, None).unwrap();
         let second_track = carried.iter().find(|track| track.title == "Second").unwrap();
@@ -4226,6 +4340,16 @@ mod tests {
     }
 
     #[test]
+    fn partial_one_library_checkpoint_with_retained_wal_does_not_conflict() {
+        check_one_library_wal_during_export(WalChange::PartiallyBackfillsWithRetainedWal { later_commit: false });
+    }
+
+    #[test]
+    fn partial_one_library_checkpoint_with_new_commit_still_conflicts() {
+        check_one_library_wal_during_export(WalChange::PartiallyBackfillsWithRetainedWal { later_commit: true });
+    }
+
+    #[test]
     fn checkpoint_rechecks_the_live_main_after_sampling_the_wal() {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("exportLibrary.db");
@@ -4249,6 +4373,7 @@ mod tests {
     enum WalChange {
         AlreadyCommittedWriterCloses { later_commit: bool },
         FullyBackfillsWithRetainedWal { later_commit: bool },
+        PartiallyBackfillsWithRetainedWal { later_commit: bool },
         ReaderOpens,
         WriterCloses { commit: bool },
         WriterCommits,
@@ -4288,17 +4413,38 @@ mod tests {
         let database = root.join("PIONEER/rekordbox/exportLibrary.db");
         let wal = database.with_extension("db-wal");
         let shm = database.with_extension("db-shm");
+        let partial = matches!(change, WalChange::PartiallyBackfillsWithRetainedWal { .. });
+        let assert_concurrent_edit = |connection: &rusqlite::Connection| {
+            if partial {
+                let year: i64 = connection.query_row("SELECT releaseYear FROM content", [], |row| row.get(0)).unwrap();
+                assert_eq!(year, 2027);
+            } else {
+                let name: String = connection.query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
+                assert_eq!(name, "Checkpointed concurrent edit");
+            }
+        };
         let checkpoint = match change {
             WalChange::AlreadyCommittedWriterCloses { later_commit } => Some((later_commit, false)),
-            WalChange::FullyBackfillsWithRetainedWal { later_commit } => Some((later_commit, true)),
+            WalChange::FullyBackfillsWithRetainedWal { later_commit } |
+            WalChange::PartiallyBackfillsWithRetainedWal { later_commit } => Some((later_commit, true)),
             _ => None,
         };
         let writer_closes = matches!(change, WalChange::WriterCloses { .. }) || checkpoint.is_some();
+        let mut pinned_reader = None;
         let mut existing_writer = {
             let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
             let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
             assert_eq!(mode, "wal");
             writer.execute("UPDATE property SET deviceName='Checkpointed'", []).unwrap();
+            if partial {
+                writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+                let reader = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
+                reader.connection().execute_batch("BEGIN").unwrap();
+                let name: String = reader.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
+                assert_eq!(name, "Checkpointed");
+                pinned_reader = Some(reader);
+                writer.execute("UPDATE content SET releaseYear=2026", []).unwrap();
+            }
             if checkpoint.is_none() {
                 let busy: i64 = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).unwrap();
                 assert_eq!(busy, 0);
@@ -4340,7 +4486,14 @@ mod tests {
                 assert_eq!(name, "Checkpointed");
                 let initial_wal = std::fs::read(&wal).unwrap();
                 if later_commit {
-                    writer.execute("UPDATE property SET deviceName='Checkpointed concurrent edit'", []).unwrap();
+                    // Preserve the first transaction's independent page as
+                    // checkpointable even when this variant adds a new frame.
+                    let update = if partial {
+                        "UPDATE content SET releaseYear=2027"
+                    } else {
+                        "UPDATE property SET deviceName='Checkpointed concurrent edit'"
+                    };
+                    writer.execute(update, []).unwrap();
                 }
                 if retains_wal {
                     let (busy, frames, backfilled): (i64, i64, i64) = writer.query_row(
@@ -4348,12 +4501,18 @@ mod tests {
                     ).unwrap();
                     assert_eq!(busy, 0);
                     assert!(frames > 0);
-                    assert_eq!(frames, backfilled);
+                    assert!(backfilled > 0);
+                    if partial {
+                        assert!(backfilled < frames, "the pinned reader must leave a partial checkpoint");
+                    } else {
+                        assert_eq!(frames, backfilled);
+                    }
                     // A last read-only connection leaves the backfilled WAL
                     // present without keeping any live writer for publication.
                     let reader = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
                     drop(writer);
                     drop(reader);
+                    drop(pinned_reader.take());
                     let retained_wal = std::fs::read(&wal).unwrap();
                     let actual = super::incremental::content_digest(&database).unwrap();
                     if later_commit {
@@ -4362,19 +4521,28 @@ mod tests {
                         retained_edit_wal = Some(retained_wal);
                     } else {
                         assert_eq!(retained_wal, initial_wal);
-                        assert_eq!(actual, projected);
+                        if partial {
+                            assert_ne!(actual, projected);
+                            let after = super::incremental::checkpointed_digest(
+                                root, "PIONEER/rekordbox/exportLibrary.db", "PIONEER/rekordbox/exportLibrary.db-wal",
+                                &super::incremental::databases(root).unwrap(), &|| false,
+                            );
+                            assert_eq!(after, projected);
+                        } else {
+                            assert_eq!(actual, projected);
+                        }
                     }
                 } else {
                     drop(writer);
                     assert!(!wal.exists() && !shm.exists());
                 }
-                assert_ne!(std::fs::read(&database).unwrap(), initial);
+                assert!(std::fs::read(&database).unwrap() != initial, "checkpoint left the main file unchanged");
                 let reader = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
-                let name: String = reader.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
                 if later_commit {
                     checkpointed_edit = Some(std::fs::read(&database).unwrap());
-                    assert_eq!(name, "Checkpointed concurrent edit");
+                    assert_concurrent_edit(reader.connection());
                 } else {
+                    let name: String = reader.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
                     assert_eq!(name, "Checkpointed");
                 }
                 return;
@@ -4441,8 +4609,7 @@ mod tests {
             assert_eq!(current.legacy.unwrap().playlists[0].name, "Before");
             assert_eq!(current.one.unwrap().playlists[0].name, "Before");
             let read = rbl_onelibrary::ExportLibrary::open_read_only(&database).unwrap();
-            let name: String = read.connection().query_row("SELECT deviceName FROM property", [], |row| row.get(0)).unwrap();
-            assert_eq!(name, "Checkpointed concurrent edit");
+            assert_concurrent_edit(read.connection());
         } else {
             let report = result.unwrap();
             assert!(publishing && report.verified);
