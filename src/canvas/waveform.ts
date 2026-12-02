@@ -259,7 +259,7 @@ export function drawBands(
     // caller has already clipped that span at the file's start and end.
     if (low === 0 && mid === 0 && high === 0) {
       ctx.fillStyle = bandColour(BAND_LOW | BAND_HIGH);
-      ctx.fillRect(x, half ? floor : centre, 1, 1);
+      ctx.fillRect(x, half ? floor - 1 : centre, 1, 1);
       continue;
     }
 
@@ -431,7 +431,7 @@ export function drawColumns(
       // See the equivalent three-band path above: silence is a visible,
       // horizontal zero-amplitude line, not a hole in the file.
       ctx.fillStyle = bandColour(BAND_LOW | BAND_HIGH);
-      ctx.fillRect(x, half ? floor : centre, 1, 1);
+      ctx.fillRect(x, half ? floor - 1 : centre, 1, 1);
       continue;
     }
     ctx.fillStyle = peak.colour;

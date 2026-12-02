@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   BAND_HIGH, BAND_LOW, BAND_MID, bandColour, bandStops, drawBands, drawColumns, drawPcmWave, drawPreviewCues, drawPreviewMemoryCues, PREVIEW_BADGE, previewClickMs, ramp, segments,
-  strideOf, waveformKindOf,
+  drawWave, strideOf, waveformKindOf,
 } from "./waveform";
 
 describe("the three-band colours", () => {
@@ -412,6 +412,15 @@ describe("the BLUE and RGB palettes", () => {
     expect(fills).toHaveLength(1);
     expect(fills[0]!.style).toBe("rgb(128,32,255)");
     expect(fills[0]!.h).toBeCloseTo(100, 5);
+  });
+
+  it.each(["rgb", "blue", "3band"] as const)("draws the silent %s half-overview baseline inside the canvas", palette => {
+    const { ctx, fills } = recorder();
+    drawWave(ctx, new Uint8Array(strideOf(palette, false)), 1, 8, palette, false, true);
+    expect(fills).toEqual([{ style: bandColour(BAND_LOW | BAND_HIGH), x: 0, y: 7, w: 1, h: 1 }]);
+    fills.length = 0;
+    drawWave(ctx, new Uint8Array(), 1, 8, palette, false, true);
+    expect(fills).toEqual([]);
   });
 
   it("RGB detail reads PWV5's rrrgggbbhhhhh00 word", () => {
