@@ -2,8 +2,10 @@
 use crate::{AudioError, Result};
 use rubato::{FftFixedIn, Resampler};
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{
@@ -12,10 +14,23 @@ use symphonia::core::{
         CODEC_TYPE_PCM_S32LE,
     },
     formats::FormatOptions,
-    io::{MediaSourceStream, MediaSourceStreamOptions},
+    io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions},
     meta::MetadataOptions,
     probe::Hint,
 };
+
+/// Which side of a streaming conversion failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConversionError {
+    #[error(transparent)]
+    Source(#[from] AudioError),
+    #[error(transparent)]
+    Destination(#[from] std::io::Error),
+    #[error("Compatibility conversion cancelled")]
+    Cancelled,
+}
+
+type ConversionResult<T> = std::result::Result<T, ConversionError>;
 
 pub const RATE: u32 = 44_100;
 const CHUNK: usize = 1024;
@@ -51,9 +66,57 @@ impl Format {
 fn error(e: impl std::fmt::Display) -> AudioError {
     AudioError::Unsupported(e.to_string())
 }
+// Symphonia's format scan can report "unsupported" after a source read or
+// seek failed. Retain the first OS error while leaving ordinary EOF alone.
+struct ProbeSource {
+    inner: Box<dyn MediaSource>,
+    raw_error: Arc<AtomicI32>,
+}
+
+impl ProbeSource {
+    fn remember_error(&self, error: &io::Error) {
+        if error.kind() == io::ErrorKind::Interrupted {
+            return;
+        }
+        if let Some(code) = error.raw_os_error() {
+            let _ = self.raw_error.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Read for ProbeSource {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(bytes).inspect_err(|error| self.remember_error(error))
+    }
+
+    fn read_vectored(&mut self, bytes: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
+        self.inner.read_vectored(bytes).inspect_err(|error| self.remember_error(error))
+    }
+}
+
+impl Seek for ProbeSource {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position).inspect_err(|error| self.remember_error(error))
+    }
+}
+
+impl MediaSource for ProbeSource {
+    fn is_seekable(&self) -> bool { self.inner.is_seekable() }
+
+    fn byte_len(&self) -> Option<u64> { self.inner.byte_len() }
+}
+
 pub(crate) fn open(path: &Path) -> Result<(Box<dyn symphonia::core::formats::FormatReader>, crate::aifc::Aifc)> {
     let (source, aifc) = crate::aifc::open(path)?;
-    let stream = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
+    Ok((probe(source, path, aifc)?, aifc))
+}
+
+fn probe(
+    source: Box<dyn MediaSource>, path: &Path, aifc: crate::aifc::Aifc,
+) -> Result<Box<dyn symphonia::core::formats::FormatReader>> {
+    let raw_error = Arc::new(AtomicI32::new(0));
+    let source = ProbeSource { inner: source, raw_error: Arc::clone(&raw_error) };
+    let stream = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
         hint.with_extension(ext);
@@ -68,9 +131,18 @@ pub(crate) fn open(path: &Path) -> Result<(Box<dyn symphonia::core::formats::For
             },
             &MetadataOptions::default(),
         )
-        .map_err(|e| error(aifc.describe(e)))?
+        .map_err(|cause| {
+            let code = raw_error.load(Ordering::Relaxed);
+            if code != 0 {
+                return AudioError::Io(io::Error::from_raw_os_error(code));
+            }
+            match cause {
+                symphonia::core::errors::Error::IoError(error) if error.raw_os_error().is_some() => AudioError::Io(error),
+                cause => error(aifc.describe(cause)),
+            }
+        })?
         .format;
-    Ok((format, aifc))
+    Ok(format)
 }
 
 /// Conservative common denominator for USB-capable CDJs: MPEG-1 MP3 or
@@ -164,7 +236,7 @@ struct Output {
     bytes_written: u64,
 }
 impl Output {
-    fn new(path: &Path, format: Format, byte_limit: Option<u64>) -> Result<Self> {
+    fn new(path: &Path, format: Format, byte_limit: Option<u64>) -> ConversionResult<Self> {
         // create_new also prevents accidentally overwriting a source path.
         let mut file = BufWriter::new(File::options().write(true).create_new(true).open(path)?);
         let encoder = if format == Format::Mp3 {
@@ -212,7 +284,7 @@ impl Output {
         }
         Ok(())
     }
-    fn write(&mut self, left: &[f32], right: &[f32]) -> Result<()> {
+    fn write(&mut self, left: &[f32], right: &[f32]) -> ConversionResult<()> {
         self.bytes.clear();
         if let Some(encoder) = &mut self.encoder {
             self.bytes
@@ -227,7 +299,7 @@ impl Output {
                 Format::Mp3 => (0, "converted PCM exceeds its container limit"),
             };
             if (self.frames + left.len() as u64) * 4 > u64::from(u32::MAX - overhead) {
-                return Err(error(message));
+                return Err(error(message).into());
             }
             for (&l, &r) in left.iter().zip(right) {
                 for sample in [l, r] {
@@ -248,9 +320,9 @@ impl Output {
         self.frames += left.len() as u64;
         Ok(())
     }
-    fn finish(mut self) -> Result<u64> {
+    fn finish(mut self) -> ConversionResult<u64> {
         if self.frames == 0 {
-            return Err(error("decoded no audio samples"));
+            return Err(error("decoded no audio samples").into());
         }
         if let Some(encoder) = &mut self.encoder {
             self.bytes.clear();
@@ -303,7 +375,7 @@ impl Output {
                     self.file.write_all(&0_u32.to_be_bytes())?;
                     self.file.write_all(&0_u32.to_be_bytes())?;
                 }
-                Format::Mp3 => return Err(error("MP3 encoder did not initialize")),
+                Format::Mp3 => return Err(error("MP3 encoder did not initialize").into()),
             }
         }
         self.file.flush()?;
@@ -335,6 +407,20 @@ pub fn convert_observed(source: &Path, destination: &Path, target: Format, progr
 /// before each encoded packet is written, including the final MP3 flush.
 #[allow(clippy::too_many_lines, reason = "linear streaming decode and resample loop")]
 pub fn convert_observed_limited(source: &Path, destination: &Path, target: Format, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<u64> {
+    convert_classified(source, destination, target, byte_limit, progress).map_err(|failure| match failure {
+        ConversionError::Source(error) => error,
+        ConversionError::Destination(error) => AudioError::Io(error),
+        ConversionError::Cancelled => error("Compatibility conversion cancelled"),
+    })
+}
+
+/// Convert into the export stage while retaining which side produced an error.
+pub fn convert_observed_classified(source: &Path, destination: &Path, target: Format, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
+    convert_classified(source, destination, target, None, progress)
+}
+
+#[allow(clippy::too_many_lines, reason = "linear streaming decode and resample loop")]
+fn convert_classified(source: &Path, destination: &Path, target: Format, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
     let (mut format, _) = open(source)?;
     let track = format.default_track().ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
@@ -349,7 +435,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
         .channels
         .map(symphonia::core::audio::Channels::count);
     if rate == 0 {
-        return Err(error("unknown sample rate"));
+        return Err(error("unknown sample rate").into());
     }
     let mut decoder = symphonia::default::get_codecs()
         .make(params, &DecoderOptions::default())
@@ -365,7 +451,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
     let mut input_frames = 0_u64;
     loop {
         if !progress(input_frames * 1000 / u64::from(rate), expected_frames.map(|n| n * 1000 / u64::from(rate))) {
-            return Err(error("Compatibility conversion cancelled"));
+            return Err(ConversionError::Cancelled);
         }
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -374,7 +460,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
             {
                 break
             }
-            Err(e) => return Err(error(e)),
+            Err(e) => return Err(error(e).into()),
         };
         if packet.track_id() != track_id {
             continue;
@@ -383,12 +469,10 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
         let frame_channels = audio.spec().channels.count();
         let channels = *channels.get_or_insert(frame_channels);
         if !matches!(channels, 1 | 2) {
-            return Err(error(
-                "compatibility conversion requires mono or stereo audio",
-            ));
+            return Err(error("compatibility conversion requires mono or stereo audio").into());
         }
         if audio.spec().rate != rate || frame_channels != channels {
-            return Err(error("audio format changed mid-track"));
+            return Err(error("audio format changed mid-track").into());
         }
         let mut samples = SampleBuffer::<f32>::new(audio.capacity() as u64, *audio.spec());
         samples.copy_interleaved_ref(audio);
@@ -419,7 +503,7 @@ pub fn convert_observed_limited(source: &Path, destination: &Path, target: Forma
         }
     }
     if expected_frames.is_some_and(|expected| input_frames != expected) {
-        return Err(error("audio ended before its declared length"));
+        return Err(error("audio ended before its declared length").into());
     }
     if let Some(resampler) = &mut resampler {
         let target_frames = input_frames * u64::from(RATE) / u64::from(rate);
@@ -441,7 +525,7 @@ fn emit(
     samples: &[Vec<f32>],
     delay: &mut usize,
     target_frames: u64,
-) -> Result<()> {
+) -> ConversionResult<()> {
     let skip = (*delay).min(samples[0].len());
     *delay -= skip;
     let count = (samples[0].len() - skip).min(target_frames.saturating_sub(output.frames) as usize);
@@ -457,6 +541,94 @@ mod tests {
     use super::*;
     fn fixture() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stereo-96k.flac")
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn probe_distinguishes_media_read_error_from_malformed_audio() {
+        #[cfg(unix)]
+        const MEDIA_ERROR: i32 = 5; // EIO
+        #[cfg(windows)]
+        const MEDIA_ERROR: i32 = 1117; // ERROR_IO_DEVICE
+
+        struct UnreadableAfterHeader(io::Cursor<Vec<u8>>);
+
+        impl Read for UnreadableAfterHeader {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(bytes)? {
+                    0 => Err(io::Error::from_raw_os_error(MEDIA_ERROR)),
+                    count => Ok(count),
+                }
+            }
+        }
+
+        impl Seek for UnreadableAfterHeader {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.0.seek(position)
+            }
+        }
+
+        impl MediaSource for UnreadableAfterHeader {
+            fn is_seekable(&self) -> bool { true }
+
+            fn byte_len(&self) -> Option<u64> { None }
+        }
+
+        let prefix = b"unrecognised audio header".to_vec();
+        let faulting = Box::new(UnreadableAfterHeader(io::Cursor::new(prefix.clone())));
+        let path = Path::new("unreadable.wav");
+        assert!(matches!(probe(faulting, path, crate::aifc::Aifc::default()),
+            Err(AudioError::Io(error)) if error.raw_os_error() == Some(MEDIA_ERROR)));
+        assert!(matches!(
+            probe(Box::new(io::Cursor::new(prefix)), path, crate::aifc::Aifc::default()),
+            Err(AudioError::Unsupported(_)),
+        ));
+
+        let truncated = tempfile::NamedTempFile::with_suffix(".aiff").unwrap();
+        for comm_bytes in [2, 18] {
+            let mut bytes = b"FORM\0\0\0\x20AIFCCOMM\0\0\0\x16".to_vec();
+            bytes.extend(vec![0; comm_bytes]);
+            std::fs::write(truncated.path(), bytes).unwrap();
+            assert!(matches!(inspect(truncated.path()), Err(AudioError::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn classified_conversion_distinguishes_source_destination_and_cancel() {
+        let scratch = tempfile::tempdir().unwrap();
+        let destination = scratch.path().join("output.wav");
+        let source = scratch.path().join("missing.flac");
+        let convert = |source: &Path, progress: &mut dyn FnMut(u64, Option<u64>) -> bool| {
+            convert_observed_classified(source, &destination, Format::Wav, progress)
+        };
+        assert!(matches!(convert(&source, &mut |_, _| true),
+            Err(ConversionError::Source(AudioError::Io(error))) if error.kind() == std::io::ErrorKind::NotFound));
+        assert!(!destination.exists());
+
+        std::fs::write(&destination, b"keep this file").unwrap();
+        assert!(matches!(convert(&fixture(), &mut |_, _| true),
+            Err(ConversionError::Destination(error)) if error.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"keep this file");
+
+        std::fs::remove_file(&destination).unwrap();
+        assert!(matches!(convert(&fixture(), &mut |_, _| false), Err(ConversionError::Cancelled)));
+    }
+
+    #[test]
+    fn finished_conversion_reports_destination_write_failure() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut output = Output {
+            file: BufWriter::new(File::open(file.path()).unwrap()),
+            format: Format::Wav,
+            encoder: None,
+            bytes: Vec::new(),
+            frames: 0,
+            byte_limit: None,
+            bytes_written: 44,
+        };
+        output.write(&[0.0], &[0.0]).unwrap();
+        assert!(matches!(output.finish(), Err(ConversionError::Destination(_))));
+        assert!(std::fs::read(file.path()).unwrap().is_empty());
     }
 
     #[test]
