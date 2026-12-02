@@ -3872,41 +3872,9 @@ async fn import_files_then<R: tauri::Runtime>(
     let writing = Arc::clone(&state);
     let report = blocking("import_files", move || {
         let files = expand_import_paths(&paths);
-        let _gate = writing.edit_gate.lock();
-        let report = writing
-            .write(|writer| {
-                let mut imported = 0_u32;
-                let mut skipped = Vec::new();
-                let mut tracks = Vec::new();
-                let mut existing = Vec::new();
-                // One transaction for the whole batch; a file already in the
-                // library is not a failure, because a drop onto a playlist
-                // still wants that track in the playlist.
-                for (file, outcome) in files.iter().zip(writer.import_files(&files)?) {
-                    let title = file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    match outcome {
-                        rbl_db::write::ImportOutcome::Existing(id) => {
-                            existing.push(crate::dto::ImportedTrackDto { id, title });
-                        }
-                        rbl_db::write::ImportOutcome::Added(id) => {
-                            imported += 1;
-                            tracks.push(crate::dto::ImportedTrackDto { id, title });
-                        }
-                        rbl_db::write::ImportOutcome::Refused(reason) => {
-                            skipped.push(rbl_db::write::skipped_file(file, &reason));
-                        }
-                    }
-                }
-                Ok(ImportReportDto { imported, skipped, tracks, existing })
-            })
-            .map_err(write_error)?;
-        if report.imported > 0 {
-            wrote_outside_history(&writing, false);
-        }
-        Ok(report)
+        import_files_with_artwork(&writing, &files, |cover| {
+            writing.write(|writer| writer.publish_import_cover(cover))
+        })
     })
     .await?;
 
@@ -3917,6 +3885,54 @@ async fn import_files_then<R: tauri::Runtime>(
             reload(app.clone(), Arc::clone(&state_for_edit)).await?;
         }
         announce_history(&app, &state_for_edit);
+    }
+    Ok(report)
+}
+
+/// Import rows first, then let the caller publish each prepared cover with a fresh writer.
+fn import_files_with_artwork(
+    writing: &AppState,
+    files: &[std::path::PathBuf],
+    publish: impl FnMut(rbl_db::write::PreparedImportCover<'_>) -> rbl_db::Result<bool>,
+) -> AppResult<ImportReportDto> {
+    let (report, artwork) = writing
+        .write(|writer| {
+            let mut imported = 0_u32;
+            let mut skipped = Vec::new();
+            let mut tracks = Vec::new();
+            let mut existing = Vec::new();
+            // One transaction for the whole batch; a file already in the
+            // library is not a failure, because a drop onto a playlist
+            // still wants that track in the playlist.
+            let (outcomes, artwork) = writer.import_files_deferring_artwork(files)?;
+            for (file, outcome) in files.iter().zip(outcomes) {
+                let title = file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match outcome {
+                    rbl_db::write::ImportOutcome::Existing(id) => {
+                        existing.push(crate::dto::ImportedTrackDto { id, title });
+                    }
+                    rbl_db::write::ImportOutcome::Added(id) => {
+                        imported += 1;
+                        tracks.push(crate::dto::ImportedTrackDto { id, title });
+                    }
+                    rbl_db::write::ImportOutcome::Refused(reason) => {
+                        skipped.push(rbl_db::write::skipped_file(file, &reason));
+                    }
+                }
+            }
+            Ok((ImportReportDto { imported, skipped, tracks, existing }, artwork))
+        })
+        .map_err(write_error)?;
+    if let Some(artwork) = artwork {
+        artwork.finish(publish);
+        let _gate = writing.edit_gate.lock();
+        if !writing.location().is_ok_and(|location| artwork.matches_library(&location)) {
+            return Err(AppError::new(ErrorKind::Conflict,
+                "The library changed during import. The imported tracks remain in the previous library."));
+        }
     }
     Ok(report)
 }
@@ -5813,6 +5829,50 @@ mod tests {
         let state = crate::state::AppState::with_backups(dir.join("backups"));
         reload(&state, &location);
         (state, location, crate::test_stick::stick())
+    }
+
+    #[test]
+    fn import_artwork_allows_another_desktop_edit_before_publication() {
+        use lofty::{
+            config::WriteOptions, picture::{MimeType, Picture, PictureType},
+            prelude::TagExt, tag::{Tag, TagType},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let state = crate::state::AppState::with_backups(dir.path().join("backups"));
+        reload(&state, &location);
+        let mut audio = Vec::new();
+        for _ in 0..40 {
+            let start = audio.len();
+            audio.extend([0xff, 0xfb, 0x90, 0x64]);
+            audio.resize(start + 417, 0);
+        }
+        let file = dir.path().join("cover.mp3");
+        std::fs::write(&file, audio).unwrap();
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.push_picture(Picture::new_unchecked(PictureType::CoverFront, Some(MimeType::Png), None,
+            include_bytes!("../icons/32x32.png").to_vec()));
+        tag.save_to_path(&file, WriteOptions::default()).unwrap();
+
+        let existing = rbl_db::fixture::track_id(0);
+        let mut wrote_while_waiting = false;
+        let report = super::import_files_with_artwork(&state, &[file], |cover| {
+            wrote_while_waiting = std::thread::scope(|scope| scope.spawn(|| {
+                // A same-thread try_lock would succeed even if the caller
+                // were still holding this reentrant lock.
+                let Some(_gate) = state.edit_gate.try_lock() else { return false };
+                state.write(|writer| writer.set_rating(&existing, 3)).is_ok()
+            }).join().unwrap());
+            state.write(|writer| writer.publish_import_cover(cover))
+        }).unwrap();
+        assert!(wrote_while_waiting);
+        assert_eq!(report.imported, 1);
+        let path: String = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT ImagePath FROM djmdContent WHERE ID = ?1",
+            [&report.tracks[0].id], |row| row.get(0),
+        )?)).unwrap();
+        assert!(rbl_anlz::resolve(&location.share_root, &path).is_file());
     }
 
     /// Reads the library into `state` again, as an edit does.

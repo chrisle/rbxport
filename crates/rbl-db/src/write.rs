@@ -3145,6 +3145,50 @@ impl Writer {
     /// One commit covers the batch. A database error, unlike a refused file,
     /// stops the batch and nothing in it is kept.
     pub fn import_files(&mut self, paths: &[PathBuf]) -> Result<Vec<ImportOutcome>> {
+        let outcomes = self.import_file_rows(paths)?;
+        self.import_covers(outcomes.iter().filter_map(added_import_id));
+        Ok(outcomes)
+    }
+
+    /// Commits the import batch, returning any artwork work to do after
+    /// releasing the caller's edit lock. Without a bound database identity,
+    /// keep the original synchronous behavior.
+    pub fn import_files_deferring_artwork(&mut self, paths: &[PathBuf]) -> Result<(Vec<ImportOutcome>, Option<ImportCoverBatch>)> {
+        let Some(file) = self.library.opened_file() else {
+            return self.import_files(paths).map(|outcomes| (outcomes, None));
+        };
+        let outcomes = self.import_file_rows(paths)?;
+        let location = self.library.location();
+        let mut batch = ImportCoverBatch {
+            file,
+            master_db: location.master_db.clone(),
+            share_root: location.share_root.clone(),
+            sources: Vec::new(),
+        };
+        for id in outcomes.iter().filter_map(added_import_id) {
+            match self.import_cover_source(id) {
+                Ok(Some(source)) => batch.sources.push(source),
+                Ok(None) => {},
+                Err(error) => tracing::warn!(content = id, %error, "could not read embedded artwork source"),
+            }
+        }
+        Ok((outcomes, Some(batch)))
+    }
+
+    fn import_cover_source(&self, id: &str) -> Result<Option<ImportCoverSource>> {
+        let row: Option<(String, String)> = self.library.connection().query_row(
+            "SELECT UUID, FolderPath FROM djmdContent
+               WHERE ID = ?1 AND rb_local_deleted = 0 AND COALESCE(ImagePath, '') = ''",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        row.map(|(uuid, stored_path)| {
+            let path = PathBuf::from(self.real_path(&stored_path));
+            let revision = CoverMediaRevision::at(&path)?;
+            Ok(ImportCoverSource { id: id.to_owned(), path, revision, stored_path, uuid })
+        }).transpose()
+    }
+
+    fn import_file_rows(&mut self, paths: &[PathBuf]) -> Result<Vec<ImportOutcome>> {
         let paths: Vec<PathBuf> = paths.iter().map(|p| normalized(p)).collect();
         let tags = read_tags_parallel(&paths);
         let stored_paths = import_paths(&self.library, &paths);
@@ -3158,10 +3202,6 @@ impl Writer {
             set_counter(&tx, usn)?;
         }
         tx.commit()?;
-        self.import_covers(outcomes.iter().filter_map(|outcome| match outcome {
-            ImportOutcome::Added(id) => Some(id.as_str()),
-            _ => None,
-        }));
         Ok(outcomes)
     }
 
@@ -5377,7 +5417,7 @@ impl Writer {
         self.import_artwork_with_cover(content, &mut None)
     }
 
-    fn import_artwork_with_cover(&mut self, content: &str, last_cover: &mut Option<EmbeddedCover>) -> Result<bool> {
+    fn import_artwork_with_cover(&mut self, content: &str, last_cover: &mut Option<std::sync::Arc<EmbeddedCover>>) -> Result<bool> {
         self.prepare()?;
         let (stored_path, image): (String, Option<String>) = self.library.connection().query_row(
             "SELECT FolderPath, ImagePath FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
@@ -5392,16 +5432,39 @@ impl Writer {
         )? else {
             return Ok(false);
         };
-        // Only publish the cover if the source and destination still match
-        // the row we read before decoding and writing the image.
+        self.register_import_cover(&relative, content, &stored_path, None)
+    }
+
+    /// Publishes one prepared cover through a fresh guarded writer.
+    pub fn publish_import_cover(&mut self, pending: PreparedImportCover<'_>) -> Result<bool> {
+        let location = self.library.location();
+        let source = pending.source;
+        if self.library.opened_file() != Some(pending.batch.file)
+            || !pending.batch.matches_library(location)
+            || self.import_cover_source(&source.id)?.as_ref() != Some(source)
+        {
+            return Ok(false);
+        }
+        self.prepare()?;
+        let relative = pending.cover.write(&self.library.location().share_root, &mut self.rng)?;
+        if !pending.batch.matches_library(self.library.location()) || !source.revision.matches(&source.path) {
+            return Ok(false);
+        }
+        self.register_import_cover(&relative, &source.id, &source.stored_path, Some(&source.uuid))
+    }
+
+    fn register_import_cover(&mut self, relative: &str, content: &str, stored_path: &str, uuid: Option<&str>) -> Result<bool> {
+        // Only publish the path if the source still matches and no other
+        // edit assigned custom artwork in the meantime.
         self.prepare()?;
         let stamp = time::now();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let usn = next_usn(&tx)?;
         let changed = tx.execute(
             "UPDATE djmdContent SET ImagePath = ?1, rb_local_usn = ?2, updated_at = ?3
-               WHERE ID = ?4 AND FolderPath = ?5 AND COALESCE(ImagePath, '') = '' AND rb_local_deleted = 0",
-            params![relative, usn, stamp, content, stored_path],
+               WHERE ID = ?4 AND FolderPath = ?5 AND (?6 IS NULL OR UUID = ?6)
+                   AND COALESCE(ImagePath, '') = '' AND rb_local_deleted = 0",
+            params![relative, usn, stamp, content, stored_path, uuid],
         )?;
         if changed > 0 {
             set_counter(&tx, usn)?;
@@ -6748,6 +6811,93 @@ struct TaggedCredits {
     remixer: Option<String>,
 }
 
+fn added_import_id(outcome: &ImportOutcome) -> Option<&str> {
+    match outcome {
+        ImportOutcome::Added(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Artwork for a committed file import, bound to the original library.
+pub struct ImportCoverBatch {
+    file: rbl_core::durable::FileIdentity,
+    master_db: PathBuf,
+    share_root: PathBuf,
+    sources: Vec<ImportCoverSource>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ImportCoverSource {
+    id: String,
+    uuid: String,
+    stored_path: String,
+    path: PathBuf,
+    revision: CoverMediaRevision,
+}
+
+#[derive(PartialEq, Eq)]
+struct CoverMediaRevision {
+    file: rbl_core::durable::FileIdentity,
+    bytes: u64,
+    modified: std::time::SystemTime,
+}
+
+impl CoverMediaRevision {
+    fn at(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            file: rbl_core::durable::file_identity(&file)?,
+            bytes: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        Self::at(path).is_ok_and(|observed| observed == *self)
+    }
+}
+
+/// One cover ready for publication through a guarded writer.
+#[derive(Clone, Copy)]
+pub struct PreparedImportCover<'a> {
+    batch: &'a ImportCoverBatch,
+    source: &'a ImportCoverSource,
+    cover: &'a EmbeddedCover,
+}
+
+impl ImportCoverBatch {
+    /// Check that the imported IDs still refer to the selected library.
+    pub fn matches_library(&self, location: &crate::LibraryLocation) -> bool {
+        self.master_db == location.master_db
+            && self.share_root == location.share_root
+            && rbl_core::durable::file_identity_at(&self.master_db).ok() == Some(self.file)
+    }
+
+    /// Prepare one cover at a time outside the caller's edit lock. The
+    /// callback acquires a writer only after image preparation finishes.
+    pub fn finish(&self, mut publish: impl FnMut(PreparedImportCover<'_>) -> Result<bool>) {
+        let mut last_cover = None;
+        for source in &self.sources {
+            if rbl_core::durable::file_identity_at(&self.master_db).ok() != Some(self.file) {
+                break;
+            }
+            if !source.revision.matches(&source.path) {
+                continue;
+            }
+            let result = (|| {
+                let Some(cover) = prepare_embedded_cover(&source.path, &mut last_cover)? else {
+                    return Ok(false);
+                };
+                publish(PreparedImportCover { batch: self, source, cover: &cover })
+            })();
+            if let Err(error) = result {
+                tracing::warn!(content = source.id, %error, "could not import embedded artwork");
+            }
+        }
+    }
+}
+
 // Retain one original for exact comparison. A large cover still imports
 // normally without keeping its original bytes beyond the current track.
 const CACHED_COVER_LIMIT: usize = 4 * 1024 * 1024;
@@ -6771,14 +6921,21 @@ impl EmbeddedCover {
 }
 
 fn save_embedded_cover(
-    path: &Path, share_root: &Path, rng: &mut Rng, last_cover: &mut Option<EmbeddedCover>,
+    path: &Path, share_root: &Path, rng: &mut Rng, last_cover: &mut Option<std::sync::Arc<EmbeddedCover>>,
 ) -> Result<Option<String>> {
+    prepare_embedded_cover(path, last_cover)?
+        .map(|cover| cover.write(share_root, rng)).transpose()
+}
+
+fn prepare_embedded_cover(
+    path: &Path, last_cover: &mut Option<std::sync::Arc<EmbeddedCover>>,
+) -> Result<Option<std::sync::Arc<EmbeddedCover>>> {
     let Some(bytes) = crate::import::read_artwork(path)
         .map_err(|e| DbError::WriteRefused(e.to_string()))? else {
         return Ok(None);
     };
     if let Some(cover) = last_cover.as_ref().filter(|cover| cover.original == bytes) {
-        return cover.write(share_root, rng).map(Some);
+        return Ok(Some(std::sync::Arc::clone(cover)));
     }
     let format = image::guess_format(&bytes)
         .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
@@ -6790,12 +6947,11 @@ fn save_embedded_cover(
     // Decode once, before publishing files or a path rekordbox cannot draw.
     let decoded = image::load_from_memory_with_format(&bytes, format)
         .map_err(|e| DbError::WriteRefused(format!("invalid embedded artwork: {e}")))?;
-    let cover = EmbeddedCover { extension, thumbnails: encode_artwork_thumbnails(&decoded), original: bytes };
-    let relative = cover.write(share_root, rng)?;
+    let cover = std::sync::Arc::new(EmbeddedCover { extension, thumbnails: encode_artwork_thumbnails(&decoded), original: bytes });
     if cover.original.len() <= CACHED_COVER_LIMIT {
-        *last_cover = Some(cover);
+        *last_cover = Some(std::sync::Arc::clone(&cover));
     }
-    Ok(Some(relative))
+    Ok(Some(cover))
 }
 
 fn can_reload_tempo(conn: &Connection, content: &str) -> Result<bool> {
@@ -8230,9 +8386,7 @@ mod embedded_artwork_tests {
         }
     }
 
-    #[test]
-    fn repeated_covers_keep_separate_paths_and_the_correct_pixels() {
-        let dir = tempfile::tempdir().unwrap();
+    fn artwork_tracks(dir: &Path) -> (Vec<PathBuf>, [Vec<u8>; 4]) {
         let mut audio = Vec::new();
         for _ in 0..40 {
             let start = audio.len();
@@ -8249,7 +8403,7 @@ mod embedded_artwork_tests {
         let blue = cover([10, 20, 220]);
         let covers = [&red, &red, &blue, &red];
         let tracks: Vec<_> = covers.iter().enumerate().map(|(index, bytes)| {
-            let path = dir.path().join(format!("track-{index}.mp3"));
+            let path = dir.join(format!("track-{index}.mp3"));
             std::fs::write(&path, &audio).unwrap();
             let mut tag = Tag::new(TagType::Id3v2);
             tag.push_picture(Picture::new_unchecked(
@@ -8259,11 +8413,102 @@ mod embedded_artwork_tests {
             path
         }).collect();
 
+        (tracks, [red.clone(), red.clone(), blue, red])
+    }
+
+    #[test]
+    fn repeated_covers_keep_separate_paths_and_the_correct_pixels() {
+        check_imported_covers(false);
+    }
+
+    #[test]
+    fn deferred_covers_keep_separate_paths_and_the_correct_pixels() {
+        check_imported_covers(true);
+    }
+
+    #[test]
+    fn deferred_cover_refuses_changed_rows_and_another_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tracks, _) = artwork_tracks(dir.path());
+        let location = crate::fixture::build(&dir.path().join("library"), Default::default()).unwrap();
+        let foreign = crate::fixture::build(&dir.path().join("other"), Default::default()).unwrap();
+        let backups = dir.path().join("backups");
+        let mut cache = crate::WriteKeyCache::default();
+        let mut other_cache = crate::WriteKeyCache::default();
+        let mut writer = Writer::open_cached(location, &backups, &mut cache, None).unwrap();
+        writer.disable_automatic_backups();
+        let (outcomes, batch) = writer.import_files_deferring_artwork(&tracks).unwrap();
+        let [ImportOutcome::Added(first), ImportOutcome::Added(second), ImportOutcome::Added(_), ImportOutcome::Added(_)] = outcomes.as_slice() else {
+            panic!("both fixture tracks must be added");
+        };
+        let conn = writer.library().connection();
+        conn.execute("UPDATE djmdContent SET ImagePath = '/manual.jpg' WHERE ID = ?1", [first]).unwrap();
+        conn.execute("UPDATE djmdContent SET UUID = 'replacement' WHERE ID = ?1", [second]).unwrap();
+        let mut other = Writer::open_cached(foreign, &backups, &mut other_cache, None).unwrap();
+        // Keep the same media path, but change the file after the import.
+        let mut changed = std::fs::read(&tracks[3]).unwrap();
+        changed.extend_from_slice(b"changed");
+        std::fs::write(&tracks[3], changed).unwrap();
+        let mut rejected = 0;
+        batch.unwrap().finish(|cover| {
+            let writer = if rejected < 2 { &mut writer } else { &mut other };
+            assert!(!writer.publish_import_cover(cover)?);
+            rejected += 1;
+            Ok(false)
+        });
+        assert_eq!(rejected, 3);
+        let original: Option<String> = writer.library().connection().query_row(
+            "SELECT ImagePath FROM djmdContent WHERE ID = ?1", [first], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(original.as_deref(), Some("/manual.jpg"));
+    }
+
+    fn check_imported_covers(deferred: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tracks, covers) = artwork_tracks(dir.path());
         let location = crate::fixture::build(&dir.path().join("library"), Default::default()).unwrap();
         let share = location.share_root.clone();
-        let mut writer = Writer::open(location, dir.path().join("backups")).unwrap();
+        let backups = dir.path().join("backups");
+        let mut cache = crate::WriteKeyCache::default();
+        let mut writer = Writer::open_cached(location.clone(), &backups, &mut cache, None).unwrap();
         writer.disable_automatic_backups();
-        let outcomes = writer.import_files(&tracks).unwrap();
+        let outcomes = if deferred {
+            let (outcomes, batch) = writer.import_files_deferring_artwork(&tracks).unwrap();
+            drop(writer);
+            let ImportOutcome::Added(first) = &outcomes[0] else {
+                panic!("fixture track was not imported");
+            };
+            // A separate edit can land before the artwork writer opens.
+            {
+                let mut edit = Writer::open_cached(location.clone(), &backups, &mut cache, None).unwrap();
+                edit.disable_automatic_backups();
+                let conn = edit.library().connection();
+                let empty = conn.query_row(
+                    "SELECT COALESCE(ImagePath, '') = '' FROM djmdContent WHERE ID = ?1",
+                    [first], |row| row.get::<_, bool>(0),
+                ).unwrap();
+                assert!(empty);
+                edit.set_rating(first, 3).unwrap();
+            }
+            let mut published = 0;
+            batch.unwrap().finish(|cover| {
+                let mut writer = Writer::open_cached(location.clone(), &backups, &mut cache, None)?;
+                writer.disable_automatic_backups();
+                assert!(writer.publish_import_cover(cover)?);
+                published += 1;
+                Ok(true)
+            });
+            assert_eq!(published, tracks.len());
+            writer = Writer::open_cached(location, &backups, &mut cache, None).unwrap();
+            writer.disable_automatic_backups();
+            let rating = writer.library().connection().query_row(
+                "SELECT Rating FROM djmdContent WHERE ID = ?1", [first], |row| row.get::<_, i64>(0),
+            ).unwrap();
+            assert_eq!(rating, 3);
+            outcomes
+        } else {
+            writer.import_files(&tracks).unwrap()
+        };
         let mut paths = Vec::new();
         let mut previews = Vec::new();
         for (outcome, expected) in outcomes.iter().zip(covers) {
@@ -8274,7 +8519,7 @@ mod embedded_artwork_tests {
                 "SELECT ImagePath FROM djmdContent WHERE ID = ?1", [id], |row| row.get(0),
             ).unwrap();
             let path = rbl_anlz::resolve(&share, &relative);
-            assert_eq!(&std::fs::read(&path).unwrap(), expected);
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
             assert!(!paths.contains(&path));
             let mut bytes = Vec::new();
             for (name, size) in ARTWORK_SIZES {
