@@ -757,6 +757,13 @@ function AppBody() {
   // Bumped whenever the library changes underneath us, which drops cached
   // pages. Without it an edit's effect never reached the table.
   const [libraryGeneration, setLibraryGeneration] = useState(0);
+  const observeLibraryGeneration = useCallback((generation: number) => {
+    // A command reply can arrive before its event, or before Tauri finishes
+    // attaching the event listener. Both carry the same backend counter.
+    // Compare it as a wrapping u32 so a late event cannot move the view back.
+    setLibraryGeneration(current =>
+      current === 0 || ((generation - current) >>> 0) < 0x80000000 ? generation : current);
+  }, []);
   // Tag List edits keep the generation, so the filter bar over the Tag List
   // follows this instead.
   const [tagListRevision, setTagListRevision] = useState(0);
@@ -1016,7 +1023,7 @@ function AppBody() {
       if (!live) return;
       stopTagList = backend.onTagListChanged(() => setTagListRevision((n) => n + 1));
       stop = backend.onLibraryChanged((generation) => {
-        setLibraryGeneration(generation);
+        observeLibraryGeneration(generation);
         // The reload carries the edits, so the overlay has done its job.
         setPendingEdits(new Map());
         // The tree can change too — a playlist gained tracks, or one was
@@ -1029,7 +1036,7 @@ function AppBody() {
       stop?.();
       stopTagList?.();
     };
-  }, [refreshPlaylistTree]);
+  }, [observeLibraryGeneration, refreshPlaylistTree]);
 
   const bounds = useCallback(
     () => ({ ...TREE_BOUNDS, available: bodyRef.current?.clientWidth ?? 0 }),
@@ -1243,6 +1250,7 @@ function AppBody() {
             for (const slice of slices(trackIds, ADD_SLICE)) {
               if (signal.aborted) break;
               const result = await backend.edits.addTracksToPlaylist(playlistId, slice, allowDuplicates, transaction);
+              observeLibraryGeneration(result.generation);
               added += result.added;
               processed += slice.length;
               update({ done: processed, pendingRows: trackIds.length - processed });
@@ -1259,7 +1267,7 @@ function AppBody() {
         },
       });
     },
-    [tree, report, refuse, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates, noteSkips, refreshPlaylistTree],
+    [tree, report, refuse, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates, noteSkips, observeLibraryGeneration, refreshPlaylistTree],
   );
 
   const addDraggedTo = useCallback(
@@ -1371,6 +1379,7 @@ function AppBody() {
             for (const slice of slices(toAdd, ADD_SLICE)) {
               if (signal.aborted || allowDuplicates === null) break;
               const result = await backend.edits.addTracksToPlaylist(playlistId, slice, allowDuplicates, transaction);
+              observeLibraryGeneration(result.generation);
               added += result.added;
               processed += slice.length;
               update({ done: total + processed, pendingRows: toAdd.length - processed });
@@ -1395,7 +1404,7 @@ function AppBody() {
       });
     },
     [tree, report, refuse, advancedPrefs.protectLibrary, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates,
-      advancedPrefs.folderDropClash, askFolderClash, noteSkips, requireImportReady, refreshPlaylistTree],
+      advancedPrefs.folderDropClash, askFolderClash, noteSkips, observeLibraryGeneration, requireImportReady, refreshPlaylistTree],
   );
 
   const importExplorerFolder = useCallback((node: TreeNode) => {
