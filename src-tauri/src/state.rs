@@ -610,6 +610,39 @@ impl AppState {
         outcome
     }
 
+    /// Analysis preflight can reuse the read-only connection. Check the
+    /// current file around the query so an old handle cannot supply its lock bit.
+    pub(crate) fn analysis_locked_before_decode(&self, track: &str) -> Result<bool, rbl_db::DbError> {
+        let _edit = self.edit_gate.lock();
+        if crate::backups::pending(self.backup_dir()) {
+            return Err(rbl_db::DbError::WriteRefused(
+                "A library restore is unfinished. Restart the app to recover it before reading.".into(),
+            ));
+        }
+        let location = self.location().map_err(|e| rbl_db::DbError::NotInstalled(e.message))?;
+        let Some(expected) = self.inner.read().library_file else {
+            let db = self.open_read_only()?;
+            return crate::grid::locked_in(&db, track);
+        };
+        let replaced = || rbl_db::DbError::WriteRefused(
+            "The library database changed. Reload the library before analysing.".into(),
+        );
+        let current_file = || rbl_core::durable::file_identity_at(&location.master_db).ok();
+        if current_file() != Some(expected) {
+            return Err(replaced());
+        }
+        self.read_db(|db| {
+            if db.location().master_db != location.master_db || db.opened_file() != Some(expected) {
+                return Err(replaced());
+            }
+            let locked = crate::grid::locked_in(db, track)?;
+            if current_file() != Some(expected) {
+                return Err(replaced());
+            }
+            Ok(locked)
+        })
+    }
+
     pub fn set_library_from_db(
         &self, library: Library, read_only: bool, load_ms: u64, db: &rbl_db::Library,
     ) -> AppResult<()> {
@@ -1510,6 +1543,37 @@ mod played_tests {
         std::fs::rename(&one.master_db, one.master_db.with_extension("old")).unwrap();
         std::fs::rename(replacement, &one.master_db).unwrap();
         assert!(!state.playlist_deletion_context_matches(&context, &one.master_db));
+    }
+
+    #[test]
+    fn analysis_preflight_reads_lock_updates_on_a_warm_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(temp.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let track = rbl_db::fixture::track_id(0);
+        let state = AppState::with_backups(temp.path().join("backups"));
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        state.set_library_from_db(rbl_index::load(&db).unwrap().0, false, 0, &db).unwrap();
+        drop(db);
+        let writer = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        let conn = writer.connection();
+        conn.execute("UPDATE djmdContent SET Analysed = 0 WHERE ID = ?1", [&track]).unwrap();
+        assert!(!state.analysis_locked_before_decode(&track).unwrap());
+        assert!(state.reader.lock().is_some(), "the preflight warmed the shared reader");
+
+        conn.execute("UPDATE djmdContent SET Analysed = 128 WHERE ID = ?1", [&track]).unwrap();
+        assert!(state.analysis_locked_before_decode(&track).unwrap());
+        drop(writer);
+
+        #[cfg(unix)]
+        {
+            let old = location.master_db.with_extension("previous.db");
+            std::fs::rename(&location.master_db, &old).unwrap();
+            std::fs::copy(&old, &location.master_db).unwrap();
+            assert!(matches!(
+                state.analysis_locked_before_decode(&track),
+                Err(rbl_db::DbError::WriteRefused(_)),
+            ));
+        }
     }
 
     #[test]

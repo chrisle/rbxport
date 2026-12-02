@@ -31,6 +31,8 @@ use crate::state::AppState;
 /// last tempo (see [`analyse_file`]).
 const DECODE_CAP_SECS: f64 = 1800.0;
 
+const ANALYSIS_LOCKED: &str = "This track's analysis is locked. Unlock it to analyze.";
+
 /// How near an existing memory cue has to be to the first beat to count as
 /// one already there. Re-analysing with the same settings places the first
 /// beat on the same millisecond, so this only absorbs rounding; a beat that
@@ -256,7 +258,9 @@ fn analyse_and_save_notated(
         return Err(AppError::new(ErrorKind::NotFound, "That track is not in the library."));
     };
     let row = row as usize;
-    ensure_analysis_unlocked(state, editor, track_id)?;
+    if editor.is_locked(track_id) || state.analysis_locked_before_decode(track_id).map_err(write_error)? {
+        return Err(AppError::new(ErrorKind::ReadOnly, ANALYSIS_LOCKED));
+    }
     let path = library.folder_path.get(row);
     if path.is_empty() {
         return Err(AppError::new(ErrorKind::NotFound, "That track has no file path."));
@@ -670,7 +674,7 @@ fn save_analysis_files(
 
 fn ensure_analysis_unlocked(state: &AppState, editor: &crate::grid::GridEditor, track: &str) -> AppResult<()> {
     if editor.is_locked(track) || crate::grid::database_locked(&state.location()?, track)? {
-        return Err(AppError::new(ErrorKind::ReadOnly, "This track's analysis is locked. Unlock it to analyze."));
+        return Err(AppError::new(ErrorKind::ReadOnly, ANALYSIS_LOCKED));
     }
     Ok(())
 }
