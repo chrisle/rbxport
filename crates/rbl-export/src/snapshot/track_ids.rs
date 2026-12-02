@@ -203,9 +203,12 @@ pub(super) fn align(
     let distinct_recordings = |classic: &super::Track, plus: &super::Track| {
         let Some(classic_owner) = snapshot.legacy_identity.get(&classic.id) else { return false };
         let Some(plus_owner) = snapshot.identity.get(&plus.id) else { return false };
-        // Both catalogs must identify distinct recordings from the selected
-        // master, with neither recording present or ambiguous in the sibling.
-        if db_id == 0 || classic_owner.0 != db_id || plus_owner.0 != db_id
+        // Both catalogs must record complete master IDs for distinct
+        // recordings, with neither recording present or ambiguous in the
+        // sibling. rekordbox pairs rows by master IDs, so either may come from
+        // another master library that also exported to this device (#720).
+        if db_id == 0
+            || [classic_owner.0, classic_owner.1, plus_owner.0, plus_owner.1].contains(&0)
             || legacy_owners.get(classic_owner) != Some(&Some(classic.id))
             || one_owners.get(plus_owner) != Some(&Some(plus.id))
             || one_owners.contains_key(classic_owner)
@@ -499,6 +502,119 @@ mod tests {
         let rewritten = crate::reconcile::rewritten(None, &snapshot, None, &[selected], &[], 42);
         assert_eq!(rewritten.tracks, BTreeSet::from([3]));
         snapshot.check_baseline(None, 42).unwrap();
+    }
+
+    /// #720: rekordbox pairs catalog rows by complete master IDs, so a device
+    /// can hold distinct recordings from another master library under the
+    /// same numeric ID in each catalog.
+    #[test]
+    fn first_sync_renumbers_distinct_recordings_from_another_master_library() {
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("Music");
+        std::fs::create_dir(&music).unwrap();
+        std::fs::write(music.join("First.mp3"), b"first recording").unwrap();
+        std::fs::write(music.join("Second.mp3"), b"second recording").unwrap();
+        let snapshot = Snapshot {
+            legacy: Some(Library {
+                tracks: vec![track(1, "First")],
+                playlists: vec![Playlist {
+                    id: 10,
+                    tracks: vec![1],
+                    ..Default::default()
+                }],
+            }),
+            one: Some(Library {
+                tracks: vec![track(1, "Second")],
+                ..Default::default()
+            }),
+            legacy_identity: BTreeMap::from([(1, (77, 101))]),
+            identity: BTreeMap::from([(1, (77, 102))]),
+            ..Default::default()
+        };
+        let selected = [crate::SourceTrack {
+            id: 101,
+            ..Default::default()
+        }];
+
+        let mut foreign = snapshot.clone();
+        align(&mut foreign, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(foreign.legacy_track_id(1), 2);
+        assert_eq!(foreign.identity[&1], (77, 102));
+        assert_eq!(foreign.identity[&2], (77, 101));
+        let merged = foreign.merged_library().unwrap();
+        assert_eq!(merged.tracks.len(), 2);
+        assert_eq!(merged.playlists[0].tracks, [2]);
+        // Neither foreign row belongs to the selected master, so the sync
+        // preserves both as device-only rows.
+        let rewritten = crate::reconcile::rewritten(None, &foreign, None, &selected, &[], 42);
+        assert!(rewritten.tracks.is_empty());
+        foreign.check_baseline(None, 42).unwrap();
+        foreign
+            .check_baseline_except_at(None, 42, &rewritten, Some(root.path()))
+            .unwrap();
+
+        // One row from the selected master and one from another library.
+        let mut mixed = snapshot.clone();
+        mixed.legacy_identity.insert(1, (42, 101));
+        align(&mut mixed, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(mixed.legacy_track_id(1), 2);
+        let rewritten = crate::reconcile::rewritten(None, &mixed, None, &selected, &[], 42);
+        assert_eq!(rewritten.tracks, BTreeSet::from([2]));
+        mixed
+            .check_baseline_except_at(None, 42, &rewritten, Some(root.path()))
+            .unwrap();
+
+        // An incomplete owner record does not establish a distinct recording.
+        let mut incomplete = snapshot.clone();
+        incomplete.identity.insert(1, (77, 0));
+        align(&mut incomplete, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(incomplete.legacy_track_id(1), 1);
+
+        // Without the audio files the recordings are not verified distinct.
+        let mut missing = snapshot.clone();
+        let empty = tempfile::tempdir().unwrap();
+        align(&mut missing, empty.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(missing.legacy_track_id(1), 1);
+        assert!(missing
+            .check_baseline(None, 42)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting master IDs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_sync_refuses_foreign_master_ids_for_one_hard_linked_file() {
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("Music");
+        std::fs::create_dir(&music).unwrap();
+        std::fs::write(music.join("First.mp3"), b"one recording").unwrap();
+        std::fs::hard_link(music.join("First.mp3"), music.join("Second.mp3")).unwrap();
+        let mut snapshot = Snapshot {
+            legacy: Some(Library {
+                tracks: vec![track(1, "First")],
+                ..Default::default()
+            }),
+            one: Some(Library {
+                tracks: vec![track(1, "Second")],
+                ..Default::default()
+            }),
+            legacy_identity: BTreeMap::from([(1, (77, 101))]),
+            identity: BTreeMap::from([(1, (77, 102))]),
+            ..Default::default()
+        };
+        align(&mut snapshot, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(snapshot.legacy_track_id(1), 1);
+        assert!(snapshot
+            .check_baseline_except_at(
+                None,
+                42,
+                &crate::snapshot::Rewritten::default(),
+                Some(root.path())
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting master IDs"));
     }
 
     #[test]
