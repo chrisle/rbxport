@@ -29,11 +29,13 @@ tier. See [Testing](testing.md#private-suites).
 ## Lanes
 
 Each lane is one output of the path plan. PRs to `dev` default to selected
-Rust, frontend and script unit suites. Rust runs the changed packages, their
-production and build dependents, and packages that directly use a changed
-package as a test dependency with `cargo test --lib --bins`. Shared Cargo
-configuration changes still select the workspace. Frontend unit selection uses
-the PR base.
+Rust, frontend and script unit suites. Edits to mapped application modules
+run their named unit tests and direct consumer tests. The runner verifies
+that every selected scope executed a unit test. Shared or unmapped changes
+use the changed packages, their production and build dependents, and packages
+that directly use a changed package as a test dependency with
+`cargo test --lib --bins`. Shared Cargo configuration selects the workspace.
+Frontend and Rust unit selection use the PR base.
 A manual run with `unit_only: false` enables the other selected lanes.
 The release tier runs all lanes before promotion to `main`.
 

@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  cargoUnitArguments,
+  missingTestScopes,
+  readNameStatus,
+  rustUnitPlan,
+} from "./run-affected-rust-units.mjs";
+
+const metadata = {
+  workspace_root: "/repo",
+  workspace_members: ["app", "core", "unrelated"],
+  packages: [
+    {
+      id: "app",
+      name: "rbxport",
+      manifest_path: "/repo/src-tauri/Cargo.toml",
+      dependencies: [{ name: "rbl-core" }],
+    },
+    {
+      id: "core",
+      name: "rbl-core",
+      manifest_path: "/repo/crates/rbl-core/Cargo.toml",
+      dependencies: [],
+    },
+    {
+      id: "unrelated",
+      name: "rbl-audio",
+      manifest_path: "/repo/crates/rbl-audio/Cargo.toml",
+      dependencies: [],
+    },
+  ],
+};
+
+const analysis = "src-tauri/src/analysis.rs";
+const deviceLibrary = "src-tauri/src/device_library.rs";
+const usbImport = "src-tauri/src/usb_import.rs";
+const plan = (...paths) => rustUnitPlan(metadata, paths.map(path => ({ status: "M", path })));
+
+test("only known app modules narrow Rust unit tests, including direct consumers", () => {
+  const analysisPlan = plan(analysis, "src/views/analysis/AnalysisDialog.tsx", "docs/development/analysis.md");
+  assert.deepEqual(analysisPlan.scopes, [
+    "analysis::tests::",
+    "analysis_pipeline::tests::",
+    "device_library::tests::loose_wav_",
+    "device_library::tests::owned_loose_preview_registration_is_repaired_without_changing_files",
+    "file_journal::tests::",
+  ]);
+  assert.ok(plan(deviceLibrary).scopes.includes("grid::tests::device::"));
+  assert.ok(plan(deviceLibrary).scopes.includes("usb_import::tests::legacy_dat_grid_only_"));
+  assert.deepEqual(plan(usbImport).scopes, ["file_journal::tests::", "usb_import::"]);
+});
+
+test("one libtest invocation selects the union of affected scopes", () => {
+  const focused = plan(analysis, usbImport);
+  assert.equal(focused.scopes.filter(scope => scope === "file_journal::tests::").length, 1);
+  assert.deepEqual(cargoUnitArguments(focused), [
+    "test", "--locked", "-p", "rbxport", "--lib", "--",
+    "--format", "pretty", "--color", "never", ...focused.scopes,
+  ]);
+});
+
+test("unlisted, moved, newly added, and removed app paths keep package units", () => {
+  assert.deepEqual(plan(analysis, "src-tauri/src/state.rs"), { packages: ["rbxport"] });
+  assert.deepEqual(plan(analysis, "src-tauri/build.rs"), { packages: ["rbxport"] });
+  assert.deepEqual(plan(analysis, "scripts/ci/run-affected-rust-units.mjs"), { packages: ["rbxport"] });
+  for (const status of ["D", "A", "T"]) {
+    assert.deepEqual(rustUnitPlan(metadata, [{ status, path: analysis }]), { packages: ["rbxport"] });
+  }
+  assert.deepEqual(cargoUnitArguments(plan(analysis, "src-tauri/src/state.rs")), [
+    "test", "--locked", "-p", "rbxport", "--lib", "--bins",
+  ]);
+});
+
+test("shared Rust and workspace changes retain the existing broad fallback", () => {
+  assert.deepEqual(plan(analysis, "crates/rbl-core/src/durable.rs"), { packages: ["rbl-core", "rbxport"] });
+  assert.deepEqual(plan(analysis, "Cargo.lock"), { packages: null });
+  assert.deepEqual(plan(), { packages: null });
+  assert.deepEqual(cargoUnitArguments(plan(analysis, "Cargo.lock")), [
+    "test", "--locked", "--workspace", "--lib", "--bins",
+  ]);
+});
+
+test("NUL-delimited name status preserves paths and rejects ambiguous records", () => {
+  assert.deepEqual(readNameStatus("M\0src-tauri/src/analysis.rs\0D\0path with spaces\nnext.rs\0"), [
+    { status: "M", path: analysis },
+    { status: "D", path: "path with spaces\nnext.rs" },
+  ]);
+  assert.deepEqual(readNameStatus(""), []);
+  assert.throws(() => readNameStatus("M\0foo.rs"), /NUL-terminated/);
+  assert.throws(() => readNameStatus("R100\0before.rs\0after.rs\0"), /NUL-terminated/);
+});
+
+test("an ignored or absent scope cannot pass on other scopes' successful tests", () => {
+  const scopes = ["analysis::tests::", "file_journal::tests::"];
+  assert.deepEqual(missingTestScopes(scopes, "running 0 tests\ntest result: ok. 0 passed; 0 failed\n"), scopes);
+  const output = [
+    "test analysis::tests::owns_the_edit ... ok",
+    "test file_journal::tests::keeps_old_files ... ignored, linux only",
+    "test unrelated::file_journal::tests::false_positive ... ok",
+  ].join("\n");
+  assert.deepEqual(missingTestScopes(scopes, output), ["file_journal::tests::"]);
+  assert.deepEqual(missingTestScopes(scopes, output + "\ntest file_journal::tests::recovers ... ok\n"), []);
+});

@@ -1,0 +1,127 @@
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
+import { affectedRustPackages } from "./affected-rust-packages.mjs";
+
+// These are Linux libtest paths. Include tests at direct call sites whose
+// module path differs from the changed source file.
+const appUnitScopes = new Map([
+  ["src-tauri/src/analysis.rs", [
+    "analysis::tests::",
+    "analysis_pipeline::tests::",
+    "device_library::tests::loose_wav_",
+    "device_library::tests::owned_loose_preview_registration_is_repaired_without_changing_files",
+    "file_journal::tests::",
+  ]],
+  ["src-tauri/src/device_library.rs", [
+    "device_library::",
+    "commands::tests::database_io_errors_keep_the_existing_sync_classification",
+    "commands::tests::publication_recovery_keeps_media_failure_and_recovery_details",
+    "device_settings::tests::",
+    "grid::tests::device::",
+    "protocol::tests::a_link_on_a_stick_does_not_serve_the_file_it_points_to",
+    "usb_import::tests::legacy_dat_grid_only_",
+  ]],
+  ["src-tauri/src/usb_import.rs", [
+    "usb_import::",
+    "file_journal::tests::",
+  ]],
+]);
+
+function isCompanionPath(path) {
+  return /^(README|CONTRIBUTING)\.md$/.test(path)
+    || /^docs\/.+\.md$/.test(path)
+    || /^src\/.+\.(tsx?|css|json|svg)$/.test(path)
+    || /^public\/locales\/.+\.json$/.test(path);
+}
+
+export function readNameStatus(input) {
+  if (!input) return [];
+  const fields = input.split("\0");
+  if (fields.pop() !== "" || fields.length % 2 !== 0) {
+    throw new Error("Expected NUL-terminated git diff --name-status --no-renames -z output");
+  }
+  const changes = [];
+  for (let index = 0; index < fields.length; index += 2) {
+    const [status, path] = fields.slice(index, index + 2);
+    if (!/^[ADMTUXB]$/.test(status) || !path) {
+      throw new Error("Unexpected changed-file record from git diff");
+    }
+    changes.push({ status, path });
+  }
+  return changes;
+}
+
+export function rustUnitPlan(metadata, changes) {
+  const scopes = new Set();
+  const packages = affectedRustPackages(metadata, changes.map(({ path }) => path), { unitOnly: true });
+  if (packages?.length === 1 && packages[0] === "rbxport") {
+    for (const { status, path } of changes) {
+      if (isCompanionPath(path)) continue;
+      const mapped = status === "M" && appUnitScopes.get(path);
+      if (!mapped) return { packages };
+      for (const scope of mapped) scopes.add(scope);
+    }
+  }
+  return scopes.size > 0 ? { scopes: [...scopes].sort() } : { packages };
+}
+
+export function cargoUnitArguments(plan) {
+  const args = ["test", "--locked"];
+  if (plan.scopes) {
+    return [...args, "-p", "rbxport", "--lib", "--", "--format", "pretty", "--color", "never", ...plan.scopes];
+  }
+  const packages = plan.packages ? plan.packages.flatMap(pkg => ["-p", pkg]) : ["--workspace"];
+  return [...args, ...packages, "--lib", "--bins"];
+}
+
+export function missingTestScopes(scopes, stdout) {
+  // libtest also returns success for zero matches, or when all matches were
+  // ignored. Count only successful test lines from the actual focused run.
+  const executed = Array.from(stdout.matchAll(/^test (\S+) \.\.\. ok(?:\s+<[^>]+>)?\r?$/gm), match => match[1]);
+  return scopes.filter(scope => !executed.some(name => name.startsWith(scope)));
+}
+
+async function main() {
+  const [metadataPath, option, ...extra] = process.argv.slice(2);
+  if (!metadataPath || (option !== undefined && option !== "--plan") || extra.length > 0) {
+    throw new Error("usage: run-affected-rust-units.mjs <cargo-metadata.json> [--plan]");
+  }
+  const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+  const plan = rustUnitPlan(metadata, readNameStatus(readFileSync(0, "utf8")));
+  if (option === "--plan") {
+    console.log(JSON.stringify(plan));
+    return;
+  }
+  console.log(plan.scopes
+    ? `Rust unit test scopes: ${plan.scopes.join(", ")}`
+    : `Rust unit test packages: ${plan.packages?.join(", ") ?? "workspace"}`);
+
+  const child = spawn("cargo", cargoUnitArguments(plan), {
+    stdio: ["ignore", plan.scopes ? "pipe" : "inherit", "inherit"],
+  });
+  const testLines = [];
+  if (child.stdout) {
+    createInterface({ input: child.stdout }).on("line", line => {
+      console.log(line);
+      if (line.startsWith("test ")) testLines.push(line);
+    });
+  }
+  const status = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  if (status !== 0) {
+    process.exitCode = status ?? 1;
+    return;
+  }
+  const missing = plan.scopes ? missingTestScopes(plan.scopes, testLines.join("\n")) : [];
+  if (missing.length > 0) {
+    console.error(`No Rust unit tests passed for required scopes: ${missing.join(", ")}`);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await main();
