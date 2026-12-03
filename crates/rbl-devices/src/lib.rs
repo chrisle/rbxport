@@ -218,7 +218,7 @@ fn is_drive_root(text: &str) -> bool {
 pub fn inspect(mount_point: &Path) -> Option<DeviceExport> {
     match inspect_now(mount_point) {
         Inspection::Found(found) => Some(found),
-        Inspection::Empty | Inspection::Busy | Inspection::AccessDenied => None,
+        Inspection::Empty | Inspection::Busy | Inspection::AccessDenied | Inspection::Unreadable => None,
     }
 }
 
@@ -235,6 +235,17 @@ pub enum Inspection {
     /// account cannot open it. Nothing on it can be read or written, so it
     /// must not be reported as a stick holding no export (#803).
     AccessDenied,
+    /// Looking at the volume failed for a reason that is neither a refusal nor
+    /// an ordinary absence (an I/O error opening the write lock or reading the
+    /// export's files). Whether it holds an export is unknown, so it must not
+    /// be reported as holding none.
+    Unreadable,
+}
+
+/// A failure while looking at a volume: a refusal by the OS is
+/// [`Inspection::AccessDenied`], anything else [`Inspection::Unreadable`].
+fn failed(e: &std::io::Error) -> Inspection {
+    if e.kind() == std::io::ErrorKind::PermissionDenied { Inspection::AccessDenied } else { Inspection::Unreadable }
 }
 
 /// Whether the operating system refuses this app the contents of the volume at
@@ -270,33 +281,46 @@ pub fn inspect_now(mount_point: &Path) -> Inspection {
     let _lease = match rbl_core::durable::try_read_lease(mount_point) {
         Ok(lease) => lease,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Inspection::Busy,
-        Err(_) => return Inspection::Empty,
+        Err(e) => return failed(&e),
     };
-    inspect_leased(mount_point).map_or(Inspection::Empty, Inspection::Found)
+    inspect_leased(mount_point)
 }
 
-fn inspect_leased(mount_point: &Path) -> Option<DeviceExport> {
-    if rbl_export::recovery_pending(mount_point) { return None; }
+/// What the volume holds, read under its lease. No export (no database, one
+/// still being recovered, or one that does not parse) is [`Inspection::Empty`];
+/// a file that should be there but cannot be read is not.
+fn inspect_leased(mount_point: &Path) -> Inspection {
+    if rbl_export::recovery_pending(mount_point) { return Inspection::Empty; }
     // `PIONEER` or `.PIONEER`: rekordbox 7 can write the export hidden.
     let pdb = settings::export_root(mount_point).join("rekordbox/export.pdb");
-    if !pdb.is_file() {
-        return None;
+    match std::fs::metadata(&pdb) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Inspection::Empty,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Inspection::Empty,
+        Err(e) => return failed(&e),
     }
+    match read_export(mount_point, &pdb) {
+        Ok(Some(found)) => Inspection::Found(found),
+        Ok(None) => Inspection::Empty,
+        Err(e) => failed(&e),
+    }
+}
 
+fn read_export(mount_point: &Path, pdb: &Path) -> std::io::Result<Option<DeviceExport>> {
     if let Some(manifest) = rbl_export::Manifest::load(mount_point) {
         // Playlists are not in the manifest — it exists to decide what to
         // copy — so they still come from the database.
-        return Some(DeviceExport {
+        return Ok(Some(DeviceExport {
             tracks: manifest.tracks.len(),
-            playlists: count_playlists(&pdb),
+            playlists: count_playlists(pdb)?,
             ours: true,
             written: manifest.written,
-        });
+        }));
     }
 
-    let bytes = std::fs::read(&pdb).ok()?;
-    let parsed = rbl_pdb::Pdb::parse(&bytes).ok()?;
-    Some(DeviceExport {
+    let bytes = std::fs::read(pdb)?;
+    let Ok(parsed) = rbl_pdb::Pdb::parse(&bytes) else { return Ok(None) };
+    Ok(Some(DeviceExport {
         tracks: parsed
             .table(rbl_pdb::PageType::Tracks)
             .map_or(0, |table| parsed.track_rows(table).len()),
@@ -305,15 +329,15 @@ fn inspect_leased(mount_point: &Path) -> Option<DeviceExport> {
             .map_or(0, |table| parsed.playlist_nodes(table).len()),
         ours: false,
         written: String::new(),
-    })
+    }))
 }
 
-fn count_playlists(pdb: &Path) -> usize {
-    let Ok(bytes) = std::fs::read(pdb) else { return 0 };
-    let Ok(parsed) = rbl_pdb::Pdb::parse(&bytes) else { return 0 };
-    parsed
+fn count_playlists(pdb: &Path) -> std::io::Result<usize> {
+    let bytes = std::fs::read(pdb)?;
+    let Ok(parsed) = rbl_pdb::Pdb::parse(&bytes) else { return Ok(0) };
+    Ok(parsed
         .table(rbl_pdb::PageType::PlaylistTree)
-        .map_or(0, |table| parsed.playlist_nodes(table).len())
+        .map_or(0, |table| parsed.playlist_nodes(table).len()))
 }
 
 fn filesystem_name(path: &Path, raw: &str) -> String {

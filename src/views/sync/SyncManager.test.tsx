@@ -1400,6 +1400,16 @@ it("says why a listed drive the OS refuses RBXport looks empty and cannot be rea
   expect(host.textContent?.match(/Removable Volumes/g)).toHaveLength(1);
 });
 
+it("says a drive that failed to read is unknown, not empty or refused", async () => {
+  listDevices.mockResolvedValue([...DEVICES, { ...stick("USB C"), unreadable: true }]);
+  act(() => { devicesChanged?.(); });
+  await settle();
+  const alert = [...host.querySelectorAll('[role="alert"]')].find(node => node.textContent?.includes("could not read this drive"));
+  expect(alert?.textContent).toContain("what is on it is unknown");
+  expect(host.textContent).not.toContain("Removable Volumes");
+  expect(host.textContent).not.toContain("was not allowed to open this drive");
+});
+
 it("does not send a non-Mac user to a macOS privacy setting for a refused drive (#803)", async () => {
   Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
   act(() => root.unmount());

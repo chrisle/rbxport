@@ -1008,6 +1008,7 @@
   "RBXport (for Electronic Music)",
   "RBXport Master Limiter",
   "RBXport VU Meter",
+  "RBXport could not read this drive, so what is on it is unknown. Reconnect it and click Refresh.",
   "RBXport found {count} files.",
   "RBXport has an analysis edit it has not finished. Open RBXport once so it can finish it, quit it, then restore.",
   "RBXport was not allowed to open this drive. Check that your account can read and write it, then click Refresh.",

@@ -1188,6 +1188,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                       ? t("macOS did not let RBXport open this drive. In System Settings > Privacy & Security > Files & Folders (or Full Disk Access), allow RBXport to use Removable Volumes, then click Refresh.")
                       : t("RBXport was not allowed to open this drive. Check that your account can read and write it, then click Refresh.")}
                   </p> : null}
+                  {device.unreadable ? <p className={styles.exportError} role="alert">
+                    {t("RBXport could not read this drive, so what is on it is unknown. Reconnect it and click Refresh.")}
+                  </p> : null}
                   {calculating || estimate ? <p className={styles.estimate} aria-live="polite">
                     {calculating ? t("Calculating space…") : estimate?.error || (estimate && <>
                       {estimate.unknownSize ? t("Space estimate is incomplete") : t("{space} left after sync", { space: spaceAfterSync })}
