@@ -275,6 +275,9 @@ pub(crate) fn refuse_oversize(
             Ok(metadata) => metadata,
             // A source that is not there is the sync's to report.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // Windows refuses a Spotify track URI as a file name (os error
+            // 123, #623). It has no audio to size; the sync reports it.
+            Err(error) if crate::incremental::unavailable_spotify_audio(&track.source_path, &error) => continue,
             // Any other failure says nothing about the track.
             Err(error) => return Err(ExportError::AudioSourceIo(error)),
         };
@@ -1485,6 +1488,37 @@ mod tests {
                 &|| false,
             )
             .unwrap();
+        });
+    }
+
+    /// A Spotify track URI is no file on Windows: `metadata` fails with os
+    /// error 123 before the FAT size check could skip it (#623).
+    #[test]
+    fn the_spotify_rule_matches_only_that_uri_on_windows_with_error_123() {
+        use crate::incremental::unavailable_spotify_audio_on as rule;
+        let uri = Path::new("spotify:track:6rqhFgbbKwnb9MLmUQDhG6");
+        let invalid = std::io::Error::from_raw_os_error(123);
+        assert!(rule(true, uri, &invalid));
+        assert!(!rule(false, uri, &invalid));
+        assert!(!rule(true, Path::new("missing|local.mp3"), &invalid));
+        assert!(!rule(true, uri, &std::io::Error::from_raw_os_error(5)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_spotify_source_does_not_stop_the_size_check_on_a_fat_stick() {
+        let source = tempfile::tempdir().unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        let spotify = track(PathBuf::from("spotify:track:6rqhFgbbKwnb9MLmUQDhG6"));
+        let other = track(PathBuf::from("missing|local.mp3"));
+        let local = mix(source.path(), FAT + 1);
+        on(FileSystem::Fat, || {
+            refuse_oversize(stick.path(), &[spotify.clone()], None, None, &|| false).unwrap();
+            assert!(matches!(
+                refuse_oversize(stick.path(), &[other.clone()], None, None, &|| false),
+                Err(ExportError::AudioSourceIo(error)) if error.raw_os_error() == Some(123)
+            ));
+            assert!(refused(&refuse_oversize(stick.path(), &[spotify, local], None, None, &|| false).unwrap_err()));
         });
     }
 
