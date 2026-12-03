@@ -395,7 +395,10 @@ fn fat_safe(name: &str) -> String {
     // with `ERROR_INVALID_NAME` even written as e.g. `Con.mp3` (#844), so an
     // artist, album or track named exactly one of these would fail every
     // sync. Prefixing keeps the sync going with a name close to the original.
-    if is_reserved_device_name(out.split('.').next().unwrap_or(&out)) {
+    // Win32 path normalization also skips spaces between the device name and
+    // the dot or end, so e.g. `CON .mp3` is refused too (#1225).
+    let stem = out.split('.').next().unwrap_or(&out).trim_end_matches(' ');
+    if is_reserved_device_name(stem) {
         out.insert(0, '_');
     }
     out
@@ -5801,6 +5804,28 @@ mod tests {
         assert_eq!(fat_safe("Content"), "Content");
         assert_eq!(fat_safe("COM10"), "COM10");
         assert_eq!(fat_safe("CONTACT"), "CONTACT");
+    }
+
+    /// #1225: Win32 path normalization skips spaces between a device name
+    /// and the dot or end, so `CON .mp3` is still a reserved basename even
+    /// though the text before the first dot is `CON ` rather than `CON`.
+    #[test]
+    fn fat_safe_escapes_reserved_device_names_with_a_space_before_the_extension() {
+        assert_eq!(fat_safe("CON .mp3"), "_CON .mp3");
+        assert_eq!(fat_safe("NUL  .flac"), "_NUL  .flac");
+        assert_eq!(fat_safe("COM1 .wav"), "_COM1 .wav");
+        assert_eq!(fat_safe("lpt9 .wav"), "_lpt9 .wav");
+        for prefix in ["COM", "LPT"] {
+            for digit in ["¹", "²", "³"] {
+                let name = format!("{prefix}{digit} .mp3");
+                assert_eq!(fat_safe(&name), format!("_{name}"));
+            }
+        }
+        // Not reserved: a space followed by more text is a different name.
+        assert_eq!(fat_safe("CON Band.mp3"), "CON Band.mp3");
+        assert_eq!(fat_file_name("CON Band.mp3"), "CON Band.mp3");
+        // A track titled "Con " with a trailing space, named with its extension.
+        assert_eq!(fat_file_name("Con .mp3"), "_Con .mp3");
     }
 
     #[test]
