@@ -142,8 +142,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub legacy_background: u8,
 }
+/// Every query in this file reads the device, so a failure is a read failure.
 fn sql(e: impl std::fmt::Display) -> ExportError {
-    ExportError::OneLibrary(e.to_string())
+    ExportError::OneLibraryRead(e.to_string())
 }
 
 /// Ordinals belong to a logical read, not to the entire database. Keep rejected
@@ -881,9 +882,15 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
         )));
     }
     // CAST so a numerically typed value reads too; NULL becomes empty.
-    let version: Option<String> = conn
-        .query_row("SELECT CAST(dbVersion AS TEXT) FROM property LIMIT 1", [], |r| r.get(0))
-        .map_err(sql)?;
+    let version: Option<Option<String>> = rusqlite::OptionalExtension::optional(
+        conn.query_row("SELECT CAST(dbVersion AS TEXT) FROM property LIMIT 1", [], |r| r.get(0)),
+    )
+    .map_err(sql)?;
+    let Some(version) = version else {
+        return Err(ExportError::Conflict(
+            "The device's OneLibrary catalog is incomplete: its property table has no row. The device was left unchanged.".into(),
+        ));
+    };
     let version = version.unwrap_or_default();
     // A sync rebuilds the database, so a version other than ours is safe only
     // when rekordbox is known to write it and every table and column is one

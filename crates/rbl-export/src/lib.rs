@@ -69,6 +69,9 @@ pub enum ExportError {
     AudioProbe(rbl_audio::AudioError),
     #[error("could not write exportLibrary.db: {0}")]
     OneLibrary(String),
+    /// Reading a device's `exportLibrary.db` failed. Nothing was written.
+    #[error("could not read exportLibrary.db: {0}")]
+    OneLibraryRead(String),
 }
 
 fn audio_probe_error(error: rbl_audio::AudioError) -> ExportError {
