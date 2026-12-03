@@ -2123,8 +2123,10 @@ impl ExportSelection {
     ///
     /// It first recovers an interrupted export on `destination`, so it takes
     /// the `volume` the job reserved and refuses a mount path that vanished or
-    /// now names another disk before locking or replaying anything there. The
-    /// read-only Sync Manager estimate uses [`Self::for_stick_inspected`]
+    /// now names another disk before locking or replaying anything there. It
+    /// first runs `rbl_export::check_my_tags_before_recovery`, so a catalog
+    /// the recovery would leave with a My Tag the sync cannot describe is
+    /// refused with the journal untouched. The read-only Sync Manager estimate uses [`Self::for_stick_inspected`]
     /// with no volume and recovers nothing (#662).
     pub(crate) fn for_stick_bound<'a>(
         &'a self,
@@ -2145,6 +2147,12 @@ impl ExportSelection {
         destination: &std::path::Path, delete_unlisted_music: bool,
         recover_with: Option<&rbl_core::durable::VolumeIdentity>,
     ) -> AppResult<std::borrow::Cow<'a, Self>> {
+        // The My Tag gate before the first thing here that can recover the
+        // stick: recovery may publish or restore a catalog the sync could
+        // then not describe, and the export's own check would come too late.
+        if let Some(volume) = recover_with {
+            rbl_export::check_my_tags_before_recovery(destination, &self.my_tags, Some(volume)).map_err(|e| sync_error(&e))?;
+        }
         if delete_unlisted_music {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
@@ -6575,6 +6583,76 @@ mod tests {
         crate::test_stick::refuses_a_replaced_mount_and_recovers_the_reserved_one(true, &|stick, volume| {
             selection.for_stick_bound(&state, &library, &location.share_root, stick, false, volume).map(drop).map_err(|e| e.full_message())
         });
+    }
+
+    /// A pending journal whose staged catalog holds a My Tag the player cannot
+    /// describe. Recovery would publish it, and the export's own check would
+    /// come after that, so every route that recovers the stick has to refuse
+    /// first, leaving the tree and the journal byte for byte as they were.
+    #[test]
+    fn every_sync_route_refuses_an_overlong_my_tag_in_a_pending_journal_before_it_recovers() {
+        use tauri::Manager;
+        const CATALOG: &str = "PIONEER/rekordbox/exportLibrary.db";
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let state = std::sync::Arc::new(state);
+        let library = state.library().unwrap();
+        let share = &location.share_root;
+        let stick = stick_dir.path();
+        let playlists = [rbl_db::fixture::playlist_id(0)];
+        let selection = super::ExportSelection::from_playlists(&state, &library, share, &playlists, false).unwrap();
+        let write = || super::write_export(stick, &selection, None, None, Some(&captured(stick)), false, false, &mut |_| {}, &|| false);
+        write().unwrap();
+        let good = std::fs::read(stick.join(CATALOG)).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(scratch.path().join("exportLibrary.db"), &good).unwrap();
+        let conn = rbl_onelibrary::playlists::open_read_write(&scratch.path().join("exportLibrary.db")).unwrap();
+        conn.execute("INSERT OR REPLACE INTO myTag(myTag_id, sequenceNo, name, attribute, myTag_id_parent) VALUES (77, 5, ?1, 0, 0)", ["é".repeat(110)]).unwrap();
+        drop(conn);
+        let bad = std::fs::read(scratch.path().join("exportLibrary.db")).unwrap();
+        assert_ne!(good, bad);
+
+        let plant = |image: &[u8]| {
+            let journal = stick.join(".rbxport-publication");
+            let _ = std::fs::remove_dir_all(&journal);
+            std::fs::create_dir_all(journal.join("PIONEER/rekordbox")).unwrap();
+            std::fs::write(journal.join(CATALOG), image).unwrap();
+            std::fs::write(journal.join("publication.json"), serde_json::to_vec(&serde_json::json!(
+                [{"path": CATALOG, "present": true, "had_target": true, "exact": true}]
+            )).unwrap()).unwrap();
+        };
+        plant(&bad);
+        let before = crate::test_stick::tree(stick);
+        let app = tauri::test::mock_app();
+        app.manage(std::sync::Arc::clone(&state));
+        let refused = |route: &str, error: String| {
+            assert!(error.contains("My Tag") && error.contains("changed nothing"), "{route}: {error}");
+            assert_eq!(crate::test_stick::tree(stick), before, "{route}: the tree or the journal changed");
+            assert!(rbl_export::recovery_pending(stick), "{route}");
+        };
+
+        // Sync Manager selection and Export Playlist / Export Folder.
+        refused("sync selection", selection.for_stick_bound(&state, &library, share, stick, false, &captured(stick)).map(drop).unwrap_err().full_message());
+        refused("sync selection, cleanup on", selection.for_stick_bound(&state, &library, share, stick, true, &captured(stick)).map(drop).unwrap_err().full_message());
+        refused("export playlist", super::playlist_export_selection(&state, &library, share, stick, &captured(stick), &playlists[0], false).map(drop).unwrap_err().full_message());
+        // Export Track, and the write every route ends in.
+        let tracks = [rbl_db::fixture::track_id(1)];
+        let track_selection = super::track_export_selection(&state, &library, share, stick, &captured(stick), &tracks).unwrap();
+        assert_eq!(crate::test_stick::tree(stick), before, "choosing the tracks reads only");
+        refused("export track", super::write_export(stick, &track_selection, None, None, Some(&captured(stick)), false, false, &mut |_| {}, &|| false).unwrap_err().full_message());
+        // The Sync Manager's worker, as `sync_devices` runs it.
+        let mut reservation = super::reserve_export(app.handle(), stick, None).unwrap();
+        let report = super::sync_one_device(app.handle(), &state, &library, share, &selection, stick.to_string_lossy().into_owned(), None, false, false, None, &mut reservation);
+        refused("sync worker", report.error.expect("the worker reports the refusal"));
+        drop(reservation);
+
+        // A staged catalog that fits is recovered first, and the sync goes through.
+        plant(&good);
+        let mut reservation = super::reserve_export(app.handle(), stick, None).unwrap();
+        let report = super::sync_one_device(app.handle(), &state, &library, share, &selection, stick.to_string_lossy().into_owned(), None, false, false, None, &mut reservation);
+        assert!(report.error.is_none(), "{:?}", report.error);
+        assert!(report.report.is_some_and(|r| r.up_to_date || r.tracks > 0));
+        assert!(!rbl_export::recovery_pending(stick), "the valid journal was recovered");
     }
 
     /// An edit made with three tracks selected writes all three, and one

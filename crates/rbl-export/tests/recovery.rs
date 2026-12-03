@@ -321,3 +321,399 @@ fn a_stick_only_overlong_tag_is_refused_before_a_lock_cleanup_or_recovery_and_sy
     assert!(!stage.exists(), "an ordinary sync cleans the leftover stage up");
     assert!(verify(root).unwrap().is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// The My Tag gate against the recovery a pending journal would run.
+//
+// Every state below is judged twice: by `check_my_tags_before_recovery`, and
+// by the recovery itself, run on a copy of the same tree with its modification
+// times. The gate must refuse exactly when recovery would leave the catalog
+// holding the overlong tag, and must leave the stick byte for byte as it was
+// when it refuses.
+// ---------------------------------------------------------------------------
+
+const CATALOG: &str = "PIONEER/rekordbox/exportLibrary.db";
+const LONG_TAG_ID: i64 = 77;
+
+struct Rig {
+    stick: tempfile::TempDir,
+    _source: tempfile::TempDir,
+    all: Vec<SourceTrack>,
+    mine: Vec<rbl_export::SourceMyTag>,
+    good: Vec<u8>,
+    bad: Vec<u8>,
+}
+
+fn set_tag_in(db: &Path, id: i64, name: &str) {
+    let conn = rbl_onelibrary::playlists::open_read_write(db).unwrap();
+    conn.execute("INSERT OR REPLACE INTO myTag(myTag_id, sequenceNo, name, attribute, myTag_id_parent) VALUES (?1, 5, ?2, 0, 0)", (id, name)).unwrap();
+}
+
+impl Rig {
+    /// A synced stick whose catalog is `good`, and `bad`: the same catalog with
+    /// a 110-unit tag only the stick holds.
+    fn new() -> Self {
+        let stick = common::stick();
+        let source = tempfile::tempdir().unwrap();
+        let all = tracks(source.path());
+        let mine = vec![rbl_export::SourceMyTag { id: 1, seq: 1, name: "Mine".into(), attribute: 0, parent: 0 }];
+        sync_with_tags(stick.path(), &all[..2], &mine, &mut Vec::new()).unwrap();
+        let good = std::fs::read(stick.path().join(CATALOG)).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let copy = scratch.path().join("exportLibrary.db");
+        std::fs::write(&copy, &good).unwrap();
+        set_tag_in(&copy, LONG_TAG_ID, &"é".repeat(110));
+        assert!(!scratch.path().join("exportLibrary.db-wal").exists(), "the bad catalog must be one file");
+        let bad = std::fs::read(&copy).unwrap();
+        assert_ne!(good, bad);
+        Self { stick, _source: source, all, mine, good, bad }
+    }
+
+    fn root(&self) -> &Path { self.stick.path() }
+
+    fn live(&self, bytes: &[u8]) { std::fs::write(self.root().join(CATALOG), bytes).unwrap(); }
+
+    fn journal(&self, images: &[(&str, &[u8])], previous: &[(&str, &[u8])], markers: &[&str]) {
+        let catalog = serde_json::json!([{"path": CATALOG, "present": true, "had_target": true, "exact": true}]);
+        std::fs::create_dir_all(self.root().join(".rbxport-publication")).unwrap();
+        journal(self.root(), catalog, images, previous);
+        for marker in markers {
+            std::fs::write(self.root().join(".rbxport-publication").join(marker), b"1").unwrap();
+        }
+    }
+
+    fn gate(&self) -> rbl_export::Result<()> {
+        rbl_export::check_my_tags_before_recovery(self.root(), &self.mine, None)
+    }
+
+    /// Whether the real recovery, run on a copy that keeps every modification
+    /// time, leaves the overlong tag in the catalog.
+    fn recovery_leaves_the_long_tag(&self) -> bool {
+        let copy = tempfile::tempdir().unwrap();
+        copy_with_times(self.root(), copy.path());
+        let _ = rbl_export::recover(copy.path());
+        let name = rbl_export::export_root_name(copy.path()).unwrap();
+        has_long_tag(&copy.path().join(name).join("rekordbox/exportLibrary.db"))
+    }
+
+    /// The gate and recovery agree; a refusal leaves the tree untouched.
+    fn assert_gate_matches_recovery(&self, what: &str, refuses: bool) {
+        let before = tree_of(self.root());
+        let leaves = self.recovery_leaves_the_long_tag();
+        assert_eq!(leaves, refuses, "{what}: the test's own expectation disagrees with recovery");
+        match self.gate() {
+            Err(rbl_export::ExportError::Conflict(message)) => {
+                assert!(refuses, "{what}: refused a recovery that leaves a catalog that fits: {message}");
+                assert!(message.contains("My Tag") && message.contains("changed nothing"), "{what}: {message}");
+            }
+            Ok(()) => assert!(!refuses, "{what}: let a recovery that leaves the overlong tag start"),
+            Err(other) => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(tree_of(self.root()), before, "{what}: the check changed the stick");
+    }
+
+    fn assert_syncs_through(&self, what: &str) {
+        let mut stages = Vec::new();
+        let report = sync_with_tags(self.root(), &self.all, &self.mine, &mut stages).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(report.verified, "{what}");
+        assert!(!rbl_export::recovery_pending(self.root()), "{what}");
+        assert!(!has_long_tag(&self.root().join(CATALOG)), "{what}: the overlong tag is on the stick");
+        assert!(verify(self.root()).unwrap().is_ok(), "{what}");
+    }
+
+    fn assert_refused_by_sync(&self, what: &str) {
+        let before = tree_of(self.root());
+        let mut stages = Vec::new();
+        match sync_with_tags(self.root(), &self.all, &self.mine, &mut stages) {
+            Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("My Tag"), "{what}: {message}"),
+            other => panic!("{what}: expected the My Tag refusal, got {other:?}"),
+        }
+        assert!(stages.is_empty(), "{what}: {stages:?}");
+        assert_eq!(tree_of(self.root()), before, "{what}: tree and journal bytes");
+        assert!(rbl_export::recovery_pending(self.root()), "{what}");
+    }
+}
+
+fn has_long_tag(db: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(db) else { return false };
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join("exportLibrary.db"), bytes).unwrap();
+    if let Ok(wal) = std::fs::read(db.with_file_name("exportLibrary.db-wal")) {
+        std::fs::write(scratch.path().join("exportLibrary.db-wal"), wal).unwrap();
+    }
+    let Ok(library) = rbl_onelibrary::ExportLibrary::open_read_only(&scratch.path().join("exportLibrary.db")) else { return false };
+    library.connection().query_row("SELECT COUNT(*) FROM myTag WHERE myTag_id = ?1", [LONG_TAG_ID], |r| r.get::<_, i64>(0)).unwrap() > 0
+}
+
+fn copy_with_times(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+            copy_with_times(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+            let modified = entry.metadata().unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(&target).unwrap().set_modified(modified).unwrap();
+        }
+    }
+}
+
+fn live_path(rig: &Rig) -> std::path::PathBuf { rig.root().join(CATALOG) }
+
+/// Staged good image over a bad live catalog, no previous file: recovery
+/// publishes the good one, so the sync is not refused and then goes through.
+#[test]
+fn a_staged_good_catalog_over_a_bad_live_one_is_recovered_not_refused() {
+    let rig = Rig::new();
+    rig.live(&rig.bad);
+    rig.journal(&[(CATALOG, &rig.good)], &[], &[]);
+    rig.assert_gate_matches_recovery("staged good, live bad, no previous", false);
+    rig.assert_syncs_through("staged good, live bad, no previous");
+}
+
+/// A bad staged image, but rekordbox wrote a good catalog after the journal:
+/// recovery sets the journal aside and keeps the live file.
+#[test]
+fn a_bad_staged_catalog_beside_a_newer_good_live_one_is_recovered_not_refused() {
+    let rig = Rig::new();
+    rig.journal(&[(CATALOG, &rig.bad)], &[], &[]);
+    rig.live(&rig.good);
+    rewrite_later(&live_path(&rig));
+    rig.assert_gate_matches_recovery("staged bad, newer good live", false);
+    rig.assert_syncs_through("staged bad, newer good live");
+    assert_eq!(recovered(rig.root()).len(), 1, "the journal was set aside as for any other writer");
+}
+
+#[test]
+fn a_bad_staged_catalog_that_recovery_would_publish_is_refused_and_the_journal_stays() {
+    let rig = Rig::new();
+    rig.journal(&[(CATALOG, &rig.bad)], &[], &[]);
+    rig.assert_gate_matches_recovery("staged bad over older good live", true);
+    rig.assert_refused_by_sync("staged bad over older good live");
+}
+
+#[test]
+fn a_rollback_is_judged_by_the_generation_it_restores() {
+    // Rolling back to a bad previous file.
+    let rig = Rig::new();
+    rig.journal(&[], &[(CATALOG, &rig.bad)], &[".rollback"]);
+    rig.assert_gate_matches_recovery("rollback to a bad previous", true);
+    rig.assert_refused_by_sync("rollback to a bad previous");
+
+    // Rolling back to a good previous file replaces a bad live one.
+    let rig = Rig::new();
+    rig.live(&rig.bad);
+    rig.journal(&[], &[(CATALOG, &rig.good)], &[".rollback"]);
+    rig.assert_gate_matches_recovery("rollback to a good previous over a bad live", false);
+    rig.assert_syncs_through("rollback to a good previous over a bad live");
+}
+
+/// A publication that finished but still owes its verification: a good live
+/// catalog stays when the stick verifies, and goes back to a bad previous one
+/// when it does not.
+#[test]
+fn a_verification_still_owed_is_judged_by_whether_it_passes() {
+    let rig = Rig::new();
+    rig.journal(&[], &[(CATALOG, &rig.bad)], &[".verification-required"]);
+    rig.assert_gate_matches_recovery("verification passes", false);
+    rig.assert_syncs_through("verification passes");
+
+    let rig = Rig::new();
+    rig.journal(&[], &[(CATALOG, &rig.bad)], &[".verification-required"]);
+    let audio = walk_files(&rig.root().join("Contents")).into_iter().next().unwrap();
+    std::fs::remove_file(audio).unwrap();
+    rig.assert_gate_matches_recovery("verification fails and the bad previous comes back", true);
+    rig.assert_refused_by_sync("verification fails and the bad previous comes back");
+}
+
+fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { out.extend(walk_files(&path)); } else { out.push(path); }
+    }
+    out.sort();
+    out
+}
+
+/// A lost image: recovery restores the previous file over a missing live one
+/// before it stops, so what it leaves is the previous catalog.
+#[test]
+fn a_missing_staged_image_is_judged_by_what_recovery_restores() {
+    let rig = Rig::new();
+    std::fs::remove_file(live_path(&rig)).unwrap();
+    rig.journal(&[], &[(CATALOG, &rig.bad)], &[]);
+    rig.assert_gate_matches_recovery("lost image, bad previous, no live", true);
+    rig.assert_refused_by_sync("lost image, bad previous, no live");
+
+    let rig = Rig::new();
+    std::fs::remove_file(live_path(&rig)).unwrap();
+    rig.journal(&[], &[(CATALOG, &rig.good)], &[]);
+    rig.assert_gate_matches_recovery("lost image, good previous, no live", false);
+
+    // Nothing at all to restore: no catalog is left, and recovery's own error
+    // is what the sync reports.
+    let rig = Rig::new();
+    std::fs::remove_file(live_path(&rig)).unwrap();
+    rig.journal(&[], &[], &[]);
+    rig.assert_gate_matches_recovery("lost image, no previous, no live", false);
+    assert!(!matches!(sync_with_tags(rig.root(), &rig.all, &rig.mine, &mut Vec::new()), Err(rbl_export::ExportError::Conflict(m)) if m.contains("My Tag")));
+}
+
+#[test]
+fn a_malformed_journal_is_judged_by_the_catalog_it_leaves_in_place() {
+    for (live_bad, refuses) in [(true, true), (false, false)] {
+        let rig = Rig::new();
+        rig.live(if live_bad { &rig.bad } else { &rig.good });
+        rig.journal(&[(CATALOG, &rig.good)], &[], &[]);
+        std::fs::write(rig.root().join(".rbxport-publication/publication.json"), b"{ not a journal").unwrap();
+        rig.assert_gate_matches_recovery(&format!("malformed journal, live bad: {live_bad}"), refuses);
+    }
+    // And with no record at all.
+    let rig = Rig::new();
+    rig.journal(&[(CATALOG, &rig.good)], &[], &[]);
+    std::fs::remove_file(rig.root().join(".rbxport-publication/publication.json")).unwrap();
+    rig.assert_gate_matches_recovery("journal without a record", false);
+}
+
+/// A journal naming a file another writer replaced after it began, with the
+/// SQLite companion belonging to the database beside it.
+#[test]
+fn companions_and_changed_files_follow_recovery() {
+    let rig = Rig::new();
+    let wal = format!("{CATALOG}-wal");
+    let entries = serde_json::json!([
+        {"path": CATALOG, "present": true, "had_target": true, "exact": true},
+        {"path": wal, "present": true, "had_target": false, "exact": true},
+    ]);
+    // A staged good catalog, and a staged wal that is not a valid one: the
+    // catalog recovery leaves is judged as it reads.
+    journal(rig.root(), entries, &[(CATALOG, &rig.good), (&wal, b"")], &[]);
+    rig.assert_gate_matches_recovery("good image with an empty companion", false);
+}
+
+/// The hidden root, and a journal recorded in the older, non-exact spelling.
+#[test]
+fn a_hidden_root_and_an_older_journal_spelling_follow_recovery() {
+    let stick = common::stick();
+    let source = tempfile::tempdir().unwrap();
+    let all = tracks(source.path());
+    let mine = [rbl_export::SourceMyTag { id: 1, seq: 1, name: "Mine".into(), attribute: 0, parent: 0 }];
+    let sync = SyncSource { db_id: 123, tree: Vec::new(), automatic: false, cloud_db_id: 0 };
+    let options = rbl_export::ExportOptions { sync: Some(&sync), root: Some(rbl_export::ExportRoot::Hidden), ..Default::default() };
+    rbl_export::export_with_options(stick.path(), &all[..2], &[], &mine, &options, &mut |_| {}).unwrap();
+    let catalog = ".PIONEER/rekordbox/exportLibrary.db";
+    let good = std::fs::read(stick.path().join(catalog)).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join("exportLibrary.db"), &good).unwrap();
+    set_tag_in(&scratch.path().join("exportLibrary.db"), LONG_TAG_ID, &"é".repeat(110));
+    let bad = std::fs::read(scratch.path().join("exportLibrary.db")).unwrap();
+
+    // `exact: false` is how journals written before the field recorded a name.
+    let entries = serde_json::json!([{"path": catalog, "present": true, "had_target": true}]);
+    journal(stick.path(), entries, &[(catalog, &bad)], &[]);
+    let before = tree_of(stick.path());
+    match rbl_export::check_my_tags_before_recovery(stick.path(), &mine, None) {
+        Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("My Tag"), "{message}"),
+        other => panic!("a bad catalog under the hidden root must be refused, got {other:?}"),
+    }
+    assert_eq!(tree_of(stick.path()), before);
+}
+
+/// A stick that cannot be checked is refused, never quietly recovered.
+#[test]
+fn a_stick_that_cannot_be_checked_is_refused_before_anything_changes() {
+    // A catalog that is not a database, and no journal.
+    let rig = Rig::new();
+    rig.live(b"not a database, not even close, but long enough to look like one");
+    let before = tree_of(rig.root());
+    let mut stages = Vec::new();
+    match sync_with_tags(rig.root(), &rig.all, &rig.mine, &mut stages) {
+        Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("could not be checked") && message.contains("changed"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(stages.is_empty());
+    assert_eq!(tree_of(rig.root()), before);
+}
+
+/// A journal image that cannot be read makes the dry run fail, and the sync
+/// stops there instead of letting recovery start unchecked.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_journal_image_refuses_before_recovery_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    rig.journal(&[(CATALOG, &rig.good)], &[], &[]);
+    let image = rig.root().join(".rbxport-publication").join(CATALOG);
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&image).is_ok() { return; } // running as a user that ignores modes
+    let before = tree_of_unreadable_ok(rig.root());
+    let mut stages = Vec::new();
+    let result = sync_with_tags(rig.root(), &rig.all, &rig.mine, &mut stages);
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o644)).unwrap();
+    match result {
+        Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("could not be checked") && message.contains("not settled"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(stages.is_empty(), "{stages:?}");
+    assert!(rbl_export::recovery_pending(rig.root()));
+    assert_eq!(tree_of_unreadable_ok(rig.root()), before);
+}
+
+#[cfg(unix)]
+fn tree_of_unreadable_ok(root: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            out.push(path.clone());
+            if path.is_dir() { walk(&path, out); }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out.sort();
+    out
+}
+
+/// A tag committed only to the `-wal` beside the catalog is read, with and
+/// without a journal, as the sync itself reads it.
+#[test]
+fn a_tag_held_in_the_write_ahead_log_is_seen() {
+    let rig = Rig::new();
+    let live = live_path(&rig);
+    let conn = rbl_onelibrary::playlists::open_read_write(&live).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    conn.execute("INSERT OR REPLACE INTO myTag(myTag_id, sequenceNo, name, attribute, myTag_id_parent) VALUES (?1, 5, ?2, 0, 0)", (LONG_TAG_ID, "é".repeat(110))).unwrap();
+    let wal = rig.root().join("PIONEER/rekordbox/exportLibrary.db-wal");
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0, "the tag is only in the log");
+    // Copy what a second reader would find while the first still holds it.
+    let frozen = tempfile::tempdir().unwrap();
+    copy_with_times(rig.root(), frozen.path());
+    drop(conn);
+    let (live_bytes, wal_bytes) = (std::fs::read(frozen.path().join(CATALOG)).unwrap(), std::fs::read(frozen.path().join("PIONEER/rekordbox/exportLibrary.db-wal")).unwrap());
+    let stick = Rig::new();
+    std::fs::write(stick.root().join(CATALOG), live_bytes).unwrap();
+    std::fs::write(stick.root().join("PIONEER/rekordbox/exportLibrary.db-wal"), wal_bytes).unwrap();
+    let before = tree_of(stick.root());
+    match stick.gate() {
+        Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("110 UTF-16 units"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tree_of(stick.root()), before);
+}
+
+/// Creating a library on a stick recovers first too, so it takes the same gate.
+#[test]
+fn creating_a_library_refuses_a_journal_that_would_publish_an_overlong_tag() {
+    let rig = Rig::new();
+    rig.journal(&[(CATALOG, &rig.bad)], &[], &[]);
+    let before = tree_of(rig.root());
+    match rbl_export::create_library(rig.root(), None, &rig.mine, None) {
+        Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("My Tag") && message.contains("interrupted sync"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tree_of(rig.root()), before);
+}
