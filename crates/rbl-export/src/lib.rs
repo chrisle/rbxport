@@ -3077,6 +3077,7 @@ fn output_audio_file_type(filename: &str, metadata: &rbl_core::ExportMetadata) -
 }
 
 /// The subset of a track `exportLibrary.db` needs.
+#[cfg_attr(test, derive(Default))]
 struct OneLibraryTrack {
     metadata: rbl_core::ExportMetadata,
     cues: Option<Vec<rbl_anlz::cues::ExportCue>>,
@@ -3215,7 +3216,7 @@ fn write_one_library(
     // An unreadable existing database is refused, preserving its settings.
     let fresh = || defaults.cloned().unwrap_or_default();
     let settings = if path.exists() {
-        StickSettings::read(&path).map_err(ExportError::from)?
+        StickSettings::read(&path).map_err(ExportError::one_library_read)?
     } else {
         fresh()
     };
@@ -3273,7 +3274,10 @@ fn write_one_library(
     // device name is the one the stick has been given, and empty until
     // then: rekordbox writes it empty on a fresh export [OBS 7.2.11].
     if let Some(path) = existing_database.filter(|p| p.exists()) {
-        builder.preserve_cues(path).map_err(ExportError::from)?;
+        builder.preserve_cues(path).map_err(|error| match error {
+            rbl_onelibrary::build::CarryCuesError::Read(error) => ExportError::one_library_read(error),
+            rbl_onelibrary::build::CarryCuesError::Write(error) => ExportError::from(error),
+        })?;
     }
     for track in tracks {
         if let Some(cues) = &track.cues {
@@ -5893,5 +5897,139 @@ mod tests {
         assert_eq!(intern.id("two"), 2);
         assert_eq!(intern.id("four"), 4);
         assert_eq!(intern.id("one"), 1);
+    }
+}
+
+/// `write_one_library` reads the device's old database for its settings and its
+/// cues. A failure there is a read; only the new database's own failures are
+/// writes. Each test leaves the old database and the destination as they were.
+#[cfg(test)]
+mod one_library_read_path_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use rbl_onelibrary::build::Builder;
+
+    /// An old device database holding one cue for track 7.
+    fn old_device(dir: &Path) -> PathBuf {
+        let path = dir.join("exportLibrary.db");
+        Builder::create(&path).unwrap().finish("old stick", "2026-01-01", 0).unwrap();
+        let conn = rbl_onelibrary::playlists::open_read_write(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cue (content_id, kind, inMpegFrameNumber) VALUES (7, 1, 4242)",
+        ).unwrap();
+        drop(conn);
+        path
+    }
+
+    fn track() -> OneLibraryTrack {
+        OneLibraryTrack { export_id: 7, title: "T".into(), ..Default::default() }
+    }
+
+    fn write(db_dir: &Path, tracks: &[OneLibraryTrack], existing: Option<&Path>) -> Result<()> {
+        write_one_library(db_dir, tracks, &[], &[], &[], &[], &[], None, 0, &snapshot::Snapshot::default(), existing)
+    }
+
+    fn assert_read(error: &ExportError) {
+        assert!(matches!(error, ExportError::OneLibraryRead(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(text.starts_with("could not read exportLibrary.db"), "{text}");
+        assert!(!text.contains("write"), "a read must not be reported as a write: {text}");
+    }
+
+    #[test]
+    fn corrupt_settings_are_a_read_failure_and_the_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exportLibrary.db");
+        std::fs::write(&path, vec![0x5a; 4096]).unwrap();
+        let error = write(dir.path(), &[], None).unwrap_err();
+        assert_read(&error);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0x5a; 4096]);
+    }
+
+    #[test]
+    fn missing_settings_tables_are_a_read_failure_and_the_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = old_device(dir.path());
+        rbl_onelibrary::playlists::open_read_write(&path).unwrap().execute_batch("DROP TABLE category").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error = write(dir.path(), &[], None).unwrap_err();
+        assert_read(&error);
+        assert!(error.to_string().contains("category"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_absent_settings_file_starts_from_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &[], None).unwrap();
+        assert!(dir.path().join("exportLibrary.db").exists());
+    }
+
+    #[test]
+    fn an_unreadable_old_database_is_a_cue_read_failure() {
+        let old = tempfile::tempdir().unwrap();
+        let existing = old.path().join("exportLibrary.db");
+        std::fs::write(&existing, vec![0x5a; 4096]).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let error = write(dest.path(), &[track()], Some(&existing)).unwrap_err();
+        assert_read(&error);
+        assert_eq!(std::fs::read(&existing).unwrap(), vec![0x5a; 4096]);
+        assert!(!dest.path().join("exportLibrary.db").exists(), "nothing was published");
+    }
+
+    #[test]
+    fn a_cue_row_that_cannot_be_decoded_is_a_read_failure() {
+        let old = tempfile::tempdir().unwrap();
+        let existing = old_device(old.path());
+        rbl_onelibrary::playlists::open_read_write(&existing).unwrap()
+            .execute_batch("UPDATE cue SET content_id = 'not a number'").unwrap();
+        let before = std::fs::read(&existing).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let error = write(dest.path(), &[track()], Some(&existing)).unwrap_err();
+        assert_read(&error);
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+        assert!(!dest.path().join("exportLibrary.db").exists());
+    }
+
+    #[test]
+    fn a_missing_cue_table_is_a_read_failure() {
+        let old = tempfile::tempdir().unwrap();
+        let existing = old_device(old.path());
+        rbl_onelibrary::playlists::open_read_write(&existing).unwrap().execute_batch("DROP TABLE cue").unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let error = write(dest.path(), &[track()], Some(&existing)).unwrap_err();
+        assert_read(&error);
+        assert!(!dest.path().join("exportLibrary.db").exists());
+    }
+
+    #[test]
+    fn a_row_the_new_database_refuses_is_still_a_write_failure() {
+        let old = tempfile::tempdir().unwrap();
+        let existing = old_device(old.path());
+        // A column the new database has no place for: reading the row works,
+        // inserting it does not.
+        rbl_onelibrary::playlists::open_read_write(&existing).unwrap()
+            .execute_batch("ALTER TABLE cue ADD COLUMN surplus integer").unwrap();
+        let before = std::fs::read(&existing).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let error = write(dest.path(), &[track()], Some(&existing)).unwrap_err();
+        assert!(matches!(error, ExportError::OneLibrary(_)), "{error:?}");
+        assert!(!matches!(error, ExportError::OneLibraryRead(_)));
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+        assert!(!dest.path().join("exportLibrary.db").exists());
+    }
+
+    #[test]
+    fn a_valid_old_cue_keeps_its_raw_fields() {
+        let old = tempfile::tempdir().unwrap();
+        let existing = old_device(old.path());
+        let before = std::fs::read(&existing).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        write(dest.path(), &[track()], Some(&existing)).unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+        let db = rbl_onelibrary::ExportLibrary::open_read_only(&dest.path().join("exportLibrary.db")).unwrap();
+        let raw: i64 = db.connection()
+            .query_row("SELECT inMpegFrameNumber FROM cue WHERE content_id = 7", [], |r| r.get(0)).unwrap();
+        assert_eq!(raw, 4242);
     }
 }

@@ -442,20 +442,30 @@ impl Builder {
 
     /// Carry format-specific cue fields without guessing their encoding. Track IDs
     /// remain stable; records for deliberately removed tracks are omitted.
-    pub fn preserve_cues(&mut self, source: &Path) -> Result<()> {
-        let db = crate::ExportLibrary::open_read_only(source)?;
-        let mut stmt = db.connection().prepare("SELECT * FROM cue ORDER BY cue_id")?;
+    ///
+    /// Opening, querying and decoding the old database is a read of the
+    /// device ([`CarryCuesError::Read`]); checking the new database and
+    /// inserting a carried row is a write ([`CarryCuesError::Write`]).
+    pub fn preserve_cues(&mut self, source: &Path) -> std::result::Result<(), CarryCuesError> {
+        use CarryCuesError::{Read, Write};
+        let db = crate::ExportLibrary::open_read_only(source).map_err(Read)?;
+        let mut stmt = db.connection().prepare("SELECT * FROM cue ORDER BY cue_id").map_err(|e| Read(e.into()))?;
         let columns = stmt.column_names().iter().map(|n| format!("\"{}\"", n.replace('"', "\"\""))).collect::<Vec<_>>();
         let placeholders = vec!["?"; columns.len()].join(",");
         let insert = format!("INSERT INTO cue ({}) VALUES ({placeholders})", columns.join(","));
-        let content_column = stmt.column_index("content_id")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let content: i64 = row.get(content_column)?;
-            let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM content WHERE content_id=?1)", [content], |r| r.get(0))?;
+        let content_column = stmt.column_index("content_id").map_err(|e| Read(e.into()))?;
+        let mut rows = stmt.query([]).map_err(|e| Read(e.into()))?;
+        while let Some(row) = rows.next().map_err(|e| Read(e.into()))? {
+            let content: i64 = row.get(content_column).map_err(|e| Read(e.into()))?;
+            let exists: bool = self.conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM content WHERE content_id=?1)", [content], |r| r.get(0))
+                .map_err(|e| Write(e.into()))?;
             if exists {
-                let values = (0..columns.len()).map(|i| row.get::<_,rusqlite::types::Value>(i)).collect::<std::result::Result<Vec<_>,_>>()?;
-                self.conn.execute(&insert, rusqlite::params_from_iter(values))?;
+                let values = (0..columns.len())
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| Read(e.into()))?;
+                self.conn.execute(&insert, rusqlite::params_from_iter(values)).map_err(|e| Write(e.into()))?;
             }
         }
         Ok(())
@@ -510,6 +520,17 @@ impl Builder {
         rbl_core::durable::sync_dir(self.target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         Ok(())
     }
+}
+
+/// Why carrying the old database's cues into a new one failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CarryCuesError {
+    /// The old database could not be opened, queried or decoded.
+    #[error("{0}")]
+    Read(Error),
+    /// The new database refused a row.
+    #[error("{0}")]
+    Write(Error),
 }
 
 fn flush_staged_database(
