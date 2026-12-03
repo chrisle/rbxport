@@ -59,3 +59,12 @@ fn another_masters_owner_ids_are_logged_as_a_reassignment() {
     assert!(error.contains("rekordbox changed the device track identities"), "{error}");
     assert!(logged.contains("change=\"owner_reassigned\""), "{logged}");
 }
+
+#[test]
+fn one_blanked_owner_id_is_logged_as_partly_cleared_not_cleared() {
+    let (error, logged) = refusal_log("UPDATE content SET masterDbId=0");
+    assert!(error.contains("rekordbox changed the device track identities"), "{error}");
+    assert!(logged.contains("change=\"owner_partly_cleared\""), "{logged}");
+    assert!(!logged.contains("owner_cleared"), "{logged}");
+    assert!(!logged.contains("Generated"), "{logged}");
+}

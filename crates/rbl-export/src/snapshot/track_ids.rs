@@ -14,6 +14,42 @@ pub(super) fn conflicting_owners(a: Owner, b: Owner) -> bool {
     differs(a.0, b.0) || differs(a.1, b.1)
 }
 
+/// Names how a USB track's owner IDs changed, for the log only (#720). An
+/// owner is blank when both IDs are 0, complete when both are set and partial
+/// when exactly one is. Every transition is named; nothing falls through.
+pub(super) fn owner_change(old: Owner, new: Owner) -> &'static str {
+    #[derive(PartialEq)]
+    enum State {
+        Blank,
+        Partial,
+        Complete,
+    }
+    let state = |o: Owner| match (o.0 == 0, o.1 == 0) {
+        (true, true) => State::Blank,
+        (false, false) => State::Complete,
+        (true, false) | (false, true) => State::Partial,
+    };
+    if old == new {
+        return "owner_unchanged";
+    }
+    if conflicting_owners(old, new) {
+        return "owner_reassigned";
+    }
+    match (state(old), state(new)) {
+        (State::Blank, State::Blank) => "owner_unchanged",
+        (State::Partial | State::Complete, State::Blank) => "owner_cleared",
+        (State::Blank, State::Complete) => "owner_assigned",
+        (State::Blank, State::Partial) => "owner_partly_assigned",
+        (State::Partial, State::Complete) => "owner_completed",
+        (State::Complete, State::Partial) => "owner_partly_cleared",
+        // Neither conflicts, so the one set ID moved to the other slot.
+        (State::Partial, State::Partial) => "owner_partly_moved",
+        // Two complete owners that differ always conflict, so this is unreachable
+        // in practice; name it rather than fall through.
+        (State::Complete, State::Complete) => "owner_reassigned",
+    }
+}
+
 fn unique_keys<K: Ord>(entries: impl IntoIterator<Item = (K, u32)>) -> BTreeMap<K, Option<u32>> {
     let mut keys = BTreeMap::new();
     for (key, id) in entries {
@@ -681,5 +717,48 @@ mod tests {
             (0, 102),
             "never combine two incomplete owner records"
         );
+    }
+}
+
+#[cfg(test)]
+mod owner_change_tests {
+    use super::owner_change;
+
+    #[test]
+    fn every_owner_transition_has_one_stable_name() {
+        const BLANK: (u64, u64) = (0, 0);
+        const COMPLETE: (u64, u64) = (5, 6);
+        const OTHER: (u64, u64) = (7, 8);
+        const DB_ONLY: (u64, u64) = (5, 0);
+        const CONTENT_ONLY: (u64, u64) = (0, 6);
+        let table = [
+            (BLANK, BLANK, "owner_unchanged"),
+            (BLANK, COMPLETE, "owner_assigned"),
+            (BLANK, DB_ONLY, "owner_partly_assigned"),
+            (BLANK, CONTENT_ONLY, "owner_partly_assigned"),
+            (COMPLETE, BLANK, "owner_cleared"),
+            (COMPLETE, COMPLETE, "owner_unchanged"),
+            (COMPLETE, OTHER, "owner_reassigned"),
+            (COMPLETE, (5, 9), "owner_reassigned"),
+            (COMPLETE, (9, 6), "owner_reassigned"),
+            (COMPLETE, DB_ONLY, "owner_partly_cleared"),
+            (COMPLETE, CONTENT_ONLY, "owner_partly_cleared"),
+            (COMPLETE, (9, 0), "owner_reassigned"),
+            (COMPLETE, (0, 9), "owner_reassigned"),
+            (DB_ONLY, BLANK, "owner_cleared"),
+            (CONTENT_ONLY, BLANK, "owner_cleared"),
+            (DB_ONLY, COMPLETE, "owner_completed"),
+            (CONTENT_ONLY, COMPLETE, "owner_completed"),
+            (DB_ONLY, (9, 6), "owner_reassigned"),
+            (DB_ONLY, (5, 9), "owner_completed"),
+            (CONTENT_ONLY, (5, 9), "owner_reassigned"),
+            (DB_ONLY, DB_ONLY, "owner_unchanged"),
+            (DB_ONLY, (9, 0), "owner_reassigned"),
+            (DB_ONLY, CONTENT_ONLY, "owner_partly_moved"),
+            (CONTENT_ONLY, DB_ONLY, "owner_partly_moved"),
+        ];
+        for (old, new, expected) in table {
+            assert_eq!(owner_change(old, new), expected, "{old:?} -> {new:?}");
+        }
     }
 }
