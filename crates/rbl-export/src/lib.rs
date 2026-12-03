@@ -402,8 +402,10 @@ fn fat_safe(name: &str) -> String {
 }
 
 fn is_reserved_device_name(stem: &str) -> bool {
+    // Win32 skips spaces between a device name and its extension, so
+    // `CON .mp3` is the console too (#1225).
     matches!(
-        stem.to_ascii_uppercase().as_str(),
+        stem.trim_end_matches(' ').to_ascii_uppercase().as_str(),
         "CON" | "PRN" | "AUX" | "NUL"
             // Win32 also recognizes these console devices (CreateFileW,
             // Consoles; RtlIsDosDeviceName_U). Apply the same portable
@@ -5801,6 +5803,31 @@ mod tests {
         assert_eq!(fat_safe("Content"), "Content");
         assert_eq!(fat_safe("COM10"), "COM10");
         assert_eq!(fat_safe("CONTACT"), "CONTACT");
+    }
+
+    /// #1225: Win32 skips spaces between a device name and its extension, so
+    /// `CON .mp3` is still the console device and `CreateFile` refuses it.
+    #[test]
+    fn spaces_before_the_extension_do_not_hide_a_reserved_device_name() {
+        for base in ["CON", "nul", "Aux", "COM1", "lpt9", "COM\u{b9}", "CONIN$"] {
+            for gap in [" ", "  ", "   "] {
+                for extension in [".mp3", ".tar.gz", "..mp3"] {
+                    let name = format!("{base}{gap}{extension}");
+                    assert_eq!(fat_safe(&name), format!("_{name}"), "{name:?}");
+                    assert_eq!(fat_file_name(&name), format!("_{name}"), "{name:?}");
+                    assert_eq!(dir_name(&name), format!("_{name}"), "{name:?}");
+                }
+            }
+        }
+        // A space before more text, or an extra letter, is an ordinary name.
+        for name in ["CON Band.mp3", "CON x .mp3", "CONX .mp3", "COM10 .mp3", "CO N.mp3"] {
+            assert_eq!(fat_safe(name), name);
+        }
+        // Truncation can leave spaces between the device name and the extension.
+        let long = format!("CON{}x.mp3", " ".repeat(FILE_NAME_MAX));
+        let shortened = fat_file_name(&long);
+        assert!(shortened.len() <= FILE_NAME_MAX);
+        assert_eq!(shortened, "_CON.mp3");
     }
 
     #[test]
