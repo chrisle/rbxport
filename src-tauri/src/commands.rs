@@ -6378,10 +6378,15 @@ mod tests {
             set_library_id(&location, stored);
             let tag = format!("DBID {stored}");
             assert!(super::held_on_stick(&state, &library, stick).is_err(), "{tag}");
-            assert!(super::playlist_export_selection(&state, &library, share, stick, &b, false).is_err(), "{tag}");
-            assert!(super::track_export_selection(&state, &library, share, stick, &[rbl_db::fixture::track_id(0)]).is_err(), "{tag}");
+            assert!(super::playlist_export_selection(&state, &library, share, stick, &captured(stick), &b, false).is_err(), "{tag}");
+            assert!(super::track_export_selection(&state, &library, share, stick, &captured(stick), &[rbl_db::fixture::track_id(0)]).is_err(), "{tag}");
             assert!(super::ExportSelection::from_playlists(&state, &library, share, std::slice::from_ref(&b), false).is_err(), "{tag}");
         }
+        // Control: the refusals above are the id's, not the reserved volume's.
+        // With a good id the same bound selections are made on the same stick.
+        set_library_id(&location, "1000000001");
+        super::playlist_export_selection(&state, &library, share, stick, &captured(stick), &b, false).unwrap();
+        super::track_export_selection(&state, &library, share, stick, &captured(stick), &[rbl_db::fixture::track_id(0)]).unwrap();
         let after = rbl_export::Manifest::load(stick).unwrap();
         assert_eq!(after.db_id, 0, "a refused selection leaves the stick's owner as it was");
         assert_eq!(std::fs::read(stick.join("PIONEER/rekordbox/export.pdb")).unwrap(), before);
@@ -6406,8 +6411,8 @@ mod tests {
             db.connection().execute_batch(clear).unwrap();
             drop(db);
             assert_eq!(super::held_on_stick(&state, &library, stick).unwrap(), (Vec::new(), false), "{clear}");
-            assert!(super::playlist_export_selection(&state, &library, &location.share_root, stick, &b, false).is_err(), "{clear}");
-            assert!(super::track_export_selection(&state, &library, &location.share_root, stick, &[rbl_db::fixture::track_id(0)]).is_err(), "{clear}");
+            assert!(super::playlist_export_selection(&state, &library, &location.share_root, stick, &captured(stick), &b, false).is_err(), "{clear}");
+            assert!(super::track_export_selection(&state, &library, &location.share_root, stick, &captured(stick), &[rbl_db::fixture::track_id(0)]).is_err(), "{clear}");
         }
         assert_eq!(rbl_export::Manifest::load(stick).unwrap().db_id, 0);
     }
