@@ -26,6 +26,7 @@ pub mod sync_record;
 pub mod snapshot;
 pub mod history_witness;
 mod playlist_order;
+mod fat_limit;
 mod prepared_audio;
 mod legacy_menus;
 mod legacy_recovery;
@@ -1498,6 +1499,10 @@ fn export_cancellable_inner(
         return Err(ExportError::NotADirectory(destination.to_owned()));
     }
 
+    // A file a FAT stick cannot hold is refused here, before anything on the
+    // stick is made, recovered, locked or reported.
+    fat_limit::refuse_oversize(destination, tracks, compatibility, cache)?;
+
     let root_name = export_root_name_with(destination, root)?;
     // Everything below creates folders by path: confirm the volume again just
     // before the first one rather than trust the check at the top.
@@ -1925,7 +1930,10 @@ fn export_cancellable_inner(
                         let shared_progress = std::cell::RefCell::new(&mut *progress);
                         let prepared = cache.with_converted(&track.source_path, target, &mut |done, total| {
                             (*shared_progress.borrow_mut())(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
-                        }, cancelled, |path, _, _| {
+                        }, cancelled, |path, size, _| {
+                            // A decoded length unknown beforehand is known now,
+                            // before any of it reaches the stick.
+                            fat_limit::refuse_converted(destination, &track.title, size)?;
                             Ok(copy_data_observed(path, &audio_dest, false, &mut |done, total| {
                                 (*shared_progress.borrow_mut())(&ExportProgress { stage: "copying", done: 0, total: 0, title: track.title.clone(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, tracks_done: index, tracks_total: tracks.len() });
                                 !cancelled()

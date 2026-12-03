@@ -3,6 +3,7 @@
 //! Shared types and durable filesystem publication; no network or Tauri.
 
 pub mod durable;
+pub mod file_system;
 pub mod ids;
 pub mod mp4;
 pub mod mpeg;

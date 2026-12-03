@@ -4006,6 +4006,7 @@ dependencies = [
  "thiserror 2.0.20",
  "unicode-normalization",
  "winapi-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

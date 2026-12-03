@@ -27,10 +27,13 @@ same-file = "1"
 unicode-normalization = "0.1"
 
 # Plain fsync where F_FULLFSYNC is not implemented (exFAT on macOS); see
-# `durable::flush`. Already in the lock through tempfile.
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# `durable::flush`, and the file system a path is on (`file_system`). Already
+# in the lock through tempfile.
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 # The same stable handle-information API/version already used by same-file.
 [target.'cfg(windows)'.dependencies]
 winapi-util = "=0.1.11"
+# The volume's file-system name (`file_system`). Already in the lock through rbl-devices.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
