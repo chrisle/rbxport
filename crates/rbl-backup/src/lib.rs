@@ -104,10 +104,10 @@ pub fn default_destination(state_dir: &Path) -> PathBuf {
 
 /// Refuses to change the installed library while rekordbox runs.
 pub fn writable(location: &rbl_db::LibraryLocation) -> Result<()> {
-    match rbl_db::write_refusal_reason(
+    match rbl_db::write_refusal_reason_lazy(
         location.is_real_install,
         rbl_db::test_mode(),
-        rbl_db::is_rekordbox_running(),
+        rbl_db::is_rekordbox_running,
     ) {
         Some(reason) => Err(refused(reason)),
         None => Ok(()),
