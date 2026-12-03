@@ -182,7 +182,26 @@ pub fn read_for_owner(mount: &Path, db_id: u64) -> Option<SyncRecord> {
 
 fn records(mount: &Path) -> impl Iterator<Item = SyncRecord> {
     let root = crate::export_root(mount).join("rekordbox");
-    ["playlists3.sync", "playlists3Plus.sync"].into_iter().filter_map(move |name| std::fs::read(root.join(name)).ok().and_then(|b| parse(&b)))
+    ["playlists3.sync", "playlists3Plus.sync"].into_iter().filter_map(move |name| read_bounded(&root.join(name)).and_then(|b| parse(&b)))
+}
+
+/// Largest receipt read, in bytes. A receipt line is about 165 bytes
+/// (`NODE` with seven attributes, CRLF), so 16 MiB holds roughly 100,000
+/// playlists and folders, far past a real library; a larger file is not
+/// read at all, so it is no receipt, as any unreadable receipt is. At most
+/// one byte past the cap is read to tell.
+const MAX_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Most attributes one tag may carry. The reference tags carry six and
+/// seven; a tag with more is not a receipt. This stops a single huge tag
+/// early, besides the duplicate check being O(n log n).
+const MAX_ATTRIBUTES: usize = 64;
+
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_RECEIPT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_RECEIPT_BYTES).then_some(bytes)
 }
 
 /// Parses a record's bytes with [`scan`], a small well-formedness-checking XML
@@ -270,7 +289,8 @@ fn is_name_char(c: char) -> bool {
 /// - an element is a `<` followed by a name, then attributes each preceded by
 ///   whitespace, `name`, optional whitespace, `=`, optional whitespace and a
 ///   quoted value; a `>` inside a value is value text; the tag must be
-///   closed by `>` or `/>`, and a duplicate attribute name is an error;
+///   closed by `>` or `/>`, a duplicate attribute name is an error, and so
+///   is a tag with more than [`MAX_ATTRIBUTES`] attributes;
 /// - end tags must match, and the document must end with its root closed;
 /// - the only elements read are the root `Sync`, which must be the sole `Sync`
 ///   element, and `NODE` elements under it, by exact name (`ns:Sync`,
@@ -380,6 +400,10 @@ fn start_tag(s: &str) -> Option<(&str, Attributes<'_>, usize, bool)> {
     let bytes = s.as_bytes();
     let mut at = name.len();
     let mut attributes: Attributes = Vec::new();
+    // Names seen, for the duplicate check: O(log n) per attribute, so a tag
+    // costs O(n log n) however it is spelled, and `MAX_ATTRIBUTES` stops it
+    // early besides.
+    let mut names: BTreeSet<&str> = BTreeSet::new();
     loop {
         let spaced = bytes.get(at).is_some_and(|b| is_space(*b));
         while bytes.get(at).is_some_and(|b| is_space(*b)) {
@@ -406,7 +430,7 @@ fn start_tag(s: &str) -> Option<(&str, Attributes<'_>, usize, bool)> {
         let quote = *bytes.get(at).filter(|b| matches!(**b, b'"' | b'\''))?;
         let len = bytes[at + 1..].iter().position(|b| *b == quote)?;
         let value = &s[at + 1..at + 1 + len];
-        if value.contains('<') || attributes.iter().any(|(n, _)| *n == key) {
+        if value.contains('<') || attributes.len() >= MAX_ATTRIBUTES || !names.insert(key) {
             return None;
         }
         attributes.push((key, value));
@@ -702,5 +726,68 @@ mod tests {
         write(&spelled[0], &spelled[1]);
         assert!(manifest.superseded_by(root.path(), 42));
         assert!(!manifest.superseded_by(root.path(), 43));
+    }
+
+    fn tag_with(count: usize) -> String {
+        let attributes: String = (0..count).map(|i| format!(" a{i}=\"v\"")).collect();
+        format!("<Sync DBID=\"42\"{attributes}/>")
+    }
+
+    #[test]
+    fn a_tag_may_carry_up_to_the_attribute_bound_and_no_more() {
+        let ok = tag_with(MAX_ATTRIBUTES - 1); // DBID makes MAX_ATTRIBUTES
+        let (_, attributes, used, empty) = start_tag(&ok[1..]).expect("at the bound reads");
+        assert_eq!((attributes.len(), used, empty), (MAX_ATTRIBUTES, ok.len() - 1, true));
+        assert!(start_tag(&tag_with(MAX_ATTRIBUTES)[1..]).is_none());
+        // A very large tag of unique attributes is refused, not scanned to the end.
+        assert!(parse(tag_with(200_000).as_bytes()).is_none());
+        assert!(parse(REFERENCE.as_bytes()).is_some());
+    }
+
+    #[test]
+    fn duplicate_attributes_are_found_wherever_they_sit() {
+        for dup in ["DBID=\"1\"", "DBID = '1'", "a0=\"x\"", "a60=\"x\""] {
+            let mut text = tag_with(MAX_ATTRIBUTES - 3);
+            text.truncate(text.len() - 2);
+            assert!(start_tag(&format!("{text} {dup}/>")[1..]).is_none(), "{dup}");
+        }
+        let mut text = tag_with(MAX_ATTRIBUTES - 3);
+        text.truncate(text.len() - 2);
+        assert!(start_tag(&format!("{text} fresh=\"x\"/>")[1..]).is_some());
+        let bad = REFERENCE.replace("CheckType=\"1\"", "CheckType=\"1\" Id=\"1\"");
+        assert!(parse(bad.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn an_oversize_or_overwide_receipt_is_no_receipt_for_the_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::export_root(root.path()).join("rekordbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = REFERENCE.replace("1912725212", "42");
+        let manifest: crate::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 2, "written": "", "db_id": 41,
+        })).unwrap();
+        let pad = |len: u64| {
+            let mut text = mine.clone().into_bytes();
+            text.resize(len as usize, b' ');
+            text
+        };
+        std::fs::write(dir.join("playlists3.sync"), pad(MAX_RECEIPT_BYTES)).unwrap();
+        assert_eq!(read_for_owner(root.path(), 42).map(|r| r.db_id), Some(42), "at the cap still reads");
+        assert!(manifest.superseded_by(root.path(), 42));
+        std::fs::write(dir.join("playlists3.sync"), pad(MAX_RECEIPT_BYTES + 1)).unwrap();
+        assert!(read_for_owner(root.path(), 42).is_none(), "one byte over is not read");
+        assert!(!manifest.superseded_by(root.path(), 42));
+        // Beside a genuine receipt an oversize one adds nothing and overrides nothing.
+        std::fs::write(dir.join("playlists3Plus.sync"), &mine).unwrap();
+        assert_eq!(read_for_owner(root.path(), 42).map(|r| r.db_id), Some(42));
+        assert!(manifest.superseded_by(root.path(), 42));
+        // A tag over the attribute bound is likewise no receipt.
+        let extra: String = (0..MAX_ATTRIBUTES).map(|i| format!(" w{i}=\"1\"")).collect();
+        let wide = mine.replace("<Sync ", &format!("<Sync{extra} "));
+        std::fs::write(dir.join("playlists3.sync"), &wide).unwrap();
+        std::fs::remove_file(dir.join("playlists3Plus.sync")).unwrap();
+        assert!(read_for_owner(root.path(), 42).is_none());
+        assert!(!manifest.superseded_by(root.path(), 42));
     }
 }
