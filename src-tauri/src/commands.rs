@@ -2852,17 +2852,34 @@ fn read_beat_grid(path: &std::path::Path) -> Vec<(u32, u8, u16)> {
         .iter()
         .find_map(rbl_anlz::Section::as_beat_grid)
         .map(|beats| {
-            beats
-                .iter()
-                .take(MAX_BEATS)
-                .filter_map(|beat| {
-                    u32::try_from(i64::from(beat.time_ms) + offset).ok().map(|time_ms| {
-                        (time_ms, u8::try_from(beat.beat_number).unwrap_or(0), beat.tempo_x100)
+            ordered_beats(
+                beats
+                    .iter()
+                    .take(MAX_BEATS)
+                    .filter_map(|beat| {
+                        u32::try_from(i64::from(beat.time_ms) + offset).ok().map(|time_ms| {
+                            (time_ms, u8::try_from(beat.beat_number).unwrap_or(0), beat.tempo_x100)
+                        })
                     })
-                })
-                .collect()
+                    .collect(),
+            )
         })
         .unwrap_or_default()
+}
+
+/// The beats in time order, one to a millisecond.
+///
+/// The deck finds the beats of a window by binary search and the metronome
+/// walks them forward, so both assume the list only ever moves ahead. An
+/// analysis whose beats run back on themselves — two runs of a grid written
+/// into one tag — would otherwise draw a second set of lines wherever the
+/// playhead reached the repeated stretch (#784). A stable sort keeps a grid
+/// that is already ordered exactly as it was, and of two beats at one time the
+/// first written is kept.
+fn ordered_beats(mut beats: Vec<(u32, u8, u16)>) -> Vec<(u32, u8, u16)> {
+    beats.sort_by_key(|&(time_ms, _, _)| time_ms);
+    beats.dedup_by_key(|&mut (time_ms, _, _)| time_ms);
+    beats
 }
 
 fn encode_beat_grid(beats: &[(u32, u8, u16)]) -> Vec<u8> {
@@ -5510,6 +5527,32 @@ mod tests {
             }
             assert_eq!(super::metronome_beat_grid(&parsed), [(times[0], true), (times[1], false), (times[2], false)]);
         }
+    }
+
+    #[test]
+    fn beats_that_run_back_on_themselves_are_drawn_once_and_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let dat = dir.path().join("ANLZ0000.DAT");
+        let beats = [
+            rbl_anlz::Beat { time_ms: 0, beat_number: 1, tempo_x100: 12_000 },
+            rbl_anlz::Beat { time_ms: 500, beat_number: 2, tempo_x100: 12_000 },
+            rbl_anlz::Beat { time_ms: 1_000, beat_number: 3, tempo_x100: 12_000 },
+            rbl_anlz::Beat { time_ms: 500, beat_number: 2, tempo_x100: 12_000 },
+            rbl_anlz::Beat { time_ms: 1_000, beat_number: 3, tempo_x100: 12_000 },
+            rbl_anlz::Beat { time_ms: 1_500, beat_number: 4, tempo_x100: 12_000 },
+        ];
+        let raw = rbl_anlz::parse(&rbl_anlz::AnlzBuilder::new().beat_grid(&beats).finish()).unwrap();
+        std::fs::write(&dat, raw.with_grid_offset(0).unwrap()).unwrap();
+        assert_eq!(
+            super::read_beat_grid(&dat),
+            [(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_500, 4, 12_000)],
+        );
+    }
+
+    #[test]
+    fn an_ordered_grid_is_left_as_it_was() {
+        let grid = vec![(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 15_000)];
+        assert_eq!(super::ordered_beats(grid.clone()), grid);
     }
 
     #[test]
