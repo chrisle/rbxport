@@ -447,6 +447,44 @@ pub fn same_root(left: &Path, right: &Path) -> std::io::Result<bool> {
     same_file::is_same_file(left, right)
 }
 
+/// Whether `root` still names the directory `expected` was opened on.
+///
+/// The handle is the device and inode of the directory. The root of a FAT
+/// volume has no inode on disk, and macOS's FAT driver makes one up that
+/// changes as the volume is written (#778: macOS 15.1.1 gave a stick's root
+/// a different inode after every write, so an export that had not left the
+/// stick was refused as "changed"). There the device number, which the
+/// mount keeps, is what identifies the volume. Only a FAT mount root gets
+/// this; every other directory, and a path that now names another device,
+/// must still match the handle exactly.
+fn root_unchanged(root: &Path, expected: &same_file::Handle) -> std::io::Result<bool> {
+    let current = same_file::Handle::from_path(root)?;
+    Ok(*expected == current || fat_root_inode_drifted(root, expected, &current))
+}
+
+#[cfg(target_os = "macos")]
+fn fat_root_inode_drifted(root: &Path, expected: &same_file::Handle, current: &same_file::Handle) -> bool {
+    expected.dev() == current.dev() && is_fat_mount_root(root)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fat_root_inode_drifted(_root: &Path, _expected: &same_file::Handle, _current: &same_file::Handle) -> bool {
+    false
+}
+
+/// Whether `root` is the mount point of a FAT volume, as `statfs` reports it
+/// for the volume holding `root` (not a folder inside one).
+#[cfg(target_os = "macos")]
+fn is_fat_mount_root(root: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if crate::file_system::of(root) != crate::file_system::FileSystem::Fat {
+        return false;
+    }
+    let (Ok(stat), Ok(canonical)) = (rustix::fs::statfs(root), root.canonicalize()) else { return false };
+    let mount: Vec<u8> = stat.f_mntonname.iter().map_while(|c| u8::try_from(*c).ok().filter(|c| *c != 0)).collect();
+    Path::new(std::ffi::OsStr::from_bytes(&mount)) == canonical
+}
+
 /// An ephemeral grouping key for an already-open file. Not a durable receipt:
 /// IDs can change or be reused after replacement. No handle is retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -526,7 +564,9 @@ impl VolumeIdentity {
     /// a path again cannot relabel either object (#778). Description failures
     /// never decide whether the identities match.
     pub fn check(&self, root: &Path) -> std::io::Result<()> {
-        self.check_handle(&same_file::Handle::from_path(root)?)
+        let current = same_file::Handle::from_path(root)?;
+        if fat_root_inode_drifted(root, &self.handle, &current) { return Ok(()); }
+        self.check_handle(&current)
     }
 
     fn check_handle(&self, current: &same_file::Handle) -> std::io::Result<()> {
@@ -598,7 +638,7 @@ impl PendingRecovery<'_> {
     pub fn journal(&self) -> &Path { self.journal }
 
     pub fn check_root(&self) -> std::io::Result<()> {
-        if self.root_handle != same_file::Handle::from_path(self.root)? {
+        if !root_unchanged(self.root, &self.root_handle)? {
             return Err(std::io::Error::other("Destination volume changed during recovery"));
         }
         let journal = std::fs::symlink_metadata(self.journal)?;
@@ -838,7 +878,7 @@ impl Publication {
             }
         }
         for entry in entries.iter().rev() {
-            if root_handle != same_file::Handle::from_path(root)? {
+            if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during rollback"));
             }
             let path = publish_as(journal, entry);
@@ -930,7 +970,7 @@ impl Publication {
     }
 
     pub fn check_root(&self) -> std::io::Result<()> {
-        if self.root_handle != same_file::Handle::from_path(&self.root)? {
+        if !root_unchanged(&self.root, &self.root_handle)? {
             return Err(std::io::Error::other("The destination volume changed during publication"));
         }
         Ok(())
@@ -1094,7 +1134,7 @@ impl Publication {
         // not bind restoration to a different directory after that wait.
         let expected_root = same_file::Handle::from_path(root)?;
         Self::with_pending(root, name, bound, |journal| {
-            if expected_root != same_file::Handle::from_path(root)? {
+            if !root_unchanged(root, &expected_root)? {
                 return Err(std::io::Error::other("Destination volume changed during recovery"));
             }
             let pending = PendingRecovery { root, journal, root_handle: expected_root, journal_handle: same_file::Handle::from_path(journal)? };
@@ -1282,7 +1322,7 @@ impl Publication {
         // over the USB a second time. Every intermediate state is recognizable
         // and recovery always rolls forward.
         let publish = |entry: &PublicationEntry| -> std::io::Result<()> {
-            if root_handle != same_file::Handle::from_path(root)? {
+            if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));
             }
             let image = journal.join(&entry.path);
@@ -3656,5 +3696,70 @@ mod tests {
                 std::fs::remove_dir_all(&root).unwrap();
             }
         }
+    }
+
+    /// A FAT image mounted at a folder of the test's own, or `None` where
+    /// `hdiutil` cannot make or attach one. Detached on drop.
+    #[cfg(target_os = "macos")]
+    struct FatMount {
+        mount: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fat_mount() -> Option<FatMount> {
+        let dir = tempfile::tempdir().ok()?;
+        let image = dir.path().join("stick.dmg");
+        let mount = dir.path().join("mnt");
+        std::fs::create_dir(&mount).ok()?;
+        let ran = |command: &mut std::process::Command| command.output().ok().filter(|o| o.status.success());
+        ran(std::process::Command::new("hdiutil").args(["create", "-quiet", "-size", "64m", "-fs", "MS-DOS FAT32", "-volname", "RBX778", "-o"]).arg(&image))?;
+        ran(std::process::Command::new("hdiutil").args(["attach", "-quiet", "-nobrowse", "-mountpoint"]).arg(&mount).arg(&image))?;
+        Some(FatMount { mount: mount.canonicalize().ok()?, _dir: dir })
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FatMount {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.mount).status();
+        }
+    }
+
+    /// #778: macOS 15.1.1 gives the root of a FAT volume a new inode after
+    /// every write, so a stick nobody had touched was refused as "changed".
+    /// The tolerance is only for the root of a FAT mount, and only when the
+    /// device is the one captured: another folder of the same stick, or a
+    /// folder on another volume, must still match exactly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fat_mount_root_tolerates_inode_drift_and_nothing_else_does() {
+        let Some(stick) = fat_mount() else {
+            eprintln!("skipping: hdiutil could not create or attach a FAT image here");
+            return;
+        };
+        let root = &stick.mount;
+        let folder = root.join("PIONEER");
+        std::fs::create_dir(&folder).unwrap();
+        let as_root = same_file::Handle::from_path(root).unwrap();
+        // A different inode on the same device stands in for the drift, which
+        // only the affected macOS releases produce.
+        let drifted = same_file::Handle::from_path(&folder).unwrap();
+        assert_eq!(as_root.dev(), drifted.dev());
+        assert_ne!(as_root, drifted);
+        assert!(is_fat_mount_root(root));
+        assert!(fat_root_inode_drifted(root, &as_root, &drifted));
+        // The same inode change under a folder of the stick is a replacement.
+        assert!(!is_fat_mount_root(&folder));
+        assert!(!fat_root_inode_drifted(&folder, &as_root, &drifted));
+        // Another volume at the path never matches, whatever its inodes are.
+        let boot = tempfile::tempdir().unwrap();
+        let elsewhere = same_file::Handle::from_path(boot.path()).unwrap();
+        assert_ne!(as_root.dev(), elsewhere.dev());
+        assert!(!fat_root_inode_drifted(root, &as_root, &elsewhere));
+        assert!(!is_fat_mount_root(boot.path()));
+        // The guard captured at the root keeps accepting it through writes.
+        let identity = VolumeIdentity::capture(root).unwrap();
+        write_file(&folder.join("a"), b"a");
+        identity.check(root).unwrap();
     }
 }
