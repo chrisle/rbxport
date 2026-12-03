@@ -1043,6 +1043,17 @@ impl Writer {
         Self::with_library(library, backup_dir)
     }
 
+    #[cfg(test)]
+    fn open_counting(
+        location: crate::LibraryLocation, backup_dir: PathBuf, allow_running: bool,
+        running: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let library = Library::open_guarded(
+            location, OpenMode::ReadWrite, None, None, false, allow_running, running,
+        )?;
+        Self::with_library(library, backup_dir)
+    }
+
     fn with_library(library: Library, backup_dir: impl Into<PathBuf>) -> Result<Self> {
         if let crate::SchemaSupport::Degraded { missing } = &library.schema().support {
             return Err(DbError::WriteRefused(format!(
@@ -6180,9 +6191,22 @@ impl Writer {
     /// made when the session opened is not enough. The backup is taken once,
     /// before the first write of the session.
     fn prepare(&mut self) -> Result<()> {
+        self.prepare_with(&is_rekordbox_running)
+    }
+
+    /// [`Self::prepare`] with the process scan injectable for tests.
+    ///
+    /// The scan made by the open that created this writer covers the first
+    /// transaction after it (the open-then-edit-then-drop shape every caller
+    /// uses), so an edit scans once. It is spent there: every later
+    /// transaction scans again, and an open that did not scan (unsafe
+    /// writes) leaves nothing to spend. `prepare` has never honoured unsafe
+    /// writes and still does not.
+    fn prepare_with(&mut self, running: &dyn Fn() -> bool) -> Result<()> {
         // Only the installed library needs this: rekordbox holds that file's
         // WAL, and nothing else's.
-        if self.library.location().is_real_install && is_rekordbox_running() {
+        let verified_at_open = self.library.take_open_guard();
+        if self.library.location().is_real_install && !verified_at_open && running() {
             return Err(DbError::WriteRefused(
                 "rekordbox is running. Quit it before making changes.".to_owned(),
             ));
@@ -8064,8 +8088,8 @@ pub fn backups_in(dir: &Path) -> Vec<PathBuf> {
 /// one of this app's backups. The caller reopens every handle it holds:
 /// one on the old inode would answer with the old rows for ever.
 pub fn restore_backup(location: &crate::LibraryLocation, backup: &Path) -> Result<()> {
-    if let Some(reason) = crate::write_refusal_reason(location.is_real_install,
-        crate::test_mode(), is_rekordbox_running()) {
+    if let Some(reason) = crate::write_refusal_reason_lazy(location.is_real_install,
+        crate::test_mode(), is_rekordbox_running) {
         return Err(DbError::WriteRefused(reason.into()));
     }
     let is_ours = backup
@@ -8536,5 +8560,107 @@ mod embedded_artwork_tests {
         assert_ne!(previews[0], previews[2]);
         assert_eq!(previews[0], previews[3]);
         assert!(writer.import_files(&tracks).unwrap().iter().all(|result| matches!(result, ImportOutcome::Existing(_))));
+    }
+}
+
+#[cfg(test)]
+mod guard_scan_tests {
+    use std::cell::Cell;
+
+    use super::{Library, OpenMode, Writer};
+    use crate::fixture::{self, Shape};
+    use crate::DbError;
+
+    fn location(dir: &std::path::Path, real: bool) -> crate::LibraryLocation {
+        let mut location = fixture::build(dir, Shape::default()).expect("fixture");
+        location.is_real_install = real;
+        location
+    }
+
+    fn refused<T>(result: Result<T, DbError>) -> bool {
+        matches!(result, Err(DbError::WriteRefused(_)))
+    }
+
+    #[test]
+    fn real_install_edit_scans_once_then_every_later_entry_rechecks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let clear = || { scans.set(scans.get() + 1); false };
+        let mut writer = Writer::open_counting(
+            location(dir.path(), true), dir.path().join("backups"), false, &clear,
+        ).expect("open");
+        writer.disable_automatic_backups();
+        assert_eq!(scans.get(), 1, "open scans");
+        writer.prepare_with(&clear).expect("first transaction");
+        assert_eq!(scans.get(), 1, "the open's scan covers the edit's first transaction");
+        writer.prepare_with(&clear).expect("second transaction");
+        assert_eq!(scans.get(), 2, "a later transaction scans again");
+    }
+
+    #[test]
+    fn rekordbox_started_after_open_blocks_every_later_transaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut writer = Writer::open_counting(
+            location(dir.path(), true), dir.path().join("backups"), false, &|| false,
+        ).expect("open");
+        writer.disable_automatic_backups();
+        writer.prepare_with(&|| false).expect("spends the open's scan");
+        assert!(refused(writer.prepare_with(&|| true)));
+    }
+
+    #[test]
+    fn a_separate_write_entry_scans_for_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let running = || { scans.set(scans.get() + 1); true };
+        let real = location(dir.path(), true);
+        let first = Writer::open_counting(
+            real.clone(), dir.path().join("backups"), false, &|| false,
+        ).expect("open");
+        drop(first);
+        assert!(refused(Writer::open_counting(
+            real, dir.path().join("backups"), false, &running,
+        )));
+        assert_eq!(scans.get(), 1);
+        // The lazy public guard (restore, grid, link, backup) also scans per call.
+        for expected in 2..=3 {
+            assert!(crate::write_refusal_reason_with_process_check(true, false, false, running).is_some());
+            assert_eq!(scans.get(), expected);
+        }
+    }
+
+    #[test]
+    fn unsafe_writes_open_does_not_vouch_for_prepare() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let running = || { scans.set(scans.get() + 1); true };
+        let mut writer = Writer::open_counting(
+            location(dir.path(), true), dir.path().join("backups"), true, &running,
+        ).expect("unsafe writes open past a running rekordbox");
+        writer.disable_automatic_backups();
+        assert_eq!(scans.get(), 0);
+        // prepare has never honoured unsafe writes: it still refuses.
+        assert!(refused(writer.prepare_with(&running)));
+        assert_eq!(scans.get(), 1);
+    }
+
+    #[test]
+    fn fixture_and_test_mode_rules_are_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scans = Cell::new(0_u32);
+        let running = || { scans.set(scans.get() + 1); true };
+        let mut real = location(dir.path(), false);
+        let mut fixture_writer = Writer::open_counting(
+            real.clone(), dir.path().join("backups"), false, &running,
+        ).expect("a fixture ignores a running rekordbox");
+        fixture_writer.disable_automatic_backups();
+        fixture_writer.prepare_with(&running).expect("fixture prepare");
+        assert_eq!(scans.get(), 0);
+        drop(fixture_writer);
+        real.is_real_install = true;
+        assert!(refused(Library::open_guarded(
+            real, OpenMode::ReadWrite, None, None, true, false, &running,
+        )));
+        assert_eq!(scans.get(), 0, "test mode refuses without scanning");
     }
 }
