@@ -60,7 +60,12 @@ and warns when it is a 2.52 release.
   2.54 or newer when your distribution ships it.
 - **AppImage**: bundles the WebKitGTK of the machine that built it, so updating
   your system's copy changes nothing; a build made against 2.54 or newer is
-  needed. Use the deb or the Nix source package if your host has 2.54+.
+  needed. Use the deb if your host has 2.54+.
+- **Nix**: the default Nix package wraps the AppImage, so it keeps the
+  AppImage's bundled WebKitGTK and the same exposure. The Nix source package
+  uses the WebKitGTK pinned by nixpkgs (`webkitgtk_4_1`), not your host's
+  library; that version has not been verified [UNKNOWN], so check it before
+  treating that package as a remedy.
 - Do not set `WEBKIT_*` environment variables to avoid it; upstream does not
   support that as a fix.
 
