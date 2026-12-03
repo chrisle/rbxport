@@ -1184,7 +1184,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                     <span>{free}</span>
                   </div>
                   {device.accessDenied ? <p className={styles.exportError} role="alert">
-                    RBXport was not allowed to open this drive. On a Mac, allow RBXport to use Removable Volumes in System Settings &gt; Privacy &amp; Security &gt; Files &amp; Folders (or Full Disk Access); otherwise check that your account can read and write it. Then click Refresh.
+                    {detectPlatform().mac
+                      ? t("macOS did not let RBXport open this drive. In System Settings > Privacy & Security > Files & Folders (or Full Disk Access), allow RBXport to use Removable Volumes, then click Refresh.")
+                      : t("RBXport was not allowed to open this drive. Check that your account can read and write it, then click Refresh.")}
                   </p> : null}
                   {calculating || estimate ? <p className={styles.estimate} aria-live="polite">
                     {calculating ? t("Calculating space…") : estimate?.error || (estimate && <>

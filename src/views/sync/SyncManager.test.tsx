@@ -1394,9 +1394,25 @@ it("says why a listed drive the OS refuses RBXport looks empty and cannot be rea
   await settle();
   expect(box("USB C")).not.toBeNull();
   const alert = [...host.querySelectorAll('[role="alert"]')].find(node => node.textContent?.includes("Removable Volumes"));
-  expect(alert?.textContent).toContain("was not allowed to open this drive");
+  expect(alert?.textContent).toContain("macOS did not let RBXport open this drive");
+  expect(alert?.textContent).toContain("Files & Folders");
   // Only the refused drive carries it.
   expect(host.textContent?.match(/Removable Volumes/g)).toHaveLength(1);
+});
+
+it("does not send a non-Mac user to a macOS privacy setting for a refused drive (#803)", async () => {
+  Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
+  act(() => root.unmount());
+  root = createRoot(host);
+  act(() => root.render(<SyncManager onClose={onClose} />));
+  await settle();
+  listDevices.mockResolvedValue([...DEVICES, { ...stick("USB C"), accessDenied: true }]);
+  act(() => { devicesChanged?.(); });
+  await settle();
+  const alert = [...host.querySelectorAll('[role="alert"]')].find(node => node.textContent?.includes("was not allowed to open this drive"));
+  expect(alert?.textContent).toContain("Check that your account can read and write it");
+  expect(host.textContent).not.toContain("Removable Volumes");
+  expect(host.textContent).not.toContain("macOS");
 });
 
 it("connection changes refresh only the device list; SYNC never imports (#199)", async () => {
