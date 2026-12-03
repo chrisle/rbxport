@@ -4503,20 +4503,21 @@ mod tests {
         out
     }
 
+    fn refused<T: std::fmt::Debug>(result: Result<T>) -> String {
+        match result {
+            Err(ExportError::Conflict(message)) => message,
+            other => panic!("expected a My Tag conflict, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_my_tag_name_too_long_for_its_row_stops_the_sync_before_it_touches_the_stick() {
-        use super::{create_library, export_with_options, ExportError, ExportOptions, SourceMyTag, SourceTrack, SyncSource};
+        use super::{create_library, export_with_options, ExportOptions, SourceMyTag, SourceTrack, SyncSource};
 
         let tags = [SourceMyTag { id: 1, seq: 1, name: "é".repeat(110), attribute: 0, parent: 0 }];
         let source = tempfile::tempdir().unwrap();
         let track = SourceTrack { id: 1, title: "Song".into(), source_path: source.path().join("song.mp3"), ..Default::default() };
         std::fs::write(&track.source_path, b"test track").unwrap();
-        fn refused<T: std::fmt::Debug>(result: Result<T>) -> String {
-            match result {
-                Err(ExportError::Conflict(message)) => message,
-                other => panic!("expected a My Tag conflict, got {other:?}"),
-            }
-        }
 
         // A stick with something of its own on it, and never synced.
         let device = tempfile::tempdir().unwrap();
