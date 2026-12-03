@@ -455,7 +455,13 @@ fn read_pdb(bytes: &[u8]) -> Result<(Vec<Node>, Vec<Track>)> {
     Ok((nodes, tracks))
 }
 
+/// A failure reading the device's `exportLibrary.db`; nothing was written.
 fn one_error(e: impl std::fmt::Display) -> ExportError {
+    ExportError::OneLibraryRead(e.to_string())
+}
+
+/// A failure editing the device's `exportLibrary.db`.
+fn one_write_error(e: impl std::fmt::Display) -> ExportError {
     ExportError::OneLibrary(e.to_string())
 }
 
@@ -816,7 +822,7 @@ pub fn apply(root: &Path, format: Format, edit: &Edit) -> Result<Applied> {
             if wal.is_file() {
                 std::fs::copy(&wal, staged_dir.join(format!("{}-wal", format.file_name())))?;
             }
-            rbl_onelibrary::playlists::apply(&staged, &one_change(&current.nodes, &after, edit)).map_err(one_error)?;
+            rbl_onelibrary::playlists::apply(&staged, &one_change(&current.nodes, &after, edit)).map_err(one_write_error)?;
             // The rollback journal leaves nothing beside the file; a stale
             // `-wal` or `-shm` on the stick goes with the publication.
             for suffix in ["-wal", "-shm"] {
@@ -1189,7 +1195,7 @@ fn patch_pdb_tempo(bytes: &[u8], track: u32, bpm_x100: u32) -> Result<Vec<u8>> {
 
 /// Sets one `content` row's tempo in a staged copy of `exportLibrary.db`.
 fn set_one_tempo(path: &Path, track: u32, bpm_x100: u32) -> Result<()> {
-    if rbl_onelibrary::content::set_tempo(path, track, bpm_x100).map_err(one_error)? != 1 {
+    if rbl_onelibrary::content::set_tempo(path, track, bpm_x100).map_err(one_write_error)? != 1 {
         return Err(refused("This device's library could not be changed in place. Nothing was changed."));
     }
     Ok(())

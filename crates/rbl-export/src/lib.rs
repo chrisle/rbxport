@@ -111,6 +111,17 @@ impl From<rbl_onelibrary::Error> for ExportError {
     }
 }
 
+impl ExportError {
+    /// Map a failure while reading a device's `exportLibrary.db`. Nothing was
+    /// written, so the message must not say so; an I/O failure stays typed.
+    pub(crate) fn one_library_read(error: rbl_onelibrary::Error) -> Self {
+        match error {
+            rbl_onelibrary::Error::Io(error) => Self::Io(context("could not read exportLibrary.db".into())(error)),
+            error => Self::OneLibraryRead(error.to_string()),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, ExportError>;
 
 /// Which rekordbox library root a fresh volume should use.
@@ -1224,9 +1235,14 @@ pub fn add_in_place_to_playlist_with_options(
     let db_id = record.as_ref().map(|record| record.db_id).filter(|id| *id != 0)
         .or_else(|| manifest.as_ref().map(|manifest| manifest.db_id)).unwrap_or(0);
     let one_path = export_root(root).join("rekordbox/exportLibrary.db");
-    let one_db = rbl_onelibrary::ExportLibrary::open_read_only(&one_path).map_err(|error| ExportError::OneLibrary(error.to_string()))?;
-    let tag_id: u32 = one_db.connection().query_row("SELECT myTagMasterDBID FROM property LIMIT 1", [], |row| row.get(0))
-        .map_err(|error| ExportError::OneLibrary(error.to_string()))?;
+    let one_db = rbl_onelibrary::ExportLibrary::open_read_only(&one_path).map_err(ExportError::one_library_read)?;
+    let tag_id: u32 = rusqlite::OptionalExtension::optional(
+        one_db.connection().query_row("SELECT myTagMasterDBID FROM property LIMIT 1", [], |row| row.get(0)),
+    )
+    .map_err(|error| ExportError::OneLibraryRead(error.to_string()))?
+    .ok_or_else(|| ExportError::Conflict(
+        "The device's OneLibrary catalog is incomplete: its property table has no row. The device was left unchanged.".into(),
+    ))?;
     drop(one_db);
     let (mut tracks, mut playlists) = reconcile::all(root, &before, manifest.as_ref())?;
     let playlist = playlists
@@ -2436,7 +2452,7 @@ fn export_cancellable_inner(
     // Carry device colour labels into both database formats.
     let existing_database = db_dir.join("exportLibrary.db");
     let settings = if existing_database.exists() {
-        Some(rbl_onelibrary::settings::StickSettings::read(&existing_database).map_err(ExportError::from)?)
+        Some(rbl_onelibrary::settings::StickSettings::read(&existing_database).map_err(ExportError::one_library_read)?)
     } else { legacy_menus::read(&db_dir.join("export.pdb"), defaults)? };
     // The artwork table names the small image of each; a player derives the
     // others from the same name [ASSUME: what the `artwork` row of a

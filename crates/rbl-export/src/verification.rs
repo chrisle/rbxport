@@ -219,13 +219,13 @@ fn verify_track_records(root: &Path, errors: &mut Vec<String>) -> Result<()> {
     let pdb = rbl_pdb::Pdb::parse(&bytes)
         .map_err(|e| crate::ExportError::Conflict(format!("Invalid Device Library: {e}")))?;
     let one = rbl_onelibrary::ExportLibrary::open_read_only(&root.join(crate::export_root_name(root)?).join("rekordbox/exportLibrary.db"))
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?;
+        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?;
     let mut query = one.connection().prepare("SELECT content_id, COALESCE(isHotCueAutoLoadOn,0) FROM content")
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?;
+        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?;
     let flags = query.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?)))
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?
+        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?
         .collect::<std::result::Result<std::collections::BTreeMap<_,_>,_>>()
-        .map_err(|e| crate::ExportError::OneLibrary(e.to_string()))?;
+        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?;
     if let Some(table) = pdb.table(rbl_pdb::PageType::Tracks) {
         for row in pdb.rows(table) {
             let id = pdb.u4_at(row, 0x48);
@@ -376,5 +376,25 @@ mod tests {
         let one = Library { tracks: vec![], playlists: vec![Playlist { tracks: vec![1], ..playlist }] };
         assert_eq!(disagreement(&legacy, &one), "Device Library and OneLibrary disagree on playlist 'Warm up'");
         assert_eq!(disagreement(&legacy, &Library::default()), "Device Library and OneLibrary disagree: playlist 'Warm up' is only in export.pdb");
+    }
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    #[test]
+    fn the_track_record_read_back_reports_an_unreadable_flag_as_a_read_and_writes_nothing() {
+        let source = tempfile::tempdir().unwrap();
+        let audio = source.path().join("a.mp3");
+        std::fs::write(&audio, [3; 128]).unwrap();
+        let tracks = vec![crate::SourceTrack { id: 1, source_path: audio, title: "T".into(), ..Default::default() }];
+        let root = tempfile::tempdir().unwrap();
+        crate::export(root.path(), &tracks, &[]).unwrap();
+        let database = root.path().join("PIONEER/rekordbox/exportLibrary.db");
+        rbl_onelibrary::playlists::open_read_write(&database).unwrap().execute_batch("UPDATE content SET isHotCueAutoLoadOn='x'").unwrap();
+        let before = std::fs::read(&database).unwrap();
+        let error = super::verify_track_records(root.path(), &mut Vec::new()).err().unwrap();
+        assert!(matches!(error, crate::ExportError::OneLibraryRead(_)), "{error:?}");
+        assert!(!error.to_string().contains("write"), "{error}");
+        assert_eq!(std::fs::read(&database).unwrap(), before);
     }
 }

@@ -10,8 +10,9 @@ use std::{
     path::Path,
 };
 pub(crate) const DEVICE_PLAYLIST_ID_BASE: u64 = 1 << 63;
+/// Every query here reads the device, so a failure is a read failure.
 fn sql(e: impl std::fmt::Display) -> ExportError {
-    ExportError::OneLibrary(e.to_string())
+    ExportError::OneLibraryRead(e.to_string())
 }
 
 /// Establish one playlist ID namespace before planning or checking removals.
@@ -821,7 +822,7 @@ fn sources_from_legacy(root: &Path, dir: &Path, before: &Snapshot, out: &mut BTr
     use rbl_pdb::PageType;
     let paired: BTreeMap<_, _> = before.one.iter().flat_map(|library| &library.tracks).map(|track| (track.id, track.path.as_str())).collect();
     let bytes = std::fs::read(dir.join("export.pdb"))?;
-    let pdb = rbl_pdb::Pdb::parse(&bytes).map_err(sql)?;
+    let pdb = rbl_pdb::Pdb::parse(&bytes).map_err(|e| ExportError::Conflict(format!("Cannot read the device library: {e}")))?;
     let names = |kind| -> BTreeMap<u32, String> {
         pdb.table(kind)
             .map(|t| {
@@ -998,4 +999,26 @@ pub fn all(
         })
         .collect::<Result<_>>()?;
     Ok((tracks, playlists))
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    use super::*;
+
+    #[test]
+    fn capturing_sources_from_an_unreadable_catalog_is_a_read_failure_and_writes_nothing() {
+        let source = tempfile::tempdir().unwrap();
+        let audio = source.path().join("a.mp3");
+        std::fs::write(&audio, [3; 128]).unwrap();
+        let tracks = vec![SourceTrack { id: 1, source_path: audio, title: "T".into(), ..Default::default() }];
+        let root = tempfile::tempdir().unwrap();
+        crate::export(root.path(), &tracks, &[]).unwrap();
+        let database = root.path().join("PIONEER/rekordbox/exportLibrary.db");
+        rbl_onelibrary::playlists::open_read_write(&database).unwrap().execute_batch("UPDATE content SET title=x'ff00fe'").unwrap();
+        let before = std::fs::read(&database).unwrap();
+        let error = capture_sources(root.path(), &Snapshot { one: Some(Library::default()), ..Snapshot::default() }).err().unwrap();
+        assert!(matches!(error, ExportError::OneLibraryRead(_)), "{error:?}");
+        assert!(!error.to_string().contains("write"), "{error}");
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+    }
 }
