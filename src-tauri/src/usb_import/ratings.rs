@@ -3,13 +3,26 @@ use std::{collections::{BTreeMap, HashMap}, path::Path};
 use rbl_export::{Manifest, snapshot::Snapshot};
 use super::{AppResult, AppState, ImportReport, err, write_error};
 
-pub(super) fn import(state: &AppState, root: &Path, manifest: Option<&Manifest>, matched: &HashMap<u32, String>, db_id: u64, report: &mut ImportReport) -> AppResult<()> {
+/// The rating edits an import resolved but has not written yet.
+#[derive(Default)]
+pub(super) struct Plan {
+    /// Track id and the device's stars.
+    edits: Vec<(String, u8)>,
+    /// Track id and the library's stars before the edit.
+    previous: Vec<(String, u8)>,
+    conflicts: usize,
+}
+
+/// Resolves every rating edit against the device and the live library
+/// without writing any, so a failure here or in any later step of the
+/// import changes no rating.
+pub(super) fn plan(state: &AppState, root: &Path, manifest: Option<&Manifest>, matched: &HashMap<u32, String>, db_id: u64, report: &mut ImportReport) -> AppResult<Plan> {
     // Library Protection is checked by Sync Manager. Even an unchanged or
     // unrecognised stick must also pass the native rekordbox-running guard.
     state.write(|_| Ok(())).map_err(write_error)?;
     let Some((manifest, baseline)) = manifest.and_then(|m| m.baseline.as_ref().map(|b| (m, b))) else {
         report.warnings.push("Track ratings were not imported: no export baseline for this library was found. Sync this USB to create one.".into());
-        return Ok(());
+        return Ok(Plan::default());
     };
     let current = Snapshot::read(root).map_err(err)?;
     let records: HashMap<_, _> = manifest.tracks.iter().map(|t| (t.export_id, t)).collect();
@@ -50,29 +63,39 @@ pub(super) fn import(state: &AppState, root: &Path, manifest: Option<&Manifest>,
     }
     let baseline_ratings: HashMap<_, _> = baseline.one.as_ref().or(baseline.legacy.as_ref())
         .into_iter().flat_map(|library| &library.tracks).map(|track| (track.id, track.rating)).collect();
-    let mut conflicts = 0;
+    let mut plan = Plan::default();
     // Resolve against the live database under the edit gate, not the cached index.
-    let mut edits = Vec::new();
     for (export_id, rating) in changes {
         let Some(id) = matched.get(&export_id) else { continue; };
         let desktop = state.read_db(|db| Ok(db.connection().query_row(
             "SELECT COALESCE(Rating,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [id], |row| row.get::<_, u32>(0))?)).map_err(write_error)?;
         if desktop == rating { continue; }
-        if baseline_ratings.get(&export_id).is_some_and(|old| *old != desktop) { conflicts += 1; }
-        edits.push((id, u8::try_from(rating).map_err(err)?));
+        if baseline_ratings.get(&export_id).is_some_and(|old| *old != desktop) { plan.conflicts += 1; }
+        plan.edits.push((id.clone(), u8::try_from(rating).map_err(err)?));
+        plan.previous.push((id.clone(), u8::try_from(desktop).map_err(err)?));
     }
-    if !edits.is_empty() {
-        state.write(|writer| {
-            for (id, rating) in &edits { writer.set_rating(id, *rating)?; }
-            Ok(())
-        }).map_err(write_error)?;
-        report.ratings = edits.len();
+    Ok(plan)
+}
+
+/// Writes the planned ratings in one transaction and returns what puts
+/// them back, for the caller to use if a later step of the import fails.
+pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> AppResult<Vec<(String, u8)>> {
+    if !plan.edits.is_empty() {
+        state.write(|writer| writer.set_ratings(&plan.edits)).map_err(write_error)?;
+        report.ratings = plan.edits.len();
     }
-    if conflicts > 0 {
-        let noun = if conflicts == 1 { "rating" } else { "ratings" };
-        report.warnings.push(format!("Device ratings replaced {conflicts} {noun} also edited in your library."));
+    if plan.conflicts > 0 {
+        let noun = if plan.conflicts == 1 { "rating" } else { "ratings" };
+        report.warnings.push(format!("Device ratings replaced {} {noun} also edited in your library.", plan.conflicts));
     }
-    Ok(())
+    Ok(plan.previous)
+}
+
+/// Puts back the stars `apply` replaced. The import still holds the edit
+/// gate, so no other edit has touched these rows since.
+pub(super) fn restore(state: &AppState, previous: &[(String, u8)]) -> AppResult<()> {
+    if previous.is_empty() { return Ok(()); }
+    state.write(|writer| writer.set_ratings(previous)).map_err(write_error)
 }
 
 #[cfg(test)]

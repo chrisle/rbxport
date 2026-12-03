@@ -3923,6 +3923,31 @@ impl Writer {
         self.touch_content(content, "Rating", &Value::Integer(i64::from(stars)))
     }
 
+    /// Sets several tracks' ratings in one transaction: either every track
+    /// takes its stars or none does. Each row gets its own USN, as
+    /// [`Self::set_rating`] gives it.
+    pub fn set_ratings(&mut self, ratings: &[(String, u8)]) -> Result<()> {
+        if let Some((_, stars)) = ratings.iter().find(|(_, stars)| *stars > 5) {
+            return Err(DbError::WriteRefused(format!("{stars} is not a rating between 0 and 5")));
+        }
+        if ratings.is_empty() { return Ok(()); }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, stars) in ratings {
+            let usn = next_usn(&tx)?;
+            tx.execute(
+                "UPDATE djmdContent SET Rating = ?1, rb_local_usn = ?2, updated_at = ?3
+                 WHERE ID = ?4 AND rb_local_deleted = 0",
+                params![i64::from(*stars), usn, stamp, id],
+            )?;
+            set_counter(&tx, usn)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// [`Self::set_rating`] as an edit to undo; a track already at `stars`
     /// is left as it is (see [`Self::set_field_with_undo`]).
     pub fn set_rating_with_undo(&mut self, content: &str, stars: u8) -> Result<(Changed, TrackEdit)> {

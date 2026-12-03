@@ -251,8 +251,89 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
 /// check after it, refuse a `root` that vanished or now names another disk.
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 #[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
-#[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
 fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
+    let mut undo = Undo::default();
+    let result = import_steps(state, editor, root, volume, cues, history, settings, ratings, stage_limit, volume_probe, &mut undo);
+    if let Err(error) = &result {
+        // A failed import keeps none of the ratings or settings it wrote.
+        // Cue and history imports keep their own per-track recovery.
+        if let Err(restore) = undo.run(state) {
+            tracing::error!(error = %restore.message, "could not put back what a failed USB import wrote");
+            return Err(err(format!("{} Some imported ratings or settings could not be put back: {}", error.message, restore.message)));
+        }
+    }
+    result
+}
+
+/// What a failed import puts back: the ratings it replaced and the stored
+/// settings files it overwrote (`None`: the file did not exist).
+#[derive(Default)]
+struct Undo {
+    ratings: Vec<(String, u8)>,
+    settings: Vec<(PathBuf, Option<Vec<u8>>)>,
+    settings_dir_created: Option<PathBuf>,
+}
+
+impl Undo {
+    fn run(&mut self, state: &AppState) -> AppResult<()> {
+        let mut failure = None;
+        if let Err(e) = ratings::restore(state, &self.ratings) { failure = Some(e); }
+        self.ratings.clear();
+        for (path, previous) in self.settings.drain(..).rev() {
+            let restored = match previous {
+                Some(bytes) => crate::durable::write(&path, &bytes),
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = restored { failure.get_or_insert_with(|| err(e)); }
+        }
+        if let Some(dir) = self.settings_dir_created.take() {
+            // Only an empty folder this import made; anything else stays.
+            let _ = std::fs::remove_dir(dir);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+/// Every settings file of the stick, read and checked before any is stored.
+fn read_settings(root: &Path, export: &Path) -> AppResult<Vec<(&'static str, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for name in ["MYSETTING.DAT", "MYSETTING2.DAT", "DJMMYSETTING.DAT"] {
+        let source = export.join(name);
+        if !source.exists() { continue; }
+        let bytes = std::fs::read(within(root, &source.strip_prefix(root).map_err(err)?.to_string_lossy())?).map_err(err)?;
+        validate_settings(name, &bytes)
+            .map_err(|e| err(format!("Could not import {name}: {e}")))?;
+        files.push((name, bytes));
+    }
+    Ok(files)
+}
+
+/// Stores the checked settings, recording in `undo` what each write replaces.
+fn store_settings(destination: &Path, files: &[(&'static str, Vec<u8>)], undo: &mut Undo, report: &mut ImportReport) -> AppResult<()> {
+    if files.is_empty() { return Ok(()); }
+    if !destination.exists() { undo.settings_dir_created = Some(destination.to_path_buf()); }
+    std::fs::create_dir_all(destination).map_err(err)?;
+    for (name, bytes) in files {
+        let path = destination.join(name);
+        let previous = match std::fs::read(&path) {
+            Ok(previous) => Some(previous),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(err(e)),
+        };
+        undo.settings.push((path.clone(), previous));
+        crate::durable::write(&path, bytes).map_err(err)?;
+        report.settings += 1;
+    }
+    Ok(())
+}
+
+#[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
+#[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
+#[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
+fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>, undo: &mut Undo) -> AppResult<ImportReport> {
     // The stick first, the library after: an import waiting here for an
     // export to finish writing the stick must not hold the library's edit
     // gate, or every analysis and the next sync's preparation wait behind
@@ -298,8 +379,10 @@ fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Pa
     } else {
         HashMap::new()
     };
-    // Resolve all rating conflicts before any requested imports write to the library.
-    if ratings { ratings::import(state, root, manifest.as_ref(), &rating_tracks, db_id, &mut report)?; }
+    // Resolve every rating and read every settings file before any requested
+    // import writes: what fails here, or in the cue preflight, changes nothing.
+    let mut rating_plan = if ratings { Some(ratings::plan(state, root, manifest.as_ref(), &rating_tracks, db_id, &mut report)?) } else { None };
+    let mut settings_files = if settings { read_settings(root, &export)? } else { Vec::new() };
     if cues && tracks.is_empty() { return Err(err("No tracks from this library were found on the device.")); }
     if cues {
         report.skipped += gone;
@@ -549,6 +632,10 @@ fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Pa
         if grid_only_tracks > 0 {
             report.warnings.push(format!("Considered DAT beat grids for {grid_only_tracks} track(s) without complete USB cue data. Local cues were kept."));
         }
+        // All tracks passed preflight. Store the settings and ratings, which
+        // a failure below puts back, before the first cue write.
+        store_settings(&settings_stash(state.backup_dir()), &std::mem::take(&mut settings_files), undo, &mut report)?;
+        if let Some(plan) = rating_plan.take() { undo.ratings = ratings::apply(state, plan, &mut report)?; }
         // All tracks passed preflight before the first write. Reload only a
         // bounded batch of staged output, sharing its database writer (#794).
         let mut pending: Vec<PendingCues> = Vec::new();
@@ -581,6 +668,9 @@ fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Pa
         apply_cue_batch(state, editor, &location, pending, &mut report)?;
         drop(marker);
     }
+    // Without a cue import nothing preflights first: store them now.
+    store_settings(&settings_stash(state.backup_dir()), &std::mem::take(&mut settings_files), undo, &mut report)?;
+    if let Some(plan) = rating_plan.take() { undo.ratings = ratings::apply(state, plan, &mut report)?; }
     if history {
         use rusqlite::OptionalExtension;
         let volume = rbl_devices::volume_id(root);
@@ -703,19 +793,6 @@ fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Pa
             report.uncounted_history_plays += uncounted;
             report.skipped += skipped;
             report.warnings.extend(warnings);
-        }
-    }
-    if settings {
-        let destination = settings_stash(state.backup_dir());
-        for name in ["MYSETTING.DAT", "MYSETTING2.DAT", "DJMMYSETTING.DAT"] {
-            let source = export.join(name);
-            if !source.exists() { continue; }
-            let bytes = std::fs::read(within(root, &source.strip_prefix(root).map_err(err)?.to_string_lossy())?).map_err(err)?;
-            validate_settings(name, &bytes)
-                .map_err(|e| err(format!("Could not import {name}: {e}")))?;
-            std::fs::create_dir_all(&destination).map_err(err)?;
-            crate::durable::write(&destination.join(name), &bytes).map_err(err)?;
-            report.settings += 1;
         }
     }
     Ok(report)
