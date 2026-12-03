@@ -70,11 +70,17 @@ pub struct Streamer {
     /// Where the next decoded frame sits in the file, at the device rate:
     /// symphonia's timeline, which `lead` turns into the track's.
     position: u64,
-    /// Device-rate frames rekordbox's timeline for this file runs ahead of the
-    /// decoder's: the track's frame `t` is the decoded frame `t - lead`. See
-    /// [`rbl_core::mpeg`]. Zero for anything but an MP3 whose first frames
-    /// rekordbox maps differently.
+    /// Device-rate frames the track's timeline runs ahead of the decoder's,
+    /// `head - trim`: the track's frame `t` is the decoded frame `t - lead`.
+    /// See [`rbl_audio::timeline`]. Zero unless the file's own timing moves
+    /// its start: an MP3 whose first frames rekordbox maps differently, or an
+    /// AAC `.m4a` with declared priming.
     lead: i64,
+    /// Frames of silence the track opens with, before the decoder's first
+    /// kept frame.
+    head: u64,
+    /// Decoded frames before the track's first frame, which are not played.
+    trim: u64,
     /// Frames of silence still to hand out before the first decoded one: what
     /// is left of a positive `lead` when playing from inside it.
     silence: u64,
@@ -135,28 +141,25 @@ impl Streamer {
             SeekMode::Coarse
         };
         let source_rate = track.codec_params.sample_rate.unwrap_or(device_rate).max(1);
+        // Cues, beats and waveforms are times on the file's own timeline, so
+        // the deck plays on it: an MP3 whose tag frame rekordbox plays as
+        // silence starts that much later here too, and an AAC `.m4a` starts
+        // after its declared priming and ends at its declared length.
+        let timeline = rbl_audio::timeline(path, track.codec_params.codec, source_rate);
         // Length in device-rate frames, which is what the playhead counts. A
         // file that does not say gets zero, and the deck reports what it has
         // played rather than a fraction of a length it does not know.
-        let total_frames = track
-            .codec_params
-            .n_frames
+        let total_frames = timeline
+            .end
+            .or(track.codec_params.n_frames)
             .map_or(0, |frames| scale_frames(frames, source_rate, device_rate));
+        let head = scale_frames(timeline.silence, source_rate, device_rate);
+        let trim = scale_frames(timeline.skip, source_rate, device_rate);
+        let lead = i64::try_from(head).unwrap_or(i64::MAX).saturating_sub(i64::try_from(trim).unwrap_or(i64::MAX));
 
         let decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| DeckError::Decode(e.to_string()))?;
-
-        // Cues, beats and waveforms are times on rekordbox's timeline, so the
-        // deck plays on it: an MP3 whose tag frame rekordbox plays as silence
-        // starts that much later here too.
-        let lead = if track.codec_params.codec == CODEC_TYPE_MP3 {
-            let frames = std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file));
-            let scaled = i64::try_from(scale_frames(frames.unsigned_abs(), source_rate, device_rate)).unwrap_or(0);
-            if frames < 0 { -scaled } else { scaled }
-        } else {
-            0
-        };
 
         let resampler = if source_rate == device_rate {
             None
@@ -187,9 +190,10 @@ impl Streamer {
             taken: 0,
             position: 0,
             lead,
-            // A negative lead is decoded audio before the track's first frame.
-            silence: lead.max(0).unsigned_abs(),
-            skip: lead.min(0).unsigned_abs(),
+            head,
+            trim,
+            silence: head,
+            skip: trim,
             total_frames,
             drained: false,
             finished: false,
@@ -238,10 +242,11 @@ impl Streamer {
     /// overshoots by is decoded and thrown away. A cue point that is 7 ms out
     /// is a cue point in the wrong place.
     pub fn seek(&mut self, track_frame: u64) -> Result<u64> {
-        // Inside a positive lead the decoder starts at its first frame, after
-        // the silence still to come; otherwise the decoder's own frame.
-        let silence = u64::try_from(self.lead).unwrap_or(0).saturating_sub(track_frame);
-        let frame = u64::try_from(i64::try_from(track_frame).unwrap_or(i64::MAX).saturating_sub(self.lead)).unwrap_or(0);
+        // Inside the opening silence the decoder starts at its first kept
+        // frame, after the silence still to come; otherwise the decoder's own
+        // frame, past whatever is trimmed from its front.
+        let silence = self.head.saturating_sub(track_frame);
+        let frame = track_frame.saturating_sub(self.head).saturating_add(self.trim);
         let seconds = frame as f64 / f64::from(self.device_rate.max(1));
         // MPEG needs an accurate packet timestamp. Coarse seeking can put
         // audio a packet ahead while reporting the requested timestamp: the
@@ -979,6 +984,61 @@ mod tests {
             guard += 1;
         }
         assert!(streamer.finished(), "a seek past the end never finished");
+    }
+
+    fn m4a_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures").join(name)
+    }
+
+    /// Left channel of what the deck plays and the first frame over 0.2.
+    fn burst_frame(played: &[f32]) -> usize {
+        played.chunks(2).position(|f| f[0].abs() > 0.2).unwrap()
+    }
+
+    #[test]
+    fn an_aac_m4a_plays_from_its_declared_start_to_its_declared_end() {
+        // #410: the same timeline analysis and the waveform use. The first
+        // burst is due at 0.5 s of the 22.05 kHz fixture.
+        for (name, silence) in [
+            ("clicks-22k-aac-priming.m4a", 0),
+            ("clicks-22k-aac-itunes-2112.m4a", 0),
+            ("clicks-22k-aac-smpb-only.m4a", 0),
+            ("clicks-22k-aac-empty-edit.m4a", 5_500),
+        ] {
+            let mut streamer = Streamer::open(&m4a_fixture(name), 22_050).unwrap();
+            assert_eq!(streamer.total_frames(), 44_100 + silence, "{name}");
+            let played = drain(&mut streamer);
+            assert_eq!(played.len() / 2, 44_100 + silence as usize, "{name}");
+            let burst = burst_frame(&played);
+            assert!((11_025 + silence as usize..=11_028 + silence as usize).contains(&burst), "{name}: {burst}");
+            assert!(played[..silence as usize * 2].iter().all(|&s| s == 0.0), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_seek_into_an_aac_m4a_lands_on_the_same_timeline() {
+        for name in ["clicks-22k-aac-itunes-2112.m4a", "clicks-22k-aac-empty-edit.m4a"] {
+            let path = m4a_fixture(name);
+            let all = drain(&mut Streamer::open(&path, 22_050).unwrap());
+            // Inside the opening silence, inside the music, and in the last packet.
+            for target in [0_u64, 100, 6_000, 11_025, 20_000, 40_000] {
+                let mut streamer = Streamer::open(&path, 22_050).unwrap();
+                streamer.seek(target).unwrap();
+                let played = drain(&mut streamer);
+                assert_eq!(played, all[target as usize * 2..], "{name} from {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resampled_aac_m4a_keeps_the_declared_start() {
+        let mut streamer = Streamer::open(&m4a_fixture("clicks-22k-aac-itunes-2112.m4a"), 44_100).unwrap();
+        assert_eq!(streamer.total_frames(), 88_200);
+        let played = drain(&mut streamer);
+        assert_eq!(played.len() / 2, 88_200);
+        // 0.5 s at 44.1 kHz, give or take the resampler's own group delay.
+        let burst = burst_frame(&played);
+        assert!((22_050 - 100..=22_050 + 100).contains(&burst), "{burst}");
     }
 
     #[test]

@@ -1,0 +1,56 @@
+# rbl-audio test fixtures
+
+All audio here is generated; none comes from a personal library.
+
+## MP4/AAC timing fixtures (#410)
+
+22,050 Hz mono click tracks: a 20 ms 1 kHz burst every 0.5 s (0.5, 1.0, 1.5 s),
+2.0 s (44,100 samples) long. `make_mp4_timing_fixtures.py` regenerates the
+derived files:
+
+```sh
+python3 -I make_mp4_timing_fixtures.py crates/rbl-audio/tests/fixtures
+```
+
+It needs `ffmpeg` (built and checked with 9.1, native `aac` encoder,
+`Lavf63.16.100`). Variants are made by editing boxes, and a box is removed by
+renaming it `free`, so no offset changes.
+
+| File | How made | Declares |
+| --- | --- | --- |
+| `clicks-22k-aac-priming.m4a` | ffmpeg native AAC-LC, committed earlier; the exact command was not recorded | `elst`: one edit, `media_time` 1024, 44,100 ticks |
+| `clicks-22k-aac-itunes-2112.m4a` | click track with 1,088 extra leading samples, `ffmpeg -c:a aac -b:a 16k`; `elst` rewritten, `iTunSMPB` added | `elst` `media_time` 2112, 44,100 ticks; `iTunSMPB` delay `0x840`, length `0xAC44` |
+| `clicks-22k-aac-smpb-only.m4a` | the file above with `edts` renamed `free` | `iTunSMPB` only |
+| `clicks-22k-aac-empty-edit.m4a` | `clicks-22k-aac-priming.m4a` with `elst` rewritten | 5,500-tick empty edit, then `media_time` 1024, 44,100 ticks |
+| `clicks-22k-aac-no-edit-list.m4a` | `clicks-22k-aac-priming.m4a` with `edts` renamed `free` | nothing |
+| `clicks-22k.aac` | `ffmpeg -c:a aac -b:a 16k -f adts` | raw ADTS, no boxes |
+| `clicks-22k-alac.m4a` | `ffmpeg -c:a alac` | `elst` `media_time` 0, 44,100 ticks |
+
+`stereo-96k.flac` is unrelated to #410.
+
+### Evidence
+
+- [OBS] ffmpeg 9.1 writes `elst` `media_time` 1024 for its native AAC encoder,
+  with the 2.0 s valid length as the edit's duration; the media (`mdhd`) holds
+  45 packets, 46,080 frames.
+- [OBS] ffmpeg's own decode of these files honours the declaration: edit list
+  and `iTunSMPB`-only files both decode to 44,100 samples with the first burst
+  at 0.5 s. (Its empty-edit handling is not a reference: it drops the empty
+  edit.)
+- [OBS] symphonia 0.5.5 reads neither: it decodes every packet, so the first
+  burst is 1,024 (or 2,112) samples late and the length is the padded one.
+  Its MP4 reader passes only the `mdhd` duration on, as `n_frames`.
+- [OBS] ffmpeg's ALAC writes an `elst` starting at media time 0.
+- [ASSUME] a player that honours the declaration is the right timeline for a
+  beat grid on an `.m4a`; `iTunSMPB` has the same `delay`/`padding`/`length`
+  meaning as an edit list's start and duration, with the edit list winning
+  when both are there.
+- [UNKNOWN] whether rekordbox trims AAC priming (from the edit list, from
+  `iTunSMPB`, or at all) when it builds its own grid. No rekordbox analysis
+  of an AAC file has been compared, so this follows the file's own
+  declaration only. That comparison is the missing evidence for #410.
+- [UNKNOWN] ALAC: no evidence its edit list or `iTunSMPB` is a priming
+  declaration (the generated file declares none), so ALAC is not trimmed.
+- [UNKNOWN] HE-AAC (SBR) files, where the container timescale and the
+  decoded rate may differ, and multi-edit files: the latter are left as
+  decoded, deliberately.

@@ -15,7 +15,7 @@ The [manifest](Cargo.toml) lists dependencies and feature flags.
 
 | File in `src/` | Responsibility |
 | --- | --- |
-| [`lib.rs`](src/lib.rs) | Symphonia decoding and mono sample buffers. |
+| [`lib.rs`](src/lib.rs) | Symphonia decoding, mono sample buffers, and the [`timeline`](../../docs/reference/audio-timeline.md) every decode starts and ends on. |
 | [`compatibility.rs`](src/compatibility.rs) | Audio compatibility checks and conversion. |
 
 ## Contracts and safety
