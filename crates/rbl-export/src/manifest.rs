@@ -196,9 +196,13 @@ impl Manifest {
     /// record's IDs still belong to the earlier library, so callers drop the
     /// record instead of adopting it. The sync then runs as on a rekordbox USB
     /// with no record and keeps the earlier content as the device holds it.
+    ///
+    /// A receipt still naming this record's own DBID beside one that names the
+    /// selected master is the same proof: rekordbox replaced only one of the
+    /// two files (see [`crate::sync_record::resynced_from`]).
     #[must_use]
     pub fn superseded_by(&self, destination: &Path, db_id: u64) -> bool {
-        self.db_id != 0 && self.db_id != db_id && crate::sync_record::read_for_owner(destination, db_id).is_some()
+        crate::sync_record::resynced_from(destination, db_id, self.db_id)
     }
 
     /// Writes the record, replacing any previous one.

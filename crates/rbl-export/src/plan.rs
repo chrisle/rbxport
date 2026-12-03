@@ -292,6 +292,19 @@ mod tests {
             duration_sec: 120, sample_rate: 44_100, analysis_source: Some(base), ..Default::default() }
     }
 
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::create_dir_all(&target).unwrap();
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn legacy_owner_preview_uses_a_matching_stock_sync_record_without_writing() {
         let root = tempfile::tempdir().unwrap();
@@ -366,9 +379,32 @@ mod tests {
         std::fs::write(&record, &before[1]).unwrap();
         // #842: RBXport exported from 456, then rekordbox synced the USB from 123.
         Manifest { db_id: 456, ..manifest }.save(root.path()).unwrap();
-        std::fs::write(&classic_record, b"<Sync DBID=\"456\" AutomaticSync=\"0\"></Sync>").unwrap();
+        // A receipt naming a third library beside the selected master's proves nothing.
+        std::fs::write(&classic_record, b"<Sync DBID=\"789\" AutomaticSync=\"0\"></Sync>").unwrap();
+        let third = [&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap());
         unverified(estimate(123).unwrap_err());
+        unverified(crate::export_with_options(root.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap_err());
+        assert_eq!([&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap()), third);
+        // rekordbox replaced only `playlists3.sync` (whether any rekordbox leaves `Plus` alone is
+        // [UNKNOWN]), so the other still holds RBXport's own receipt for 456, the manifest's owner.
+        // Only a sync from 123 can have written the first, so the stick is 123's as it is when both
+        // receipts agree, and a sync writes both receipts again.
         std::fs::write(&classic_record, &before[1]).unwrap();
+        std::fs::write(&record, b"<Sync DBID=\"456\" AutomaticSync=\"0\"></Sync>").unwrap();
+        let mixed = [&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap());
+        let plan = estimate(123).unwrap();
+        assert_eq!(plan.estimate.reuse_bytes, 0, "the earlier owner's record is not adopted");
+        unverified(estimate(789).unwrap_err());
+        assert_eq!([&catalog, &classic_record, &record, &receipt, &copy].map(|path| std::fs::read(path).unwrap()), mixed);
+        // The sync itself, on a copy so the stick the test continues with stays as it is.
+        let twin = tempfile::tempdir().unwrap();
+        copy_tree(root.path(), twin.path());
+        let healed = crate::export_with_options(twin.path(), &tracks, &selected, &[], &options, &mut |_| {}).unwrap();
+        assert!(healed.verified);
+        assert_eq!(Manifest::load(twin.path()).unwrap().db_id, 123);
+        assert_eq!(crate::sync_record::read_for_owner(twin.path(), 123).unwrap().db_id, 123);
+        assert_eq!(std::fs::read(crate::under(twin.path(), audio)).unwrap(), mixed[4]);
+        std::fs::write(&record, &before[1]).unwrap();
         let paths = [&catalog, &classic_record, &record, &receipt, &copy];
         let unchanged = paths.map(|path| std::fs::read(path).unwrap());
         let foreign = crate::SyncSource { db_id: 789, ..Default::default() };

@@ -180,6 +180,32 @@ pub fn read_for_owner(mount: &Path, db_id: u64) -> Option<SyncRecord> {
     (first.db_id == db_id && records.all(|record| record.db_id == db_id)).then_some(first)
 }
 
+/// Whether rekordbox, working from `selected`, wrote into a stick that an
+/// RBXport export from `previous` had left (#842).
+///
+/// Every readable receipt must name `selected` or `previous`, and at least one
+/// must name `selected`. A receipt naming `previous` is what RBXport's own
+/// export wrote, and RBXport always writes both files together; a receipt
+/// naming `selected` can only have come from a later sync of `selected`. So a
+/// stick where rekordbox replaced one receipt and left the other still proves
+/// who synced it last. A receipt naming any third library, or none naming
+/// `selected`, proves nothing.
+#[must_use]
+pub fn resynced_from(mount: &Path, selected: u64, previous: u64) -> bool {
+    if selected == 0 || previous == 0 || selected == previous {
+        return false;
+    }
+    let mut named = false;
+    for record in records(mount) {
+        if record.db_id == selected {
+            named = true;
+        } else if record.db_id != previous {
+            return false;
+        }
+    }
+    named
+}
+
 fn records(mount: &Path) -> impl Iterator<Item = SyncRecord> {
     let root = crate::export_root(mount).join("rekordbox");
     ["playlists3.sync", "playlists3Plus.sync"].into_iter().filter_map(move |name| read_bounded(&root.join(name)).and_then(|b| parse(&b)))
@@ -748,6 +774,50 @@ mod tests {
         write(&spelled[0], &spelled[1]);
         assert!(manifest.superseded_by(root.path(), 42));
         assert!(!manifest.superseded_by(root.path(), 43));
+    }
+
+    /// #842: rekordbox may replace one receipt and leave the one RBXport wrote.
+    #[test]
+    fn one_receipt_left_from_the_earlier_export_still_shows_the_stick_was_resynced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::export_root(root.path()).join("rekordbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let receipt = |id: u64| format!("<Sync DBID=\"{id}\" AutomaticSync=\"0\"></Sync>");
+        let set = |classic: Option<u64>, plus: Option<u64>| {
+            for (name, id) in [("playlists3.sync", classic), ("playlists3Plus.sync", plus)] {
+                match id {
+                    Some(id) => std::fs::write(dir.join(name), receipt(id)).unwrap(),
+                    None => { let _ = std::fs::remove_file(dir.join(name)); }
+                }
+            }
+        };
+        // (classic, plus, resynced from 42 after an export from 41)
+        for (classic, plus, expected) in [
+            (Some(42), Some(42), true),
+            (Some(42), None, true),
+            (None, Some(42), true),
+            (Some(42), Some(41), true),
+            (Some(41), Some(42), true),
+            (Some(41), Some(41), false),
+            (Some(41), None, false),
+            (None, None, false),
+            (Some(42), Some(43), false),
+            (Some(43), Some(41), false),
+            (Some(43), None, false),
+        ] {
+            set(classic, plus);
+            assert_eq!(resynced_from(root.path(), 42, 41), expected, "{classic:?} {plus:?}");
+        }
+        // An unreadable receipt proves nothing, either way.
+        set(Some(42), None);
+        std::fs::write(dir.join("playlists3Plus.sync"), b"not xml").unwrap();
+        assert!(resynced_from(root.path(), 42, 41));
+        set(Some(41), None);
+        std::fs::write(dir.join("playlists3Plus.sync"), receipt(42)).unwrap();
+        assert!(resynced_from(root.path(), 42, 41));
+        // No library id on either side owns nothing, and a library does not supersede itself.
+        set(Some(42), Some(41));
+        assert!(!resynced_from(root.path(), 0, 41) && !resynced_from(root.path(), 42, 0) && !resynced_from(root.path(), 42, 42));
     }
 
     fn tag_with(count: usize) -> String {
