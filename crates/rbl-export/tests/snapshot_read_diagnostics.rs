@@ -82,7 +82,7 @@ fn refusal(query: &str, change: &str) {
         let error = Snapshot::read(root.path()).err().unwrap();
         assert_eq!(
             error.to_string(),
-            ExportError::OneLibrary(expected.clone()).to_string()
+            ExportError::OneLibraryRead(expected.clone()).to_string()
         );
     });
     let logged = std::fs::read_to_string(log.path()).unwrap();
