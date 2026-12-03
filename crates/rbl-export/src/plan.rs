@@ -22,7 +22,7 @@ pub struct SyncPlan {
 }
 
 pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[SourceMyTag], options: &ExportOptions<'_>) -> Result<SyncPlan> {
-    crate::fat_limit::refuse_oversize(destination, tracks, options.compatibility, options.cache, &|| false)?;
+    crate::fat_limit::check(destination, tracks, options, &|| false)?;
     let _inspection = incremental::Inspection::new();
     let _lease = rbl_core::durable::read_lease(destination)?;
     if destination.join(crate::PUBLICATION).exists() {
