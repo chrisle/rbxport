@@ -760,7 +760,13 @@ impl Publication {
     }
 
     pub fn finalize_pending(root: &Path, name: &str) -> std::io::Result<()> {
-        let _lock = lock(root)?;
+        Self::finalize_pending_bound(root, name, None)
+    }
+
+    /// [`Self::finalize_pending`] that refuses to touch `root` unless it still
+    /// names the volume `bound` captured, before and after taking the lock.
+    pub fn finalize_pending_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<()> {
+        let _lock = lock_bound(root, bound)?;
         Self::finalize_at(root, &root.join(name))
     }
 
@@ -781,7 +787,13 @@ impl Publication {
     }
 
     pub fn rollback_pending(root: &Path, name: &str) -> std::io::Result<()> {
-        let _lock = lock(root)?;
+        Self::rollback_pending_bound(root, name, None)
+    }
+
+    /// [`Self::rollback_pending`] bound to a captured volume; see
+    /// [`Self::finalize_pending_bound`].
+    pub fn rollback_pending_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<()> {
+        let _lock = lock_bound(root, bound)?;
         let journal = root.join(name);
         write(&journal.join(".rollback"), b"1")?;
         Self::rollback_at(root, &journal)
@@ -885,12 +897,22 @@ impl Publication {
     }
 
     pub fn new(root: &Path, name: &str) -> std::io::Result<Self> {
-        create_dir_all(root)?;
-        let lock = lock(root)?;
+        Self::new_bound(root, name, None)
+    }
+
+    /// [`Self::new`] for a destination whose volume was captured earlier.
+    /// With `bound`, a root that is missing or no longer names that volume is
+    /// refused before anything is created, locked, replayed or deleted there:
+    /// a vanished mount path must never be re-created as an ordinary folder
+    /// on another disk (#662). Without it the root is created as before.
+    pub fn new_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<Self> {
+        if bound.is_none() { create_dir_all(root)?; }
+        let lock = lock_bound(root, bound)?;
         let journal = root.join(name);
         if journal.try_exists()? {
             Self::finish(root, &journal, true)?;
         }
+        if let Some(volume) = bound { volume.check(root)?; }
         // Under the exclusive lock nothing else is using a stage, so any
         // left here belonged to an export that stopped or could not delete
         // it, and would otherwise hold a copy of the audio on the device.
@@ -1039,7 +1061,13 @@ impl Publication {
     }
 
     pub fn recover(root: &Path, name: &str) -> std::io::Result<()> {
-        Self::with_pending(root, name, |journal| Self::finish(root, journal, true))
+        Self::recover_bound(root, name, None)
+    }
+
+    /// [`Self::recover`] bound to a captured volume; see
+    /// [`Self::finalize_pending_bound`].
+    pub fn recover_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<()> {
+        Self::with_pending(root, name, bound, |journal| Self::finish(root, journal, true))
     }
 
     /// Let a format owner repair a specifically authenticated retained state
@@ -1050,11 +1078,22 @@ impl Publication {
         name: &str,
         repair: impl FnOnce(&PendingRecovery<'_>) -> std::io::Result<bool>,
     ) -> std::io::Result<()> {
+        Self::recover_with_bound(root, name, None, repair)
+    }
+
+    /// [`Self::recover_with`] bound to a captured volume.
+    pub fn recover_with_bound(
+        root: &Path,
+        name: &str,
+        bound: Option<&VolumeIdentity>,
+        repair: impl FnOnce(&PendingRecovery<'_>) -> std::io::Result<bool>,
+    ) -> std::io::Result<()> {
+        if let Some(volume) = bound { volume.check(root)?; }
         if !root.join(name).try_exists()? { return Ok(()); }
         // Capture before waiting for the lock: a mount-path replacement must
         // not bind restoration to a different directory after that wait.
         let expected_root = same_file::Handle::from_path(root)?;
-        Self::with_pending(root, name, |journal| {
+        Self::with_pending(root, name, bound, |journal| {
             if expected_root != same_file::Handle::from_path(root)? {
                 return Err(std::io::Error::other("Destination volume changed during recovery"));
             }
@@ -1066,11 +1105,13 @@ impl Publication {
     fn with_pending(
         root: &Path,
         name: &str,
+        bound: Option<&VolumeIdentity>,
         apply: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        if let Some(volume) = bound { volume.check(root)?; }
         let journal = root.join(name);
         if journal.try_exists()? {
-            let _lock = lock(root)?;
+            let _lock = lock_bound(root, bound)?;
             if journal.try_exists()? { apply(&journal)?; }
         }
         Ok(())
@@ -1097,13 +1138,19 @@ impl Publication {
     /// writers' files that had to move under `keep/theirs`. `keep` must be
     /// on the same file system as `root`. Returns the paths left as the
     /// other writer wrote them, or `None` when there was no journal.
-    #[allow(clippy::too_many_lines, reason = "one settling pass over the journal")]
     pub fn set_aside(root: &Path, name: &str, keep: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
+        Self::set_aside_bound(root, name, keep, None)
+    }
+
+    /// [`Self::set_aside`] bound to a captured volume. `keep` is under `root`.
+    #[allow(clippy::too_many_lines, reason = "one settling pass over the journal")]
+    pub fn set_aside_bound(root: &Path, name: &str, keep: &Path, bound: Option<&VolumeIdentity>) -> std::io::Result<Option<Vec<PathBuf>>> {
+        if let Some(volume) = bound { volume.check(root)?; }
         let journal = root.join(name);
         if !journal.try_exists()? {
             return Ok(None);
         }
-        let _lock = lock(root)?;
+        let _lock = lock_bound(root, bound)?;
         if !journal.try_exists()? {
             return Ok(None);
         }
@@ -1570,6 +1617,16 @@ pub fn try_read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// [`lock`], first and again after taking it, refusing a `root` that is gone
+/// or names another volume than `bound` captured. A refusal before the lock
+/// creates nothing on the path; the second check catches a swap during the wait.
+fn lock_bound(root: &Path, bound: Option<&VolumeIdentity>) -> std::io::Result<std::fs::File> {
+    if let Some(volume) = bound { volume.check(root)?; }
+    let file = lock(root)?;
+    if let Some(volume) = bound { volume.check(root)?; }
+    Ok(file)
 }
 
 fn lock(root: &Path) -> std::io::Result<std::fs::File> {
@@ -2069,6 +2126,86 @@ mod tests {
         drop(publication);
         Publication::recover(root.path(), ".journal").unwrap();
         assert_eq!(std::fs::read(root.path().join("db")).unwrap(), b"old");
+    }
+
+    /// A stick whose export stopped part way: `first` is published, the
+    /// journal is left behind and `second` is blocked by a directory.
+    fn interrupted_stick(dir: &Path) {
+        write(&dir.join("first"), b"old").unwrap();
+        std::fs::create_dir(dir.join("second")).unwrap();
+        let publication = Publication::new(dir, ".journal").unwrap();
+        write(&publication.stage().join("first"), b"new first").unwrap();
+        write(&publication.stage().join("second"), b"new second").unwrap();
+        assert!(publication.commit(&["first".into(), "second".into()]).is_err());
+    }
+
+    /// Every file and folder under `root`, so a refusal can prove it changed nothing.
+    fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        fn walk(root: &Path, at: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(root).unwrap().to_owned();
+                if path.is_dir() { out.push((relative, None)); walk(root, &path, out); }
+                else { out.push((relative, Some(std::fs::read(&path).unwrap()))); }
+            }
+        }
+        let mut out = Vec::new(); walk(root, root, &mut out); out.sort(); out
+    }
+
+    /// Runs every identity-bound entry point and requires each to refuse.
+    fn assert_every_bound_operation_refuses(root: &Path, identity: &VolumeIdentity) {
+        assert!(Publication::new_bound(root, ".journal", Some(identity)).is_err());
+        assert!(Publication::recover_bound(root, ".journal", Some(identity)).is_err());
+        assert!(Publication::recover_with_bound(root, ".journal", Some(identity), |_| panic!("repair must not run")).is_err());
+        assert!(Publication::rollback_pending_bound(root, ".journal", Some(identity)).is_err());
+        assert!(Publication::finalize_pending_bound(root, ".journal", Some(identity)).is_err());
+        assert!(Publication::set_aside_bound(root, ".journal", &root.join("keep"), Some(identity)).is_err());
+    }
+
+    #[test]
+    fn a_vanished_mount_path_is_never_recreated_by_a_bound_publication() {
+        let parent = tempfile::tempdir().unwrap();
+        let usb = parent.path().join("usb");
+        std::fs::create_dir(&usb).unwrap();
+        let identity = VolumeIdentity::capture(&usb).unwrap();
+        std::fs::rename(&usb, parent.path().join("unplugged")).unwrap();
+        assert_every_bound_operation_refuses(&usb, &identity);
+        // Nothing recreated the mount path, its lock file or a staging folder.
+        assert!(!usb.exists());
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
+        assert!(tree(&parent.path().join("unplugged")).is_empty());
+    }
+
+    #[test]
+    fn a_mount_path_reused_by_another_volume_is_neither_recovered_nor_cleaned() {
+        let parent = tempfile::tempdir().unwrap();
+        let usb = parent.path().join("usb");
+        std::fs::create_dir(&usb).unwrap();
+        let identity = VolumeIdentity::capture(&usb).unwrap();
+        std::fs::rename(&usb, parent.path().join("original")).unwrap();
+        // Another disk, with an interrupted export and leftovers of its own.
+        std::fs::create_dir(&usb).unwrap();
+        interrupted_stick(&usb);
+        std::fs::create_dir(usb.join(".rbxport-staging-other")).unwrap();
+        std::fs::create_dir(usb.join(".rbxport-retired-other")).unwrap();
+        let before = tree(&usb);
+        assert_every_bound_operation_refuses(&usb, &identity);
+        assert_eq!(tree(&usb), before, "the other disk was changed");
+        // The unbound entry points keep their old behavior for other callers.
+        assert!(Publication::recover(&usb, ".journal").is_err());
+    }
+
+    #[test]
+    fn bound_operations_still_work_on_the_captured_volume() {
+        let root = tempfile::tempdir().unwrap();
+        interrupted_stick(root.path());
+        let identity = VolumeIdentity::capture(root.path()).unwrap();
+        std::fs::remove_dir(root.path().join("second")).unwrap();
+        Publication::recover_bound(root.path(), ".journal", Some(&identity)).unwrap();
+        assert_eq!(std::fs::read(root.path().join("second")).unwrap(), b"new second");
+        assert!(!root.path().join(".journal").exists());
+        let publication = Publication::new_bound(root.path(), ".journal", Some(&identity)).unwrap();
+        assert!(publication.stage().is_dir());
     }
 
     #[test]

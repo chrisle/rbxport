@@ -1565,7 +1565,7 @@ fn sync_one_device<R: tauri::Runtime>(
     };
     progress("writing");
     let stick = std::path::Path::new(&destination);
-    let written = reservation.check(stick).and_then(|()| selection.for_stick(state, library, share, stick, delete_unlisted_music))
+    let written = reservation.check(stick).and_then(|()| selection.for_stick_bound(state, library, share, stick, delete_unlisted_music, reservation.volume.as_ref()))
         .and_then(|selection| write_export_registered(app, stick, &selection, defaults, compatibility_format, reservation));
     match written {
         Ok(report) => {
@@ -1654,7 +1654,7 @@ pub async fn estimate_sync(
                 let plan = match &selection {
                     Err(e) => Err(rbl_export::ExportError::Conflict(e.full_message())),
                     Ok(selection) => {
-                        selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), false)
+                        selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), false, None)
                             .map_err(|e| rbl_export::ExportError::Conflict(e.to_string()))
                             .and_then(|selection| {
                                 let options = rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), sync: Some(&selection.sync), compatibility: compatibility_format,
@@ -2110,18 +2110,34 @@ impl ExportSelection {
         destination: &std::path::Path,
         delete_unlisted_music: bool,
     ) -> AppResult<std::borrow::Cow<'a, Self>> {
-        self.for_stick_inspected(state, library, share, destination, delete_unlisted_music, true)
+        self.for_stick_inspected(state, library, share, destination, delete_unlisted_music, true, None)
+    }
+
+    /// [`Self::for_stick`] for a sync job that captured the stick's volume:
+    /// the recovery it runs first refuses a mount path that vanished or now
+    /// names another disk (#662).
+    pub(crate) fn for_stick_bound<'a>(
+        &'a self,
+        state: &AppState,
+        library: &rbl_index::Library,
+        share: &std::path::Path,
+        destination: &std::path::Path,
+        delete_unlisted_music: bool,
+        volume: Option<&rbl_core::durable::VolumeIdentity>,
+    ) -> AppResult<std::borrow::Cow<'a, Self>> {
+        self.for_stick_inspected(state, library, share, destination, delete_unlisted_music, true, volume)
     }
 
     #[allow(clippy::too_many_arguments, reason = "shared read-only preview and recovering execution selection")]
     fn for_stick_inspected<'a>(
         &'a self, state: &AppState, library: &rbl_index::Library, share: &std::path::Path,
         destination: &std::path::Path, delete_unlisted_music: bool, recover_device: bool,
+        volume: Option<&rbl_core::durable::VolumeIdentity>,
     ) -> AppResult<std::borrow::Cow<'a, Self>> {
         if delete_unlisted_music {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
-        if recover_device { rbl_export::recover(destination).map_err(|e| AppError::internal(e.to_string()))?; }
+        if recover_device { rbl_export::recover_bound(destination, volume).map_err(|e| AppError::internal(e.to_string()))?; }
         let recorded = rbl_export::Manifest::load(destination)
             .and_then(|mut manifest| {
                 manifest.verify_legacy_owner(destination, self.sync.db_id);
@@ -6352,7 +6368,7 @@ mod tests {
             selection.tracks.iter().any(|track| track.id == loose_id)
         };
         let preview = |cleanup| selection.for_stick_inspected(
-            &state, &library, share, stick, cleanup, false,
+            &state, &library, share, stick, cleanup, false, None,
         ).unwrap();
 
         for (path, _) in &old_record {

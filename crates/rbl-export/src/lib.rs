@@ -1478,6 +1478,9 @@ fn export_cancellable_inner(
     }
 
     let root_name = export_root_name_with(destination, root)?;
+    // Everything below creates folders by path: confirm the volume again just
+    // before the first one rather than trust the check at the top.
+    if let Some(volume) = expected_volume { volume.check(destination)?; }
     let contents = destination.join("Contents");
     let anlz_root = destination.join(root_name).join("USBANLZ");
     let db_dir = destination.join(root_name).join("rekordbox");
@@ -1488,8 +1491,8 @@ fn export_cancellable_inner(
     if destination.join(PUBLICATION).exists() {
         progress(&ExportProgress { stage: "recovering", ..Default::default() });
     }
-    recover(destination)?;
-    let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
+    recover_bound(destination, expected_volume)?;
+    let publication = rbl_core::durable::Publication::new_bound(destination, PUBLICATION, expected_volume)?;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
     let mut previous = Manifest::load(destination).filter(|m| !m.superseded_by(destination, db_id));
@@ -3646,18 +3649,25 @@ const PUBLICATION: &str = ".rbxport-publication";
 /// starts from the device as it is now.
 pub fn recovery_pending(destination: &Path) -> bool { destination.join(PUBLICATION).exists() }
 
-pub fn recover(destination: &Path) -> std::io::Result<()> {
+pub fn recover(destination: &Path) -> std::io::Result<()> { recover_bound(destination, None) }
+
+/// [`recover`] for a destination whose volume a job captured at its start.
+/// Every step that locks, replays, rolls back, sets aside or retires a journal
+/// first requires `destination` to still name that volume, so a mount path
+/// that vanished or now names another disk is refused instead of recovered (#662).
+pub fn recover_bound(destination: &Path, bound: Option<&rbl_core::durable::VolumeIdentity>) -> std::io::Result<()> {
+    if let Some(volume) = bound { volume.check(destination)?; }
     let recovered = if legacy_recovery::pending(destination) {
-        rbl_core::durable::Publication::recover_with(destination, PUBLICATION, legacy_recovery::recover)
+        rbl_core::durable::Publication::recover_with_bound(destination, PUBLICATION, bound, legacy_recovery::recover)
     } else {
-        rbl_core::durable::Publication::recover(destination, PUBLICATION)
+        rbl_core::durable::Publication::recover_bound(destination, PUBLICATION, bound)
     };
     match recovered {
         Err(error) if rbl_core::durable::is_device_changed(&error) && (rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) || destination.join(PUBLICATION).join(".moves.json").exists()) => return Err(error),
         Err(error) if rbl_core::durable::is_device_changed(&error) => {
             let root_name = export_root_name(destination).unwrap_or("PIONEER");
             let keep = destination.join(root_name).join(format!("rbxport/recovered-{}", rbl_core::time::unix_millis()));
-            if let Some(theirs) = rbl_core::durable::Publication::set_aside(destination, PUBLICATION, &keep)? {
+            if let Some(theirs) = rbl_core::durable::Publication::set_aside_bound(destination, PUBLICATION, &keep, bound)? {
                 tracing::warn!(
                     device = %destination.display(),
                     kept = %keep.display(),
@@ -3675,10 +3685,10 @@ pub fn recover(destination: &Path) -> std::io::Result<()> {
         // recurse into this pending validation. Read independently, unlocked.
         let check = verification::verify(destination);
         if !check.as_ref().is_ok_and(VerifyReport::is_ok) {
-            rbl_core::durable::Publication::rollback_pending(destination, PUBLICATION)?;
+            rbl_core::durable::Publication::rollback_pending_bound(destination, PUBLICATION, bound)?;
             return Err(std::io::Error::other("Interrupted export did not verify; previous generation restored"));
         }
-        rbl_core::durable::Publication::finalize_pending(destination, PUBLICATION)?;
+        rbl_core::durable::Publication::finalize_pending_bound(destination, PUBLICATION, bound)?;
     }
     Ok(())
 }

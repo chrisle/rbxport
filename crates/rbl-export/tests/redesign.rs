@@ -435,6 +435,71 @@ fn a_reused_mount_path_is_rejected_before_any_export_writes() {
     assert!(result.is_err()); assert_eq!(std::fs::read_dir(&usb).unwrap().count(), 0);
 }
 
+/// A directory standing for a stick whose export stopped part way.
+fn interrupted_stick(dir: &Path) {
+    std::fs::write(dir.join("first"), b"old").unwrap();
+    std::fs::create_dir(dir.join("second")).unwrap();
+    let publication = rbl_core::durable::Publication::new(dir, ".rbxport-publication").unwrap();
+    std::fs::write(publication.stage().join("first"), b"new first").unwrap();
+    std::fs::write(publication.stage().join("second"), b"new second").unwrap();
+    assert!(publication.commit(&["first".into(), "second".into()]).is_err());
+}
+
+fn files_under(dir: &Path) -> Vec<(std::path::PathBuf, bool)> {
+    fn walk(root: &Path, at: &Path, out: &mut Vec<(std::path::PathBuf, bool)>) {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            out.push((path.strip_prefix(root).unwrap().to_owned(), path.is_dir()));
+            if path.is_dir() { walk(root, &path, out); }
+        }
+    }
+    let mut out = Vec::new(); walk(dir, dir, &mut out); out.sort(); out
+}
+
+#[test]
+fn a_mount_path_reused_while_recovery_starts_never_recovers_the_other_volume() {
+    let directory = tempfile::tempdir().unwrap();
+    let usb = directory.path().join("usb"); std::fs::create_dir(&usb).unwrap();
+    interrupted_stick(&usb);
+    let identity = rbl_core::durable::VolumeIdentity::capture(&usb).unwrap();
+    let source = tempfile::tempdir().unwrap(); let tracks = vec![track(source.path(), 1)];
+    let mut other = Vec::new();
+    // The first identity check has passed when "recovering" is reported; the
+    // path now becomes a different disk that has its own interrupted export.
+    let result = rbl_export::export_with_options(&usb, &tracks, &playlists(vec![0]), &[],
+        &ExportOptions { expected_volume: Some(&identity), ..Default::default() },
+        &mut |p| if p.stage == "recovering" && other.is_empty() {
+            std::fs::rename(&usb, directory.path().join("original")).unwrap();
+            std::fs::create_dir(&usb).unwrap();
+            interrupted_stick(&usb);
+            // Unblocked, so an unbound recovery would finish it.
+            std::fs::remove_dir(usb.join("second")).unwrap();
+            other = files_under(&usb);
+        });
+    assert!(result.is_err());
+    assert!(!other.is_empty(), "the path was never swapped");
+    assert_eq!(files_under(&usb), other, "the other disk was recovered, cleaned or written");
+    assert_eq!(std::fs::read(usb.join("first")).unwrap(), b"new first");
+    assert!(usb.join(".rbxport-publication").is_dir());
+}
+
+#[test]
+fn a_mount_path_that_vanishes_while_recovery_starts_is_not_recreated() {
+    let directory = tempfile::tempdir().unwrap();
+    let usb = directory.path().join("usb"); std::fs::create_dir(&usb).unwrap();
+    interrupted_stick(&usb);
+    let identity = rbl_core::durable::VolumeIdentity::capture(&usb).unwrap();
+    let source = tempfile::tempdir().unwrap(); let tracks = vec![track(source.path(), 1)];
+    let result = rbl_export::export_with_options(&usb, &tracks, &playlists(vec![0]), &[],
+        &ExportOptions { expected_volume: Some(&identity), ..Default::default() },
+        &mut |p| if p.stage == "recovering" {
+            std::fs::rename(&usb, directory.path().join("unplugged")).unwrap();
+        });
+    assert!(result.is_err());
+    assert!(!usb.exists(), "the vanished mount path was recreated");
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn progress_distinguishes_full_integrity_from_staged_verification() {
     for verify_all in [false, true] {
