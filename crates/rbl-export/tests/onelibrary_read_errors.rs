@@ -49,3 +49,56 @@ fn a_catalog_without_a_property_row_is_named_incomplete_and_left_unchanged() {
     assert!(!text.contains("could not write"), "{text}");
     assert_eq!(tree(root.path()), before);
 }
+
+fn assert_read_failure(error: &ExportError) {
+    assert!(matches!(error, ExportError::OneLibraryRead(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.starts_with("could not read exportLibrary.db"), "{text}");
+    assert!(!text.contains("write"), "a read must not be reported as a write: {text}");
+}
+
+#[test]
+fn the_device_library_reader_reports_an_unreadable_catalog_as_a_read() {
+    let root = stick_with("UPDATE content SET title=x'ff00fe'");
+    let before = tree(root.path());
+    let error = rbl_export::device_library::read(root.path(), rbl_export::device_library::Format::OneLibrary).err().unwrap();
+    assert_read_failure(&error);
+    assert_eq!(tree(root.path()), before, "the device is untouched");
+}
+
+#[test]
+fn the_colour_name_reader_reports_an_unreadable_catalog_as_a_read() {
+    let root = stick_with("UPDATE color SET name=x'ff00fe'");
+    let before = tree(root.path());
+    let error = rbl_export::device_library::color_names_without_recovery(root.path(), rbl_export::device_library::Format::OneLibrary).err().unwrap();
+    assert_read_failure(&error);
+    assert_eq!(tree(root.path()), before);
+}
+
+#[test]
+fn an_in_place_add_reads_the_catalog_as_a_read_and_leaves_the_device_unchanged() {
+    let root = stick_with("UPDATE content SET title=x'ff00fe'");
+    let before = tree(root.path());
+    let error = rbl_export::add_in_place_to_playlist(root.path(), rbl_export::device_library::Format::OneLibrary, 1, &[]).err().unwrap();
+    assert_read_failure(&error);
+    assert_eq!(tree(root.path()), before);
+}
+
+#[test]
+fn an_in_place_add_names_a_catalog_without_a_property_row_incomplete() {
+    let root = stick_with("DELETE FROM property");
+    let before = tree(root.path());
+    let text = rbl_export::add_in_place_to_playlist(root.path(), rbl_export::device_library::Format::OneLibrary, 1, &[]).err().unwrap().to_string();
+    assert!(text.contains("incomplete") && text.contains("property"), "{text}");
+    assert!(!text.contains("could not write") && !text.contains("no rows"), "{text}");
+    assert_eq!(tree(root.path()), before);
+}
+
+#[test]
+fn the_database_read_back_reports_an_unreadable_catalog_as_a_read() {
+    let root = stick_with("UPDATE content SET title=x'ff00fe'");
+    let before = tree(root.path());
+    let error = rbl_export::verify_databases(root.path()).err().unwrap();
+    assert_read_failure(&error);
+    assert_eq!(tree(root.path()), before);
+}

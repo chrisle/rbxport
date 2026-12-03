@@ -17,7 +17,7 @@ pub(crate) fn ranked(mut rows: Vec<PlaylistRow>) -> Result<Vec<(PlaylistRow, u32
             }
             Ok((
                 row,
-                u32::try_from(rank).map_err(|e| ExportError::OneLibrary(e.to_string()))?,
+                u32::try_from(rank).map_err(|e| ExportError::OneLibraryRead(e.to_string()))?,
             ))
         })
         .collect()
