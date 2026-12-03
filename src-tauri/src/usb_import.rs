@@ -53,9 +53,18 @@ fn recover_stage(path: &Path, root: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(path)
 }
 
-/// Clears abandoned stages of earlier imports. A stage that vanishes while
-/// it is examined was removed by its owner, so it is not a failure (#468).
+/// Clears abandoned stages of earlier imports. A stage deleted by another
+/// process (an importer finishing its own stage, or external cleanup) between
+/// the directory listing and its examination is skipped rather than failing
+/// the import. Whether this race explains the unnamed os error in #468 is a
+/// hypothesis; it is one possible cause, not a confirmed one.
 fn recover_stale_stages(backup_dir: &Path) -> AppResult<()> {
+    recover_stale_stages_with(backup_dir, |_| {})
+}
+
+/// `listed` runs for each stage-named entry after listing and before it is
+/// examined; tests use it to delete the entry at exactly that point.
+fn recover_stale_stages_with(backup_dir: &Path, mut listed: impl FnMut(&Path)) -> AppResult<()> {
     let vanished = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let root = match backup_dir.canonicalize() {
         Ok(root) => root,
@@ -74,6 +83,7 @@ fn recover_stale_stages(backup_dir: &Path) -> AppResult<()> {
             Err(e) => return Err(err(format!("{}: {e}", backup_dir.display()))),
         };
         if !entry.file_name().to_string_lossy().starts_with(STAGE_PREFIX) { continue; }
+        listed(&entry.path());
         match recover_stage(&entry.path(), &root) {
             Err(e) if !vanished(&e) => return Err(err(format!("{}: {e}", entry.path().display()))),
             _ => {}
@@ -989,6 +999,45 @@ mod tests {
         assert!(unmarked.exists());
         // A backup directory that vanished has nothing to recover.
         recover_stale_stages(&backup.join("missing")).unwrap();
+    }
+    #[test]
+    fn stage_recovery_skips_entry_deleted_after_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().canonicalize().unwrap();
+        let vanishing = backup.join(format!("{STAGE_PREFIX}vanishing"));
+        let kept = backup.join(format!("{STAGE_PREFIX}unmarked"));
+        for path in [&vanishing, &kept] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let mut deleted = 0;
+        recover_stale_stages_with(&backup, |path| {
+            if path == vanishing {
+                std::fs::remove_dir(path).unwrap();
+                deleted += 1;
+            }
+        }).unwrap();
+        assert_eq!(deleted, 1);
+        assert!(!vanishing.exists());
+        // The scan continued past the vanished entry.
+        assert!(kept.exists());
+    }
+    #[test]
+    fn stage_recovery_surfaces_entry_errors_with_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().canonicalize().unwrap();
+        let stage = backup.join(format!("{STAGE_PREFIX}readonly-marker"));
+        std::fs::create_dir(&stage).unwrap();
+        let marker = stage.join(STAGE_MARKER);
+        std::fs::write(&marker, STAGE_MARKER_CONTENT).unwrap();
+        let mut permissions = std::fs::metadata(&marker).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&marker, permissions).unwrap();
+        // Opening the marker for writing then fails with PermissionDenied,
+        // not NotFound. A privileged user ignores the flag, so skip there.
+        if std::fs::OpenOptions::new().write(true).open(&marker).is_ok() { return; }
+        let message = recover_stale_stages(&backup).unwrap_err().to_string();
+        assert!(message.contains(&stage.display().to_string()), "{message}");
+        assert!(stage.exists());
     }
     #[test]
     fn stage_recovery_errors_name_the_path() {
