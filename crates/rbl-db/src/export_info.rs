@@ -65,8 +65,9 @@ pub fn db_id(conn: &Connection) -> Result<u64> {
     if !has_table(conn, "djmdProperty") {
         return Ok(0);
     }
+    // Whatever class the column holds, as the library index reads one (#774).
     let id: Option<String> = conn
-        .query_row("SELECT DBID FROM djmdProperty LIMIT 1", [], |r| r.get(0))
+        .query_row("SELECT DBID FROM djmdProperty LIMIT 1", [], |r| Ok(text(r.get_ref(0)?)))
         .optional()?
         .flatten();
     Ok(id.and_then(|id| id.parse().ok()).unwrap_or(0))
@@ -93,7 +94,7 @@ pub fn cloud_db_id(conn: &Connection) -> Result<u32> {
         .query_row(
             "SELECT ID FROM djmdCloudProperty WHERE Reserved1 = 'SyncService' AND COALESCE(rb_local_deleted, 0) = 0 LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok(text(r.get_ref(0)?)),
         )
         .optional()?
         .flatten();
@@ -469,7 +470,39 @@ fn loop_end(start_ms: u32, stored_end: i64, beat_loop_size: u32, bpm_x100: u32) 
 mod tests {
     use rusqlite::Connection;
 
-    use super::{cloud_db_id, playlist_entries_changed, track_extras, AnalysisFacts};
+    use super::{cloud_db_id, db_id, playlist_entries_changed, track_extras, AnalysisFacts};
+
+    /// #774: the library's own id and its cloud service's id were read as
+    /// text only, so a row holding either as a blob (a tool that bound bytes)
+    /// or, in a column without text affinity, as an integer stopped every
+    /// estimate and sync of any selection before a stick was looked at. They
+    /// read as the number their text spells, the same as a text column.
+    #[test]
+    fn a_library_id_stored_in_any_class_does_not_stop_the_export() {
+        for (decl, stored, expected) in [
+            ("TEXT", "'1234'", 1234_u64),
+            ("TEXT", "x'31323334'", 1234),
+            ("TEXT", "x''", 0),
+            ("", "1234", 1234),
+            ("INTEGER", "1234", 1234),
+            ("BLOB", "x'31323334'", 1234),
+            ("", "12.5", 0),
+            ("", "'abc'", 0),
+            ("", "x'fffe'", 0),
+            ("", "NULL", 0),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE djmdProperty (DBID {decl});
+                 INSERT INTO djmdProperty VALUES ({stored});
+                 CREATE TABLE djmdCloudProperty (ID {decl}, Reserved1 TEXT, rb_local_deleted INTEGER);
+                 INSERT INTO djmdCloudProperty VALUES ({stored}, 'SyncService', 0);"
+            ))
+            .unwrap();
+            assert_eq!(db_id(&conn).unwrap(), expected, "DBID {decl} {stored}");
+            assert_eq!(cloud_db_id(&conn).unwrap(), u32::try_from(expected).unwrap_or(0), "cloud ID {decl} {stored}");
+        }
+    }
 
     /// The times are #309's scratch library's: `P309`'s entries as
     /// rekordbox left them after three syncs (`updated_at` equal to
