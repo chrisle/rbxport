@@ -30,6 +30,7 @@ mod fat_limit;
 mod prepared_audio;
 mod legacy_menus;
 mod legacy_recovery;
+mod recovery_dry_run;
 mod loose_preview;
 pub use legacy_menus::{DeviceMenus, read_owned as read_device_menus};
 mod reconcile;
@@ -1478,49 +1479,48 @@ fn empty_history_export_tree(destination: &Path, root_name: &str) -> std::io::Re
     Ok(true)
 }
 
-/// Refuses, without writing anything to `destination`, a sync whose catalog
-/// would carry a My Tag that exportExt.pdb cannot describe and that is
-/// already on the stick. Nothing here creates a folder, lock or journal,
-/// reports progress, recovers, cleans up a stage or opens the stick's
-/// databases in place: each catalog is read from a private copy.
+/// The one My Tag gate every sync route runs before it recovers, locks,
+/// creates or writes anything on `destination`.
 ///
-/// With an interrupted publication pending it is not settled. The catalog the
-/// next recovery will leave is the one inspected: the journal's staged image
-/// when it has not been published yet (with the stick's own file as well while
-/// that is not yet moved aside), the retained previous file on a rollback, and
-/// otherwise the file on the stick. A catalog that cannot be read is left for
-/// the sync proper to report.
-fn preflight_stick_my_tags(destination: &Path, root_name: &str, my_tags: &[SourceMyTag]) -> Result<()> {
-    let relative = format!("{root_name}/rekordbox/exportLibrary.db");
-    let live = destination.join(&relative);
-    let journal = destination.join(PUBLICATION);
-    let pending = journal.symlink_metadata().is_ok();
-    let sources = if pending {
-        let image = journal.join(&relative);
-        let previous = journal.join(".previous").join(&relative);
-        if journal.join(".rollback").exists() {
-            vec![if previous.exists() { previous } else { live }]
-        } else if image.exists() {
-            if previous.exists() { vec![image] } else { vec![image, live] }
+/// It refuses a sync whose catalog would carry a My Tag that exportExt.pdb
+/// cannot describe: first a name in `my_tags`, then, when the stick already
+/// holds the catalog, the library's tags merged with the stick's. With an
+/// interrupted publication pending, the catalog checked is the one recovery
+/// would leave, worked out by running recovery itself on a private copy (see
+/// `recovery_dry_run`), so a replay, rollback, set-aside or a verification
+/// that fails is judged by the code that would do it. The device is only
+/// read. A catalog or journal that cannot be read refuses too, rather than
+/// letting recovery start unchecked.
+///
+/// `bound` is the volume a job reserved; it is confirmed before anything is
+/// read, as recovery confirms it before anything is written.
+///
+/// # Errors
+/// `Conflict` naming the tag, or saying why the stick could not be checked.
+pub fn check_my_tags_before_recovery(
+    destination: &Path,
+    my_tags: &[SourceMyTag],
+    bound: Option<&rbl_core::durable::VolumeIdentity>,
+) -> Result<()> {
+    if let Some(volume) = bound { volume.check(destination)?; }
+    ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
+    let pending = destination.join(PUBLICATION).symlink_metadata().is_ok();
+    let device = recovery_dry_run::settled_my_tags(destination).map_err(|error| {
+        ExportError::Conflict(format!(
+            "This USB's library could not be checked for My Tag names that fit before anything was changed ({error}). Nothing on the USB was changed{}.",
+            if pending { "; its interrupted sync was not settled" } else { "" },
+        ))
+    })?;
+    let Some(device) = device else { return Ok(()); };
+    let merged = snapshot::merge_my_tags(&device, my_tags);
+    ext_pdb::check_merged(&merged, my_tags).map_err(|message| {
+        let pending = if pending {
+            " An interrupted sync is still waiting on this USB and would leave this tag in the catalog, so it was not settled and stays exactly as it was. Once the tag is shortened or deleted, the next sync recovers it first as usual."
         } else {
-            vec![live]
-        }
-    } else {
-        vec![live]
-    };
-    for source in sources {
-        let Ok(Some(device)) = snapshot::my_tags_read_only(&source) else { continue; };
-        let merged = snapshot::merge_my_tags(&device, my_tags);
-        if let Err(message) = ext_pdb::check_merged(&merged, my_tags) {
-            let pending = if pending {
-                " An interrupted sync is still waiting on this USB; it was not settled and stays exactly as it was until a sync is allowed to continue."
-            } else {
-                ""
-            };
-            return Err(ExportError::Conflict(format!("{message} This sync changed nothing on the USB.{pending}")));
-        }
-    }
-    Ok(())
+            ""
+        };
+        ExportError::Conflict(format!("{message} This sync changed nothing on the USB.{pending}"))
+    })
 }
 
 #[allow(clippy::too_many_lines, reason = "ordered export publication pipeline")]
@@ -1535,9 +1535,9 @@ fn export_cancellable_inner(
 ) -> Result<ExportReport> {
     if cancelled() { return Err(ExportError::Cancelled); }
     // First, before a directory, recovery, lock, progress report or copy: a
-    // My Tag name exportExt.pdb cannot describe stops the sync with nothing
-    // written.
-    ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
+    // My Tag name exportExt.pdb cannot describe, in the library or in the
+    // catalog recovery would leave, stops the sync with nothing written.
+    check_my_tags_before_recovery(destination, my_tags, options.expected_volume)?;
     incremental::reset_metrics();
     let _inspection = incremental::Inspection::new();
     let started = std::time::Instant::now();
@@ -1553,10 +1553,6 @@ fn export_cancellable_inner(
     fat_limit::check(destination, tracks, options, cancelled)?;
 
     let root_name = export_root_name_with(destination, root)?;
-    // Read-only, before the first folder, progress report, recovery, lock,
-    // cleanup or stage: a My Tag already on the stick that exportExt.pdb
-    // cannot describe stops the sync with nothing written.
-    preflight_stick_my_tags(destination, root_name, my_tags)?;
     // Everything below creates folders by path: confirm the volume again just
     // before the first one rather than trust the check at the top.
     if let Some(volume) = expected_volume { volume.check(destination)?; }
@@ -3075,7 +3071,7 @@ pub fn create_library_with_root(
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));
     }
-    ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
+    check_my_tags_before_recovery(destination, my_tags, None)?;
     recover(destination)?;
     let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
     let root_name = export_root_name_with(destination, preferred_root)?;
