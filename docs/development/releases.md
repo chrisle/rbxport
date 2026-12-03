@@ -80,6 +80,17 @@ settings portal. Change the hook only in that file, and keep
 own copy and overwrite this one on every build, so `verify` fails after that
 upgrade: check the embedded hook's theme handling, then remove the pin.
 
+## Linux WebKitGTK baseline
+
+The AppImage bundles the WebKitGTK of the build host (`libwebkit2gtk-4.1-dev`,
+installed by `.github/actions/setup-builder`); the deb depends on the user's
+own. Releases before 2.54 can crash at exit (#566). `setup-builder` reports the
+build host's version and only warns, because a failure after the tag is cut
+leaves a half-published release. Moving the build host to 2.54+ (a newer image
+or a WebKitGTK build) is a runner change outside this repository, and a newer
+base raises the AppImage's glibc floor; do both deliberately, then make the
+check fail.
+
 ## Microsoft Store
 
 After R2 publication and verification, Kestra submits the verified MSIX to

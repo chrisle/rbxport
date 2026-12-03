@@ -6,6 +6,7 @@
 //! against the real one.
 
 pub mod appimage_wayland;
+pub mod webkit_baseline;
 mod windowfit;
 mod file_drop;
 mod system_dates;
@@ -472,7 +473,12 @@ pub fn run() {
             // will not run in it leaves nothing on screen to report from, so
             // the log is where the version has to be.
             match tauri::webview_version() {
-                Ok(version) => tracing::info!(%version, "webview"),
+                Ok(version) => {
+                    tracing::info!(%version, "webview");
+                    if let Some(message) = webkit_baseline::warning(&version) {
+                        tracing::warn!("{message}");
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "could not read the webview's version"),
             }
             screen_cache::initialize(app.handle());
