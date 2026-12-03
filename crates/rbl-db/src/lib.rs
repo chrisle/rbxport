@@ -309,11 +309,6 @@ pub struct Library {
     /// This machine's Dropbox folder, found once per handle as rekordbox
     /// caches it ([`dropbox::local_public_path`]).
     dropbox: std::sync::OnceLock<Option<String>>,
-    /// Set when this read-write open itself enumerated processes and found
-    /// no rekordbox. The writer spends it on its first [`Self::take_open_guard`]
-    /// so one edit scans once, not at open and again before its transaction.
-    /// It is spent once and never time-based: any later write entry scans.
-    rekordbox_absent_at_open: bool,
 }
 
 impl Library {
@@ -332,10 +327,26 @@ impl Library {
             location, mode, cache, expected_file,
             test_mode(), unsafe_writes_enabled(), &is_rekordbox_running,
         )
+        .map(|(library, _)| library)
+    }
+
+    /// The open for [`write::Writer::open_and_edit`]: also reports whether
+    /// this open itself enumerated processes and found no rekordbox. Only
+    /// that scoped entry may act on the flag.
+    pub(crate) fn open_inner_scanned(
+        location: LibraryLocation,
+        mode: OpenMode,
+        cache: Option<&mut WriteKeyCache>,
+        expected_file: Option<rbl_core::durable::FileIdentity>,
+    ) -> Result<(Self, bool)> {
+        Self::open_guarded(
+            location, mode, cache, expected_file,
+            test_mode(), unsafe_writes_enabled(), &is_rekordbox_running,
+        )
     }
 
     /// The open with its guard inputs explicit, so a test can count scans.
-    fn open_guarded(
+    pub(crate) fn open_guarded(
         location: LibraryLocation,
         mode: OpenMode,
         mut cache: Option<&mut WriteKeyCache>,
@@ -343,7 +354,7 @@ impl Library {
         in_test_mode: bool,
         allow_running: bool,
         running: &dyn Fn() -> bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, bool)> {
         let mut absent_at_open = false;
         if mode == OpenMode::ReadWrite {
             if let Some(reason) = write_refusal_reason_with_process_check(
@@ -411,16 +422,7 @@ impl Library {
             }
             return Self::open_guarded(location, mode, None, current_file, in_test_mode, allow_running, running);
         }
-        opened.map(|mut library| {
-            library.rekordbox_absent_at_open = absent_at_open;
-            library
-        })
-    }
-
-    /// Whether this open's own scan may stand in for the writer's first
-    /// pre-transaction check. True at most once per handle.
-    pub(crate) fn take_open_guard(&mut self) -> bool {
-        std::mem::take(&mut self.rekordbox_absent_at_open)
+        opened.map(|library| (library, absent_at_open))
     }
 
     fn check_writer_file(
@@ -467,8 +469,7 @@ impl Library {
         }
         let schema = SchemaProbe::probe(&conn)?;
 
-        Ok(Self { conn, mode, location, opened_file, schema,
-            dropbox: std::sync::OnceLock::new(), rekordbox_absent_at_open: false })
+        Ok(Self { conn, mode, location, opened_file, schema, dropbox: std::sync::OnceLock::new() })
     }
 
     /// Convenience: detect and open the installed library read-only.
