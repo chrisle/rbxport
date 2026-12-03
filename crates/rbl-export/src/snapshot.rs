@@ -340,11 +340,17 @@ impl Snapshot {
         }
         if let Some(previous) = previous {
             if let Some(baseline) = &previous.baseline {
-                if self
-                    .identity
-                    .iter()
-                    .any(|(id, owner)| baseline.identity.get(id).is_some_and(|old| old != owner))
-                {
+                let changed = self.identity.iter().find_map(|(id, owner)| {
+                    baseline.identity.get(id).filter(|old| *old != owner).map(|old| (*id, old, owner))
+                });
+                if let Some((track_id, old, owner)) = changed {
+                    // The refusal text is a translation key, so the cause goes to
+                    // the log: which USB track, and whether its owner IDs were
+                    // blanked or now name another recording (#720).
+                    let change = if *owner == (0, 0) { "owner_cleared" }
+                        else if track_ids::conflicting_owners(*old, *owner) { "owner_reassigned" }
+                        else { "owner_partly_blank" };
+                    tracing::warn!(track_id, change, "USB track identity changed since the last sync");
                     return Err(ExportError::Conflict("rekordbox changed the device track identities. Reconcile this device before reusing its previous selection.".into()));
                 }
             }
