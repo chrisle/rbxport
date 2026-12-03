@@ -1441,6 +1441,8 @@ export interface Device {
    * Removable Volumes permission), so it only looks empty.
    */
   accessDenied?: boolean;
+  /** Reading the drive failed for a reason other than a refusal, so what it holds is unknown. */
+  unreadable?: boolean;
 }
 
 /** One of the two libraries a stick can hold: `export.pdb` or `exportLibrary.db`. */

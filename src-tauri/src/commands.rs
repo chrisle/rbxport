@@ -2854,9 +2854,10 @@ fn device_dtos(
             let inspection = inspect(&device.mount_point);
             let busy = inspection == rbl_devices::Inspection::Busy;
             let access_denied = inspection == rbl_devices::Inspection::AccessDenied;
+            let unreadable = inspection == rbl_devices::Inspection::Unreadable;
             let found = match inspection {
                 rbl_devices::Inspection::Found(export) => Some(export),
-                rbl_devices::Inspection::Empty | rbl_devices::Inspection::Busy | rbl_devices::Inspection::AccessDenied => None,
+                rbl_devices::Inspection::Empty | rbl_devices::Inspection::Busy | rbl_devices::Inspection::AccessDenied | rbl_devices::Inspection::Unreadable => None,
             };
             DeviceDto {
                 name: device.name,
@@ -2874,6 +2875,7 @@ fn device_dtos(
                 }),
                 busy,
                 access_denied,
+                unreadable,
             }
         })
         .collect()
@@ -5639,6 +5641,15 @@ mod tests {
         assert!(!listed[1].access_denied);
     }
 
+    #[test]
+    fn an_unreadable_stick_is_marked_unreadable_not_empty_or_denied() {
+        let listed = device_dtos(vec![volume("G"), volume("H")], |path| {
+            if path.ends_with("G") { rbl_devices::Inspection::Unreadable } else { rbl_devices::Inspection::Empty }
+        });
+        assert!(listed[0].unreadable && !listed[0].access_denied && !listed[0].busy && listed[0].export.is_none());
+        assert!(!listed[1].unreadable);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_sync_to_a_refused_drive_names_the_permission_not_a_missing_device() {
@@ -5718,7 +5729,7 @@ mod tests {
     #[test]
     fn an_estimate_reports_a_refused_drive_before_a_selection_conflict() {
         let Some(stick) = refused_root() else { return };
-        let conflict: AppResult<ExportSelection> = Err(AppError::internal("a library row does not read"));
+        let conflict: crate::AppResult<super::ExportSelection> = Err(crate::error::AppError::internal("a library row does not read"));
         let refused = super::estimate_stick_plan(&conflict, stick.path(), false, None, |_| panic!("a refused drive is not inspected"));
         restore(&stick);
         let (stage, error) = refused.err().expect("a refused drive has no plan");

@@ -447,6 +447,9 @@ pub struct DeviceDto {
     /// The operating system refuses this app the drive's contents (on macOS,
     /// the Removable Volumes permission), so it only looks empty (#803).
     pub access_denied: bool,
+    /// Reading the drive failed for a reason other than a refusal, so whether
+    /// it holds an export is unknown rather than "none".
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
