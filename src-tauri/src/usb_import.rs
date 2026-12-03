@@ -907,8 +907,9 @@ fn apply_cue_batch(
 ///
 /// A row the manifest recorded for the track, by the audio source it was
 /// copied from, is the row this app wrote for it and is kept over any other
-/// (`owned`). Without that, rows that share one analysis file carry the same
-/// cues, so the lowest id stands for them. Rows with different analysis and
+/// (`owned`, export id to library id, which must be this track's id). Without
+/// that, rows that share one analysis file carry the same cues, so the lowest
+/// id stands for them without a warning. Rows with different analysis and
 /// no manifest record to tell them apart are all set aside with a warning:
 /// importing either would be a guess, and the stick keeps them.
 fn resolve_duplicate_rows(tracks: &mut HashMap<u32, (String, String)>, owned: &HashMap<u32, String>, report: &mut ImportReport) {
@@ -918,16 +919,26 @@ fn resolve_duplicate_rows(tracks: &mut HashMap<u32, (String, String)>, owned: &H
     for (master, mut rows) in by_track {
         if rows.len() < 2 { continue; }
         rows.sort_unstable();
-        let mut candidates: Vec<u32> = rows.iter().copied().filter(|row| owned.contains_key(row)).collect();
-        if candidates.is_empty() { candidates.clone_from(&rows); }
+        // Owned means the manifest maps this export id to this very library
+        // track. A row that kept another library id (rewritten or foreign)
+        // has no claim from the export id alone.
+        let mut candidates: Vec<u32> = rows.iter().copied().filter(|row| owned.get(row) == Some(&master)).collect();
+        let owned_row = !candidates.is_empty();
+        if !owned_row { candidates.clone_from(&rows); }
         let mut analyses: Vec<&str> = candidates.iter().map(|row| tracks[row].1.as_str()).collect();
         analyses.sort_unstable();
         analyses.dedup();
-        let keep = (analyses.len() == 1).then(|| candidates[0]);
-        report.warnings.push(match keep {
-            Some(row) => format!("Library track {master} is named by more than one USB track; only the cues of USB track {row} were imported."),
-            None => format!("Library track {master} is named by more than one USB track and nothing says which is yours; their cues were left out of the import."),
-        });
+        // One exact, non-empty path is one file. Empty paths prove nothing
+        // about each other, and paths are compared as written, never
+        // normalised, so a near-miss is left out rather than assumed equal.
+        let shared = !owned_row && analyses.len() == 1 && !analyses[0].is_empty();
+        let keep = (candidates.len() == 1 || (analyses.len() == 1 && (owned_row || shared))).then(|| candidates[0]);
+        if !shared {
+            report.warnings.push(match keep {
+                Some(row) => format!("Library track {master} is named by more than one USB track; only the cues of USB track {row} were imported."),
+                None => format!("Library track {master} is named by more than one USB track and nothing says which is yours; their cues were left out of the import."),
+            });
+        }
         dropped.extend(rows.into_iter().filter(|row| Some(*row) != keep));
     }
     report.skipped += dropped.len();
@@ -1821,15 +1832,18 @@ mod tests {
     impl DuplicateRows {
         /// Stick rows 1 and 2 both name library track 0. `analysis` gives
         /// each row's analysis directory and `cues_at` the memory cue its
-        /// files carry; `owned` is the row the manifest records for it.
-        fn new(analysis: [&str; 2], cues_at: [u32; 2], owned: Option<u32>) -> Self {
+        /// files carry (an empty directory means the row has no analysis
+        /// path); `owned` is the export id the manifest records and the
+        /// library track (by fixture index) it says that row is.
+        fn new(analysis: [&str; 2], cues_at: [u32; 2], owned: Option<(u32, usize)>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
             let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
             let (library, _) = rbl_index::load(&db).unwrap();
             let db_id = rbl_db::export_info::db_id(db.connection()).unwrap();
             let id = rbl_db::fixture::track_id(0);
-            let source: String = db.connection().query_row("SELECT FolderPath FROM djmdContent WHERE ID=?1", [&id], |r| r.get(0)).unwrap();
+            let manifest_id = rbl_db::fixture::track_id(owned.map_or(0, |(_, library)| library));
+            let source: String = db.connection().query_row("SELECT FolderPath FROM djmdContent WHERE ID=?1", [&manifest_id], |r| r.get(0)).unwrap();
             let state = AppState::with_backups(dir.path().join("backups"));
             state.set_library(library, false, db.schema().db_version, 0, location.clone());
             drop(db);
@@ -1847,20 +1861,23 @@ mod tests {
             let mut builder = rbl_onelibrary::build::Builder::create(&one).unwrap();
             for (index, row) in [1_i64, 2].into_iter().enumerate() {
                 let folder = format!("/.PIONEER/USBANLZ/{}", analysis[index]);
-                let files = usb.join(folder.trim_start_matches('/'));
-                std::fs::create_dir_all(&files).unwrap();
-                write_stick(&files, &[stick_cue(0, cues_at[index], None, 0, "")]);
+                let analysis_path = if analysis[index].is_empty() { String::new() } else { format!("{folder}/ANLZ0000.DAT") };
+                if !analysis[index].is_empty() && !analysis[index].starts_with("missing") {
+                    let files = usb.join(folder.trim_start_matches('/'));
+                    std::fs::create_dir_all(&files).unwrap();
+                    write_stick(&files, &[stick_cue(0, cues_at[index], None, 0, "")]);
+                }
                 builder.add_track(&rbl_onelibrary::build::Track {
                     content_id: row, master_db_id: i64::try_from(db_id).unwrap(), master_content_id: id.parse().unwrap(),
-                    title: format!("Row {row}"), path: format!("/Contents/{row}.mp3"), analysis_path: format!("{folder}/ANLZ0000.DAT"),
+                    title: format!("Row {row}"), path: format!("/Contents/{row}.mp3"), analysis_path,
                     ..Default::default()
                 }).unwrap();
             }
             builder.finish("Playlist 1 HFS+", "2026-10-09", 0).unwrap();
-            if let Some(export_id) = owned {
+            if let Some((export_id, library)) = owned {
                 rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack {
                     analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: vec!["DAT".into(), "EXT".into()], audio_hash: 0,
-                    export_id, library_id: id.parse().unwrap(), source, audio: "audio.mp3".into(), anlz_dir: String::new(), size: 0, modified: 0, analysis: 0,
+                    export_id, library_id: rbl_db::fixture::track_id(library).parse().unwrap(), source, audio: "audio.mp3".into(), anlz_dir: String::new(), size: 0, modified: 0, analysis: 0,
                     artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
                 }] }.save(&usb).unwrap();
             }
@@ -1888,7 +1905,7 @@ mod tests {
         // map's random seed differs.
         for owned in [1, 2] {
             for _ in 0..8 {
-                let rows = DuplicateRows::new(["P000/00000001", "P000/00000002"], [1111, 2222], Some(owned));
+                let rows = DuplicateRows::new(["P000/00000001", "P000/00000002"], [1111, 2222], Some((owned, 0)));
                 let first = rows.import();
                 assert_eq!((first.tracks, first.skipped), (1, 1), "one library track is written once; the other row is set aside");
                 assert_eq!(rows.memory_cues(), vec![if owned == 1 { 1111 } else { 2222 }]);
@@ -1921,6 +1938,69 @@ mod tests {
             let again = rows.import();
             assert_eq!((again.tracks, again.unchanged), (0, 1));
         }
+    }
+
+    fn duplicate_warnings(report: &ImportReport) -> Vec<&String> {
+        report.warnings.iter().filter(|w| w.contains("more than one USB track")).collect()
+    }
+
+    fn cue_rows(rows: &DuplicateRows) -> i64 {
+        rows.state.read_db(|db| Ok(db.connection().query_row("SELECT COUNT(*) FROM djmdCue WHERE rb_local_deleted=0", [], |r| r.get(0))?)).unwrap()
+    }
+
+    /// The manifest says export id 1 is library track B, but stick row 1
+    /// still names A (rewritten or foreign), as does row 2. Export-id
+    /// presence is no claim on A.
+    #[test]
+    fn duplicate_rows_a_manifest_naming_another_track_gives_no_ownership() {
+        for _ in 0..8 {
+            let rows = DuplicateRows::new(["P000/00000001", "P000/00000002"], [1111, 2222], Some((1, 1)));
+            let first = rows.import();
+            assert_eq!((first.tracks, first.skipped), (0, 2), "{:?}", first.warnings);
+            let warnings = duplicate_warnings(&first);
+            assert_eq!(warnings.len(), 1, "{:?}", first.warnings);
+            assert!(warnings[0].contains("nothing says which is yours"), "{warnings:?}");
+            assert_eq!(rows.memory_cues(), Vec::<i64>::new(), "the stale row's cues are not A's");
+            assert_eq!(cue_rows(&rows), 0, "and nothing landed on B either");
+            let again = rows.import();
+            assert_eq!((again.tracks, again.skipped, again.unchanged), (0, 2, 0));
+            assert_eq!(cue_rows(&rows), 0);
+        }
+    }
+
+    #[test]
+    fn duplicate_rows_a_stale_manifest_row_sharing_analysis_imports_once_quietly() {
+        for _ in 0..8 {
+            let rows = DuplicateRows::new(["P000/00000001", "P000/00000001"], [3333, 3333], Some((1, 1)));
+            let first = rows.import();
+            assert_eq!((first.tracks, first.skipped), (1, 1), "{:?}", first.warnings);
+            assert!(duplicate_warnings(&first).is_empty(), "{:?}", first.warnings);
+            assert_eq!(rows.memory_cues(), vec![3333]);
+            assert_eq!(cue_rows(&rows), 1);
+            let again = rows.import();
+            assert_eq!((again.tracks, again.unchanged), (0, 1));
+        }
+    }
+
+    #[test]
+    fn duplicate_rows_without_a_usable_analysis_path_are_never_assumed_equal() {
+        // Empty paths say nothing about each other, and paths are compared
+        // exactly as written: a trailing-slash spelling is not the same path.
+        for analysis in [["", ""], ["", "P000/00000002"], ["P000/00000001", "P000/00000001/"]] {
+            let rows = DuplicateRows::new(analysis, [1111, 2222], None);
+            let first = rows.import();
+            assert_eq!((first.tracks, first.skipped), (0, 2), "{analysis:?} {:?}", first.warnings);
+            assert_eq!(duplicate_warnings(&first).len(), 1, "{analysis:?} {:?}", first.warnings);
+            assert_eq!(cue_rows(&rows), 0);
+        }
+        // One shared path whose file is absent is still one file: one row
+        // stands, the missing analysis is reported once, nothing is written.
+        let rows = DuplicateRows::new(["missing/1", "missing/1"], [1111, 2222], None);
+        let first = rows.import();
+        assert_eq!(first.tracks, 0, "{:?}", first.warnings);
+        assert!(duplicate_warnings(&first).is_empty(), "{:?}", first.warnings);
+        assert_eq!(first.warnings.iter().filter(|w| w.contains("analysis file is missing")).count(), 1, "{:?}", first.warnings);
+        assert_eq!(cue_rows(&rows), 0);
     }
 
     fn history_import_fixture(dir: &Path) -> (AppState, std::path::PathBuf) {
