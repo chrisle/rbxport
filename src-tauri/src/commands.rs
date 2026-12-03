@@ -1647,6 +1647,10 @@ fn estimate_stick_plan<'a>(
     compatibility: Option<rbl_export::CompatibilityFormat>,
     inspect: impl FnOnce(&'a ExportSelection) -> AppResult<std::borrow::Cow<'a, ExportSelection>>,
 ) -> Result<rbl_export::plan::SyncPlan, (&'static str, rbl_export::ExportError)> {
+    // A drive the OS refuses this app is the cause, and a selection failure
+    // is shown on every stick regardless, so the refusal is reported first
+    // (#803).
+    if let Some(refused) = refused_destination_error(destination) { return Err(("stick", refused)); }
     let selection = selection.as_ref().map_err(|e| ("selection", rbl_export::ExportError::Conflict(e.full_message())))?;
     let selection = inspect(selection).map_err(|e| ("stick", rbl_export::ExportError::Conflict(e.full_message())))?;
     let options = rbl_export::ExportOptions {
@@ -1681,22 +1685,10 @@ pub async fn estimate_sync(
             .into_iter()
             .map(|path| {
                 let selected = selection.as_ref().map_or(0, |selection| selection.tracks.len());
-                let plan = if let Some(refused) = refused_destination_error(std::path::Path::new(&path)) {
-                    Err(("stick", refused))
-                } else {
-                    estimate_stick_plan(
-                        &selection, std::path::Path::new(&path), xdj_r1_support.unwrap_or(false), compatibility_format,
-                        |selection| selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), None),
-                    )
-                };
-                if let Err((stage, _)) = &plan {
-                    // The step only: the message can hold a private path or
-                    // library detail, and it reaches the user on the stick's
-                    // own row.
-                    tracing::warn!(stage, "sync estimate failed for a stick");
-                }
-                let plan = plan.map_err(|(_, error)| error);
-                };
+                let plan = estimate_stick_plan(
+                    &selection, std::path::Path::new(&path), xdj_r1_support.unwrap_or(false), compatibility_format,
+                    |selection| selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), None),
+                );
                 if let Err((stage, _)) = &plan {
                     // The step only: the message can hold a private path or
                     // library detail, and it reaches the user on the stick's
@@ -5720,6 +5712,23 @@ mod tests {
         assert_eq!(error.detail.as_deref(), Some("(Operation not permitted (os error 1))"));
         // Only a permission refusal is explained that way.
         assert!(!other.message.contains("Removable Volumes"), "{}", other.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_estimate_reports_a_refused_drive_before_a_selection_conflict() {
+        let Some(stick) = refused_root() else { return };
+        let conflict: AppResult<ExportSelection> = Err(AppError::internal("a library row does not read"));
+        let refused = super::estimate_stick_plan(&conflict, stick.path(), false, None, |_| panic!("a refused drive is not inspected"));
+        restore(&stick);
+        let (stage, error) = refused.err().expect("a refused drive has no plan");
+        assert_eq!(stage, "stick");
+        assert_eq!(error.to_string(), rbl_devices::access_denied_message());
+        // On an open drive the selection failure is still the reported cause.
+        let open = tempfile::tempdir().unwrap();
+        let (stage, error) = super::estimate_stick_plan(&conflict, open.path(), false, None, |_| unreachable!()).err().unwrap();
+        assert_eq!(stage, "selection");
+        assert!(error.to_string().contains("a library row does not read"));
     }
 
     #[cfg(unix)]
