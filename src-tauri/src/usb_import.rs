@@ -2608,6 +2608,69 @@ mod tests {
         assert_eq!(std::fs::read(one).unwrap(), original);
     }
 
+    #[test]
+    fn earlier_receiptless_import_is_matched_by_live_or_full_rows() {
+        // (earlier name, earlier tracks, removed TrackNo, fully deleted history,
+        //  session name, session, expected histories on the first run, volume)
+        type Case = (&'static str, [usize; 3], &'static [i64], bool, &'static str, &'static [i64], usize, &'static str);
+        let cases: &[Case] = &[
+            ("Legacy (USB 1)", [0, 1, 2], &[2], false, "Legacy", &[1, 2, 3], 0, "v"),
+            ("Legacy (USB 1)", [0, 1, 2], &[1], false, "Legacy", &[1, 2, 3], 0, "v"),
+            ("Legacy (USB 1)", [0, 1, 2], &[3], false, "Legacy", &[1, 2, 3], 0, "v"),
+            ("Legacy (USB 1)", [0, 1, 2], &[1, 3], false, "Legacy", &[1, 2, 3], 0, "v"),
+            ("Legacy (USB 1)", [0, 1, 2], &[2, 3], false, "Legacy", &[1, 2, 3], 0, "v"),
+            ("Legacy (USB 1)", [0, 1, 2], &[1, 2, 3], false, "Legacy", &[1, 2, 3], 0, "v"),
+            ("Legacy (USB 1)", [0, 1, 2], &[1, 2, 3], true, "Legacy", &[1, 2, 3], 0, "v"),
+            // A rename and another persistent volume still match identical rows.
+            ("Renamed (USB 1)", [0, 1, 2], &[2], false, "Legacy", &[1, 2, 3], 0, "other"),
+            // The same name and number with different rows is another session.
+            ("Legacy (USB 1)", [1, 2, 0], &[2], false, "Legacy", &[1, 2, 3], 3, "other"),
+            ("Legacy (USB 1)", [2, 2, 2], &[], false, "Legacy", &[1, 2, 3], 3, "v"),
+        ];
+        for (index, &(earlier, tracks, removed, deleted, name, session, expected, volume)) in cases.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, usb) = history_import_fixture(dir.path());
+            let one = write_history_sessions(&state, &usb, &[(7, name, session)]);
+            let original = std::fs::read(&one).unwrap();
+            let ids = tracks.map(rbl_db::fixture::track_id);
+            state.write(|writer| {
+                writer.import_usb_history(earlier, "00000000-0000-4000-8000-000000000581", &ids)?;
+                let conn = writer.library().connection();
+                for no in removed {
+                    conn.execute("UPDATE djmdSongHistory SET rb_local_deleted=1 WHERE TrackNo=?1", [no])?;
+                }
+                if deleted {
+                    conn.execute("UPDATE djmdHistory SET rb_local_deleted=1", [])?;
+                }
+                Ok(())
+            }).unwrap();
+            let snapshot = || state.read_db(|db| {
+                let conn = db.connection();
+                let counts = conn.prepare("SELECT DJPlayCount FROM djmdContent ORDER BY ID")?
+                    .query_map([], |row| row.get::<_, Option<i64>>(0))?.collect::<Result<Vec<_>, _>>()?;
+                let histories = conn.query_row("SELECT COUNT(*) FROM djmdHistory WHERE Attribute=0", [], |row| row.get::<_, i64>(0))?;
+                let plays = conn.query_row("SELECT COUNT(*) FROM djmdSongHistory", [], |row| row.get::<_, i64>(0))?;
+                Ok((counts, histories, plays))
+            }).unwrap();
+            let before = snapshot();
+            let editor = crate::grid::GridEditor::at(state.backup_dir());
+            let probe: fn(&Path) -> Option<String> = if volume == "v" { |_| Some("v".to_owned()) } else { |_| Some("other".to_owned()) };
+            let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false, MAX_IMPORT_STAGE_BYTES, probe).unwrap();
+            let first = run();
+            assert_eq!(first.histories, expected, "case {index}: {:?}", first.warnings);
+            let after = snapshot();
+            if expected == 0 {
+                assert_eq!(after, before, "case {index}: nothing may be recounted or re-imported");
+            } else {
+                assert_eq!((after.1, after.2), (before.1 + 1, before.2 + 3), "case {index}");
+            }
+            // A committed retry changes nothing more.
+            assert_eq!(run().histories, 0, "case {index}");
+            assert_eq!(snapshot(), after, "case {index}");
+            assert_eq!(std::fs::read(&one).unwrap(), original);
+        }
+    }
+
     fn legacy_history_catalog(one: &Path, owner: u32, content: u32, name: &str, audio: &str) -> PathBuf {
         let mut pdb = rbl_pdb::build::FileBuilder::new(4096);
         let track = rbl_pdb::rows::TrackInput {
