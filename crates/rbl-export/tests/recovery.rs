@@ -14,17 +14,23 @@ use std::time::{Duration, SystemTime};
 use rbl_export::{export_full, verify, Manifest, SourcePlaylist, SourceTrack, SyncNode, SyncSource};
 
 fn tracks(src: &Path) -> Vec<SourceTrack> {
+    tracks_with(src, &["DAT"], 4096)
+}
+
+/// Three tracks with `audio` bytes each, and one analysis file of every kind
+/// in `analysis`.
+fn tracks_with(src: &Path, analysis: &[&str], audio: usize) -> Vec<SourceTrack> {
     (0..3_u64)
         .map(|i| {
             let path = src.join(format!("Kesä {i}.mp3"));
-            std::fs::write(&path, vec![i as u8 + 1; 4096]).unwrap();
+            std::fs::write(&path, (0..audio).map(|n| (n % 249) as u8 + i as u8 + 1).collect::<Vec<u8>>()).unwrap();
             SourceTrack {
                 id: i + 1,
                 source_path: path,
                 title: format!("Track {i}"),
                 artist: "Björk".into(),
                 album: "Album".into(),
-                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish())],
+                analysis: analysis.iter().map(|ext| ((*ext).to_owned(), rbl_anlz::AnlzBuilder::new().path("/x.mp3").finish())).collect(),
                 ..Default::default()
             }
         })
@@ -335,6 +341,17 @@ fn a_stick_only_overlong_tag_is_refused_before_a_lock_cleanup_or_recovery_and_sy
 const CATALOG: &str = "PIONEER/rekordbox/exportLibrary.db";
 const LONG_TAG_ID: i64 = 77;
 
+/// What a rig's stick holds: the analysis files of each track, the size of
+/// its audio, and whether it carries the XDJ-R1 files.
+#[derive(Clone, Copy)]
+struct Shape {
+    analysis: &'static [&'static str],
+    audio: usize,
+    r1: bool,
+}
+
+const SMALL: Shape = Shape { analysis: &["DAT"], audio: 4096, r1: false };
+
 struct Rig {
     stick: tempfile::TempDir,
     _source: tempfile::TempDir,
@@ -342,6 +359,53 @@ struct Rig {
     mine: Vec<rbl_export::SourceMyTag>,
     good: Vec<u8>,
     bad: Vec<u8>,
+    r1: bool,
+}
+
+/// A sync of `tracks` to `root`, with the XDJ-R1 files when `r1`.
+fn sync_shaped(root: &Path, tracks: &[SourceTrack], my_tags: &[rbl_export::SourceMyTag], r1: bool, stages: &mut Vec<&'static str>) -> rbl_export::Result<rbl_export::ExportReport> {
+    if !r1 {
+        return sync_with_tags(root, tracks, my_tags, stages);
+    }
+    let source = SyncSource { db_id: 123, tree: Vec::new(), automatic: false, cloud_db_id: 0 };
+    let options = rbl_export::ExportOptions { sync: Some(&source), xdj_r1_support: true, ..Default::default() };
+    rbl_export::export_with_options(root, tracks, &[], my_tags, &options, &mut |p| stages.push(p.stage))
+}
+
+/// Three WAV tracks of the kind the XDJ-R1 files are built from.
+fn r1_tracks(src: &Path) -> Vec<SourceTrack> {
+    (1..=3_u64)
+        .map(|id| {
+            let path = src.join(format!("track{id}.wav"));
+            let len = 44100_u32 * 4;
+            let mut b = Vec::new();
+            b.extend(b"RIFF");
+            b.extend((len + 36).to_le_bytes());
+            b.extend(b"WAVEfmt ");
+            b.extend(16_u32.to_le_bytes());
+            b.extend(1_u16.to_le_bytes());
+            b.extend(2_u16.to_le_bytes());
+            b.extend(44100_u32.to_le_bytes());
+            b.extend(176_400_u32.to_le_bytes());
+            b.extend(4_u16.to_le_bytes());
+            b.extend(16_u16.to_le_bytes());
+            b.extend(b"data");
+            b.extend(len.to_le_bytes());
+            b.resize(b.len() + len as usize, 0);
+            std::fs::write(&path, b).unwrap();
+            SourceTrack {
+                id,
+                source_path: path,
+                title: format!("Track {id}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                sample_rate: 44100,
+                duration_sec: 1,
+                metadata: rbl_core::ExportMetadata { bit_depth: 16, hot_cue_auto_load: true, ..Default::default() },
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 fn set_tag_in(db: &Path, id: i64, name: &str) {
@@ -353,11 +417,15 @@ impl Rig {
     /// A synced stick whose catalog is `good`, and `bad`: the same catalog with
     /// a 110-unit tag only the stick holds.
     fn new() -> Self {
+        Self::shaped(SMALL)
+    }
+
+    fn shaped(shape: Shape) -> Self {
         let stick = common::stick();
         let source = tempfile::tempdir().unwrap();
-        let all = tracks(source.path());
+        let all = if shape.r1 { r1_tracks(source.path()) } else { tracks_with(source.path(), shape.analysis, shape.audio) };
         let mine = vec![rbl_export::SourceMyTag { id: 1, seq: 1, name: "Mine".into(), attribute: 0, parent: 0 }];
-        sync_with_tags(stick.path(), &all[..2], &mine, &mut Vec::new()).unwrap();
+        sync_shaped(stick.path(), &all[..2], &mine, shape.r1, &mut Vec::new()).unwrap();
         let good = std::fs::read(stick.path().join(CATALOG)).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let copy = scratch.path().join("exportLibrary.db");
@@ -366,7 +434,12 @@ impl Rig {
         assert!(!scratch.path().join("exportLibrary.db-wal").exists(), "the bad catalog must be one file");
         let bad = std::fs::read(&copy).unwrap();
         assert_ne!(good, bad);
-        Self { stick, _source: source, all, mine, good, bad }
+        Self { stick, _source: source, all, mine, good, bad, r1: shape.r1 }
+    }
+
+    /// A sync of `tracks` as this rig's stick is synced.
+    fn sync(&self, tracks: &[SourceTrack], stages: &mut Vec<&'static str>) -> rbl_export::Result<rbl_export::ExportReport> {
+        sync_shaped(self.root(), tracks, &self.mine, self.r1, stages)
     }
 
     fn root(&self) -> &Path { self.stick.path() }
@@ -414,7 +487,7 @@ impl Rig {
 
     fn assert_syncs_through(&self, what: &str) {
         let mut stages = Vec::new();
-        let report = sync_with_tags(self.root(), &self.all, &self.mine, &mut stages).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let report = self.sync(&self.all, &mut stages).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(report.verified, "{what}");
         assert!(!rbl_export::recovery_pending(self.root()), "{what}");
         assert!(!has_long_tag(&self.root().join(CATALOG)), "{what}: the overlong tag is on the stick");
@@ -424,7 +497,7 @@ impl Rig {
     fn assert_refused_by_sync(&self, what: &str) {
         let before = tree_of(self.root());
         let mut stages = Vec::new();
-        match sync_with_tags(self.root(), &self.all, &self.mine, &mut stages) {
+        match self.sync(&self.all, &mut stages) {
             Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("My Tag"), "{what}: {message}"),
             other => panic!("{what}: expected the My Tag refusal, got {other:?}"),
         }
@@ -538,57 +611,246 @@ fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// A lost image: recovery restores the previous file over a missing live one
-/// before it stops, so what it leaves is the previous catalog.
-/// The first exported `ANLZ*.DAT` on the stick, grown past the 4 MiB a copy
-/// might otherwise stand in for with zeros: a valid file with one more
-/// section the parser skips, its declared length corrected.
-fn grow_an_analysis_file(root: &Path) -> std::path::PathBuf {
-    let path = walk_files(&root.join("PIONEER/USBANLZ")).into_iter().find(|p| p.extension().is_some_and(|e| e == "DAT")).unwrap();
-    let mut bytes = std::fs::read(&path).unwrap();
+/// The size past which a copy once stood in for a file with zeros.
+const BIG: u64 = 4 << 20;
+
+/// `path` grown past 4 MiB and still a valid analysis file: one more section
+/// the parser skips, its declared length corrected. The same length of zeros
+/// does not parse.
+fn grow_an_analysis_file(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
     let extra = 5 << 20;
     bytes.extend_from_slice(b"PZZZ");
     bytes.extend_from_slice(&12_u32.to_be_bytes());
     bytes.extend_from_slice(&(12_u32 + extra).to_be_bytes());
-    bytes.resize(bytes.len() + extra as usize, 0);
+    bytes.extend((0..extra).map(|i| (i % 251) as u8 + 1));
     let total = bytes.len() as u32;
     bytes[8..12].copy_from_slice(&total.to_be_bytes());
-    std::fs::write(&path, &bytes).unwrap();
+    std::fs::write(path, &bytes).unwrap();
     assert!(rbl_anlz::parse(&bytes).is_ok(), "the grown file must be a valid analysis file");
     assert!(rbl_anlz::parse(&vec![0; bytes.len()]).is_err(), "a zero stand-in of the same length must not parse");
+    assert!(bytes.len() as u64 > BIG);
+}
+
+/// The first exported `ANLZ0000.<extension>` on the stick, grown past 4 MiB.
+fn grow_analysis(root: &Path, extension: &str) -> std::path::PathBuf {
+    let path = walk_files(&root.join("PIONEER/USBANLZ")).into_iter().find(|p| p.extension().is_some_and(|e| e == extension)).unwrap();
+    grow_an_analysis_file(&path);
+    path
+}
+
+/// A file the manifest hashes for the XDJ-R1 (`generation.r1_files`), grown
+/// past 4 MiB, with the manifest taking its new hash: a stick whose R1 set is
+/// intact, which `r1::verify` therefore accepts. With `only_hashed`, a large
+/// file that only the manifest names, which nothing but its hash would read.
+fn grow_an_r1_file(root: &Path, only_hashed: bool) -> std::path::PathBuf {
+    let manifest_path = Manifest::path(root);
+    let mut manifest: Manifest = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let files = &manifest.generation.as_ref().unwrap().r1_files;
+    assert!(!files.is_empty(), "the stick must carry the R1 files");
+    let key = if only_hashed {
+        "PIONEER/R1/artwork.jpg".to_owned()
+    } else {
+        files
+            .keys()
+            .find(|k| !rbl_export::cbm::FILES.iter().any(|f| k.ends_with(f)))
+            .unwrap_or_else(|| panic!("no hashed R1 file besides the Cbm set: {:?}", files.keys().collect::<Vec<_>>()))
+            .clone()
+    };
+    let path = root.join(&key);
+    if only_hashed {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, (0..(5 << 20)).map(|i| (i % 251) as u8 + 1).collect::<Vec<u8>>()).unwrap();
+    } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dat") || e.eq_ignore_ascii_case("ext") || e.eq_ignore_ascii_case("2ex")) {
+        grow_an_analysis_file(&path);
+    } else {
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend((0..(5 << 20)).map(|i| (i % 251) as u8 + 1));
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let generation = manifest.generation.as_mut().unwrap();
+    generation.r1_files.insert(key, blake3::hash(&std::fs::read(&path).unwrap()).to_hex().to_string());
+    let structure = rbl_export::incremental::manifest_structure(&manifest).unwrap();
+    manifest.generation.as_mut().unwrap().structure = structure;
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(Manifest::load(root).unwrap().generation.is_some(), "the manifest must still own its generation");
     path
 }
 
 /// A publication that finished and owes its verification, whose live catalog
 /// is the bad one over a good previous: verification passing finalizes the bad
-/// catalog, failing restores the good one. The verification parses every
-/// analysis file, so a valid file over 4 MiB must be read as it is, not as a
-/// zero-filled stand-in, or the dry run would see a failure the stick does not
-/// have and let the sync recover into a bad catalog.
-#[test]
-fn a_verification_owed_reads_a_large_analysis_file_as_it_is() {
-    let rig = Rig::new();
+/// catalog, failing restores the good one. The verification parses or hashes
+/// `file`, so it must be read as it is and not as a stand-in of the same
+/// length, or the dry run would see a failure the stick does not have and let
+/// the sync recover into a bad catalog.
+fn assert_an_owed_verification_reads(rig: &Rig, file: &Path, what: &str) {
     rig.live(&rig.bad);
     rig.journal(&[], &[(CATALOG, &rig.good)], &[".verification-required"]);
-    let analysis = grow_an_analysis_file(rig.root());
+    assert!(std::fs::metadata(file).unwrap().len() > BIG, "{what}");
     // Recovery verifies, finalizes the bad catalog: refused, nothing changed.
-    rig.assert_gate_matches_recovery("verification passes over a large analysis file, bad live", true);
-    rig.assert_refused_by_sync("verification passes over a large analysis file, bad live");
+    rig.assert_gate_matches_recovery(&format!("{what}: verification passes, bad live"), true);
+    rig.assert_refused_by_sync(&format!("{what}: verification passes, bad live"));
 
     // The same stick whose large file is genuinely damaged: verification
     // fails, the good previous catalog returns, nothing is refused.
-    let mut bytes = std::fs::read(&analysis).unwrap();
+    let original = std::fs::read(file).unwrap();
+    let mut bytes = original.clone();
     bytes[..4].copy_from_slice(b"XXXX");
-    std::fs::write(&analysis, bytes).unwrap();
-    rig.assert_gate_matches_recovery("verification fails over a damaged large analysis file", false);
+    std::fs::write(file, bytes).unwrap();
+    rig.assert_gate_matches_recovery(&format!("{what}: verification fails over the damaged file"), false);
     // The first sync's recovery reports the rollback it made (not a My Tag
     // refusal); the catalog it restored is the good one, and the next syncs.
-    let first = sync_with_tags(rig.root(), &rig.all, &rig.mine, &mut Vec::new());
-    assert!(matches!(&first, Err(e) if e.to_string().contains("did not verify")), "{first:?}");
-    assert!(!has_long_tag(&live_path(&rig)));
-    rig.assert_syncs_through("after the rollback of a damaged large analysis file");
+    let first = rig.sync(&rig.all, &mut Vec::new());
+    assert!(matches!(&first, Err(e) if e.to_string().contains("did not verify")), "{what}: {first:?}");
+    assert!(!has_long_tag(&live_path(rig)), "{what}");
+    // The rollback restores the catalogs, not the damaged file; a sync of an R1
+    // stick refuses a hashed file that changed, so put it back first.
+    std::fs::write(file, original).unwrap();
+    rig.assert_syncs_through(&format!("{what}: after the rollback"));
 }
 
+const ANALYSIS: Shape = Shape { analysis: &["DAT", "EXT", "2EX"], audio: 4096, r1: false };
+
+#[test]
+fn a_verification_owed_reads_a_large_dat_file_as_it_is() {
+    let rig = Rig::shaped(ANALYSIS);
+    let file = grow_analysis(rig.root(), "DAT");
+    assert_an_owed_verification_reads(&rig, &file, "DAT");
+}
+
+#[test]
+fn a_verification_owed_reads_a_large_ext_file_as_it_is() {
+    let rig = Rig::shaped(ANALYSIS);
+    let file = grow_analysis(rig.root(), "EXT");
+    assert_an_owed_verification_reads(&rig, &file, "EXT");
+}
+
+#[test]
+fn a_verification_owed_reads_a_large_2ex_file_as_it_is() {
+    let rig = Rig::shaped(ANALYSIS);
+    let file = grow_analysis(rig.root(), "2EX");
+    assert_an_owed_verification_reads(&rig, &file, "2EX");
+}
+
+/// The R1 set is content-hashed by the verification: a hashed file over 4 MiB
+/// whose bytes are not the manifest's fails it. One is an analysis file the
+/// catalog lists too; the other only the manifest names.
+#[test]
+fn a_verification_owed_hashes_a_large_r1_file_as_it_is() {
+    for only_hashed in [false, true] {
+        let rig = Rig::shaped(Shape { analysis: &[], audio: 0, r1: true });
+        let file = grow_an_r1_file(rig.root(), only_hashed);
+        assert!(rbl_export::verify(rig.root()).unwrap().is_ok(), "the grown R1 stick must verify");
+        assert_an_owed_verification_reads(&rig, &file, if only_hashed { "R1 file only the manifest names" } else { "R1 analysis file" });
+    }
+}
+
+/// Large audio is only looked for: it stays a hole in the copy, and the gate
+/// and recovery still agree, with the audio present and with it gone.
+#[test]
+fn large_audio_is_never_read_and_the_gate_still_matches_recovery() {
+    let rig = Rig::shaped(Shape { analysis: &["DAT", "EXT", "2EX"], audio: 5 << 20, r1: false });
+    let audio = walk_files(&rig.root().join("Contents"));
+    assert!(audio.iter().all(|p| std::fs::metadata(p).unwrap().len() > BIG));
+    rig.live(&rig.bad);
+    rig.journal(&[], &[(CATALOG, &rig.good)], &[".verification-required"]);
+    rig.assert_gate_matches_recovery("large audio present, verification passes", true);
+    rig.assert_refused_by_sync("large audio present, verification passes");
+    std::fs::remove_file(&audio[0]).unwrap();
+    rig.assert_gate_matches_recovery("large audio missing, verification fails", false);
+    let first = rig.sync(&rig.all, &mut Vec::new());
+    assert!(first.is_err(), "{first:?}");
+    assert!(!has_long_tag(&live_path(&rig)));
+}
+
+/// A journal with no record of what it published, and a malformed one, with a
+/// verification owed: recovery stops before it replays or verifies anything,
+/// so the catalog it leaves is the live one, bad or good, and the gate says so.
+#[test]
+fn a_missing_or_malformed_record_with_a_verification_owed_leaves_the_live_catalog() {
+    for (live_bad, refuses) in [(true, true), (false, false)] {
+        let rig = Rig::new();
+        rig.live(if live_bad { &rig.bad } else { &rig.good });
+        rig.journal(&[(CATALOG, &rig.good)], &[(CATALOG, &rig.good)], &[".verification-required"]);
+        std::fs::remove_file(rig.root().join(".rbxport-publication/publication.json")).unwrap();
+        rig.assert_gate_matches_recovery(&format!("owed verification, no record, live bad: {live_bad}"), refuses);
+        std::fs::write(rig.root().join(".rbxport-publication/publication.json"), b"[{\"path\":").unwrap();
+        rig.assert_gate_matches_recovery(&format!("owed verification, torn record, live bad: {live_bad}"), refuses);
+        // A readable record with a moves file that is not one: recovery stops
+        // on it before it publishes the staged image.
+        let entries = serde_json::json!([{"path": CATALOG, "present": true, "had_target": true, "exact": true}]);
+        std::fs::write(rig.root().join(".rbxport-publication/publication.json"), serde_json::to_vec(&entries).unwrap()).unwrap();
+        std::fs::write(rig.root().join(".rbxport-publication/.moves.json"), b"not json").unwrap();
+        rig.assert_gate_matches_recovery(&format!("owed verification, malformed moves, live bad: {live_bad}"), refuses);
+    }
+}
+
+/// A journal recorded in the older, non-exact spelling that lists a staged
+/// audio image and the catalog by names in decomposed (NFD) form: the stick
+/// keeps NFC names, and the copy the gate recovers must answer to both.
+#[test]
+fn a_journal_listing_decomposed_names_follows_recovery() {
+    use unicode_normalization::UnicodeNormalization;
+    let rig = Rig::shaped(Shape { analysis: &["DAT"], audio: 5 << 20, r1: false });
+    let audio = walk_files(&rig.root().join("Contents")).into_iter().next().unwrap();
+    let nfc = audio.strip_prefix(rig.root()).unwrap().to_str().unwrap().nfc().collect::<String>();
+    let nfd = nfc.nfd().collect::<String>();
+    assert!(nfc.contains('ä'), "{nfc}");
+    let entries = serde_json::json!([
+        {"path": nfd, "present": true, "had_target": true},
+        {"path": CATALOG, "present": true, "had_target": true},
+    ]);
+    let image = vec![9_u8; (BIG + 4096) as usize];
+    journal(rig.root(), entries, &[(&nfd, &image), (CATALOG, &rig.bad)], &[]);
+    rig.assert_gate_matches_recovery("decomposed names, bad staged catalog", true);
+    rig.assert_refused_by_sync("decomposed names, bad staged catalog");
+
+    let rig = Rig::shaped(Shape { analysis: &["DAT"], audio: 5 << 20, r1: false });
+    let entries = serde_json::json!([{"path": nfd, "present": true, "had_target": true}, {"path": CATALOG, "present": true, "had_target": true}]);
+    journal(rig.root(), entries, &[(&nfd, &image), (CATALOG, &rig.good)], &[]);
+    rig.assert_gate_matches_recovery("decomposed names, good staged catalog", false);
+}
+
+/// `verify` recovers before it reads, outside any sync, so it takes the same
+/// gate: a journal that would publish a My Tag exportExt.pdb cannot describe
+/// is refused with the stick untouched, a good one is recovered and verified,
+/// and a stick that merely holds such a tag, with nothing pending, verifies.
+#[test]
+fn verify_refuses_a_journal_that_would_publish_an_overlong_tag() {
+    let rig = Rig::new();
+    rig.journal(&[(CATALOG, &rig.bad)], &[], &[]);
+    let before = tree_of(rig.root());
+    match verify(rig.root()) {
+        Err(rbl_export::ExportError::Conflict(message)) => assert!(message.contains("My Tag") && message.contains("interrupted sync") && message.contains("changed nothing"), "{message}"),
+        other => panic!("verify must refuse the journal, got {other:?}"),
+    }
+    assert_eq!(tree_of(rig.root()), before, "tree and journal bytes");
+    assert!(rbl_export::recovery_pending(rig.root()));
+    // The sync refuses it too, the same way.
+    rig.assert_refused_by_sync("verify route, bad staged catalog");
+
+    // A verification owed over a good previous catalog, whose live one is bad.
+    let rig = Rig::new();
+    rig.live(&rig.bad);
+    rig.journal(&[], &[(CATALOG, &rig.good)], &[".verification-required"]);
+    let before = tree_of(rig.root());
+    assert!(matches!(verify(rig.root()), Err(rbl_export::ExportError::Conflict(m)) if m.contains("My Tag")));
+    assert_eq!(tree_of(rig.root()), before);
+
+    // A good staged catalog is recovered, then verified.
+    let rig = Rig::new();
+    rig.journal(&[(CATALOG, &rig.good)], &[], &[]);
+    assert!(verify(rig.root()).unwrap().is_ok());
+    assert!(!rbl_export::recovery_pending(rig.root()));
+
+    // Nothing pending: the tag on the stick does not stop a read-back.
+    let rig = Rig::new();
+    rig.live(&rig.bad);
+    assert!(verify(rig.root()).unwrap().is_ok());
+}
+
+/// A lost image: recovery restores the previous file over a missing live one
+/// before it stops, so what it leaves is the previous catalog.
 #[test]
 fn a_missing_staged_image_is_judged_by_what_recovery_restores() {
     let rig = Rig::new();

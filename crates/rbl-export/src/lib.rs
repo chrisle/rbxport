@@ -1504,6 +1504,12 @@ pub fn check_my_tags_before_recovery(
 ) -> Result<()> {
     if let Some(volume) = bound { volume.check(destination)?; }
     ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
+    check_settled_my_tags(destination, my_tags)
+}
+
+/// The part of [`check_my_tags_before_recovery`] that reads the stick: the
+/// catalog recovery would leave, merged with `my_tags`, must be describable.
+fn check_settled_my_tags(destination: &Path, my_tags: &[SourceMyTag]) -> Result<()> {
     let pending = destination.join(PUBLICATION).symlink_metadata().is_ok();
     let device = recovery_dry_run::settled_my_tags(destination).map_err(|error| {
         ExportError::Conflict(format!(
@@ -1513,13 +1519,14 @@ pub fn check_my_tags_before_recovery(
     })?;
     let Some(device) = device else { return Ok(()); };
     let merged = snapshot::merge_my_tags(&device, my_tags);
+    // `check_merged` already says that nothing on the USB was changed.
     ext_pdb::check_merged(&merged, my_tags).map_err(|message| {
         let pending = if pending {
             " An interrupted sync is still waiting on this USB and would leave this tag in the catalog, so it was not settled and stays exactly as it was. Once the tag is shortened or deleted, the next sync recovers it first as usual."
         } else {
             ""
         };
-        ExportError::Conflict(format!("{message} This sync changed nothing on the USB.{pending}"))
+        ExportError::Conflict(format!("{message}{pending}"))
     })
 }
 
@@ -3708,6 +3715,14 @@ pub fn is_usb_media_io(error: &std::io::Error) -> bool {
 /// same way a player would and confirms the tracks and playlists survived.
 pub use verification::VerifyReport;
 pub fn verify(destination: &Path) -> Result<VerifyReport> {
+    // Recovery publishes whatever catalog an interrupted sync staged, so a
+    // journal that would leave a My Tag exportExt.pdb cannot describe is
+    // refused here exactly as the sync refuses it, before anything is
+    // recovered. Only a stick with a journal is looked at: a stick that merely
+    // holds such a tag verifies as it always did.
+    if destination.join(PUBLICATION).symlink_metadata().is_ok() {
+        check_settled_my_tags(destination, &[])?;
+    }
     recover(destination)?;
     verification::verify(destination)
 }
