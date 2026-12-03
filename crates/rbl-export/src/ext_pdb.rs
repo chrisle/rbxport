@@ -200,24 +200,57 @@ fn song_tag_row(track: u32, tag_id: u32) -> Vec<u8> {
     row
 }
 
+/// The longest My Tag name a row can describe: its text ends at a byte
+/// offset that must be at most 255. ASCII up to 125 bytes is stored short;
+/// anything else is UTF-16, which fits up to 109 units.
+const MAX_ASCII: usize = 125;
+const MAX_UTF16_UNITS: usize = 109;
+
 /// Refuses a My Tag whose name the row cannot describe: it records where the
 /// name starts and ends in one byte each, so the end must be at most 255.
 /// Written as 0 instead, the player would read the tag's name from nowhere.
+/// This checks the tags the caller passes, before anything on the USB is
+/// touched.
 ///
 /// # Errors
 /// The message names the first tag too long for its row.
 pub fn check(my_tags: &[SourceMyTag]) -> Result<(), String> {
-    for tag in my_tags {
-        let (_, end, _) = tag_offsets(tag);
-        if end > usize::from(u8::MAX) {
-            let start: String = tag.name.chars().take(40).collect();
-            return Err(format!(
-                "The My Tag '{start}…' has a name too long for exportExt.pdb ({} characters). Shorten it in rekordbox or RBXport and sync again; the USB was left as it was.",
-                tag.name.chars().count()
-            ));
-        }
+    match my_tags.iter().find(|tag| !fits(tag)) {
+        None => Ok(()),
+        Some(tag) => Err(format!(
+            "{} Shorten it in rekordbox or RBXport and sync again; the USB was left as it was.",
+            describe(tag)
+        )),
     }
-    Ok(())
+}
+
+/// The same check for the tags a sync will write: the library's merged with
+/// the ones already on the USB. A tag whose id is in `library` was checked by
+/// [`check`]; one that is not came from the USB itself.
+///
+/// # Errors
+/// The message names the first tag too long for its row and where to fix it.
+pub fn check_merged(merged: &[SourceMyTag], library: &[SourceMyTag]) -> Result<(), String> {
+    let Some(tag) = merged.iter().find(|tag| !fits(tag)) else { return Ok(()); };
+    let fix = if library.iter().any(|l| l.id == tag.id) {
+        "Shorten it in rekordbox or RBXport"
+    } else {
+        "It is already on the USB: shorten or delete it in rekordbox or on the player"
+    };
+    Err(format!("{} {fix} and sync again; the USB was left as it was.", describe(tag)))
+}
+
+fn fits(tag: &SourceMyTag) -> bool {
+    u8::try_from(tag_offsets(tag).1).is_ok()
+}
+
+fn describe(tag: &SourceMyTag) -> String {
+    let start: String = tag.name.chars().take(40).collect();
+    let ellipsis = if start.len() < tag.name.len() { "…" } else { "" };
+    format!(
+        "The My Tag '{start}{ellipsis}' has a name too long for exportExt.pdb ({} UTF-16 units; at most {MAX_ASCII} for plain ASCII, {MAX_UTF16_UNITS} otherwise).",
+        tag.name.encode_utf16().count()
+    )
 }
 
 /// Where a tag's encoded name starts and ends in its row.
@@ -270,6 +303,26 @@ mod tests {
         SourceMyTag { id, seq, name: name.to_owned(), attribute, parent }
     }
 
+    /// `tag_row` as it was before names were checked: offsets that do not fit
+    /// a byte became 0.
+    fn unchecked_tag_row(tag: &SourceMyTag) -> Vec<u8> {
+        let category = tag.attribute == 1;
+        let (name_at, end, name) = tag_offsets(tag);
+        let len = (0x20 + name.len() + 8).div_ceil(4) * 4;
+        let mut row = vec![0_u8; len.max(end + 1)];
+        row[0..2].copy_from_slice(&0x0680_u16.to_le_bytes());
+        row[0x0c..0x10].copy_from_slice(&u32::try_from(if category { 0 } else { tag.parent }).unwrap_or(0).to_le_bytes());
+        row[0x10..0x14].copy_from_slice(&tag.seq.saturating_sub(1).to_le_bytes());
+        row[0x14..0x18].copy_from_slice(&u32::try_from(tag.id).unwrap_or(0).to_le_bytes());
+        row[0x1b] = u8::from(category);
+        row[0x1c] = 0x03;
+        row[0x1d] = u8::try_from(name_at).unwrap_or(0);
+        row[0x1e] = u8::try_from(end).unwrap_or(0);
+        row[name_at..end].copy_from_slice(&name);
+        row[end] = 0x03;
+        row
+    }
+
     #[test]
     fn a_name_whose_offsets_do_not_fit_a_byte_is_refused_not_zeroed() {
         // The row names where its text starts and ends in single bytes, so a
@@ -278,11 +331,88 @@ mod tests {
         assert!(check(&[tag(1, 1, &"a".repeat(125), 0, 0)]).is_ok());
         let long = "é".repeat(110);
         let refused = check(&[tag(1, 1, "Fine", 0, 0), tag(2, 2, &long, 0, 0)]).unwrap_err();
-        assert!(refused.contains("é"), "{refused}");
+        assert!(refused.contains("é") && refused.contains("110 UTF-16 units"), "{refused}");
         assert!(check(&[tag(3, 1, &"a".repeat(126), 0, 0)]).is_err());
         // The longest accepted name is described by real offsets.
         let row = tag_row(&tag(1, 1, &"é".repeat(109), 0, 0));
         assert_eq!(usize::from(row[0x1e]), 0x20 + 4 + 2 * 109);
+
+        // Before the check, the same tag was written with both offsets 0.
+        let old = unchecked_tag_row(&tag(2, 2, &long, 0, 0));
+        assert_eq!((old[0x1d], old[0x1e]), (0x20, 0), "the end offset was silently zeroed");
+        let old = unchecked_tag_row(&tag(3, 1, &"a".repeat(126), 0, 0));
+        assert_eq!(old[0x1e], 0);
+    }
+
+    #[test]
+    fn the_limit_counts_utf16_units_not_characters() {
+        // U+1F600 is one character and two UTF-16 units.
+        let fits = "😀".repeat(54); // 108 units
+        let over = "😀".repeat(55); // 110 units, 55 characters
+        assert!(check(&[tag(1, 1, &fits, 0, 0)]).is_ok());
+        let refused = check(&[tag(1, 1, &over, 0, 0)]).unwrap_err();
+        assert!(refused.contains("110 UTF-16 units") && !refused.contains("(55 "), "{refused}");
+        // 54 pairs plus one BMP character is exactly 109 units.
+        assert!(check(&[tag(1, 1, &format!("{fits}é"), 0, 0)]).is_ok());
+        assert!(check(&[tag(1, 1, &format!("{fits}éé"), 0, 0)]).is_err());
+        // A combining mark is its own unit: 'e' + U+0301 is two.
+        assert!(check(&[tag(1, 1, &"e\u{301}".repeat(54), 0, 0)]).is_ok());
+        assert!(check(&[tag(1, 1, &"e\u{301}".repeat(55), 0, 0)]).is_err());
+        // A name of 110 characters that would fit as ASCII still does not once one is not.
+        assert!(check(&[tag(1, 1, &format!("{}é", "a".repeat(108)), 0, 0)]).is_ok());
+        assert!(check(&[tag(1, 1, &format!("{}é", "a".repeat(109)), 0, 0)]).is_err());
+    }
+
+    #[test]
+    fn empty_and_nul_names_are_ordinary_lengths() {
+        for name in ["", "\0", "a\0b", "\0".repeat(125).as_str()] {
+            assert!(check(&[tag(1, 1, name, 0, 0)]).is_ok(), "{name:?}");
+        }
+        // NUL is ASCII, so 126 of them take the UTF-16 form and are too long.
+        assert!(check(&[tag(1, 1, &"\0".repeat(126), 0, 0)]).is_err());
+        assert!(check(&[tag(1, 1, &format!("{}\0", "é".repeat(109)), 0, 0)]).is_err());
+        let empty = tag_row(&tag(1, 1, "", 0, 0));
+        assert_eq!((empty[0x1d], empty[0x1e]), (0x1f, 0x1f + 1));
+    }
+
+    #[test]
+    fn a_long_name_is_cut_on_a_character_with_an_ellipsis_only_when_cut() {
+        let short = check(&[tag(1, 1, &"é".repeat(110), 0, 0)]).unwrap_err();
+        assert!(short.contains(&format!("'{}…'", "é".repeat(40))), "{short}");
+        // 126 ASCII characters; the name shown is the first 40, never split.
+        let ascii = check(&[tag(1, 1, &"a".repeat(126), 0, 0)]).unwrap_err();
+        assert!(ascii.contains(&format!("'{}…'", "a".repeat(40))), "{ascii}");
+    }
+
+    #[test]
+    fn names_that_fit_serialize_exactly_as_before() {
+        let names = [
+            String::new(), "Lexicon Tags".to_owned(), "\0".to_owned(), "a".repeat(125), "é".repeat(109),
+            "😀".repeat(54), format!("{}é", "😀".repeat(54)), "e\u{301}".repeat(54), "a".repeat(108) + "é",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            for attribute in [0, 1] {
+                let tag = tag(u64::try_from(index).unwrap() + 1, 1, name, attribute, 7);
+                assert!(check(std::slice::from_ref(&tag)).is_ok(), "{name:?}");
+                assert_eq!(tag_row(&tag), unchecked_tag_row(&tag), "{name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_already_on_the_stick_gets_its_own_remediation() {
+        let long = tag(5, 1, &"é".repeat(110), 0, 0);
+        let library = [tag(1, 1, "Mine", 0, 0)];
+        let merged = [library[0].clone(), long.clone()];
+        let stick = check_merged(&merged, &library).unwrap_err();
+        assert!(stick.contains("already on the USB") && stick.contains("left as it was"), "{stick}");
+        // The same id in the library is the library's to shorten.
+        let mine = check_merged(&[long.clone()], std::slice::from_ref(&long)).unwrap_err();
+        assert!(!mine.contains("already on the USB") && mine.contains("RBXport"), "{mine}");
+        // Renaming the library's copy replaces the stick's: the merge uses it.
+        let renamed = [tag(5, 1, "Short", 0, 0)];
+        let merged = crate::snapshot::merge_my_tags(std::slice::from_ref(&long), &renamed);
+        assert!(check_merged(&merged, &renamed).is_ok());
     }
 
     #[test]

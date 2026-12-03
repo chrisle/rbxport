@@ -1489,6 +1489,10 @@ fn export_cancellable_inner(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExportReport> {
     if cancelled() { return Err(ExportError::Cancelled); }
+    // First, before a directory, recovery, lock, progress report or copy: a
+    // My Tag name exportExt.pdb cannot describe stops the sync with the USB as
+    // it was.
+    ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
     incremental::reset_metrics();
     let _inspection = incremental::Inspection::new();
     let started = std::time::Instant::now();
@@ -1597,6 +1601,9 @@ fn export_cancellable_inner(
         previous.as_ref().and_then(|m| m.baseline.clone()).map_or_else(|| snapshot::Snapshot::read(destination), Ok)?
     } else if previous.is_none() { snapshot::Snapshot::read_for_first_sync(destination, db_id)? }
     else { snapshot::Snapshot::read(destination)? };
+    // The stick's own tags join the library's in the catalog this sync writes;
+    // say so now if one cannot be described, before anything is staged.
+    ext_pdb::check_merged(&snapshot::merge_my_tags(&before.my_tags, my_tags), my_tags).map_err(ExportError::Conflict)?;
     let history_source = history_epoch.as_ref().and_then(|_| {
         if generation_matches || before.history.is_empty() { return None; }
         let image = history_witness::CatalogImage::from_signatures(root_name, &database_signatures)?;
@@ -2517,8 +2524,6 @@ fn export_cancellable_inner(
             row.len()
         )));
     }
-
-    ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
 
     progress(&ExportProgress { stage: "database", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     incremental::count(true, false, false);
@@ -4433,19 +4438,76 @@ mod tests {
         }
     }
 
+    /// Every path under `root` with its kind and bytes, so a refused sync can
+    /// be shown to have left the tree exactly as it was.
+    fn tree_of(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(root).unwrap().to_owned();
+                if path.is_dir() {
+                    out.insert(relative, None);
+                    walk(root, &path, out);
+                } else {
+                    out.insert(relative, Some(std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
     #[test]
-    fn a_my_tag_name_too_long_for_its_row_stops_the_sync_and_leaves_the_stick() {
-        use super::{create_library, export_with_options, ExportOptions, ExportError, SourceMyTag};
+    fn a_my_tag_name_too_long_for_its_row_stops_the_sync_before_it_touches_the_stick() {
+        use super::{create_library, export_with_options, ExportError, ExportOptions, SourceMyTag, SourceTrack, SyncSource};
 
         let tags = [SourceMyTag { id: 1, seq: 1, name: "é".repeat(110), attribute: 0, parent: 0 }];
+        let source = tempfile::tempdir().unwrap();
+        let track = SourceTrack { id: 1, title: "Song".into(), source_path: source.path().join("song.mp3"), ..Default::default() };
+        std::fs::write(&track.source_path, b"test track").unwrap();
+        fn refused<T: std::fmt::Debug>(result: Result<T>) -> String {
+            match result {
+                Err(ExportError::Conflict(message)) => message,
+                other => panic!("expected a My Tag conflict, got {other:?}"),
+            }
+        }
+
+        // A stick with something of its own on it, and never synced.
         let device = tempfile::tempdir().unwrap();
         let root = device.path();
-        let blank = create_library(root, None, &tags, None);
-        assert!(matches!(blank, Err(ExportError::Conflict(ref m)) if m.contains("My Tag")), "{blank:?}");
-        let synced = export_with_options(root, &[], &[], &tags, &ExportOptions::default(), &mut |_| {});
-        assert!(matches!(synced, Err(ExportError::Conflict(ref m)) if m.contains("My Tag")), "{synced:?}");
-        assert!(!root.join("PIONEER/rekordbox/exportExt.pdb").exists());
-        assert!(!root.join("PIONEER/rekordbox/export.pdb").exists());
+        std::fs::create_dir(root.join("Notes")).unwrap();
+        std::fs::write(root.join("Notes/keep.txt"), b"mine").unwrap();
+        std::fs::create_dir(root.join("Empty")).unwrap();
+        let untouched = tree_of(root);
+        let mut stages = Vec::new();
+        let sync = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        let message = refused(export_with_options(root, std::slice::from_ref(&track), &[], &tags, &options, &mut |p| stages.push(p.stage)));
+        assert!(message.contains("My Tag") && message.contains("110 UTF-16 units") && message.contains("left as it was"), "{message}");
+        assert!(stages.is_empty(), "no stage is reported: {stages:?}");
+        assert_eq!(tree_of(root), untouched, "no directory, lock, stage, copy or catalog appears");
+        let message = refused(create_library(root, None, &tags, None));
+        assert!(message.contains("My Tag"), "{message}");
+        assert_eq!(tree_of(root), untouched, "a blank stick is refused before it is touched too");
+
+        // A stick that already holds a synced library and its track.
+        let device = tempfile::tempdir().unwrap();
+        let root = device.path();
+        let good = [SourceMyTag { id: 1, seq: 1, name: "Fine".into(), attribute: 0, parent: 0 }];
+        assert!(export_with_options(root, std::slice::from_ref(&track), &[], &good, &options, &mut |_| {}).unwrap().verified);
+        let second = SourceTrack { id: 2, title: "Other".into(), source_path: source.path().join("other.mp3"), ..Default::default() };
+        std::fs::write(&second.source_path, b"another track").unwrap();
+        let synced = tree_of(root);
+        let mut stages = Vec::new();
+        let both = [track.clone(), second];
+        let message = refused(export_with_options(root, &both, &[], &tags, &options, &mut |p| stages.push(p.stage)));
+        assert!(message.contains("My Tag"), "{message}");
+        assert!(stages.is_empty(), "{stages:?}");
+        assert_eq!(tree_of(root), synced);
+        // Renaming the tag is the way out.
+        let renamed = [SourceMyTag { name: "é".repeat(109), ..tags[0].clone() }];
+        assert!(export_with_options(root, &both, &[], &renamed, &options, &mut |_| {}).unwrap().verified);
     }
 
     #[test]
