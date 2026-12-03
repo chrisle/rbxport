@@ -360,6 +360,10 @@ fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path,
     let one_path = export.join("rekordbox/exportLibrary.db");
     let one = if !history_only && one_path.exists() { Some(rbl_onelibrary::ExportLibrary::open_read_only(&one_path).map_err(err)?) } else { None };
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
+    // No id would match the stick's rows and manifest that carry none (#774).
+    if db_id == 0 {
+        return Err(AppError::new(ErrorKind::Conflict, "This library has no id, so nothing on a USB can be matched to it."));
+    }
     // USB id -> master id, analysis path. masterDbId prevents importing another library's ids.
     let mut tracks: HashMap<u32, (String, String)> = HashMap::new();
     if let Some(db) = &one {

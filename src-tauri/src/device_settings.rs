@@ -397,7 +397,12 @@ pub async fn ensure_device_library(
                 let conn = db.connection();
                 Ok((rbl_db::export_info::my_tags(conn)?, rbl_db::export_info::db_id(conn)?, rbl_db::export_info::cloud_db_id(conn)?))
             })
-            .unwrap_or_default();
+            .or_else(|error| match error {
+                // A library id that is present but unreadable must not become
+                // "no id" on a stick it would then own (#774).
+                rbl_db::DbError::Schema(reason) => Err(AppError::new(ErrorKind::Conflict, reason)),
+                _ => Ok(Default::default()),
+            })?;
         let my_tags: Vec<rbl_export::SourceMyTag> = my_tags.iter().map(crate::commands::source_my_tag).collect();
         let sync = rbl_export::SyncSource { db_id, tree: Vec::new(), automatic: false, cloud_db_id };
         let preferred_root = rbl_devices::list()

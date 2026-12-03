@@ -1354,9 +1354,16 @@ pub async fn export_playlist<R: tauri::Runtime>(
 /// itself accepts it. Folders, playlists since deleted from the library, and
 /// the stick's own playlists (made on a player or by rekordbox) are left
 /// out: an export with `keep_unlisted` keeps them as the stick has them.
-fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> (Vec<String>, bool) {
-    let Some(manifest) = rbl_export::Manifest::load(stick) else { return (Vec::new(), false) };
-    let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap_or(0);
+///
+/// A library whose id cannot be read is an error, and one with no id owns
+/// nothing: reading either as 0 would match a legacy manifest (`db_id` 0) or
+/// a stick of another library whose id was also damaged (#774).
+fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> AppResult<(Vec<String>, bool)> {
+    let Some(manifest) = rbl_export::Manifest::load(stick) else { return Ok((Vec::new(), false)) };
+    let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
+    if db_id == 0 {
+        return Ok((Vec::new(), false));
+    }
     let record = if manifest.db_id == 0 {
         rbl_export::sync_record::read_for_owner(stick, db_id)
     } else {
@@ -1365,7 +1372,7 @@ fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::pa
     let ours = manifest.db_id == db_id
         || (manifest.db_id == 0 && record.is_some());
     if !ours {
-        return (Vec::new(), false);
+        return Ok((Vec::new(), false));
     }
     let playlists = library.playlists();
     let held = manifest
@@ -1374,7 +1381,7 @@ fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::pa
         .filter(|p| !p.folder && !p.device_only && p.library_id != 0 && playlists.index_of(p.library_id).is_some())
         .map(|p| p.library_id.to_string())
         .collect();
-    (held, record.is_some_and(|r| r.automatic))
+    Ok((held, record.is_some_and(|r| r.automatic)))
 }
 
 /// What Export Playlist / Export Folder writes to `stick`: what it already
@@ -1393,7 +1400,7 @@ fn playlist_export_selection(
     delete_unlisted_music: bool,
 ) -> AppResult<ExportSelection> {
     check_reserved_stick(volume, stick)?;
-    let (mut playlists, automatic) = held_on_stick(state, library, stick);
+    let (mut playlists, automatic) = held_on_stick(state, library, stick)?;
     if !playlists.iter().any(|id| id == chosen) {
         playlists.push(chosen.to_owned());
     }
@@ -1740,10 +1747,13 @@ fn track_export_selection(
     tracks: &[String],
 ) -> AppResult<ExportSelection> {
     check_reserved_stick(volume, stick)?;
-    let (playlists, automatic) = held_on_stick(state, library, stick);
+    let (playlists, automatic) = held_on_stick(state, library, stick)?;
     // Another library's record names its own content IDs, as in `held_on_stick`.
-    let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap_or(0);
+    // An unreadable id is an error and no id owns nothing, never 0 matching a
+    // legacy manifest's 0 (#774).
+    let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
     let mut loose = rbl_export::Manifest::load(stick)
+        .filter(|_| db_id != 0)
         .and_then(|mut manifest| {
             manifest.verify_legacy_owner(stick, db_id);
             (manifest.db_id == db_id).then_some(manifest.loose)
@@ -1784,7 +1794,7 @@ pub async fn device_sync_state(state: State<'_, Arc<AppState>>, path: String) ->
         let record = rbl_export::sync_record::read(mount);
         // Only read when there is a record to match it against.
         let db_id = if record.is_some() {
-            state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap_or(0)
+            state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?
         } else {
             0
         };
@@ -2024,6 +2034,11 @@ impl ExportSelection {
                 ))
             })
             .map_err(write_error)?;
+        // A library with no id cannot own a stick: a sync would record 0, which
+        // every ownership match reads as a legacy or unowned stick (#774).
+        if db_id == 0 {
+            return Err(AppError::new(ErrorKind::Conflict, "This library has no id, so it cannot be synced to a USB. Open it in rekordbox once, then try again."));
+        }
         // The whole tree goes along; the record keeps the ticked playlists
         // and the folders above them.
         let tree = {
@@ -6300,7 +6315,7 @@ mod tests {
         manifest.save(&stick).unwrap();
 
         let library = state.library().unwrap();
-        assert_eq!(super::held_on_stick(&state, &library, &stick).0, std::slice::from_ref(&a));
+        assert_eq!(super::held_on_stick(&state, &library, &stick).unwrap().0, std::slice::from_ref(&a));
         let plus_record = stick.join("PIONEER/rekordbox/playlists3Plus.sync");
         let saved = std::fs::read(&plus_record).unwrap();
         let foreign = rbl_export::SyncSource { db_id: if owner == 1 { 2 } else { 1 }, ..Default::default() };
@@ -6308,11 +6323,93 @@ mod tests {
             &plus_record,
             rbl_export::sync_record::render(&foreign, &[], 0, &std::collections::BTreeMap::new()),
         ).unwrap();
-        assert_eq!(super::held_on_stick(&state, &library, &stick), (Vec::new(), false));
+        assert_eq!(super::held_on_stick(&state, &library, &stick).unwrap(), (Vec::new(), false));
         std::fs::write(&plus_record, saved).unwrap();
 
         export_playlist_to(&state, &location, &stick, &b);
         assert_eq!(on_stick(&stick), [(a, false), (b, false)]);
+    }
+
+    fn set_library_id(location: &rbl_db::LibraryLocation, stored: &str) {
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        db.connection().execute_batch(&format!("UPDATE djmdProperty SET DBID = {stored}")).unwrap();
+    }
+
+    /// #774: a library id a tool stored as a blob, or as text with stray
+    /// whitespace or a `.0`, is still the library's id: sticks it synced stay
+    /// its own, whatever the class, and the id on the stick is the number.
+    #[test]
+    fn a_library_id_in_any_legitimate_encoding_still_owns_its_sticks() {
+        for stored in ["x'31303030303030303031'", "' 1000000001\n'", "'1000000001.0'", "1000000001", "1000000001.0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+            let stick = stick_dir.path();
+            let (a, b) = (rbl_db::fixture::playlist_id(0), rbl_db::fixture::playlist_id(1));
+            set_library_id(&location, stored);
+            export_playlist_to(&state, &location, stick, &a);
+            assert_eq!(rbl_export::Manifest::load(stick).unwrap().db_id, 1_000_000_001, "{stored}");
+            assert_eq!(rbl_export::sync_record::read(stick).unwrap().db_id, 1_000_000_001, "{stored}");
+            let library = state.library().unwrap();
+            assert_eq!(super::held_on_stick(&state, &library, stick).unwrap().0, std::slice::from_ref(&a), "{stored}");
+            export_playlist_to(&state, &location, stick, &b);
+            assert_eq!(on_stick(stick), [(a, false), (b, false)], "{stored}");
+        }
+    }
+
+    /// #774: a stored id that is present but not a positive whole number is
+    /// refused by every selection, never read as 0, which a legacy manifest
+    /// (`db_id` 0) or another library with a damaged id would match. Nothing
+    /// is written to the stick.
+    #[test]
+    fn a_corrupt_library_id_refuses_every_selection_and_owns_no_stick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path();
+        let (a, b) = (rbl_db::fixture::playlist_id(0), rbl_db::fixture::playlist_id(1));
+        export_playlist_to(&state, &location, stick, &a);
+        // A stick an older rbxport wrote: manifest owner 0, record from this library.
+        let mut manifest = rbl_export::Manifest::load(stick).unwrap();
+        manifest.db_id = 0;
+        manifest.save(stick).unwrap();
+        let before = std::fs::read(stick.join("PIONEER/rekordbox/export.pdb")).unwrap();
+        let library = state.library().unwrap();
+        let share = &location.share_root;
+        for stored in ["'abc'", "x'fffe'", "x''", "'  '", "'-5'", "-5", "'12.5'", "12.5", "'0'", "0", "'99999999999999999999999'", "9.3e18"] {
+            set_library_id(&location, stored);
+            let tag = format!("DBID {stored}");
+            assert!(super::held_on_stick(&state, &library, stick).is_err(), "{tag}");
+            assert!(super::playlist_export_selection(&state, &library, share, stick, &b, false).is_err(), "{tag}");
+            assert!(super::track_export_selection(&state, &library, share, stick, &[rbl_db::fixture::track_id(0)]).is_err(), "{tag}");
+            assert!(super::ExportSelection::from_playlists(&state, &library, share, std::slice::from_ref(&b), false).is_err(), "{tag}");
+        }
+        let after = rbl_export::Manifest::load(stick).unwrap();
+        assert_eq!(after.db_id, 0, "a refused selection leaves the stick's owner as it was");
+        assert_eq!(std::fs::read(stick.join("PIONEER/rekordbox/export.pdb")).unwrap(), before);
+    }
+
+    /// A library with no id (no row, or NULL) is not an error to read but
+    /// owns nothing and cannot be synced, so it cannot take over a legacy
+    /// stick whose manifest owner is also 0.
+    #[test]
+    fn a_library_with_no_id_owns_no_legacy_stick_and_cannot_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path();
+        let (a, b) = (rbl_db::fixture::playlist_id(0), rbl_db::fixture::playlist_id(1));
+        export_playlist_to(&state, &location, stick, &a);
+        let mut manifest = rbl_export::Manifest::load(stick).unwrap();
+        manifest.db_id = 0;
+        manifest.save(stick).unwrap();
+        let library = state.library().unwrap();
+        for clear in ["UPDATE djmdProperty SET DBID = NULL", "DELETE FROM djmdProperty"] {
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+            db.connection().execute_batch(clear).unwrap();
+            drop(db);
+            assert_eq!(super::held_on_stick(&state, &library, stick).unwrap(), (Vec::new(), false), "{clear}");
+            assert!(super::playlist_export_selection(&state, &library, &location.share_root, stick, &b, false).is_err(), "{clear}");
+            assert!(super::track_export_selection(&state, &library, &location.share_root, stick, &[rbl_db::fixture::track_id(0)]).is_err(), "{clear}");
+        }
+        assert_eq!(rbl_export::Manifest::load(stick).unwrap().db_id, 0);
     }
 
     /// Export Track carries the stick's loose tracks only from this library's
