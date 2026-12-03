@@ -24,7 +24,11 @@ AAC file starts a whole priming late (1,024 samples from ffmpeg's encoder,
   priming and `segment_duration` the valid length. `segment_duration` is in
   the movie timescale (`mvhd`), `media_time` in the media timescale (`mdhd`);
   both are converted to sample frames, so a timescale that is not the sample
-  rate is handled.
+  rate is handled. The empty edit is a delay before the audio, so it is used
+  only when it is no longer than the `mdhd` media duration; a longer one (or
+  one with no media duration to compare with) is a damaged or hostile list
+  and the whole edit list is ignored. The stream hands out accepted silence in
+  chunks of at most `rbl_audio::SILENCE_CHUNK` frames, never in one buffer.
 - `iTunSMPB` (`delay`, `padding`, `length`), only when there is no usable
   edit list.
 - No edit list and no `iTunSMPB`: nothing is trimmed, as before. More than one
