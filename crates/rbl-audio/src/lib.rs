@@ -115,6 +115,10 @@ pub struct MonoStream {
     expected: Option<u64>,
 }
 
+/// The most frames of opening silence [`MonoStream`] hands out in one chunk:
+/// about a second and a half at 44.1 kHz, a few packets' worth.
+pub const SILENCE_CHUNK: usize = 1 << 16;
+
 /// Where a file's timeline starts and ends against the frames symphonia
 /// decodes from it, in source-rate frames. Every time analysis writes (beats,
 /// cues, waveform columns) and every time read back for audio is on this
@@ -249,12 +253,14 @@ impl MonoStream {
     /// discarding what came before it.
     pub fn next_chunk(&mut self) -> Option<&[f32]> {
         if self.silence > 0 {
-            let lead = usize::try_from(self.silence).unwrap_or(0);
+            // At most `SILENCE_CHUNK` frames at a time, so the opening silence
+            // never needs a buffer as long as the silence itself.
+            let lead = usize::try_from(self.silence.min(SILENCE_CHUNK as u64)).unwrap_or(SILENCE_CHUNK);
             self.mono.clear();
             self.mono.resize(lead, 0.0);
             self.stereo.clear();
             self.stereo.resize(lead, [0, 0]);
-            self.silence = 0;
+            self.silence -= lead as u64;
             return Some(&self.mono);
         }
         loop {

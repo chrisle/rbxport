@@ -169,3 +169,68 @@ fn a_range_around_the_first_burst_finds_it_where_the_analysis_does() {
     // 0.05 s into a range that opens at 0.45 s.
     assert!(((RATE / 20) as usize..=(RATE / 20) as usize + 3).contains(&first), "{first}");
 }
+
+/// The empty-edit fixture with its first `elst` duration (the leading empty
+/// edit, in movie ticks) and its `mdhd` duration (media ticks) rewritten; both
+/// timescales are 22,050, so ticks are frames.
+fn with_edit_and_media(silence: u32, media: u32) -> PathBuf {
+    let mut bytes = std::fs::read(fixture("clicks-22k-aac-empty-edit.m4a")).unwrap();
+    let elst = bytes.windows(4).position(|w| w == b"elst").unwrap();
+    assert_eq!(i32::from_be_bytes(bytes[elst + 16..elst + 20].try_into().unwrap()), -1, "the empty edit is first");
+    bytes[elst + 12..elst + 16].copy_from_slice(&silence.to_be_bytes());
+    let mdhd = bytes.windows(4).position(|w| w == b"mdhd").unwrap();
+    bytes[mdhd + 20..mdhd + 24].copy_from_slice(&media.to_be_bytes());
+    let dir = std::env::temp_dir().join(format!("rbxport-hostile-elst-{}-{silence}-{media}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hostile.m4a");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// Drains the stream, returning its longest chunk and every frame it handed out.
+fn drain(path: &Path) -> (usize, u64) {
+    let mut stream = rbl_audio::MonoStream::open(path).unwrap();
+    let (mut longest, mut total) = (0, 0u64);
+    while let Some(chunk) = stream.next_chunk() {
+        longest = longest.max(chunk.len());
+        total += chunk.len() as u64;
+    }
+    (longest, total)
+}
+
+#[test]
+fn a_hostile_leading_empty_edit_is_ignored_not_allocated() {
+    // 0xFFFFFFF0 frames would be ~17 GB of f32 plus ~17 GB of i16 stereo in one
+    // `resize` before the fix; 0x08000000 was a 1 GB first chunk. The media is 2 s.
+    for silence in [0x0800_0000, 0xFFFF_FFF0, u32::MAX] {
+        let path = with_edit_and_media(silence, 46_080);
+        let stream = rbl_audio::MonoStream::open(&path).unwrap();
+        assert!(stream.expected_frames().unwrap() < 4 * VALID as u64, "{silence:#x}: {:?}", stream.expected_frames());
+        let (longest, total) = drain(&path);
+        assert!(longest <= rbl_audio::SILENCE_CHUNK, "{silence:#x}: a chunk of {longest} frames");
+        assert!(total < 4 * VALID as u64, "{silence:#x}: {total} frames");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_long_but_plausible_silence_is_handed_out_in_bounded_chunks() {
+    // A media of 2^21 frames (~95 s) that opens with a silence as long as the
+    // media itself: accepted, so it must not be one allocation.
+    let frames = 1u32 << 21;
+    let path = with_edit_and_media(frames, frames);
+    let mut stream = rbl_audio::MonoStream::open(&path).unwrap();
+    let (mut silent, mut chunks) = (0u64, 0);
+    while silent < u64::from(frames) {
+        let chunk = stream.next_chunk().unwrap();
+        assert!(chunk.len() <= rbl_audio::SILENCE_CHUNK, "chunk of {}", chunk.len());
+        assert!(chunk.iter().all(|&s| s == 0.0));
+        silent += chunk.len() as u64;
+        chunks += 1;
+    }
+    assert_eq!(silent, u64::from(frames), "the whole silence, no more");
+    assert_eq!(chunks, frames as usize / rbl_audio::SILENCE_CHUNK);
+    // Stereo frames follow the same chunking, and the music comes after.
+    assert!(stream.next_chunk().is_some_and(|c| c.len() <= 4096));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

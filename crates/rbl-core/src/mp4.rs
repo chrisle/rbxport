@@ -23,6 +23,10 @@
 //!   and the track duration in the *media* timescale (`mdhd`); both are
 //!   converted to sample frames at the decoded rate, so a timescale that is
 //!   not the sample rate is handled.
+//! - a leading empty edit is a delay before the audio, so it is used only when
+//!   it is no longer than the media duration `mdhd` declares; a file claiming
+//!   more silence than audio (or no media duration to compare with) has its
+//!   edit list ignored rather than trusted with an unbounded length.
 //! - `iTunSMPB` is used only when there is no usable edit list; the edit
 //!   list is what a container-honouring player follows.
 //!
@@ -216,6 +220,14 @@ fn timing_in(moov: &[u8], rate: u32) -> Option<Mp4Timing> {
             return None;
         }
         let silence = leading.iter().try_fold(0u64, |sum, &(d, _)| sum.checked_add(frames(d, movie_scale, rate)?))?;
+        // The opening silence is a delay before the track's audio, so it is
+        // believed only when it is no longer than that audio: it must be
+        // related to a media duration the file itself declares. A longer one
+        // (or one with no media duration to measure it against) is a damaged
+        // or hostile edit list, not a delay, and the list is not used.
+        if silence > 0 && media_end.is_none_or(|end| silence > end) {
+            return None;
+        }
         let skip = frames(u64::try_from(*media_time).ok()?, media_scale, rate)?;
         // A zero duration says nothing about the length.
         let valid = if *duration == 0 { None } else { Some(frames(*duration, movie_scale, rate)?) };
@@ -343,6 +355,66 @@ mod tests {
         assert_eq!(aac_timing(&mut slow, 22_050).unwrap().skip, 0);
         let mut longer = file(22_050, 22_050, 500, Some(elst(&[(44_100, 1_024)], 0x10000)), None);
         assert_eq!(aac_timing(&mut longer, 22_050).unwrap().skip, 0, "priming past the media");
+    }
+
+    /// A version-1 `elst` entry list, where durations are 64 bits.
+    fn elst_v1(entries: &[(u64, i64)]) -> Vec<u8> {
+        let mut body = vec![1, 0, 0, 0];
+        body.extend_from_slice(&u32::try_from(entries.len()).unwrap().to_be_bytes());
+        for (duration, media_time) in entries {
+            body.extend_from_slice(&duration.to_be_bytes());
+            body.extend_from_slice(&media_time.to_be_bytes());
+            body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        }
+        boxed(b"edts", &boxed(b"elst", &body))
+    }
+
+    #[test]
+    fn a_leading_silence_is_believed_only_up_to_the_media_it_precedes() {
+        // 2 s of media at 22,050 Hz; 0.5 s of silence is a plausible delay.
+        let mut ok = file(22_050, 22_050, 44_100, Some(elst(&[(11_025, -1), (44_100, 1_024)], 0x10000)), None);
+        assert_eq!(aac_timing(&mut ok, 22_050).unwrap().silence, 11_025);
+        // As long as the media itself is still allowed; one frame more is not.
+        let mut edge = file(22_050, 22_050, 44_100, Some(elst(&[(44_100, -1), (44_100, 1_024)], 0x10000)), None);
+        assert_eq!(aac_timing(&mut edge, 22_050).unwrap().silence, 44_100);
+        let mut over = file(22_050, 22_050, 44_100, Some(elst(&[(44_101, -1), (44_100, 1_024)], 0x10000)), None);
+        assert_eq!(aac_timing(&mut over, 22_050).unwrap(), Mp4Timing { end: Some(44_100), ..Mp4Timing::default() });
+    }
+
+    #[test]
+    fn extreme_leading_silences_are_ignored_not_allocated() {
+        let untouched = Mp4Timing { end: Some(44_100), ..Mp4Timing::default() };
+        // Version 0: the largest 32-bit duration, alone and split over entries.
+        for edits in [vec![(u32::MAX, -1), (44_100, 1_024)], vec![(u32::MAX, -1), (u32::MAX, -1), (44_100, 1_024)]] {
+            let mut f = file(22_050, 22_050, 44_100, Some(elst(&edits, 0x10000)), None);
+            assert_eq!(aac_timing(&mut f, 22_050).unwrap(), untouched, "{edits:?}");
+        }
+        // A movie timescale far coarser than the media's multiplies the duration.
+        let mut fine = file(1, 22_050, 44_100, Some(elst(&[(u32::MAX, -1), (44_100, 1_024)], 0x10000)), None);
+        assert_eq!(aac_timing(&mut fine, 22_050).unwrap().silence, 0);
+        // Version 1: full 64-bit durations, including ones that overflow a sum.
+        for edits in [vec![(u64::MAX, -1), (44_100, 1_024)], vec![(1 << 40, -1), (44_100, 1_024)], vec![(u64::MAX / 2, -1), (u64::MAX / 2, -1), (44_100, 1_024)]] {
+            let mut f = file(22_050, 22_050, 44_100, None, None);
+            // Same file with the version-1 list spliced in front of the `mdia`.
+            let mut bytes = f.get_ref().clone();
+            let at = bytes.windows(4).position(|w| w == b"trak").unwrap() + 4;
+            let list = elst_v1(&edits);
+            bytes.splice(at..at, list.iter().copied());
+            // Grow the enclosing `trak` and `moov` sizes.
+            for kind in [b"trak", b"moov"] {
+                let pos = bytes.windows(4).position(|w| w == kind).unwrap() - 4;
+                let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) + u32::try_from(list.len()).unwrap();
+                bytes[pos..pos + 4].copy_from_slice(&size.to_be_bytes());
+            }
+            f = Cursor::new(bytes);
+            assert_eq!(aac_timing(&mut f, 22_050).unwrap(), untouched, "{edits:?}");
+        }
+    }
+
+    #[test]
+    fn a_leading_silence_with_no_media_duration_to_measure_it_is_ignored() {
+        let mut f = file(22_050, 22_050, 0, Some(elst(&[(11_025, -1), (44_100, 1_024)], 0x10000)), None);
+        assert_eq!(aac_timing(&mut f, 22_050).unwrap().silence, 0);
     }
 
     #[test]
