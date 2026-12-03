@@ -1501,7 +1501,7 @@ fn export_cancellable_inner(
 
     // A file a FAT stick cannot hold is refused here, before anything on the
     // stick is made, recovered, locked or reported.
-    fat_limit::refuse_oversize(destination, tracks, compatibility, cache, cancelled)?;
+    fat_limit::check(destination, tracks, options, cancelled)?;
 
     let root_name = export_root_name_with(destination, root)?;
     // Everything below creates folders by path: confirm the volume again just
@@ -1934,6 +1934,7 @@ fn export_cancellable_inner(
                         }, cancelled, |path, size, _| {
                             // Shown to fit before the sync began; a conversion
                             // remade since stops the sync before it is copied.
+                            let size = std::fs::metadata(path).map_or(size, |meta| meta.len());
                             if let Err(error) = fat_limit::refuse_converted(destination, &track.title, size) {
                                 fat_refusal.set(Some(error));
                                 return Ok(Err(CopyIoError::Destination(std::io::Error::other("over the destination's file size limit"))));

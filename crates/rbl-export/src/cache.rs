@@ -329,7 +329,8 @@ impl PreparationCache {
         let (key, source_revision) = Self::key(source, target.profile()).ok()?;
         let receipt: Receipt = serde_json::from_slice(&std::fs::read(self.root.join(format!("{key}.json"))).ok()?).ok()?;
         let path = self.root.join(format!("{key}.{}", target.extension()));
-        (receipt.source == source_revision && incremental::revision_fresh(&path).ok()?.as_ref() == Some(&receipt.output)).then_some(receipt.size)
+        let len = std::fs::metadata(&path).ok()?.len();
+        (receipt.source == source_revision && receipt.size == len && incremental::revision_fresh(&path).ok()?.as_ref() == Some(&receipt.output)).then_some(len)
     }
 
     pub fn properties(&self, source: &Path) -> Result<rbl_audio::compatibility::AudioProperties> {

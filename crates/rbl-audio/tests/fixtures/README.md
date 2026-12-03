@@ -54,3 +54,28 @@ renaming it `free`, so no offset changes.
 - [UNKNOWN] HE-AAC (SBR) files, where the container timescale and the
   decoded rate may differ, and multi-edit files: the latter are left as
   decoded, deliberately.
+
+## Understated-length fixtures (#1228)
+
+6 s of a 22,050 Hz mono tone sweep, in containers that declare about 1 s.
+`make_understated_length_fixtures.py` regenerates them (ffmpeg with
+`libmp3lame`, `aac` and `vorbis`):
+
+```sh
+python3 -I make_understated_length_fixtures.py crates/rbl-audio/tests/fixtures
+```
+
+| File | How made | Declares |
+| --- | --- | --- |
+| `understated-xing-22k.mp3` | a 1 s MP3 with its Xing header, then 5 s of MP3 frames without one | Xing frame count of the first second |
+| `understated-duration-22k.m4a` | ffmpeg native AAC-LC, `mdhd` duration rewritten | 22,050 ticks (1 s) |
+| `understated-duration-22k.ogg` | ffmpeg native Vorbis (stereo), last page granule and CRC rewritten | 1 s |
+
+- [OBS] symphonia 0.5.5 decodes the whole M4A (about 6 s) whatever `mdhd` says.
+- [OBS] With gapless enabled, which the converter uses, symphonia's MP3 reader
+  trims decoded audio at the Xing count, so the MP3 converts to about 1 s. That
+  is the reader's behaviour, not something the converter enforces; the FAT check
+  does not rely on it.
+- [OBS] This build's symphonia has no Ogg/Vorbis reader (features `mp3`, `aac`,
+  `alac`, `isomp4`, `flac`, `wav`, `aiff`, `pcm`, `adpcm`), so the OGG is not
+  decodable here. ffmpeg decodes it and reads 1 s from the container.

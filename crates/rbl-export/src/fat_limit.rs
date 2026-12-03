@@ -9,14 +9,21 @@
 //! How a file is shown to fit, in order:
 //!
 //! - a direct copy is the source file's own size;
-//! - a conversion to WAV or AIFF from a codec whose frame count the probe
-//!   gives is exact (`frames * 4 + header`);
-//! - an MP3 conversion, and a conversion from a codec whose frame count the
-//!   decoder alone decides, has a safe upper bound from the frame count the
-//!   container declares, widened for what a decoder may add;
-//! - when no bound exists, or the bound is over the limit, the conversion is
+//! - a conversion to WAV or AIFF from a codec whose frame count the converter
+//!   itself enforces (FLAC and PCM, `conversion_frames`) is exact
+//!   (`frames * 4 + header`);
+//! - an MP3 conversion from such a codec has a safe upper bound from that
+//!   enforced count;
+//! - every other conversion (AAC, ALAC, MP3, Vorbis, mu-law, ADPCM, ...) is
 //!   measured by doing it into the preparation cache, or a local temporary
-//!   folder, never on the stick. The measurement stops at the limit.
+//!   folder, never on the stick. The measurement stops at the limit. What a
+//!   container declares for these (a frame count, a duration, an Xing header)
+//!   is not enforced by the converter, can be wrong, and is not evidence.
+//!
+//! The evidence is gathered locally and fresh when `verify_all` asks for a
+//! full check (see [`check`]), and a read that fails for want of the source
+//! (as opposed to a source that is not audio) stops the sync before it touches
+//! the stick: a size that could not be proved is not assumed to fit.
 //!
 //! exFAT and the other file systems have no such limit and are not asked for
 //! one. When the operating system does not say what the file system is, no
@@ -24,16 +31,16 @@
 
 use std::path::Path;
 
-use crate::{cache::PreparationCache, CompatibilityFormat, ExportError, Result, SourceTrack};
+use crate::{
+    cache::PreparationCache, CompatibilityFormat, ExportError, ExportOptions, Result, SourceTrack,
+};
 use rbl_audio::compatibility::{
     convert_observed_limited_classified, AudioProperties, ConversionError, Format, RATE,
 };
+use rbl_audio::AudioError;
 
-/// How far a decoder may run past the frame count a container declares,
-/// as a multiple (priming, padding, a count that is only an estimate).
-const DECLARED_FRAMES_FACTOR: u64 = 2;
-/// And as a fixed number of seconds, for a very short stream.
-const DECLARED_FRAMES_SLACK_SECONDS: u64 = 2;
+/// Seconds of slack on an MP3 bound, for a very short stream.
+const FIRM_FRAMES_SLACK_SECONDS: u64 = 2;
 /// The bytes an MP3 holds beyond its audio frames: the Info frame, the
 /// encoder's delay and the final flush.
 const MP3_OVERHEAD: u64 = 16 * 1024;
@@ -80,7 +87,7 @@ enum Size {
     Exact(u64),
     /// No more than this many bytes.
     AtMost(u64),
-    /// Nothing is known before decoding.
+    /// Nothing is known before decoding: the conversion has to be measured.
     Unknown,
 }
 
@@ -93,11 +100,6 @@ fn resampled(frames: u64, rate: u32) -> Option<u64> {
         .map(|n| n / rate)
 }
 
-fn pcm_bytes(frames: u64, target: Format) -> Option<u64> {
-    let header = if target == Format::Aiff { 54 } else { 44 };
-    frames.checked_mul(4)?.checked_add(header)
-}
-
 fn mp3_bytes(frames: u64) -> Option<u64> {
     frames
         .div_ceil(MP3_FRAME_SAMPLES)
@@ -106,33 +108,30 @@ fn mp3_bytes(frames: u64) -> Option<u64> {
         .checked_add(MP3_OVERHEAD)
 }
 
-/// What converting the track to `target` writes, as far as its probe says.
+/// What converting the track to `target` writes, as far as the converter's
+/// own enforcement proves.
+///
+/// Only `conversion_frames` is evidence: the converter fails the conversion
+/// unless the decoder produces exactly that many frames. The frame count a
+/// container merely declares (`frames`) is not enforced for AAC, ALAC, MP3,
+/// Vorbis, mu-law or ADPCM, so it says nothing about what is written.
 fn size_of(properties: &AudioProperties, target: Format) -> Size {
-    let rate = properties.sample_rate.filter(|rate| *rate > 0);
-    if target != Format::Mp3 {
-        if let Some(bytes) = properties.converted_pcm_bytes(target) {
-            return Size::Exact(bytes);
-        }
-    }
-    let Some(rate) = rate else {
+    let Some(frames) = properties.conversion_frames else {
         return Size::Unknown;
     };
-    let slack = u64::from(RATE) * DECLARED_FRAMES_SLACK_SECONDS;
-    // The converter requires exactly the frames it was told to expect, so for
-    // those codecs the count is firm; any other count is a declaration.
-    let frames = match (properties.conversion_frames, properties.frames) {
-        (Some(frames), _) => resampled(frames, rate).and_then(|n| n.checked_add(slack)),
-        (None, Some(frames)) => resampled(frames, rate)
-            .and_then(|n| n.checked_mul(DECLARED_FRAMES_FACTOR))
-            .and_then(|n| n.checked_add(slack)),
-        (None, None) => None,
+    let Some(rate) = properties.sample_rate.filter(|rate| *rate > 0) else {
+        return Size::Unknown;
     };
-    let bound = frames.and_then(|frames| match target {
-        Format::Mp3 => mp3_bytes(frames),
-        Format::Wav | Format::Aiff => pcm_bytes(frames, target),
-    });
+    if target != Format::Mp3 {
+        return properties
+            .converted_pcm_bytes(target)
+            .map_or(Size::Unknown, Size::Exact);
+    }
     // An estimate that overflows is an estimate that does not fit.
-    bound.map_or(Size::Unknown, Size::AtMost)
+    resampled(frames, rate)
+        .and_then(|n| n.checked_add(u64::from(RATE) * FIRM_FRAMES_SLACK_SECONDS))
+        .and_then(mp3_bytes)
+        .map_or(Size::Unknown, Size::AtMost)
 }
 
 /// The outcome of doing a conversion away from the stick.
@@ -150,6 +149,17 @@ fn classify(bytes: u64, limit: u64) -> Measured {
         Measured::Over(Some(bytes))
     } else {
         Measured::Fits
+    }
+}
+
+/// A source that could not be decoded. Audio that is not audio is left for the
+/// sync to report, track by track; a read that failed for want of the source
+/// (a storage error, a permission) proves nothing about the track, and the
+/// sync stops here, before it touches the stick.
+fn unreadable(error: AudioError) -> Result<Measured> {
+    match error {
+        AudioError::Io(error) => Err(ExportError::AudioSourceIo(error)),
+        AudioError::Unsupported(_) | AudioError::NoTrack => Ok(Measured::Unreadable),
     }
 }
 
@@ -171,12 +181,14 @@ fn measure(
         if let Some(bytes) = cache.converted_size(&track.source_path, target) {
             return Ok(classify(bytes, limit));
         }
+        // The size is the length of the file the sync would copy, not what a
+        // receipt says about it.
         match cache.with_converted(
             &track.source_path,
             target,
             &mut |_, _| {},
             cancelled,
-            |_, bytes, _| Ok(bytes),
+            |path, _, _| Ok(std::fs::metadata(path)?.len()),
         ) {
             Ok(bytes) => return Ok(classify(bytes, limit)),
             Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
@@ -197,7 +209,7 @@ fn measure(
     match converted {
         Ok(bytes) => Ok(classify(bytes, limit)),
         Err(ConversionError::Cancelled) => Err(ExportError::Cancelled),
-        Err(ConversionError::Source(_)) => Ok(Measured::Unreadable),
+        Err(ConversionError::Source(error)) => unreadable(error),
         Err(ConversionError::Destination(error)) => {
             let written = std::fs::metadata(&measured).map_or(0, |meta| meta.len());
             if error.kind() == std::io::ErrorKind::StorageFull
@@ -213,14 +225,35 @@ fn measure(
     }
 }
 
+/// [`refuse_oversize`] for the options a sync or a preview runs with: one
+/// place decides what evidence may be used, so the two never differ.
+///
+/// An explicit full check (`verify_all`) does not trust a probe or a
+/// conversion the preparation cache holds for a source whose file information
+/// has not changed, so the evidence for it is gathered from the source itself.
+pub(crate) fn check(
+    destination: &Path,
+    tracks: &[SourceTrack],
+    options: &ExportOptions<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    refuse_oversize(
+        destination,
+        tracks,
+        options.compatibility,
+        options.cache.filter(|_| !options.verify_all),
+        cancelled,
+    )
+}
+
 /// Refuses a sync that would write a file the destination cannot hold,
 /// before it touches the destination.
 ///
 /// Only files the sync would write are checked: a track the stick already
 /// holds, or carries without its audio, is not copied. A track that cannot be
 /// read is left for the sync to report. Nothing is written to, locked on or
-/// reported from the destination; a conversion whose size is not known from
-/// its probe is made away from it.
+/// reported from the destination; a conversion whose size the converter does
+/// not enforce is made away from it.
 pub(crate) fn refuse_oversize(
     destination: &Path,
     tracks: &[SourceTrack],
@@ -238,8 +271,12 @@ pub(crate) fn refuse_oversize(
         .iter()
         .filter(|track| !track.device.as_ref().is_some_and(|device| device.preserve))
     {
-        let Ok(metadata) = std::fs::metadata(&track.source_path) else {
-            continue;
+        let metadata = match std::fs::metadata(&track.source_path) {
+            Ok(metadata) => metadata,
+            // A source that is not there is the sync's to report.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // Any other failure says nothing about the track.
+            Err(error) => return Err(ExportError::AudioSourceIo(error)),
         };
         if !metadata.is_file() {
             continue;
@@ -255,12 +292,18 @@ pub(crate) fn refuse_oversize(
             copy(&mut found);
             continue;
         };
-        let properties = match cache {
-            Some(cache) => cache.properties(&track.source_path).ok(),
-            None => rbl_audio::compatibility::inspect(&track.source_path).ok(),
+        let probed = match cache {
+            Some(cache) => cache.properties(&track.source_path),
+            None => rbl_audio::compatibility::inspect(&track.source_path)
+                .map_err(crate::audio_probe_error),
         };
-        let Some(properties) = properties else {
-            continue;
+        let properties = match probed {
+            Ok(properties) => properties,
+            // Not audio: the sync reports it, and writes nothing for it.
+            Err(ExportError::AudioProbe(_)) => continue,
+            // Anything else (a read that failed, a source that changed) is not
+            // an answer; a track that cannot be proved to fit stops the sync.
+            Err(error) => return Err(error),
         };
         if properties.compatible {
             copy(&mut found);
@@ -745,13 +788,48 @@ mod tests {
         stages: Vec<String>,
         before: std::collections::BTreeMap<PathBuf, Vec<u8>>,
         after: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+        cache_before: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+        cache_after: std::collections::BTreeMap<PathBuf, Vec<u8>>,
     }
 
-    /// Runs the real sync (and the preview) of one track converted to
-    /// `format` onto a FAT stick, `limit` the largest file the stick holds.
-    /// With `journal` the stick holds an unfinished journal, which any step
-    /// of the sync past the check would act on.
-    fn run(source: &Path, format: CompatibilityFormat, way: Way, limit: u64, journal: bool) -> Run {
+    /// How one conversion is run onto a FAT stick whose largest file is
+    /// `limit` bytes.
+    #[derive(Clone, Copy)]
+    struct Case {
+        format: CompatibilityFormat,
+        way: Way,
+        limit: u64,
+        /// The stick holds an unfinished journal, which any step of the sync
+        /// past the check would act on.
+        journal: bool,
+        verify_all: bool,
+        /// A receipt for the conversion in the cache that understates it.
+        stale_receipt: bool,
+    }
+
+    impl Case {
+        fn new(format: CompatibilityFormat, way: Way, limit: u64) -> Self {
+            Self {
+                format,
+                way,
+                limit,
+                journal: false,
+                verify_all: false,
+                stale_receipt: false,
+            }
+        }
+    }
+
+    /// Runs the real sync (and the preview) of one track as `case` says.
+    fn run(source: &Path, case: Case) -> Run {
+        let Case {
+            format,
+            way,
+            limit,
+            journal,
+            verify_all,
+            stale_receipt,
+        } = case;
         let stick = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
         if journal {
@@ -769,6 +847,7 @@ mod tests {
         let options = ExportOptions {
             compatibility: Some(format),
             cache: cache.as_ref(),
+            verify_all,
             ..Default::default()
         };
         if matches!(way, Way::CacheHit) {
@@ -784,8 +863,22 @@ mod tests {
                     |_, _, _| Ok(()),
                 )
                 .unwrap();
+            if stale_receipt {
+                for entry in std::fs::read_dir(cache_dir.path()).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().is_some_and(|e| e == "json") {
+                        let mut receipt: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                        if receipt.get("size").is_some() {
+                            receipt["size"] = 1.into();
+                            std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                        }
+                    }
+                }
+            }
         }
         let before = tree(stick.path());
+        let cache_before = tree(cache_dir.path());
         let stages = RefCell::new(Vec::new());
         LIMIT.with(|cell| cell.set(Some(limit)));
         let preview =
@@ -807,6 +900,78 @@ mod tests {
             stages: stages.into_inner(),
             before,
             after,
+            cache_before,
+            cache_after: tree(cache_dir.path()),
+        }
+    }
+
+    /// The conversion fits a stick whose limit is its size, and is refused at
+    /// one byte less, by the preview and the sync, with the stick untouched,
+    /// whichever way it is made.
+    fn assert_boundary(
+        path: &Path,
+        format: CompatibilityFormat,
+        ways: &[Way],
+        verify_all: bool,
+        stale: bool,
+    ) {
+        let size = converted_size(path, format.audio());
+        for &way in ways {
+            on(FileSystem::Fat, || {
+                let at = |limit, journal| {
+                    run(
+                        path,
+                        Case {
+                            journal,
+                            verify_all,
+                            stale_receipt: stale,
+                            ..Case::new(format, way, limit)
+                        },
+                    )
+                };
+                // Just under: one byte of room to spare is room enough.
+                let fits = at(size, false);
+                let label =
+                    format!("{path:?} {format:?} {way:?} verify_all {verify_all} limit {size}");
+                assert!(
+                    fits.preview.is_ok(),
+                    "{label}: preview {:?}",
+                    fits.preview.as_ref().err()
+                );
+                assert!(fits.sync.is_ok(), "{label}: {:?}", fits.sync.as_ref().err());
+                assert_ne!(fits.stages.len(), 0);
+
+                // Over by one byte: refused, and nothing is changed.
+                let over = at(size - 1, true);
+                let label = format!("{path:?} {format:?} {way:?} verify_all {verify_all}");
+                let sync_error = over
+                    .sync
+                    .as_ref()
+                    .err()
+                    .unwrap_or_else(|| panic!("{label}: not refused"));
+                let preview_error = over
+                    .preview
+                    .as_ref()
+                    .err()
+                    .unwrap_or_else(|| panic!("{label}: preview not refused"));
+                for error in [sync_error, preview_error] {
+                    assert!(refused_at(error, size - 1), "{label}: {error}");
+                }
+                assert_eq!(over.stages, Vec::<String>::new(), "{label}: progress");
+                assert_eq!(over.before, over.after, "{label}: the stick was touched");
+                assert_eq!(
+                    over.after
+                        .get(Path::new(crate::PUBLICATION))
+                        .map(Vec::as_slice),
+                    Some(&b"unfinished"[..])
+                );
+                if verify_all {
+                    assert_eq!(
+                        over.cache_before, over.cache_after,
+                        "{label}: a full check read or wrote the preparation cache"
+                    );
+                }
+            });
         }
     }
 
@@ -833,55 +998,7 @@ mod tests {
         );
         assert!(probe.converted_pcm_bytes(Format::Wav).is_none());
         for format in [CompatibilityFormat::Wav, CompatibilityFormat::Aiff] {
-            let size = converted_size(&path, format.audio());
-            for way in WAYS {
-                on(FileSystem::Fat, || {
-                    // Just under: one byte of room to spare is room enough.
-                    let fits = run(&path, format, way, size, false);
-                    assert!(
-                        fits.preview.is_ok(),
-                        "{format:?} {way:?} limit {size}: preview {:?}",
-                        fits.preview.as_ref().err()
-                    );
-                    assert!(
-                        fits.sync.is_ok(),
-                        "{format:?} {way:?} limit {size}: {:?}",
-                        fits.sync.as_ref().err()
-                    );
-                    assert!(!fits.stages.is_empty());
-
-                    // Over by one byte: refused, and nothing is changed.
-                    let over = run(&path, format, way, size - 1, true);
-                    let sync_error = over
-                        .sync
-                        .as_ref()
-                        .err()
-                        .unwrap_or_else(|| panic!("{format:?} {way:?}: not refused"));
-                    let preview_error = over
-                        .preview
-                        .as_ref()
-                        .err()
-                        .unwrap_or_else(|| panic!("{format:?} {way:?}: preview not refused"));
-                    for error in [sync_error, preview_error] {
-                        assert!(refused_at(error, size - 1), "{format:?} {way:?}: {error}");
-                    }
-                    assert_eq!(
-                        over.stages,
-                        Vec::<String>::new(),
-                        "{format:?} {way:?}: progress was reported"
-                    );
-                    assert_eq!(
-                        over.before, over.after,
-                        "{format:?} {way:?}: the stick was touched"
-                    );
-                    assert_eq!(
-                        over.after
-                            .get(Path::new(crate::PUBLICATION))
-                            .map(Vec::as_slice),
-                        Some(&b"unfinished"[..])
-                    );
-                });
-            }
+            assert_boundary(&path, format, &WAYS, false, false);
         }
     }
 
@@ -896,7 +1013,7 @@ mod tests {
         for file_system in [FileSystem::Other("exfat".into()), FileSystem::Unknown] {
             for way in WAYS {
                 on(file_system.clone(), || {
-                    let run = run(&path, CompatibilityFormat::Wav, way, size - 1, false);
+                    let run = run(&path, Case::new(CompatibilityFormat::Wav, way, size - 1));
                     assert!(run.sync.is_ok(), "{way:?}: {:?}", run.sync.err());
                     assert!(run.preview.is_ok());
                 });
@@ -1028,10 +1145,10 @@ mod tests {
         assert!(matches!(size_of(&huge, Format::Mp3), Size::Unknown));
     }
 
-    /// A codec whose length only the decoder knows (AAC, Vorbis, ...) has a
-    /// bound from the length its container declares, and none without one.
+    /// A codec whose length only the decoder knows (AAC, Vorbis, MP3, ...)
+    /// has no size before it is decoded, whatever its container declares.
     #[test]
-    fn a_declared_length_bounds_a_codec_of_unknown_length_and_no_length_bounds_nothing() {
+    fn a_declared_length_is_not_evidence_for_a_codec_of_unknown_length() {
         let declared = |frames: Option<u64>| AudioProperties {
             mp4_file_type: Some(4),
             compatible: false,
@@ -1042,59 +1159,292 @@ mod tests {
             mp3_gapless: None,
             conversion_frames: None,
         };
-        // Ten minutes of 48 kHz audio, resampled to 44.1 kHz stereo.
-        let ten_minutes = 48_000 * 600;
-        for format in [Format::Wav, Format::Aiff] {
-            let Size::AtMost(bound) = size_of(&declared(Some(ten_minutes)), format) else {
-                panic!()
-            };
-            let real = 44_100 * 600 * 4 + 54;
-            assert!(bound > real && bound < real * 3, "{bound} {real}");
+        // Ten minutes of 48 kHz audio, or nothing declared at all.
+        for frames in [Some(48_000 * 600), Some(1), None] {
+            for format in [Format::Wav, Format::Aiff, Format::Mp3] {
+                assert!(
+                    matches!(size_of(&declared(frames), format), Size::Unknown),
+                    "{frames:?} {format:?}"
+                );
+            }
         }
-        assert!(matches!(
-            size_of(&declared(Some(ten_minutes)), Format::Mp3),
-            Size::AtMost(_)
-        ));
-        assert!(matches!(
-            size_of(&declared(None), Format::Wav),
-            Size::Unknown
-        ));
-        assert!(matches!(
-            size_of(&declared(None), Format::Mp3),
-            Size::Unknown
-        ));
-        let no_rate = AudioProperties {
+        // And a count the converter enforces still needs a rate.
+        let firm_no_rate = AudioProperties {
             sample_rate: None,
-            ..declared(Some(ten_minutes))
+            conversion_frames: Some(48_000),
+            ..declared(Some(48_000))
         };
-        assert!(matches!(size_of(&no_rate, Format::Wav), Size::Unknown));
+        assert!(matches!(size_of(&firm_no_rate, Format::Wav), Size::Unknown));
     }
 
-    /// A conversion whose bound is under the limit is not made at all: the
-    /// check is cheap for the ordinary track.
+    /// The firm codecs keep the cheap path: FLAC and PCM are sized from the
+    /// count the converter enforces, and nothing is decoded to check them.
     #[test]
-    fn a_track_whose_bound_fits_is_not_decoded_to_be_checked() {
+    fn a_track_with_an_enforced_length_is_sized_without_being_decoded() {
+        let stick = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
-        let path = source.path().join("voice.wav");
-        mulaw(&path, 8_000);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = PreparationCache::new(cache_dir.path().into());
+        // A mono PCM WAV of a gigabyte, whose conversion would take far longer
+        // than this test: only its size can have been used. (Its limit is the
+        // real one, so a conversion of 4 GiB less a byte is on the fits side.)
+        let under = source.path().join("under.wav");
+        mono_wav(&under, 1_073_741_812);
+        for track in [track(under.clone()), track(flac())] {
+            on(FileSystem::Fat, || {
+                for cache in [None, Some(&cache)] {
+                    refuse_oversize(
+                        stick.path(),
+                        std::slice::from_ref(&track),
+                        Some(CompatibilityFormat::Wav),
+                        cache,
+                        &|| false,
+                    )
+                    .unwrap();
+                }
+            });
+        }
+        assert!(
+            cache.converted_size(&under, Format::Wav).is_none()
+                && cache.converted_size(&flac(), Format::Wav).is_none(),
+            "a track of enforced length was converted to be checked"
+        );
+        assert_eq!(std::fs::read_dir(stick.path()).unwrap().count(), 0);
+    }
+
+    /// What the last version of this check believed: the frame count a
+    /// container declares, doubled, plus two seconds.
+    fn declared_bound(properties: &AudioProperties, target: Format) -> u64 {
+        let frames = resampled(properties.frames.unwrap(), properties.sample_rate.unwrap())
+            .unwrap()
+            .checked_mul(2)
+            .unwrap()
+            + 2 * u64::from(RATE);
+        match target {
+            Format::Mp3 => mp3_bytes(frames).unwrap(),
+            Format::Wav => frames * 4 + 44,
+            Format::Aiff => frames * 4 + 54,
+        }
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rbl-audio/tests/fixtures")
+            .join(name)
+    }
+
+    /// Real files whose container says one second and whose audio is six:
+    /// an M4A whose `mdhd` duration is understated, which the decoder reads to
+    /// its end, and an MP3 that is two files end to end and keeps the first
+    /// one's Xing count. The converter is not told their length, so what they
+    /// come to is only known by converting them, and that is done away from
+    /// the stick, whichever way the sync makes them.
+    #[test]
+    fn a_container_that_understates_its_length_is_measured_before_the_stick_is_touched() {
+        for name in ["understated-xing-22k.mp3", "understated-duration-22k.m4a"] {
+            let path = fixture(name);
+            let probe = rbl_audio::compatibility::inspect(&path).unwrap();
+            assert!(
+                !probe.compatible && probe.conversion_frames.is_none(),
+                "{name}: {probe:?}"
+            );
+            // It does say about a second (22,050 frames at 22.05 kHz).
+            let declared = probe.frames.unwrap_or_else(|| panic!("{name}: {probe:?}"));
+            assert!(declared < 30_000, "{name}: declares {declared} frames");
+            for format in [
+                CompatibilityFormat::Wav,
+                CompatibilityFormat::Aiff,
+                CompatibilityFormat::Mp3,
+            ] {
+                let real = converted_size(&path, format.audio());
+                // Whatever the container declares is not evidence.
+                assert!(matches!(size_of(&probe, format.audio()), Size::Unknown));
+                // The M4A holds six times what it declares, and the prior
+                // logic would have passed a stick that cannot hold it. The
+                // MP3 reader of this build stops at the Xing count, so the
+                // MP3 holds what it declares (the case is the same sync).
+                let outgrows = declared_bound(&probe, format.audio()) < real - 1;
+                assert_eq!(
+                    outgrows,
+                    name == "understated-duration-22k.m4a",
+                    "{name} {format:?} {real}"
+                );
+                // The MP3 encoder is slow in a test build: two ways of making
+                // it are enough (the others do not depend on the format).
+                let ways = if matches!(format, CompatibilityFormat::Mp3) {
+                    &WAYS[..2]
+                } else {
+                    &WAYS[..]
+                };
+                assert_boundary(&path, format, ways, false, false);
+            }
+        }
+    }
+
+    /// An Ogg Vorbis file whose last page says one second. This build reads
+    /// no Ogg, so it is not a file the sync can convert: it is left for the
+    /// sync to report and nothing of it is written.
+    #[test]
+    fn an_ogg_this_build_cannot_decode_is_left_for_the_sync_to_report() {
+        let path = fixture("understated-duration-22k.ogg");
+        assert!(matches!(
+            rbl_audio::compatibility::inspect(&path),
+            Err(AudioError::Unsupported(_))
+        ));
+        let stick = tempfile::tempdir().unwrap();
+        on(FileSystem::Fat, || {
+            for cache in [None, Some(&PreparationCache::new(stick.path().join("c")))] {
+                refuse_oversize(
+                    stick.path(),
+                    &[track(path.clone())],
+                    Some(CompatibilityFormat::Wav),
+                    cache,
+                    &|| false,
+                )
+                .unwrap();
+            }
+        });
+        let run = run(
+            &path,
+            Case::new(CompatibilityFormat::Wav, Way::Direct, 1000),
+        );
+        assert!(
+            !run.after.keys().any(|path| matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("wav" | "ogg")
+            )),
+            "{:?}",
+            run.after.keys()
+        );
+    }
+
+    /// A full check does not take the preparation cache's word for a probe or
+    /// a conversion: the evidence is the source itself. Run with a receipt in
+    /// the cache that says the conversion is one byte, and with an empty
+    /// cache that the check must leave as it is.
+    #[test]
+    fn a_full_check_does_not_use_what_the_cache_holds() {
+        let path = fixture("understated-duration-22k.m4a");
+        let format = CompatibilityFormat::Wav;
+        let size = converted_size(&path, format.audio());
+        // The receipt is not believed for a full check, nor for an ordinary one.
+        assert_boundary(&path, format, &WAYS, true, true);
+        assert_boundary(&path, format, &WAYS, false, true);
+        // And a full check with a cold cache neither reads nor fills it.
+        for way in [Way::CacheMiss, Way::CacheHit] {
+            on(FileSystem::Fat, || {
+                let run = run(
+                    &path,
+                    Case {
+                        verify_all: true,
+                        journal: true,
+                        ..Case::new(format, way, size - 1)
+                    },
+                );
+                assert!(run.sync.is_err() && run.preview.is_err(), "{way:?}");
+                assert_eq!(run.cache_before, run.cache_after, "{way:?}");
+            });
+        }
+    }
+
+    /// A receipt that is not what the cache holds is not a size.
+    #[test]
+    fn a_receipt_that_disagrees_with_the_cached_file_is_not_a_size() {
+        let path = fixture("understated-duration-22k.m4a");
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = PreparationCache::new(cache_dir.path().into());
+        cache
+            .with_converted(&path, Format::Wav, &mut |_, _| {}, &|| false, |_, _, _| {
+                Ok(())
+            })
+            .unwrap();
+        let real = cache.converted_size(&path, Format::Wav).unwrap();
+        assert_eq!(real, converted_size(&path, Format::Wav));
+        for entry in std::fs::read_dir(cache_dir.path()).unwrap() {
+            let receipt = entry.unwrap().path();
+            if receipt.extension().is_some_and(|e| e == "json") {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+                if value.get("size").is_some() {
+                    value["size"] = 1.into();
+                    std::fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+                }
+            }
+        }
+        assert_eq!(cache.converted_size(&path, Format::Wav), None);
+    }
+
+    /// A read that fails for want of the source proves nothing about the
+    /// track. It stops the sync before the stick is touched; it is not a
+    /// track the sync reports and goes on without.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_cannot_be_read_stops_the_sync_before_the_stick_is_touched() {
+        use std::os::unix::fs::PermissionsExt;
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("locked.m4a");
+        std::fs::copy(fixture("understated-duration-22k.m4a"), &path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            return; // permissions are not enforced for this user
+        }
         let stick = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = PreparationCache::new(cache_dir.path().into());
+        std::fs::write(stick.path().join(crate::PUBLICATION), b"unfinished").unwrap();
+        let before = tree(stick.path());
         on(FileSystem::Fat, || {
-            // The real FAT limit, far above this file's few hundred kilobytes.
-            refuse_oversize(
-                stick.path(),
-                &[track(path.clone())],
-                Some(CompatibilityFormat::Wav),
-                Some(&cache),
-                &|| false,
-            )
-            .unwrap();
+            for cache in [None, Some(&cache)] {
+                let options = ExportOptions {
+                    compatibility: Some(CompatibilityFormat::Wav),
+                    cache,
+                    ..Default::default()
+                };
+                let stages = RefCell::new(Vec::<String>::new());
+                let result = crate::export_cancellable(
+                    stick.path(),
+                    &[track(path.clone())],
+                    &[],
+                    &[],
+                    &options,
+                    &mut |event| stages.borrow_mut().push(event.stage.to_owned()),
+                    &|| false,
+                );
+                assert!(
+                    matches!(&result, Err(ExportError::Io(e) | ExportError::AudioSourceIo(e))
+                        if e.kind() == std::io::ErrorKind::PermissionDenied),
+                    "{result:?}"
+                );
+                assert!(stages.borrow().is_empty());
+                assert_eq!(tree(stick.path()), before);
+                let preview =
+                    crate::plan::preview(stick.path(), &[track(path.clone())], &[], &[], &options);
+                assert!(matches!(
+                    preview,
+                    Err(ExportError::Io(_) | ExportError::AudioSourceIo(_))
+                ));
+            }
         });
-        assert!(
-            cache.converted_size(&path, Format::Wav).is_none(),
-            "the track was converted to be checked"
-        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Only a source that is not audio is left for the sync; a failed read is
+    /// not.
+    #[test]
+    fn only_audio_that_is_not_audio_is_left_for_the_sync() {
+        assert!(matches!(
+            unreadable(AudioError::Unsupported("x".into())),
+            Ok(Measured::Unreadable)
+        ));
+        assert!(matches!(
+            unreadable(AudioError::NoTrack),
+            Ok(Measured::Unreadable)
+        ));
+        let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            unreadable(AudioError::Io(io)),
+            Err(ExportError::AudioSourceIo(_))
+        ));
     }
 
     /// A cancelled check is a cancelled sync, not a refusal.
