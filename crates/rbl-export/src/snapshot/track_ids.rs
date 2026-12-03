@@ -142,6 +142,75 @@ fn pair_same_file_aliases(
     }
 }
 
+/// A path as a case- and normalization-insensitive volume names it: slashes of
+/// either kind, `.` parts and trailing dots or spaces dropped, NFC, lower case.
+fn alias_key(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .map(|part| part.trim_end_matches(['.', ' ']))
+        .filter(|part| !part.is_empty())
+        .collect();
+    crate::path_key(&parts.join("/"))
+}
+
+/// Whether two rows state a different title, artist or album, each present on
+/// both sides. A blank or merely respelled value is no conflict.
+fn metadata_conflict(a: &super::Track, b: &super::Track) -> bool {
+    let key = |text: &str| crate::path_key(text.trim());
+    [(&a.title, &b.title), (&a.artist, &b.artist), (&a.album, &b.album)]
+        .into_iter()
+        .any(|(x, y)| !x.trim().is_empty() && !y.trim().is_empty() && key(x) != key(y))
+}
+
+/// Whether two rows that share a numeric ID are two recordings although an
+/// owner record is incomplete (#1214). Only positive evidence separates them;
+/// ambiguity stays a conflict.
+fn distinct_without_owners(
+    root: &Path,
+    classic: &super::Track,
+    plus: &super::Track,
+    classic_owner: Owner,
+    plus_owner: Owner,
+) -> bool {
+    // Path strings are compared the way a case-insensitive,
+    // normalization-insensitive HFS+/FAT stick reads them, and a spelling
+    // difference alone proves nothing.
+    if conflicting_owners(classic_owner, plus_owner)
+        || (classic_owner.1 != 0 && classic_owner.1 == plus_owner.1)
+    {
+        return false;
+    }
+    let (classic_analysis, plus_analysis) = (alias_key(&classic.analysis), alias_key(&plus.analysis));
+    let (classic_path, plus_path) = (alias_key(&classic.path), alias_key(&plus.path));
+    if [&classic_analysis, &plus_analysis, &classic_path, &plus_path].iter().any(|key| key.is_empty())
+        || classic_analysis == plus_analysis
+        || classic_path == plus_path
+    {
+        return false;
+    }
+    // The same analysis file under two spellings (hard link, alias).
+    let analysis_same = {
+        let a = crate::existing_audio_file(root, &classic.analysis);
+        let b = crate::existing_audio_file(root, &plus.analysis);
+        a.zip(b).is_some_and(|(a, b)| rbl_core::durable::same_root(&a, &b).unwrap_or(true))
+    };
+    if analysis_same {
+        return false;
+    }
+    // Files that exist decide: one file under two names is one recording,
+    // an unreadable pair is unknown, two files are two recordings.
+    let files = (crate::existing_audio_file(root, &classic.path), crate::existing_audio_file(root, &plus.path));
+    if let (Some(classic_file), Some(plus_file)) = &files {
+        match rbl_core::durable::same_root(classic_file, plus_file) {
+            Ok(false) => return true,
+            Ok(true) | Err(_) => return false,
+        }
+    }
+    // Missing or unreadable files: only a conflict in what the rows say
+    // the recording is can separate them.
+    metadata_conflict(classic, plus)
+}
+
 fn catalog_ids(library: &Library) -> Result<BTreeSet<u32>> {
     let ids: BTreeSet<_> = library.tracks.iter().map(|track| track.id).collect();
     if ids.len() != library.tracks.len() {
@@ -239,24 +308,32 @@ pub(super) fn align(
     let distinct_recordings = |classic: &super::Track, plus: &super::Track| {
         let Some(classic_owner) = snapshot.legacy_identity.get(&classic.id) else { return false };
         let Some(plus_owner) = snapshot.identity.get(&plus.id) else { return false };
+        if db_id == 0 {
+            return false;
+        }
+        let classic_file = crate::existing_audio_file(root, &classic.path);
+        let plus_file = crate::existing_audio_file(root, &plus.path);
+        let verified_distinct = || {
+            let (Some(classic_file), Some(plus_file)) = (&classic_file, &plus_file) else { return false };
+            rbl_core::durable::same_root(classic_file, plus_file).is_ok_and(|same| !same)
+        };
         // Both catalogs must record complete master IDs for distinct
         // recordings, with neither recording present or ambiguous in the
         // sibling. rekordbox pairs rows by master IDs, so either may come from
         // another master library that also exported to this device (#720).
-        if db_id == 0
-            || [classic_owner.0, classic_owner.1, plus_owner.0, plus_owner.1].contains(&0)
-            || legacy_owners.get(classic_owner) != Some(&Some(classic.id))
-            || one_owners.get(plus_owner) != Some(&Some(plus.id))
-            || one_owners.contains_key(classic_owner)
-            || legacy_owners.contains_key(plus_owner)
-        {
-            return false;
+        if ![classic_owner.0, classic_owner.1, plus_owner.0, plus_owner.1].contains(&0) {
+            return legacy_owners.get(classic_owner) == Some(&Some(classic.id))
+                && one_owners.get(plus_owner) == Some(&Some(plus.id))
+                && !one_owners.contains_key(classic_owner)
+                && !legacy_owners.contains_key(plus_owner)
+                && verified_distinct();
         }
-        let Some(classic_file) = crate::existing_audio_file(root, &classic.path) else { return false };
-        let Some(plus_file) = crate::existing_audio_file(root, &plus.path) else { return false };
-        rbl_core::durable::same_root(&classic_file, &plus_file).is_ok_and(|same| !same)
+        distinct_without_owners(root, classic, plus, *classic_owner, *plus_owner)
     };
-    for track in &legacy.tracks {
+    // Number moved rows in ID order so the result never depends on read order.
+    let mut ordered: Vec<&super::Track> = legacy.tracks.iter().collect();
+    ordered.sort_by_key(|track| track.id);
+    for track in ordered {
         if pairs.contains_key(&track.id) {
             continue;
         }
@@ -264,7 +341,9 @@ pub(super) fn align(
         if !claimed.contains(&track.id) && !distinct_recordings(track, other) {
             continue;
         }
-        if snapshot.track_identity_conflict(track, other, Some(root)).is_none() {
+        if claimed.contains(&track.id)
+            && snapshot.track_identity_conflict(track, other, Some(root)).is_none()
+        {
             return Err(ExportError::Conflict(format!("The USB's two libraries cannot uniquely identify Device Library track {}. Reconcile the two device libraries in rekordbox before syncing again.", track.id)));
         }
         next = next.checked_add(1).ok_or_else(|| {
@@ -616,6 +695,272 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("conflicting master IDs"));
+    }
+
+    /// #1214: one numeric ID names two unrelated recordings while a catalog
+    /// lacks complete master IDs, so owners cannot pair or separate them.
+    #[test]
+    fn first_sync_separates_incomplete_owner_rows_that_disagree_on_both_paths() {
+        let analysis = |name: &str| format!("/PIONEER/USBANLZ/P001/{name}/ANLZ0000.DAT");
+        let build = |classic: Owner, plus: Owner| {
+            let mut first = track(1, "First");
+            first.analysis = analysis("first");
+            first.rating = 3;
+            let mut second = track(1, "Second");
+            second.analysis = analysis("second");
+            second.artist = "Other".into();
+            Snapshot {
+                legacy: Some(Library {
+                    tracks: vec![first],
+                    playlists: vec![Playlist { id: 10, tracks: vec![1], ..Default::default() }],
+                }),
+                one: Some(Library { tracks: vec![second], ..Default::default() }),
+                legacy_identity: BTreeMap::from([(1, classic)]),
+                identity: BTreeMap::from([(1, plus)]),
+                ..Default::default()
+            }
+        };
+        let check = |snapshot: &Snapshot, root: &Path| {
+            snapshot.check_baseline_except_at(None, 42, &crate::snapshot::Rewritten::default(), Some(root))
+        };
+        let empty = tempfile::tempdir().unwrap();
+        for (classic, plus) in [((0, 0), (42, 102)), ((42, 101), (0, 0)), ((42, 0), (42, 102)), ((0, 0), (0, 0)), ((42, 101), (42, 0))] {
+            let mut snapshot = build(classic, plus);
+            align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+            assert_eq!(snapshot.legacy_track_id(1), 2, "{classic:?} {plus:?}");
+            check(&snapshot, empty.path()).unwrap();
+            let merged = snapshot.merged_library().unwrap();
+            assert_eq!(merged.tracks.len(), 2, "both recordings survive");
+            assert_eq!(merged.playlists[0].tracks, [2]);
+        }
+
+        // Verified-distinct audio files separate them as well.
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("Music");
+        std::fs::create_dir(&music).unwrap();
+        std::fs::write(music.join("First.mp3"), b"first recording").unwrap();
+        std::fs::write(music.join("Second.mp3"), b"second recording").unwrap();
+        let mut snapshot = build((0, 0), (42, 102));
+        align(&mut snapshot, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(snapshot.legacy_track_id(1), 2);
+        check(&snapshot, root.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_owner_rows_for_one_file_or_one_analysis_stay_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("Music");
+        std::fs::create_dir(&music).unwrap();
+        std::fs::write(music.join("First.mp3"), b"one recording").unwrap();
+        std::fs::hard_link(music.join("First.mp3"), music.join("Second.mp3")).unwrap();
+        let build = |same_analysis: bool, blank_analysis: bool| {
+            let mut first = track(1, "First");
+            let mut second = track(1, "Second");
+            if !blank_analysis {
+                first.analysis = "/PIONEER/USBANLZ/P001/a/ANLZ0000.DAT".into();
+                second.analysis = if same_analysis { first.analysis.clone() } else { "/PIONEER/USBANLZ/P001/b/ANLZ0000.DAT".into() };
+            }
+            Snapshot {
+                legacy: Some(Library { tracks: vec![first], ..Default::default() }),
+                one: Some(Library { tracks: vec![second], ..Default::default() }),
+                legacy_identity: BTreeMap::from([(1, (0, 0))]),
+                identity: BTreeMap::from([(1, (42, 102))]),
+                ..Default::default()
+            }
+        };
+        // The same file under two names is one recording.
+        let mut linked = build(false, false);
+        align(&mut linked, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(linked.legacy_track_id(1), 1);
+        // One analysis file, or none to compare, is not evidence of two.
+        let empty = tempfile::tempdir().unwrap();
+        for (same, blank) in [(true, false), (false, true)] {
+            let mut snapshot = build(same, blank);
+            align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+            assert_eq!(snapshot.legacy_track_id(1), 1);
+            assert!(snapshot
+                .check_baseline_except_at(None, 42, &crate::snapshot::Rewritten::default(), Some(empty.path()))
+                .unwrap_err()
+                .to_string()
+                .contains("differ on"));
+        }
+    }
+
+    fn incomplete_pair(
+        classic: Owner,
+        plus: Owner,
+        edit: impl Fn(&mut Track, &mut Track),
+    ) -> Snapshot {
+        let mut first = track(1, "Same");
+        let mut second = track(1, "Same");
+        first.path = "/Contents/A/Same.mp3".into();
+        second.path = "/Contents/B/Same 2.mp3".into();
+        first.analysis = "/PIONEER/USBANLZ/P001/aaaa/ANLZ0000.DAT".into();
+        second.analysis = "/PIONEER/USBANLZ/P002/bbbb/ANLZ0000.DAT".into();
+        edit(&mut first, &mut second);
+        Snapshot {
+            legacy: Some(Library { tracks: vec![first], ..Default::default() }),
+            one: Some(Library { tracks: vec![second], ..Default::default() }),
+            legacy_identity: BTreeMap::from([(1, classic)]),
+            identity: BTreeMap::from([(1, plus)]),
+            ..Default::default()
+        }
+    }
+
+    const INCOMPLETE: [(Owner, Owner); 5] =
+        [((0, 0), (42, 102)), ((42, 101), (0, 0)), ((42, 0), (42, 102)), ((0, 0), (0, 0)), ((42, 101), (42, 0))];
+
+    /// Spelling differences, with files missing or unreadable, are not
+    /// evidence of two recordings whatever the owners say.
+    #[test]
+    fn respelled_paths_of_identical_rows_never_split() {
+        let empty = tempfile::tempdir().unwrap();
+        let respell: [(&str, fn(&mut Track, &mut Track)); 8] = [
+            ("audio case", |a, b| b.path = a.path.to_uppercase()),
+            ("audio slashes", |a, b| b.path = format!("//{}", a.path.replace('/', "//"))),
+            ("audio backslash", |a, b| b.path = a.path.replace('/', "\\")),
+            ("audio nfd", |a, b| {
+                a.path = "/Contents/Ke\u{e4}.mp3".into();
+                b.path = "/Contents/Kea\u{308}.mp3".into();
+            }),
+            ("audio trailing dot", |a, b| b.path = format!("{}.", a.path)),
+            ("analysis case", |a, b| b.analysis = a.analysis.to_lowercase()),
+            ("analysis slash", |a, b| b.analysis = a.analysis.trim_start_matches('/').into()),
+            ("spelling only, same metadata", |_, _| {}),
+        ];
+        for (name, edit) in respell {
+            for (classic, plus) in INCOMPLETE {
+                let mut snapshot = incomplete_pair(classic, plus, |a, b| {
+                    if name != "spelling only, same metadata" {
+                        edit(a, b);
+                    }
+                });
+                align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+                assert_eq!(snapshot.legacy_track_id(1), 1, "{name} {classic:?} {plus:?}");
+            }
+        }
+        // Metadata respelled by case or normalization is no conflict either.
+        let mut snapshot = incomplete_pair((0, 0), (42, 102), |a, b| {
+            a.title = "Kes\u{e4}".into();
+            b.title = "KESA\u{308}".into();
+            b.artist = String::new();
+        });
+        align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(snapshot.legacy_track_id(1), 1);
+        // One shared master content ID says one recording.
+        let mut shared = incomplete_pair((0, 101), (42, 101), |_, b| b.title = "Other".into());
+        align(&mut shared, empty.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(shared.legacy_track_id(1), 1);
+        // An unknown master library cannot separate anything.
+        let mut unknown = incomplete_pair((0, 0), (0, 0), |_, b| b.title = "Other".into());
+        align(&mut unknown, empty.path(), 0, &mut [], &[]).unwrap();
+        assert_eq!(unknown.legacy_track_id(1), 1);
+    }
+
+    #[test]
+    fn missing_files_split_only_on_a_metadata_conflict() {
+        let empty = tempfile::tempdir().unwrap();
+        for (classic, plus) in INCOMPLETE {
+            for edit in [
+                (|_: &mut Track, b: &mut Track| b.title = "Other".into()) as fn(&mut Track, &mut Track),
+                |a, b| {
+                    a.artist = "One".into();
+                    b.artist = "Other".into();
+                },
+                |a, b| {
+                    a.album = "One".into();
+                    b.album = "Two".into();
+                },
+            ] {
+                let mut snapshot = incomplete_pair(classic, plus, edit);
+                align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+                assert_eq!(snapshot.legacy_track_id(1), 2, "{classic:?} {plus:?}");
+                snapshot.merged_library().unwrap();
+            }
+        }
+        // The same analysis, or no analysis, is not two recordings.
+        for edit in [
+            (|a: &mut Track, b: &mut Track| {
+                b.title = "Other".into();
+                b.analysis = a.analysis.clone();
+            }) as fn(&mut Track, &mut Track),
+            |_, b| {
+                b.title = "Other".into();
+                b.analysis.clear();
+            },
+            |_, b| {
+                b.title = "Other".into();
+                b.path.clear();
+            },
+        ] {
+            let mut snapshot = incomplete_pair((0, 0), (42, 102), edit);
+            align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+            assert_eq!(snapshot.legacy_track_id(1), 1);
+        }
+    }
+
+    #[test]
+    fn existing_files_decide_before_any_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let music = root.path().join("Contents");
+        std::fs::create_dir_all(music.join("A")).unwrap();
+        std::fs::create_dir_all(music.join("B")).unwrap();
+        std::fs::write(music.join("A/Same.mp3"), b"one").unwrap();
+        std::fs::write(music.join("B/Same 2.mp3"), b"two").unwrap();
+        // Two different files, identical metadata, different analysis: two.
+        let mut distinct = incomplete_pair((0, 0), (42, 102), |_, _| {});
+        align(&mut distinct, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(distinct.legacy_track_id(1), 2);
+        distinct
+            .check_baseline_except_at(None, 42, &crate::snapshot::Rewritten::default(), Some(root.path()))
+            .unwrap();
+        // The same file under another case: one on a case-insensitive volume,
+        // a missing file (so one recording) on a case-sensitive one.
+        let mut cased = incomplete_pair((0, 0), (42, 102), |_, b| b.path = "/CONTENTS/a/same.MP3".into());
+        align(&mut cased, root.path(), 42, &mut [], &[]).unwrap();
+        assert_eq!(cased.legacy_track_id(1), 1);
+        // Analysis files that are one file stay one recording even with
+        // differing metadata.
+        #[cfg(unix)]
+        {
+            let anlz = root.path().join("PIONEER/USBANLZ/P001/aaaa");
+            std::fs::create_dir_all(&anlz).unwrap();
+            std::fs::write(anlz.join("ANLZ0000.DAT"), b"dat").unwrap();
+            std::fs::create_dir_all(root.path().join("PIONEER/USBANLZ/P002/bbbb")).unwrap();
+            std::fs::hard_link(anlz.join("ANLZ0000.DAT"), root.path().join("PIONEER/USBANLZ/P002/bbbb/ANLZ0000.DAT")).unwrap();
+            let mut linked = incomplete_pair((0, 0), (42, 102), |_, b| b.title = "Other".into());
+            align(&mut linked, root.path(), 42, &mut [], &[]).unwrap();
+            assert_eq!(linked.legacy_track_id(1), 1);
+        }
+    }
+
+    #[test]
+    fn remapping_does_not_depend_on_read_order() {
+        let empty = tempfile::tempdir().unwrap();
+        let build = |reverse: bool| {
+            let mut snapshot = incomplete_pair((0, 0), (0, 0), |_, b| b.title = "Other".into());
+            let (legacy, one) = (snapshot.legacy.as_mut().unwrap(), snapshot.one.as_mut().unwrap());
+            for id in [2, 3] {
+                let mut a = track(id, &format!("A{id}"));
+                let mut b = track(id, &format!("B{id}"));
+                a.path = format!("/Contents/a{id}.mp3");
+                b.path = format!("/Contents/b{id}.mp3");
+                a.analysis = format!("/PIONEER/USBANLZ/P001/a{id}/ANLZ0000.DAT");
+                b.analysis = format!("/PIONEER/USBANLZ/P001/b{id}/ANLZ0000.DAT");
+                legacy.tracks.push(a);
+                one.tracks.push(b);
+                snapshot.legacy_identity.insert(id, (0, 0));
+                snapshot.identity.insert(id, (0, 0));
+            }
+            if reverse {
+                snapshot.legacy.as_mut().unwrap().tracks.reverse();
+            }
+            align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+            (1..=3).map(|id| snapshot.legacy_track_id(id)).collect::<Vec<_>>()
+        };
+        assert_eq!(build(false), [4, 5, 6]);
+        assert_eq!(build(true), build(false));
     }
 
     #[cfg(unix)]
