@@ -1505,6 +1505,21 @@ it("excludes only a stick without enough temporary space, even when the final fi
 });
 
 
+it("shows a resolved per-stick estimate error beside only the affected drive", async () => {
+  vi.useFakeTimers();
+  const message = "USB sync conflict: That playlist is not in the library.";
+  estimateSync.mockImplementation((_playlists: string[], destinations: string[]) => Promise.resolve(destinations.map(path => path.endsWith("USB A")
+    ? { path, copyBytes: 0, reuseBytes: 0, freeBytes: 0, tracksNew: 0, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: true, unknownSize: true, error: message }
+    : { path, copyBytes: 1024 ** 3, reuseBytes: 0, freeBytes: 2 * 1024 ** 3, tracksNew: 1, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: false, netAdditionalBytes: 1024 ** 3, peakBytes: 1024 ** 3, enoughSpace: true })));
+  click(box("Closing")); click(box("USB A")); click(box("USB B")); await settle();
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  const row = (name: string) => host.querySelector(`[aria-label="${name} storage used"]`)?.parentElement?.textContent ?? "";
+  expect(row("USB A")).toContain(message);
+  expect(row("USB B")).not.toContain(message);
+  expect(row("USB B")).toContain("1.0 GB to add");
+  expect(host.textContent).not.toContain("Could not calculate space.");
+});
+
 describe("whole-command estimate failures", () => {
   const loading = { kind: "notFound", message: "The library has not finished loading yet.", detail: "/private/estimate-sentinel" };
 
