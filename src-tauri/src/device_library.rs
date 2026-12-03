@@ -1896,8 +1896,6 @@ pub(crate) fn browser_ext_sibling(dat: &Path) -> BrowserExt {
 fn read_browser_ext(path: &Path, remaining: &mut u64) -> Option<rbl_anlz::Anlz> {
     use std::io::{Seek, SeekFrom};
     const FRAME: u64 = rbl_anlz::SECTION_FRAME as u64;
-    // A real companion has a dozen sections; a flood of tiny ones is damage.
-    const MAX_SECTIONS: usize = 256;
     if *remaining == 0 {
         return None;
     }
@@ -1928,12 +1926,9 @@ fn read_browser_ext(path: &Path, remaining: &mut u64) -> Option<rbl_anlz::Anlz> 
     }
     let mut sections = Vec::new();
     let mut at = header_len;
-    let mut visited = 0;
+    // No section-count cap, to match `rbl_anlz::parse`: the 8 MiB file limit
+    // and the view budget (each frame read is charged) already bound the walk.
     while at + FRAME <= length {
-        visited += 1;
-        if visited > MAX_SECTIONS {
-            return None;
-        }
         let frame = read_at(at, FRAME)?;
         let (section_header, section_len) = (u64::from(be32(&frame, 4)), u64::from(be32(&frame, 8)));
         if section_len < FRAME || at + section_len > length || section_header < FRAME || section_header > section_len {
@@ -1949,6 +1944,11 @@ fn read_browser_ext(path: &Path, remaining: &mut u64) -> Option<rbl_anlz::Anlz> 
             });
         }
         at += section_len;
+    }
+    // One to eleven bytes after the last section are not a frame: refuse them
+    // as `rbl_anlz::parse` does.
+    if at != length {
+        return None;
     }
     Some(rbl_anlz::Anlz { header_extra: Vec::new(), sections })
 }
@@ -4622,6 +4622,47 @@ mod tests {
         std::fs::write(&ext, &resized).unwrap();
         let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
         assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty());
+    }
+
+    #[test]
+    fn browser_ext_refuses_one_to_eleven_stray_bytes_after_the_last_section() {
+        let rig = rig_with(analysed_on_the_stick);
+        let mount = rig.stick.path();
+        let library = device::read(mount, Format::DeviceLibrary).unwrap();
+        let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
+        let dat = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap();
+        let ext = dat.with_extension("EXT");
+        let (good_ext, good_dat) = (std::fs::read(&ext).unwrap(), std::fs::read(&dat).unwrap());
+        let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert!(!device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty(), "the intact companion is read");
+        for stray in 1..=11_usize {
+            // The header's file length is made to match the longer file, so only
+            // the unframed remainder is wrong.
+            let mut bytes = good_ext.clone();
+            bytes.extend(std::iter::repeat(0xAB).take(stray));
+            let declared = u32::try_from(bytes.len()).unwrap();
+            bytes[8..12].copy_from_slice(&declared.to_be_bytes());
+            assert!(rbl_anlz::parse(&bytes).is_err(), "{stray}: the reference parser refuses it");
+            std::fs::write(&ext, &bytes).unwrap();
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            assert!(read_browser_ext(&ext, &mut remaining).is_none(), "{stray}: EXT");
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty(), "{stray}: EXT cues");
+        }
+        // The same remainder on a DAT-only export is refused too.
+        std::fs::remove_file(&ext).unwrap();
+        for stray in 1..=11_usize {
+            let mut bytes = good_dat.clone();
+            bytes.extend(std::iter::repeat(0xAB).take(stray));
+            let declared = u32::try_from(bytes.len()).unwrap();
+            bytes[8..12].copy_from_slice(&declared.to_be_bytes());
+            assert!(rbl_anlz::parse(&bytes).is_err());
+            std::fs::write(&dat, &bytes).unwrap();
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            assert!(read_browser_ext(&dat, &mut remaining).is_none(), "{stray}: DAT");
+            let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+            assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty(), "{stray}: DAT cues");
+        }
     }
 
     #[test]
