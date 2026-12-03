@@ -347,9 +347,7 @@ impl Snapshot {
                     // The refusal text is a translation key, so the cause goes to
                     // the log: which USB track, and whether its owner IDs were
                     // blanked or now name another recording (#720).
-                    let change = if *owner == (0, 0) { "owner_cleared" }
-                        else if track_ids::conflicting_owners(*old, *owner) { "owner_reassigned" }
-                        else { "owner_partly_blank" };
+                    let change = track_ids::owner_change(*old, *owner);
                     tracing::warn!(track_id, change, "USB track identity changed since the last sync");
                     return Err(ExportError::Conflict("rekordbox changed the device track identities. Reconcile this device before reusing its previous selection.".into()));
                 }
