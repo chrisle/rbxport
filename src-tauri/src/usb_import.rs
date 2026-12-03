@@ -735,9 +735,8 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         let epoch = manifest.as_ref().and_then(|manifest| manifest.history_epoch(db_id));
         // A stock or older export has no sealed epoch. Its history lineage is
         // the stick's persistent volume, the history number and the ordered
-        // rows, which is what rekordbox's own import receipt also keys on
-        // (the name is outside it). Without that identity, or when rekordbox
-        // already keeps its import receipt on the stick, plays could be counted
+        // rows (the name is outside it). Without that identity, or when a
+        // rekordbox import record is on the stick, plays could be counted
         // twice, so those imports stay uncounted (#581).
         let unverified_epoch = epoch.is_none().then(|| {
             let volume = persistent_volume.as_deref()?;
@@ -867,13 +866,22 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
     Ok(report)
 }
 
-/// rekordbox records the history it imported from a USB in
+/// rekordbox is documented to keep an import record for a USB's history in
 /// `rekordbox/ImportedHistory.xml` under the stick's `PIONEER` or `.PIONEER`
-/// folder, and it adds the play counts first. This build cannot read that
-/// receipt, so its presence means those plays may already be counted.
+/// folder. This build cannot read it, so its presence means those plays may
+/// already be counted. Names are matched without regard to case, because the
+/// stick's file system may preserve a differently cased folder.
 fn rekordbox_import_receipt_exists(root: &Path) -> bool {
+    fn child(parent: &Path, name: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(parent).into_iter().flatten().flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+            .map(|entry| entry.path()).collect()
+    }
     ["PIONEER", ".PIONEER"].iter()
-        .any(|folder| root.join(folder).join("rekordbox").join("ImportedHistory.xml").exists())
+        .flat_map(|folder| child(root, folder))
+        .flat_map(|folder| child(&folder, "rekordbox"))
+        .flat_map(|folder| child(&folder, "ImportedHistory.xml"))
+        .any(|file| file.exists())
 }
 
 /// Most tracks whose cues one writer applies, and the most analysis-file
@@ -2340,6 +2348,22 @@ mod tests {
         assert_eq!(history_play_total(&state), 1);
     }
 
+    /// #581: rekordbox's own import record is found under either folder and
+    /// whatever case the stick's file system kept, and only by that name.
+    #[test]
+    fn rekordbox_import_record_is_found_in_either_layout_and_any_case() {
+        for (expected, folder) in [(true, "PIONEER/rekordbox"), (true, ".PIONEER/rekordbox"),
+            (true, "pioneer/REKORDBOX"), (true, ".pioneer/Rekordbox"), (false, "PIONEER/rekordbox/other"),
+            (false, "Contents/rekordbox")] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            assert!(!rekordbox_import_receipt_exists(dir.path()));
+            std::fs::write(folder.join("importedhistory.XML"), "<x/>").unwrap();
+            assert_eq!(rekordbox_import_receipt_exists(dir.path()), expected, "{}", folder.display());
+        }
+    }
+
     #[test]
     fn history_import_fills_an_unmatched_middle_play_and_keeps_removals() {
         let dir = tempfile::tempdir().unwrap();
@@ -2572,10 +2596,10 @@ mod tests {
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let report = import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
             MAX_IMPORT_STAGE_BYTES, |_| Some("same verified host volume".to_owned())).unwrap();
-        // The earlier build's deleted import has no receipt, so the stock
-        // lineage refuses the whole session rather than bring it back with
-        // new play counts.
-        assert_eq!((report.histories, report.skipped, report.warnings.len()), (0, 3, 2));
+        // The earlier build's deleted import has no receipt, but its ordered
+        // plays match this session (the unmatched play fits any), so it is
+        // not brought back or counted; only the unmatched play is reported.
+        assert_eq!((report.histories, report.skipped, report.warnings.len()), (0, 1, 1));
         let only = state.read_db(|db| Ok(db.connection().query_row(
             "SELECT COUNT(*), SUM(rb_local_deleted) FROM djmdHistory WHERE Attribute=0", [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
