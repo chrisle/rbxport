@@ -1885,25 +1885,72 @@ pub(crate) fn browser_ext_sibling(dat: &Path) -> BrowserExt {
     }
 }
 
+/// The cue lists of one analysis companion, bounded two ways: a file over
+/// [`MAX_BROWSER_EXT_BYTES`] is not opened for reading, and only the bytes
+/// actually read count against the view's budget. Waveform sections make up
+/// nearly all of a real EXT, so charging the whole file ran a large playlist's
+/// budget dry after a few hundred tracks and left every later row without
+/// cues. The section frames are still walked to the end of the file with the
+/// same checks as [`rbl_anlz::parse`], so a damaged companion is refused as
+/// before; only the cue sections' bytes are kept.
 fn read_browser_ext(path: &Path, remaining: &mut u64) -> Option<rbl_anlz::Anlz> {
-    let limit = MAX_BROWSER_EXT_BYTES.min(*remaining);
-    if limit == 0 {
+    use std::io::{Seek, SeekFrom};
+    const FRAME: u64 = rbl_anlz::SECTION_FRAME as u64;
+    // A real companion has a dozen sections; a flood of tiny ones is damage.
+    const MAX_SECTIONS: usize = 256;
+    if *remaining == 0 {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > limit {
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length > MAX_BROWSER_EXT_BYTES {
         return None;
     }
-    // The metadata check avoids ordinary oversized reads; take also caps a
-    // companion that grows between the check and the read.
-    let mut bytes = Vec::new();
-    let read = file.take(limit + 1).read_to_end(&mut bytes);
-    *remaining = remaining.saturating_sub(bytes.len() as u64);
-    read.ok()?;
-    if bytes.len() as u64 > limit {
+    let mut read_at = |at: u64, len: u64| -> Option<Vec<u8>> {
+        if len > *remaining {
+            return None;
+        }
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut bytes = vec![0; usize::try_from(len).ok()?];
+        let read = file.read_exact(&mut bytes);
+        *remaining -= len;
+        read.ok()?;
+        Some(bytes)
+    };
+    let be32 = |bytes: &[u8], at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let frame = read_at(0, FRAME.min(length))?;
+    if frame.len() < rbl_anlz::SECTION_FRAME || &frame[..4] != b"PMAI" {
         return None;
     }
-    rbl_anlz::parse(&bytes).ok()
+    let (header_len, file_len) = (u64::from(be32(&frame, 4)), u64::from(be32(&frame, 8)));
+    if header_len < FRAME || header_len > length || file_len != length {
+        return None;
+    }
+    let mut sections = Vec::new();
+    let mut at = header_len;
+    let mut visited = 0;
+    while at + FRAME <= length {
+        visited += 1;
+        if visited > MAX_SECTIONS {
+            return None;
+        }
+        let frame = read_at(at, FRAME)?;
+        let (section_header, section_len) = (u64::from(be32(&frame, 4)), u64::from(be32(&frame, 8)));
+        if section_len < FRAME || at + section_len > length || section_header < FRAME || section_header > section_len {
+            return None;
+        }
+        if matches!(&frame[..4], b"PCOB" | b"PCO2") {
+            let whole = read_at(at, section_len)?;
+            let header_end = usize::try_from(section_header).ok()?;
+            sections.push(rbl_anlz::Section {
+                tag: rbl_core::FourCc::new(&[whole[0], whole[1], whole[2], whole[3]]),
+                header: whole[rbl_anlz::SECTION_FRAME..header_end].to_vec(),
+                payload: whole[header_end..].to_vec(),
+            });
+        }
+        at += section_len;
+    }
+    Some(rbl_anlz::Anlz { header_extra: Vec::new(), sections })
 }
 
 fn cue_from_analysis(entry: &rbl_anlz::CueEntry) -> Option<rbl_index::Cue> {
@@ -3303,7 +3350,7 @@ mod tests {
             assert_eq!(fetched[0].hot_cues.iter().map(|cue| (cue.0, cue.1)).collect::<Vec<_>>(), [('A', 25)], "{format:?}: browser hot cue");
             assert_eq!(fetched[0].memory_cues, [494], "{format:?}: browser memory loop");
             if format == Format::DeviceLibrary {
-                assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - std::fs::metadata(&dat).unwrap().len());
+                assert!(remaining < MAX_BROWSER_EXT_VIEW_BYTES && remaining >= MAX_BROWSER_EXT_VIEW_BYTES - std::fs::metadata(&dat).unwrap().len());
             }
         }
         assert_eq!(contents_under(mount), before, "browsing and loading leave device bytes unchanged");
@@ -3343,11 +3390,14 @@ mod tests {
         let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
         let dat = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap();
         std::fs::remove_file(dat.with_extension("EXT")).unwrap();
-        let size = std::fs::metadata(&dat).unwrap().len();
+        let mut spent = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut spent).len(), 2);
+        let size = MAX_BROWSER_EXT_VIEW_BYTES - spent;
+        assert!(size > 0 && size <= std::fs::metadata(&dat).unwrap().len(), "only bytes read are charged");
         for limit in [0, size - 1] {
             let mut remaining = limit;
             assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
-            assert_eq!(remaining, limit, "over-budget DAT is not read");
+            assert!(remaining <= limit, "an over-budget DAT yields no cues");
         }
         let mut remaining = size * 2;
         for _ in 0..2 {
@@ -3377,7 +3427,7 @@ mod tests {
             let before = contents_under(mount);
             let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
             assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
-            assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - bytes.len() as u64);
+            assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - (bytes.len() as u64).min(12), "only the header bytes read are charged");
             assert_eq!(contents_under(mount), before);
         }
         std::fs::write(&ext, empty).unwrap();
@@ -3403,7 +3453,7 @@ mod tests {
             let unreadable = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining);
             std::fs::set_permissions(&ext, std::fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(unreadable, [] as [rbl_index::Cue; 0], "present EXT is not absence");
-            assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - if denied { 0 } else { length });
+            assert_eq!(remaining, MAX_BROWSER_EXT_VIEW_BYTES - if denied { 0 } else { length.min(12) });
             std::fs::remove_file(&ext).unwrap();
             let outside = tempfile::tempdir().unwrap();
             let target = outside.path().join("ANLZ0000.EXT");
@@ -4496,6 +4546,89 @@ mod tests {
         assert_ne!(device_cues(mount, track, Format::OneLibrary, &one_library_cues(mount), &mut remaining), [] as [rbl_index::Cue; 0]);
     }
 
+    /// A real EXT is waveform data around the cue lists (a few hundred KB for
+    /// a normal track). A large playlist must not run its view budget dry
+    /// before the later rows, which would show them with no cues at all.
+    fn large_playlist_keeps_cues_on_every_row(format: Format) {
+        use tauri::Manager;
+        const TRACKS: u64 = 300;
+        const PADDING: usize = 256 * 1024;
+        let source = tempfile::tempdir().unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        let mut seed = rbl_export::SourceTrack::default();
+        analysed_on_the_stick(0, &mut seed);
+        let (_, bytes) = seed.analysis.iter_mut().find(|(extension, _)| extension == "EXT").unwrap();
+        let mut rich = rbl_anlz::parse(bytes).unwrap();
+        rich.sections.insert(1, rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; PADDING]));
+        *bytes = rich.to_bytes();
+        assert!(u64::from(u32::try_from(bytes.len()).unwrap()) * TRACKS > MAX_BROWSER_EXT_VIEW_BYTES, "the fixture outgrows the view budget");
+        let tracks: Vec<_> = (1..=TRACKS)
+            .map(|id| {
+                let path = source.path().join(format!("t{id}.mp3"));
+                std::fs::write(&path, [0_u8; 512]).unwrap();
+                rbl_export::SourceTrack {
+                    id, source_path: path, title: format!("Track {id}"),
+                    analysis: seed.analysis.clone(), cues: seed.cues.clone(), ..Default::default()
+                }
+            })
+            .collect();
+        let playlists = [rbl_export::SourcePlaylist { id: 10, name: "Big".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() }];
+        rbl_export::export(stick.path(), &tracks, &playlists).unwrap();
+        let before = contents_under(stick.path());
+        let app = tauri::test::mock_app();
+        app.manage(Arc::new(AppState::with_backups(source.path().join("backups"))));
+        let state = app.state::<Arc<AppState>>();
+        let spec: ViewSpecDto = serde_json::from_value(serde_json::json!({
+            "source": {"kind":"collection"}, "sort":"trackNo", "descending":false, "query":""
+        })).unwrap();
+        let library = device::read(stick.path(), format).unwrap();
+        let big = library.nodes.iter().find(|node| node.name == "Big").unwrap().id;
+        let handle = tauri::async_runtime::block_on(open_view(
+            &state, stick.path().to_string_lossy().into_owned(), format_name(format).into(), big.to_string(), &spec)).unwrap();
+        let view = state.device_view(handle.view_id).unwrap();
+        assert_eq!(view.rows.len(), 300);
+        let bare: Vec<_> = view.rows.iter().enumerate().filter(|(_, row)| row.cues.is_empty()).map(|(at, _)| at).take(3).collect();
+        assert!(bare.is_empty(), "{format:?}: rows without cues start at {bare:?}");
+        assert_eq!(contents_under(stick.path()), before, "browsing must not write to the stick");
+    }
+
+    #[test]
+    fn browser_ext_reads_charge_only_cue_sections_and_still_refuse_damage() {
+        let rig = rig_with(analysed_on_the_stick);
+        let mount = rig.stick.path();
+        let library = device::read(mount, Format::DeviceLibrary).unwrap();
+        let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
+        let ext = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap().with_extension("EXT");
+        let mut padded = rbl_anlz::Anlz::read(&ext).unwrap();
+        padded.sections.insert(0, rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; 1024 * 1024]));
+        padded.sections.push(rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; 1024 * 1024]));
+        let good = padded.to_bytes();
+        std::fs::write(&ext, &good).unwrap();
+        let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+        let cues = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining);
+        assert_eq!(cues.len(), 2, "cue lists around two megabytes of waveform data");
+        assert!(MAX_BROWSER_EXT_VIEW_BYTES - remaining < 16 * 1024, "the waveform bytes are skipped, not charged");
+        // A bad frame after the cue lists still makes the companion unreadable.
+        let mut damaged = good.clone();
+        let tail = damaged.len() - (1024 * 1024 + 12);
+        damaged[tail + 8..tail + 12].copy_from_slice(&0_u32.to_be_bytes());
+        std::fs::write(&ext, &damaged).unwrap();
+        assert!(rbl_anlz::parse(&damaged).is_err());
+        let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty());
+        // As does a declared file length that is not the file's.
+        let mut resized = good.clone();
+        resized.extend_from_slice(&[0; 4]);
+        std::fs::write(&ext, &resized).unwrap();
+        let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty());
+    }
+
+    #[test]
+    fn large_device_library_playlist_keeps_cues_on_every_row() {
+        large_playlist_keeps_cues_on_every_row(Format::DeviceLibrary);
+    }
+
     #[test]
     fn duplicate_device_library_occurrences_keep_browser_cues() {
         duplicate_browser_cues(Format::DeviceLibrary);
@@ -4667,7 +4800,10 @@ mod tests {
         let library = device::read(mount, Format::DeviceLibrary).unwrap();
         let track = library.tracks.iter().find(|track| track.title == "Track 0").unwrap();
         let ext = assets_of(mount, Format::DeviceLibrary, track).1.analysis_dat().unwrap().with_extension("EXT");
-        let size = std::fs::metadata(ext).unwrap().len();
+        let mut spent = MAX_BROWSER_EXT_VIEW_BYTES;
+        assert_ne!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut spent), [] as [rbl_index::Cue; 0]);
+        let size = MAX_BROWSER_EXT_VIEW_BYTES - spent;
+        assert!(size > 0 && size <= std::fs::metadata(ext).unwrap().len(), "only bytes read are charged");
         let mut remaining = size * 2;
         for _ in 0..2 {
             assert_ne!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining), [] as [rbl_index::Cue; 0]);
