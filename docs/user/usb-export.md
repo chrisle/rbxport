@@ -40,14 +40,29 @@ to the play-count limit. A later import can add a newly matched play to the
 same verified session. Repeating an unchanged import leaves the counts
 unchanged.
 
-On a USB export without verified history tracking, Import can add fully matched
-sessions to **Histories** while leaving **DJ Play Count** unchanged, and the
-status line says so. Such a USB cannot show whether a session is new, a
-renamed copy of one already imported, or a new session reusing an old one's
-number with the same tracks, so counting its plays could count them twice. A
-session stays on the USB if the two catalogs disagree about the tracks it
-contains. Without verified history tracking, a session also stays on the USB
-if any of its plays cannot be matched.
+A stock or older USB export has no verified history tracking, but Import still
+counts its plays when the drive has a persistent volume identity on this
+computer. It then treats a session as the same one when the USB's history
+number and the ordered tracks match, whatever the history is named, as
+rekordbox's own import record does. An unchanged or renamed session adds no
+history and no counts, and a play that could not be matched adds its history
+entry and count once, when it later matches. A new session that reuses an
+old session's number with different tracks stays on the USB, with a warning,
+rather than being counted over the old one. A new session that reuses the
+number with the same tracks looks identical to a replay and is not counted.
+A session an earlier RBXport build already added to Histories without a
+record also stays on the USB with a warning, so its plays are not counted twice.
+
+Import leaves DJ Play Count unchanged, and the status line says so, when
+that identity is unavailable or the USB holds rekordbox's own import record
+(`rekordbox/ImportedHistory.xml` under `PIONEER` or `.PIONEER`), because
+rekordbox may have counted those plays already. It can still add fully matched
+sessions to **Histories** then. Such a USB cannot show whether a session is
+new, a renamed copy of one already imported, or a new session reusing an old
+one's number with the same tracks, so counting its plays could count them
+twice. A session stays on the USB if the two catalogs disagree about the
+tracks it contains. Without verified history tracking, a session also stays on
+the USB if any of its plays cannot be matched.
 
 A USB gets verified history tracking when its first sync is RBXport's SYNC
 and the drive has no files in its `PIONEER`, `.PIONEER` or `Contents`

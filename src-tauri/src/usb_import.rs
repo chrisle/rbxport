@@ -733,9 +733,20 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         let volume = rbl_devices::volume_id(root);
         let persistent_volume = if db_id != 0 { volume_probe(root) } else { None };
         let epoch = manifest.as_ref().and_then(|manifest| manifest.history_epoch(db_id));
-        let mut store = epoch.map(|epoch| {
-            mount_receipt::Store::new(state.backup_dir(), &location.master_db, db_id,
-                persistent_volume.as_deref(), epoch, volume.clone())
+        // A stock or older export has no sealed epoch. Its history lineage is
+        // the stick's persistent volume, the history number and the ordered
+        // rows, which is what rekordbox's own import receipt also keys on
+        // (the name is outside it). Without that identity, or when rekordbox
+        // already keeps its import receipt on the stick, plays could be counted
+        // twice, so those imports stay uncounted (#581).
+        let unverified_epoch = epoch.is_none().then(|| {
+            let volume = persistent_volume.as_deref()?;
+            (db_id != 0 && !rekordbox_import_receipt_exists(root)).then(|| mount_receipt::unverified_epoch(volume))
+        }).flatten();
+        let mut store = epoch.map(str::to_owned).or(unverified_epoch.clone()).map(|epoch| {
+            let store = mount_receipt::Store::new(state.backup_dir(), &location.master_db, db_id,
+                persistent_volume.as_deref(), &epoch, volume.clone());
+            if unverified_epoch.is_some() { store.unverified() } else { store }
         });
         let read_history = || rbl_export::snapshot::Snapshot::read_history_import_with_snapshot(root)
             .map_err(|e| err(format!("Could not read play history: {e}")));
@@ -817,9 +828,10 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         if let Some(first) = sessions.next() {
             let (imported, uncounted, skipped, warnings) = state.write(|w| {
                 let mut imported = 0;
-                // Without a verified epoch, a history's name, number and
-                // ordered plays cannot tell a replay from a new session, so
-                // those imports leave DJ Play Count alone (#581).
+                // Without a sealed epoch or a persistent volume identity, a
+                // history's name, number and ordered plays cannot tell a
+                // replay from a new session, so those imports leave DJ Play
+                // Count alone (#581).
                 let mut uncounted = 0;
                 let mut skipped = 0;
                 let mut warnings = Vec::new();
@@ -853,6 +865,15 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         }
     }
     Ok(report)
+}
+
+/// rekordbox records the history it imported from a USB in
+/// `rekordbox/ImportedHistory.xml` under the stick's `PIONEER` or `.PIONEER`
+/// folder, and it adds the play counts first. This build cannot read that
+/// receipt, so its presence means those plays may already be counted.
+fn rekordbox_import_receipt_exists(root: &Path) -> bool {
+    ["PIONEER", ".PIONEER"].iter()
+        .any(|folder| root.join(folder).join("rekordbox").join("ImportedHistory.xml").exists())
 }
 
 /// Most tracks whose cues one writer applies, and the most analysis-file
@@ -2160,9 +2181,10 @@ mod tests {
         assert_eq!(play_count(), initial + 1);
     }
 
-    /// #581: a USB without verified history tracking cannot tell a replayed
-    /// or renamed session from a new one. Its plays go to Histories, DJ Play
-    /// Count stays unchanged, and the report says how many plays that was.
+    /// #581: a USB with neither verified history tracking nor a persistent
+    /// volume identity cannot tell a replayed or renamed session from a new
+    /// one. Its plays go to Histories, DJ Play Count stays unchanged, and the
+    /// report says how many plays that was.
     #[test]
     fn unverified_history_import_reports_plays_left_out_of_play_counts() {
         let dir = tempfile::tempdir().unwrap();
@@ -2175,18 +2197,147 @@ mod tests {
         }).unwrap();
         let initial_counts = play_counts();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
+            MAX_IMPORT_STAGE_BYTES, |_| None).unwrap();
 
-        let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        let report = run();
         assert_eq!((report.histories, report.uncounted_history_plays, report.skipped), (4, 4, 0));
         assert_eq!(imported_history_rows(&state, "Stock set").len(), 3);
         assert_eq!(play_counts(), initial_counts);
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(wire["uncountedHistoryPlays"], 4);
 
-        let repeat = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        let repeat = run();
         assert_eq!((repeat.histories, repeat.uncounted_history_plays), (0, 0));
         assert!(serde_json::to_value(&repeat).unwrap().get("uncountedHistoryPlays").is_none());
         assert_eq!(play_counts(), initial_counts);
+    }
+
+    fn stock_run<'a>(state: &'a AppState, usb: &'a Path) -> impl Fn() -> ImportReport + 'a {
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        move || import_with_volume_probe(state, &editor, usb, false, true, false, false,
+            MAX_IMPORT_STAGE_BYTES, |_| Some("stock fixture volume".to_owned())).unwrap()
+    }
+
+    fn collection_play_counts(state: &AppState) -> Vec<i64> {
+        state.read_db(|db| {
+            let mut rows = db.connection().prepare("SELECT COALESCE(DJPlayCount, 0) FROM djmdContent ORDER BY ID")?;
+            let counts = rows.query_map([], |row| row.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(counts)
+        }).unwrap()
+    }
+
+    fn history_play_total(state: &AppState) -> i64 {
+        state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COUNT(*) FROM djmdSongHistory WHERE rb_local_deleted=0", [], |row| row.get(0),
+        )?)).unwrap()
+    }
+
+    /// #581: a stock or older export has no sealed epoch, but a persistent
+    /// volume identity still lets Import count each play once. The name is
+    /// outside the lineage; an unchanged or renamed repeat adds no history
+    /// and no counts, and a reused history number with different rows is left
+    /// on the USB instead of being counted over the old session.
+    #[test]
+    fn stock_history_import_counts_once_across_a_repeat_a_rename_and_a_reused_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        assert!(!rbl_export::Manifest::load(&usb).is_some_and(|manifest| manifest.generation.is_some()));
+        let one = write_history_sessions(&state, &usb, &[(7, "Stock set", &[1, 2, 1])]);
+        let original = std::fs::read(&one).unwrap();
+        let run = stock_run(&state, &usb);
+        let initial = collection_play_counts(&state);
+        let bumped = |plays: [i64; 3]| initial.iter().zip(plays).map(|(count, plus)| count + plus).collect::<Vec<_>>();
+
+        let first = run();
+        assert_eq!((first.histories, first.uncounted_history_plays, first.skipped), (3, 0, 0));
+        assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
+        let imported = imported_history_rows(&state, "Stock set");
+        assert_eq!(imported.len(), 3);
+
+        // Unchanged repeat.
+        assert_eq!(run().histories, 0);
+        assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
+
+        // Renamed repeat: only the history's name changes on the USB.
+        write_history_sessions(&state, &usb, &[(7, "Renamed set", &[1, 2, 1])]);
+        let renamed = run();
+        assert_eq!((renamed.histories, renamed.skipped, renamed.warnings.len()), (0, 0, 0));
+        assert!(imported_history_rows(&state, "Renamed set").is_empty());
+        assert_eq!(imported_history_rows(&state, "Stock set"), imported);
+        assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
+
+        // Reused number: another set takes number 7 with different rows. It
+        // is not mistaken for the old one, and nothing is counted over it.
+        write_history_sessions(&state, &usb, &[(7, "Next night", &[3, 3])]);
+        let reused = run();
+        assert_eq!((reused.histories, reused.skipped, reused.warnings.len()), (0, 2, 1));
+        assert!(imported_history_rows(&state, "Next night").is_empty());
+        assert_eq!(imported_history_rows(&state, "Stock set"), imported);
+        assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
+        assert_eq!(history_play_total(&state), 3);
+        std::fs::write(&one, original).unwrap();
+    }
+
+    /// #581: a play that could not be matched on the first import is counted
+    /// once when it matches later, without disturbing the plays already counted.
+    #[test]
+    fn stock_history_import_counts_a_later_match_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        write_history_sessions(&state, &usb, &[(7, "Stock set", &[1, 2, 1])]);
+        let middle = rbl_db::fixture::track_id(1);
+        let set_deleted = |value: i64| state.write(|writer| writer.library().connection().execute(
+            "UPDATE djmdContent SET rb_local_deleted=?1 WHERE ID=?2", rusqlite::params![value, middle],
+        ).map_err(Into::into)).unwrap();
+        let run = stock_run(&state, &usb);
+        let initial = collection_play_counts(&state);
+        let bumped = |plays: [i64; 3]| initial.iter().zip(plays).map(|(count, plus)| count + plus).collect::<Vec<_>>();
+
+        set_deleted(1);
+        let partial = run();
+        assert_eq!((partial.histories, partial.skipped, partial.warnings.len()), (2, 1, 1));
+        assert_eq!(collection_play_counts(&state), bumped([2, 0, 0]));
+        assert_eq!(run().histories, 0);
+        assert_eq!(collection_play_counts(&state), bumped([2, 0, 0]));
+
+        set_deleted(0);
+        assert_eq!(run().histories, 1);
+        assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
+        assert_eq!(imported_history_rows(&state, "Stock set").len(), 3);
+        assert_eq!(run().histories, 0);
+        assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
+        assert_eq!(history_play_total(&state), 3);
+    }
+
+    /// #581: rekordbox keeps its own import receipt on the stick and adds the
+    /// counts first, and an older build may have imported the same session
+    /// without one. Neither can be counted again.
+    #[test]
+    fn stock_history_import_leaves_counts_when_the_plays_may_already_be_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        write_history_sessions(&state, &usb, &[(7, "Stock set", &[1, 2, 1])]);
+        let initial = collection_play_counts(&state);
+        let run = stock_run(&state, &usb);
+
+        let receipt = usb.join("PIONEER/rekordbox/ImportedHistory.xml");
+        std::fs::write(&receipt, "<ImportedHistory/>").unwrap();
+        let report = run();
+        assert_eq!((report.histories, report.uncounted_history_plays), (3, 3));
+        assert_eq!(collection_play_counts(&state), initial);
+        std::fs::remove_file(&receipt).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        write_history_sessions(&state, &usb, &[(7, "Stock set", &[1, 2, 1])]);
+        let initial = collection_play_counts(&state);
+        let earlier = rbl_db::fixture::track_id(0);
+        state.write(|writer| writer.import_usb_history("Stock set (USB 00abcd)", "00000000-0000-4000-8000-0000000000ab", &[earlier])).unwrap();
+        let report = stock_run(&state, &usb)();
+        assert_eq!((report.histories, report.skipped, report.warnings.len()), (0, 3, 1));
+        assert_eq!(collection_play_counts(&state), initial);
+        assert_eq!(history_play_total(&state), 1);
     }
 
     #[test]
@@ -2421,7 +2572,10 @@ mod tests {
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let report = import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
             MAX_IMPORT_STAGE_BYTES, |_| Some("same verified host volume".to_owned())).unwrap();
-        assert_eq!((report.histories, report.skipped), (0, 1));
+        // The earlier build's deleted import has no receipt, so the stock
+        // lineage refuses the whole session rather than bring it back with
+        // new play counts.
+        assert_eq!((report.histories, report.skipped, report.warnings.len()), (0, 3, 2));
         let only = state.read_db(|db| Ok(db.connection().query_row(
             "SELECT COUNT(*), SUM(rb_local_deleted) FROM djmdHistory WHERE Attribute=0", [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
