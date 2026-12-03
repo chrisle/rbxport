@@ -33,7 +33,22 @@ impl Fixture {
         Self { _dir: dir, usb, state, tracks, sync }
     }
     fn import(&self) -> Result<ImportReport, crate::AppError> {
-        import(&self.state, &GridEditor::at(self.state.backup_dir()), &self.usb, false, false, false, true)
+        self.import_choices(false, false, false)
+    }
+    fn import_choices(&self, cues: bool, history: bool, settings: bool) -> Result<ImportReport, crate::AppError> {
+        import(&self.state, &GridEditor::at(self.state.backup_dir()), &self.usb, cues, history, settings, true)
+    }
+    fn ratings(&self) -> Vec<(u8, i64)> {
+        (0..3).map(|index| self.desktop(index)).collect()
+    }
+    /// Device edits that replace the library's stars on tracks 0 and 1.
+    fn device_edits(&self) {
+        self.one("UPDATE content SET rating=5 WHERE content_id IN (1,2)");
+        self.legacy(1, 5);
+        self.legacy(2, 5);
+    }
+    fn stash(&self) -> PathBuf {
+        crate::usb_import::settings_stash(self.state.backup_dir())
     }
     fn one(&self, sql: &str) {
         let db = rusqlite::Connection::open(self.usb.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
@@ -207,4 +222,120 @@ fn a_sync_without_import_changes_neither_the_library_nor_the_device_edit() {
     assert_eq!(fixture.desktop(0).0, 1);
     sync(&fixture).unwrap();
     assert_eq!(fixture.import().unwrap().ratings, 0);
+}
+
+/// A player's settings file: 104-byte header, a 40-byte body, CRC-16/XMODEM.
+fn my_setting(body_byte: u8) -> Vec<u8> {
+    let mut bytes = vec![0u8; 104];
+    bytes[0] = 96;
+    bytes[100] = 40;
+    bytes.extend([body_byte; 40]);
+    let mut crc = 0u16;
+    for byte in &bytes[104..] {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 { crc = if crc & 0x8000 == 0 { crc << 1 } else { (crc << 1) ^ 0x1021 }; }
+    }
+    bytes.extend(crc.to_le_bytes());
+    bytes.extend([0, 0]);
+    bytes
+}
+
+/// #1229: an import that fails writes none of its ratings.
+#[test]
+fn ratings_are_one_transaction_a_failing_track_leaves_the_others_alone() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    let before = fixture.ratings();
+    let db = rbl_db::Library::open(fixture.state.location().unwrap(), rbl_db::OpenMode::ReadWrite).unwrap();
+    db.connection().execute_batch(&format!(
+        "CREATE TRIGGER refuse_rating BEFORE UPDATE OF Rating ON djmdContent WHEN NEW.ID='{}' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        rbl_db::fixture::track_id(1))).unwrap();
+    drop(db);
+    assert!(fixture.import().is_err());
+    assert_eq!(fixture.ratings(), before);
+}
+
+#[test]
+fn a_failed_cue_preflight_leaves_the_ratings_alone() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    let before = fixture.ratings();
+    let mut corrupted = 0;
+    let mut stack = vec![fixture.usb.join("PIONEER/USBANLZ")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() { stack.push(path); } else if path.extension().is_some_and(|ext| ext == "DAT") {
+                std::fs::write(path, b"not an analysis file").unwrap();
+                corrupted += 1;
+            }
+        }
+    }
+    assert!(corrupted > 0);
+    assert!(fixture.import_choices(true, false, false).is_err());
+    assert_eq!(fixture.ratings(), before);
+}
+
+#[test]
+fn an_invalid_second_settings_file_stores_no_settings_and_no_ratings() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    let before = fixture.ratings();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING.DAT"), my_setting(7)).unwrap();
+    let mut invalid = my_setting(9);
+    *invalid.last_mut().unwrap() ^= 0xff;
+    invalid[104] ^= 0xff;
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING2.DAT"), invalid).unwrap();
+    let error = fixture.import_choices(false, false, true).unwrap_err();
+    assert!(error.message.contains("MYSETTING2.DAT"), "{}", error.message);
+    assert!(!fixture.stash().join("MYSETTING.DAT").exists());
+    assert_eq!(fixture.ratings(), before);
+}
+
+#[test]
+fn a_settings_write_that_fails_restores_the_stash_and_the_ratings() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    let before = fixture.ratings();
+    std::fs::create_dir_all(fixture.stash()).unwrap();
+    std::fs::write(fixture.stash().join("MYSETTING.DAT"), my_setting(1)).unwrap();
+    std::fs::create_dir(fixture.stash().join("MYSETTING2.DAT")).unwrap();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING.DAT"), my_setting(7)).unwrap();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING2.DAT"), my_setting(8)).unwrap();
+    assert!(fixture.import_choices(false, false, true).is_err());
+    assert_eq!(std::fs::read(fixture.stash().join("MYSETTING.DAT")).unwrap(), my_setting(1));
+    assert_eq!(fixture.ratings(), before);
+}
+
+#[test]
+fn a_history_failure_after_the_ratings_were_written_puts_them_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    // The stick is the same at the first look and gone at the second.
+    fn flickering(_: &std::path::Path) -> Option<String> {
+        Some(if CALLS.fetch_add(1, Ordering::SeqCst) % 2 == 0 { "first" } else { "second" }.into())
+    }
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    let before = fixture.ratings();
+    let editor = GridEditor::at(fixture.state.backup_dir());
+    let result = crate::usb_import::import_with_volume_probe(&fixture.state, &editor, &fixture.usb, false, true, false, true, crate::usb_import::MAX_IMPORT_STAGE_BYTES, flickering);
+    assert!(result.is_err());
+    assert!(CALLS.load(Ordering::SeqCst) > 0, "the failure came from the history step");
+    // Putting the stars back is itself a write, so only the stars match.
+    let stars = |ratings: Vec<(u8, i64)>| ratings.into_iter().map(|(stars, _)| stars).collect::<Vec<_>>();
+    assert_eq!(stars(fixture.ratings()), stars(before));
+}
+
+#[test]
+fn a_successful_import_still_stores_ratings_and_every_settings_file() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING.DAT"), my_setting(7)).unwrap();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING2.DAT"), my_setting(8)).unwrap();
+    let report = fixture.import_choices(false, false, true).unwrap();
+    // The fixture's own DJMMYSETTING.DAT comes with them.
+    assert_eq!((report.ratings, report.settings), (2, 3));
+    assert_eq!((fixture.desktop(0).0, fixture.desktop(1).0, fixture.desktop(2).0), (5, 5, 2));
+    assert_eq!(std::fs::read(fixture.stash().join("MYSETTING2.DAT")).unwrap(), my_setting(8));
 }
