@@ -72,22 +72,24 @@ pub fn my_tags(conn: &Connection) -> Result<Vec<MyTagRow>> {
 /// |---|---|
 /// | NULL | `None` |
 /// | integer 1..=max | itself |
-/// | real, integral, 1..=2^53 | that integer |
+/// | real, integral, 1..2^53 (exclusive) | that integer |
 /// | text or blob, UTF-8, ASCII digits only after trimming ASCII whitespace, optionally followed by `.0`s, 1..=max | that number (leading zeros allowed) |
-/// | 0, negative, fractional, NaN/inf, a real above 2^53, above `max` | refused |
+/// | 0, negative, fractional, NaN/inf, a real of 2^53 or more, above `max` | refused |
 /// | empty or blank text/blob, signs, exponents, separators, non-UTF-8 | refused |
 fn identity(value: rusqlite::types::ValueRef<'_>, max: u64) -> std::result::Result<Option<u64>, String> {
     use rusqlite::types::ValueRef;
-    /// Largest integer a real holds exactly.
-    const EXACT: f64 = 9_007_199_254_740_992.0;
+    /// A real of 2^53 or more cannot be trusted: 2^53 + 1 rounds to 2^53, so
+    /// 2^53 itself may be a different id's rounding and every larger real
+    /// is a multiple of 2 or more. Only reals below it name one id.
+    const AMBIGUOUS: f64 = 9_007_199_254_740_992.0;
     let n = match value {
         ValueRef::Null => return Ok(None),
         ValueRef::Integer(v) => u64::try_from(v).map_err(|_| format!("holds the negative number {v}"))?,
         ValueRef::Real(v) => {
-            if !v.is_finite() || v.fract() != 0.0 || !(0.0..=EXACT).contains(&v) {
+            if !v.is_finite() || v.fract() != 0.0 || !(0.0..AMBIGUOUS).contains(&v) {
                 return Err(format!("holds the real {v}, which is not a whole id"));
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked whole and within 0..=2^53")]
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked whole and below 2^53")]
             let n = v as u64;
             n
         }
@@ -126,17 +128,34 @@ fn read_identity(conn: &Connection, sql: &str, column: &str, max: u64) -> Result
     }
 }
 
+/// Largest library id: a SQLite INTEGER. Every stick column that carries it
+/// (`masterDbId`) is one, and matching binds it as one, so a larger id could
+/// only ever be clamped into another library's.
+const MAX_DB_ID: u64 = i64::MAX as u64;
+
 /// `djmdProperty.DBID`, the library's own id, which a stick's sync record
 /// names so rekordbox knows which library synced it.
 ///
 /// 0 only when the library has no id: no `djmdProperty` table, no row, or a
-/// NULL. A stored value that is not a positive whole number is an error, not
-/// 0 (see [`identity`]).
+/// NULL. A stored value that is not a positive whole number up to
+/// `i64::MAX` is an error, not 0 (see [`identity`]).
 pub fn db_id(conn: &Connection) -> Result<u64> {
     if !has_table(conn, "djmdProperty") {
         return Ok(0);
     }
-    read_identity(conn, "SELECT DBID FROM djmdProperty LIMIT 1", "djmdProperty.DBID", u64::MAX)
+    read_identity(conn, "SELECT DBID FROM djmdProperty LIMIT 1", "djmdProperty.DBID", MAX_DB_ID)
+}
+
+/// [`db_id`] for a caller that acts as the library's owner: a library with no
+/// id owns nothing, so it is an error, never 0. Anything that writes to a
+/// stick, or keeps a record to be matched to this library later, asks here;
+/// 0 would match every other library without an id and every stick row or
+/// manifest written without one (#774).
+pub fn owner_db_id(conn: &Connection) -> Result<u64> {
+    match db_id(conn)? {
+        0 => Err(crate::DbError::Conflict("This library has no id, so it cannot own a USB or a record about one.".to_owned())),
+        id => Ok(id),
+    }
 }
 
 /// What rekordbox 7 calls the library's cloud database id: the `ID` of the
@@ -537,7 +556,7 @@ fn loop_end(start_ms: u32, stored_end: i64, beat_loop_size: u32, bpm_x100: u32) 
 mod tests {
     use rusqlite::Connection;
 
-    use super::{cloud_db_id, db_id, playlist_entries_changed, track_extras, AnalysisFacts};
+    use super::{cloud_db_id, db_id, owner_db_id, playlist_entries_changed, track_extras, AnalysisFacts};
 
     fn library_with(decl: &str, stored: &str) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -574,10 +593,16 @@ mod tests {
             assert_eq!(db_id(&conn).unwrap(), expected, "DBID {decl} {stored}");
             assert_eq!(u64::from(cloud_db_id(&conn).unwrap()), expected, "cloud ID {decl} {stored}");
         }
-        // A 64-bit library id is not truncated, and is not a valid cloud id.
-        let conn = library_with("TEXT", "'18446744073709551615'");
-        assert_eq!(db_id(&conn).unwrap(), u64::MAX);
+        // The largest SQLite integer is a library id, not a cloud id. A real
+        // names its integer only below 2^53 (2^53 + 1 rounds to 2^53).
+        let conn = library_with("TEXT", "'9223372036854775807'");
+        assert_eq!(db_id(&conn).unwrap(), i64::MAX as u64);
         assert!(cloud_db_id(&conn).is_err());
+        let conn = library_with("", "9007199254740991.0");
+        assert_eq!(db_id(&conn).unwrap(), 9_007_199_254_740_991);
+        // An INTEGER above 2^53 is exact.
+        let conn = library_with("", "9007199254740993");
+        assert_eq!(db_id(&conn).unwrap(), 9_007_199_254_740_993);
     }
 
     /// No id is 0: no table, no row, NULL. Anything else present that is not
@@ -592,6 +617,9 @@ mod tests {
         assert_eq!((db_id(&null).unwrap(), cloud_db_id(&null).unwrap()), (0, 0));
         null.execute_batch("DELETE FROM djmdProperty; DELETE FROM djmdCloudProperty").unwrap();
         assert_eq!((db_id(&null).unwrap(), cloud_db_id(&null).unwrap()), (0, 0));
+        // Reading no id is not an error, but acting as its owner is.
+        assert!(owner_db_id(&none).is_err() && owner_db_id(&null).is_err());
+        assert_eq!(owner_db_id(&library_with("", "7")).unwrap(), 7);
 
         for (decl, stored) in [
             ("", "0"),
@@ -620,6 +648,13 @@ mod tests {
             ("", "1e300"),
             ("", "-0.5"),
             ("TEXT", "'18446744073709551616'"),
+            // Above i64::MAX no stick column could hold it, and matching
+            // would clamp it into i64::MAX's owner.
+            ("TEXT", "'9223372036854775808'"),
+            ("TEXT", "'18446744073709551615'"),
+            // 2^53 and above: a real there may be another id rounded.
+            ("", "9007199254740992.0"),
+            ("", "1e16"),
         ] {
             let conn = library_with(decl, stored);
             assert!(db_id(&conn).is_err(), "DBID {decl} {stored} must be refused");

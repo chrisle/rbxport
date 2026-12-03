@@ -3100,11 +3100,7 @@ impl Writer {
         let folder = &stored.folder;
         // The library's own device: `djmdProperty` names it, and every one of
         // the 645 rows rekordbox 7 imported on this machine carries the pair.
-        let (master_db, device): (Option<String>, Option<String>) = self
-            .library
-            .connection()
-            .query_row("SELECT DBID, DeviceID FROM djmdProperty LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap_or((None, None));
+        let (master_db, device) = library_device(self.library.connection())?;
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -6559,6 +6555,25 @@ fn merge_import_id(found: &mut Option<String>, next: Option<&String>) -> Result<
     Ok(())
 }
 
+/// The `MasterDBID` and `DeviceID` an imported row carries: the library's
+/// own pair, as rekordbox writes them.
+///
+/// The id is read as every other consumer reads it ([`crate::export_info::db_id`]),
+/// not as text: an id held as an integer or blob used to fail the text read
+/// and be swallowed, so rows were written with no owner. A library with no id
+/// gives `None`; one whose id is present but damaged refuses the import, so
+/// no row is written with an owner no sync would match (#774).
+fn library_device(conn: &Connection) -> Result<(Option<String>, Option<String>)> {
+    let master_db = match crate::export_info::db_id(conn)? {
+        0 => None,
+        id => Some(id.to_string()),
+    };
+    let device = conn
+        .query_row("SELECT DeviceID FROM djmdProperty LIMIT 1", [], |r| r.get::<_, Option<String>>(0))
+        .unwrap_or(None);
+    Ok((master_db, device))
+}
+
 /// The rows [`Writer::import_files`] makes, inside a transaction the caller
 /// owns: one outcome per path, in order, and the last USN used, if any, for
 /// the caller to set the counter to before it commits.
@@ -6576,9 +6591,7 @@ fn insert_files(
         return Ok((Vec::new(), None));
     }
     let today = stamp.get(..10).unwrap_or_default().to_owned();
-    let (master_db, device): (Option<String>, Option<String>) = tx
-        .query_row("SELECT DBID, DeviceID FROM djmdProperty LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap_or((None, None));
+    let (master_db, device) = library_device(tx)?;
 
     // Where the library already holds each path, the lowest id first as
     // `track_id_at` answers it. One pass over the table, kept for the

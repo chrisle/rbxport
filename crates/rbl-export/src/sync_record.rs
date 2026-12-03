@@ -488,6 +488,28 @@ mod tests {
         assert_eq!(String::from_utf8(again).unwrap(), REFERENCE);
     }
 
+    /// #774: a library with no id owns no stick. A record that names no
+    /// library (DBID 0) must not make a legacy manifest (owner 0) the
+    /// caller's, nor be read as the caller's.
+    #[test]
+    fn a_library_with_no_id_owns_no_legacy_stick_through_its_sync_record() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = crate::export_root(root.path()).join("rekordbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["playlists3.sync", "playlists3Plus.sync"] {
+            std::fs::write(folder.join(name), render(&SyncSource::default(), &[], 0, &BTreeMap::new())).unwrap();
+        }
+        assert_eq!(read(root.path()).unwrap().db_id, 0, "the stick holds records that name no library");
+        assert!(read_for_owner(root.path(), 0).is_none());
+        let mut manifest = crate::Manifest {
+            generation: None, db_id: 0, baseline: None, version: 1, written: String::new(),
+            playlists: vec![], loose: vec![], tracks: vec![],
+        };
+        manifest.verify_legacy_owner(root.path(), 0);
+        assert_eq!(manifest.db_id, 0);
+        assert!(!manifest.superseded_by(root.path(), 0));
+    }
+
     #[test]
     fn the_captured_record_reads_back() {
         let record = parse(REFERENCE.as_bytes()).unwrap();

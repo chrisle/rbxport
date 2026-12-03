@@ -1912,6 +1912,44 @@ fn an_import_records_the_files_number_as_rekordbox_does() {
     assert_ne!(stored, "0");
 }
 
+/// #774: an imported row carries the library's id as its `MasterDBID`, read
+/// whatever class holds it. A blob used to fail the text read and be swallowed,
+/// so the row was written with no owner; a damaged id now refuses the import
+/// rather than writing a row no sync could match.
+#[test]
+fn an_import_names_the_library_by_its_id_whatever_class_holds_it() {
+    let audio = tempfile::tempdir().unwrap();
+    let (first, second) = (audio.path().join("One.wav"), audio.path().join("Two.wav"));
+    write_wav(&first, 2);
+    write_wav(&second, 3);
+    let mut f = fixture();
+    f.conn().execute_batch("UPDATE djmdProperty SET DBID = x'2031323334'").unwrap();
+    let id = f.writer.import_file(&first).unwrap();
+    let master: String = f.one("SELECT MasterDBID FROM djmdContent WHERE ID = ?1", &[&id]);
+    assert_eq!(master, "1234");
+
+    // The batch import (`import_files`) reads it the same way.
+    let outcomes = f.writer.import_files(std::slice::from_ref(&second)).unwrap();
+    let rbl_db::write::ImportOutcome::Added(batched) = &outcomes[0] else { panic!("expected an added track") };
+    let master: String = f.one("SELECT MasterDBID FROM djmdContent WHERE ID = ?1", &[batched]);
+    assert_eq!(master, "1234");
+
+    // A damaged id refuses the import; no row is written.
+    let third = audio.path().join("Three.wav");
+    write_wav(&third, 4);
+    let before: i64 = f.one("SELECT COUNT(*) FROM djmdContent", &[]);
+    for damaged in ["'abc'", "'0'", "x'fffe'", "'-5'"] {
+        f.conn().execute_batch(&format!("UPDATE djmdProperty SET DBID = {damaged}")).unwrap();
+        assert!(f.writer.import_file(&third).is_err(), "{damaged}");
+        assert!(f.writer.import_files(std::slice::from_ref(&third)).is_err(), "{damaged}");
+        assert_eq!(f.one::<i64>("SELECT COUNT(*) FROM djmdContent", &[]), before, "{damaged}");
+    }
+    // No id at all is not damage: the row just has no owner, as before.
+    f.conn().execute_batch("UPDATE djmdProperty SET DBID = NULL").unwrap();
+    let id = f.writer.import_file(&third).unwrap();
+    assert_eq!(f.one::<Option<String>>("SELECT MasterDBID FROM djmdContent WHERE ID = ?1", &[&id]), None);
+}
+
 #[test]
 fn an_import_carries_what_rekordbox_needs_to_open_the_file() {
     let audio = tempfile::tempdir().unwrap();

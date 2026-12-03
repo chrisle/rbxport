@@ -100,7 +100,10 @@ impl Receipt {
     ) -> rbl_db::Result<()> {
         let row = CollectionRow::read(conn, content)?.ok_or_else(|| io::Error::other("new device track is missing"))?;
         let receipt = Self {
-            library: library.to_owned(), database_id: rbl_db::export_info::db_id(conn)?,
+            // A library with no id is refused: a receipt keyed by 0 would be
+            // fresh for any other library without an id at the same path
+            // (#774).
+            library: library.to_owned(), database_id: rbl_db::export_info::owner_db_id(conn)?,
             copy: copy.to_owned(), row, source,
         };
         let at = path(root, library, content)?;
@@ -122,8 +125,13 @@ impl Receipt {
     }
 
     pub(super) fn still_fresh(&self, conn: &Connection, library: &Path, content: &str) -> rbl_db::Result<bool> {
+        // Neither side may lack an id: 0 equals 0 for two libraries that
+        // have none, including a receipt an earlier build saved with 0.
+        let current = rbl_db::export_info::db_id(conn)?;
         Ok(self.library == library
-            && self.database_id == rbl_db::export_info::db_id(conn)?
+            && self.database_id != 0
+            && current != 0
+            && self.database_id == current
             && !self.row.cues
             && self.row.analysis.as_deref().is_none_or(str::is_empty)
             && CollectionRow::read(conn, content)?.as_ref() == Some(&self.row))
@@ -145,4 +153,80 @@ fn path(root: &Path, library: &Path, content: &str) -> io::Result<PathBuf> {
     }
     let collection = blake3::hash(library.as_os_str().as_encoded_bytes()).to_hex();
     Ok(root.join("device-import-analysis").join(collection.as_str()).join(format!("{content}.json")))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn source() -> Source {
+        Source {
+            format: "OneLibrary".into(), device_id: 1, path: "/Contents/a.wav".into(), analysis: String::new(),
+            bpm: 12_000, key: String::new(), bundle: "b".into(), audio: "a".into(),
+        }
+    }
+
+    /// A fixture library whose `DBID` `edit` sets, opened for reading.
+    fn library(dir: &Path, edit: Option<&str>) -> (rbl_db::LibraryLocation, rbl_db::Library) {
+        let location = rbl_db::fixture::build(dir, rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        if let Some(sql) = edit {
+            db.connection().execute_batch(sql).unwrap();
+        }
+        (location, db)
+    }
+
+    const NO_ID: [(&str, &str); 4] = [
+        ("no row", "DELETE FROM djmdProperty"),
+        ("NULL", "UPDATE djmdProperty SET DBID = NULL"),
+        ("zero", "UPDATE djmdProperty SET DBID = 0"),
+        ("unreadable", "UPDATE djmdProperty SET DBID = 'abc'"),
+    ];
+
+    /// #774: a receipt is keyed by the library's id. Two libraries with none
+    /// at one path, holding an identical row, must never share a fresh one,
+    /// so a library with no id saves no receipt at all.
+    #[test]
+    fn a_library_with_no_id_saves_no_receipt() {
+        let content = rbl_db::fixture::track_id(0);
+        for (label, edit) in NO_ID {
+            let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (location, db) = library(dir.path(), Some(edit));
+            let copy = dir.path().join("copy.wav");
+            assert!(Receipt::save(root.path(), &location.master_db, db.connection(), &content, &copy, source()).is_err(), "{label}");
+            assert!(Receipt::load(root.path(), &location.master_db, &content).unwrap().is_none(), "{label}: nothing on disk");
+        }
+    }
+
+    /// A receipt that says 0, as an earlier build saved for a library with
+    /// no id, is fresh for no library, including a no-id one at that path
+    /// whose row is identical.
+    #[test]
+    fn a_receipt_naming_no_library_id_is_never_fresh() {
+        let content = rbl_db::fixture::track_id(0);
+        let (dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (location, db) = library(dir.path(), None);
+        let copy = dir.path().join("copy.wav");
+        Receipt::save(root.path(), &location.master_db, db.connection(), &content, &copy, source()).unwrap();
+        let receipt = Receipt::load(root.path(), &location.master_db, &content).unwrap().unwrap();
+        assert!(receipt.still_fresh(db.connection(), &location.master_db, &content).unwrap(), "an owned receipt is fresh for its library");
+
+        let at = path(root.path(), &location.master_db, &content).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+        json["database_id"] = 0.into();
+        std::fs::write(&at, serde_json::to_vec(&json).unwrap()).unwrap();
+        let legacy = Receipt::load(root.path(), &location.master_db, &content).unwrap().unwrap();
+        for (label, edit) in NO_ID {
+            // A second library at the same path with the same row and no id.
+            let other = tempfile::tempdir().unwrap();
+            let (_, no_id) = library(other.path(), Some(edit));
+            assert!(!legacy.still_fresh(no_id.connection(), &location.master_db, &content).unwrap_or(false), "{label}: 0 equals 0");
+        }
+        assert!(!legacy.still_fresh(db.connection(), &location.master_db, &content).unwrap(), "0 is not the library's id");
+        // And an owned receipt is not fresh for a no-id library either.
+        let other = tempfile::tempdir().unwrap();
+        let (_, no_id) = library(other.path(), Some("UPDATE djmdProperty SET DBID = NULL"));
+        assert!(!receipt.still_fresh(no_id.connection(), &location.master_db, &content).unwrap());
+    }
 }
