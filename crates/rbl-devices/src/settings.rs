@@ -624,8 +624,18 @@ fn updated_pdb_fields(bytes: &[u8], library: Option<&StickSettings>, background:
 }
 
 /// Recover all device publication journals before exposing database files.
+///
+/// By path alone: [`read`], [`edit`] and the other settings entry points call
+/// this and hold no volume. A workflow that captured the stick's volume first
+/// uses [`recover_bound`].
 pub fn recover(mount_point: &Path) -> std::io::Result<()> {
     rbl_export::recover(mount_point)
+}
+
+/// [`recover`] that refuses a `mount_point` that vanished or no longer names
+/// the volume `volume` captured, before and while it takes the write lock.
+pub fn recover_bound(mount_point: &Path, volume: &rbl_core::durable::VolumeIdentity) -> std::io::Result<()> {
+    rbl_export::recover_bound(mount_point, volume)
 }
 
 #[cfg(test)]

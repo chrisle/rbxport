@@ -196,10 +196,13 @@ fn is_zero(value: &usize) -> bool { *value == 0 }
 pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String, cues: bool, history: bool, settings: bool, ratings: bool) -> AppResult<ImportReport> {
     let state = Arc::clone(&state);
     let worker = Arc::clone(&state);
+    // Captured before the connected-device check and before any recovery, so
+    // the stick this import acts on is the one the check saw (#662).
+    let volume = rbl_core::durable::VolumeIdentity::capture(Path::new(&path)).map_err(|_| err("Device is no longer connected"))?;
     if !rbl_devices::list().iter().any(|d| d.mount_point == Path::new(&path)) { return Err(err("Device is no longer connected")); }
     let editor = Arc::clone(&app.state::<Arc<crate::grid::GridEditor>>());
     let log_path = path.clone();
-    let result = blocking("import_usb", move || import(&worker, &editor, Path::new(&path), cues, history, settings, ratings)).await;
+    let result = blocking("import_usb", move || import_reserved(&worker, &editor, Path::new(&path), &volume, cues, history, settings, ratings, MAX_IMPORT_STAGE_BYTES, rbl_devices::persistent_volume_id)).await;
     match result {
         Ok(result) => {
             if result.tracks > 0 || result.histories > 0 || result.ratings > 0 {
@@ -239,16 +242,25 @@ fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, 
 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 #[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
-#[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
 fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
+    let volume = rbl_core::durable::VolumeIdentity::capture(root).map_err(err)?;
+    import_reserved(state, editor, root, &volume, cues, history, settings, ratings, stage_limit, volume_probe)
+}
+
+/// The import of the stick `volume` captured. Its recovery, and the history
+/// check after it, refuse a `root` that vanished or now names another disk.
+#[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
+#[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
+#[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
+fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
     // The stick first, the library after: an import waiting here for an
     // export to finish writing the stick must not hold the library's edit
     // gate, or every analysis and the next sync's preparation wait behind
     // it (#284). An export never asks for the gate while it holds the stick.
-    rbl_devices::settings::recover(root)
+    rbl_devices::settings::recover_bound(root, volume)
         .map_err(|e| err(format!("Could not recover an interrupted export before importing: {e}")))?;
-    let history_root = history.then(|| rbl_core::durable::VolumeIdentity::capture(root)).transpose().map_err(err)?;
-    let _device_read = rbl_core::durable::read_lock(root).map_err(err)?;
+    let history_root = history.then_some(volume);
+    let _device_read = rbl_core::durable::read_lock_bound(root, volume).map_err(err)?;
     let history_only = history && !cues && !ratings && !settings;
     let name = rbl_export::export_root_name(root).map_err(|e| {
         if history_only {
@@ -612,7 +624,7 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
                 })
             })
         }).map_err(write_error)?;
-        if let Some(original) = &history_root {
+        if let Some(original) = history_root {
             original.check(root).map_err(|_| err("Device is no longer connected"))?;
         }
         if persistent_volume.is_some()
@@ -3026,6 +3038,24 @@ mod tests {
         let error = import(&state, &editor, &usb, false, true, false, false).unwrap_err();
         assert!(error.message.contains("Could not recover an interrupted export"));
         assert!(error.message.contains("missing-track.wav"));
+    }
+
+    /// The pre-import recovery runs against the stick the import reserved:
+    /// another disk that took over its mount path, or an empty path, is
+    /// refused untouched, and the reserved stick still recovers (#662).
+    #[test]
+    fn import_recovery_refuses_a_replaced_mount_and_recovers_the_reserved_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::with_backups(dir.path().join("backups"));
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        crate::test_stick::refuses_a_replaced_mount_and_recovers_the_reserved_one(true, &|usb, volume| {
+            // `settings` writes nothing else to the stick, so its tree is the evidence.
+            match import_reserved(&state, &editor, usb, volume, false, false, true, false, MAX_IMPORT_STAGE_BYTES, rbl_devices::persistent_volume_id) {
+                Err(error) if error.message.contains("Could not recover an interrupted export") => Err(error.message),
+                // Recovery passed; the library-less state refuses later.
+                _ => Ok(()),
+            }
+        });
     }
 
     #[test]

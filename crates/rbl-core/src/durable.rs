@@ -1590,6 +1590,17 @@ pub fn read_lock(root: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// [`read_lock`] for a stick whose volume was captured earlier: refuses a
+/// `root` that is gone or names another volume before the lock file is
+/// created, and again once the lock is held, so a replaced mount path does
+/// not gain a lock file from a job that reserved the original (#662).
+pub fn read_lock_bound(root: &Path, volume: &VolumeIdentity) -> std::io::Result<std::fs::File> {
+    volume.check(root)?;
+    let file = read_lock(root)?;
+    volume.check(root)?;
+    Ok(file)
+}
+
 /// Read-only lease against our writer. Discovery never creates a lock file.
 pub fn read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
     let file = match std::fs::File::open(root.join(".rbxport-write.lock")) {
@@ -2160,6 +2171,7 @@ mod tests {
         assert!(Publication::rollback_pending_bound(root, ".journal", Some(identity)).is_err());
         assert!(Publication::finalize_pending_bound(root, ".journal", Some(identity)).is_err());
         assert!(Publication::set_aside_bound(root, ".journal", &root.join("keep"), Some(identity)).is_err());
+        assert!(read_lock_bound(root, identity).is_err());
     }
 
     #[test]
@@ -2206,6 +2218,8 @@ mod tests {
         assert!(!root.path().join(".journal").exists());
         let publication = Publication::new_bound(root.path(), ".journal", Some(&identity)).unwrap();
         assert!(publication.stage().is_dir());
+        drop(publication);
+        drop(read_lock_bound(root.path(), &identity).unwrap());
     }
 
     #[test]

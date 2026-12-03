@@ -1322,7 +1322,7 @@ pub async fn export_playlist<R: tauri::Runtime>(
         let destination = std::path::Path::new(&destination);
         let mut reservation = reserve_export(&progress_app, destination, None)?;
         reservation.xdj_r1_support = xdj_r1_support.unwrap_or(false);
-        let selection = playlist_export_selection(&state, &library, &share, destination, &playlist, delete_unlisted_music.unwrap_or(false))?;
+        let selection = playlist_export_selection(&state, &library, &share, destination, reservation.volume()?, &playlist, delete_unlisted_music.unwrap_or(false))?;
         write_export_registered(&progress_app, destination, &selection, defaults.as_ref(), compatibility_format, &reservation)
             .inspect_err(|error| {
                 if matches!(error.kind, ErrorKind::Cancelled) {
@@ -1379,24 +1379,27 @@ fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::pa
 
 /// What Export Playlist / Export Folder writes to `stick`: what it already
 /// holds, then `chosen` (a playlist or a folder) after it.
+///
+/// `volume` is the stick the job reserved. It is checked before anything is
+/// read from `stick`, and the recovery this runs first is bound to it, so a
+/// mount path that vanished or now names another disk is refused untouched (#662).
 fn playlist_export_selection(
     state: &AppState,
     library: &rbl_index::Library,
     share: &std::path::Path,
     stick: &std::path::Path,
+    volume: &rbl_core::durable::VolumeIdentity,
     chosen: &str,
     delete_unlisted_music: bool,
 ) -> AppResult<ExportSelection> {
-    if !stick.is_dir() {
-        return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
-    }
+    check_reserved_stick(volume, stick)?;
     let (mut playlists, automatic) = held_on_stick(state, library, stick);
     if !playlists.iter().any(|id| id == chosen) {
         playlists.push(chosen.to_owned());
     }
     let mut selection = ExportSelection::from_playlists(state, library, share, &playlists, automatic)?;
     selection.keep_unlisted = true;
-    let kept = selection.for_stick(state, library, share, stick, delete_unlisted_music)?;
+    let kept = selection.for_stick_bound(state, library, share, stick, delete_unlisted_music, volume)?;
     Ok(match kept {
         std::borrow::Cow::Owned(kept) => kept,
         std::borrow::Cow::Borrowed(_) => selection,
@@ -1565,7 +1568,7 @@ fn sync_one_device<R: tauri::Runtime>(
     };
     progress("writing");
     let stick = std::path::Path::new(&destination);
-    let written = reservation.check(stick).and_then(|()| selection.for_stick_bound(state, library, share, stick, delete_unlisted_music, reservation.volume.as_ref()))
+    let written = reservation.check(stick).and_then(|()| reservation.volume().and_then(|volume| selection.for_stick_bound(state, library, share, stick, delete_unlisted_music, volume)))
         .and_then(|selection| write_export_registered(app, stick, &selection, defaults, compatibility_format, reservation));
     match written {
         Ok(report) => {
@@ -1654,7 +1657,7 @@ pub async fn estimate_sync(
                 let plan = match &selection {
                     Err(e) => Err(rbl_export::ExportError::Conflict(e.full_message())),
                     Ok(selection) => {
-                        selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), false, None)
+                        selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), None)
                             .map_err(|e| rbl_export::ExportError::Conflict(e.to_string()))
                             .and_then(|selection| {
                                 let options = rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), sync: Some(&selection.sync), compatibility: compatibility_format,
@@ -1717,7 +1720,7 @@ pub async fn export_tracks_to_device<R: tauri::Runtime>(
         let stick = std::path::Path::new(&destination);
         let mut reservation = reserve_export(&progress_app, stick, None)?;
         reservation.xdj_r1_support = xdj_r1_support.unwrap_or(false);
-        let selection = track_export_selection(&state, &library, &share, stick, &tracks)?;
+        let selection = track_export_selection(&state, &library, &share, stick, reservation.volume()?, &tracks)?;
         write_export_registered(&progress_app, stick, &selection, defaults.as_ref(), compatibility_format, &reservation)
     })
     .await?;
@@ -1726,17 +1729,17 @@ pub async fn export_tracks_to_device<R: tauri::Runtime>(
 }
 
 /// What Export Track writes to `stick`: what it already holds, with
-/// `tracks` added in no playlist.
+/// `tracks` added in no playlist. Reads only; the export that follows recovers
+/// the stick bound to the same reserved `volume`, which is checked here first.
 fn track_export_selection(
     state: &AppState,
     library: &rbl_index::Library,
     share: &std::path::Path,
     stick: &std::path::Path,
+    volume: &rbl_core::durable::VolumeIdentity,
     tracks: &[String],
 ) -> AppResult<ExportSelection> {
-    if !stick.is_dir() {
-        return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
-    }
+    check_reserved_stick(volume, stick)?;
     let (playlists, automatic) = held_on_stick(state, library, stick);
     // Another library's record names its own content IDs, as in `held_on_stick`.
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap_or(0);
@@ -2102,20 +2105,12 @@ impl ExportSelection {
     /// Cleanup uses the playlist selection alone; the exporter removes only
     /// stale manifest-owned files after publishing the new databases. The selection itself
     /// when the record names none it does not already hold.
-    pub(crate) fn for_stick<'a>(
-        &'a self,
-        state: &AppState,
-        library: &rbl_index::Library,
-        share: &std::path::Path,
-        destination: &std::path::Path,
-        delete_unlisted_music: bool,
-    ) -> AppResult<std::borrow::Cow<'a, Self>> {
-        self.for_stick_inspected(state, library, share, destination, delete_unlisted_music, true, None)
-    }
-
-    /// [`Self::for_stick`] for a sync job that captured the stick's volume:
-    /// the recovery it runs first refuses a mount path that vanished or now
-    /// names another disk (#662).
+    ///
+    /// It first recovers an interrupted export on `destination`, so it takes
+    /// the `volume` the job reserved and refuses a mount path that vanished or
+    /// now names another disk before locking or replaying anything there. The
+    /// read-only Sync Manager estimate uses [`Self::for_stick_inspected`]
+    /// with no volume and recovers nothing (#662).
     pub(crate) fn for_stick_bound<'a>(
         &'a self,
         state: &AppState,
@@ -2123,21 +2118,24 @@ impl ExportSelection {
         share: &std::path::Path,
         destination: &std::path::Path,
         delete_unlisted_music: bool,
-        volume: Option<&rbl_core::durable::VolumeIdentity>,
+        volume: &rbl_core::durable::VolumeIdentity,
     ) -> AppResult<std::borrow::Cow<'a, Self>> {
-        self.for_stick_inspected(state, library, share, destination, delete_unlisted_music, true, volume)
+        self.for_stick_inspected(state, library, share, destination, delete_unlisted_music, Some(volume))
     }
 
-    #[allow(clippy::too_many_arguments, reason = "shared read-only preview and recovering execution selection")]
+    /// `recover_with` is the reserved volume when this may recover the stick,
+    /// and `None` for a read-only preview that must not touch it.
     fn for_stick_inspected<'a>(
         &'a self, state: &AppState, library: &rbl_index::Library, share: &std::path::Path,
-        destination: &std::path::Path, delete_unlisted_music: bool, recover_device: bool,
-        volume: Option<&rbl_core::durable::VolumeIdentity>,
+        destination: &std::path::Path, delete_unlisted_music: bool,
+        recover_with: Option<&rbl_core::durable::VolumeIdentity>,
     ) -> AppResult<std::borrow::Cow<'a, Self>> {
         if delete_unlisted_music {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
-        if recover_device { rbl_export::recover_bound(destination, volume).map_err(|e| AppError::internal(e.to_string()))?; }
+        if let Some(volume) = recover_with {
+            rbl_export::recover_bound(destination, volume).map_err(|e| AppError::internal(e.to_string()))?;
+        }
         let recorded = rbl_export::Manifest::load(destination)
             .and_then(|mut manifest| {
                 manifest.verify_legacy_owner(destination, self.sync.db_id);
@@ -2257,6 +2255,12 @@ struct ExportReservation<R: tauri::Runtime> {
 }
 
 impl<R: tauri::Runtime> ExportReservation<R> {
+    /// The volume this job reserved. Every stick-touching step before the
+    /// export proper (selection, recovery) takes it, so none can run by path alone.
+    fn volume(&self) -> AppResult<&rbl_core::durable::VolumeIdentity> {
+        self.volume.as_ref().ok_or_else(|| AppError::internal("The export has finished."))
+    }
+
     fn check(&self, destination: &std::path::Path) -> AppResult<()> {
         if self.cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err(AppError::new(ErrorKind::Cancelled, "Export cancelled.")); }
         self.volume.as_ref().ok_or_else(|| AppError::internal("The export has finished."))?
@@ -2280,6 +2284,16 @@ impl<R: tauri::Runtime> Drop for ExportReservation<R> {
             }
         }
     }
+}
+
+/// Refuses a `stick` path that vanished or no longer names the reserved
+/// `volume`, before anything is read from or recovered on it.
+fn check_reserved_stick(volume: &rbl_core::durable::VolumeIdentity, stick: &std::path::Path) -> AppResult<()> {
+    volume.check(stick).map_err(|e| AppError::new(ErrorKind::NotFound, "That device is no longer connected.").with_detail(e.to_string()))?;
+    if !stick.is_dir() {
+        return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
+    }
+    Ok(())
 }
 
 fn capture_export_volume(destination: &std::path::Path) -> AppResult<rbl_core::durable::VolumeIdentity> {
@@ -5961,6 +5975,11 @@ mod tests {
         assert!(rbl_anlz::resolve(&location.share_root, &path).is_file());
     }
 
+    /// The volume a job reserves for `stick` before it touches it.
+    fn captured(stick: &std::path::Path) -> rbl_core::durable::VolumeIdentity {
+        rbl_core::durable::VolumeIdentity::capture(stick).unwrap()
+    }
+
     /// Reads the library into `state` again, as an edit does.
     fn reload(state: &crate::state::AppState, location: &rbl_db::LibraryLocation) {
         let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
@@ -5982,13 +6001,13 @@ mod tests {
 
     fn export_playlist_to(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, stick: &std::path::Path, playlist: &str) {
         let library = state.library().unwrap();
-        let selection = super::playlist_export_selection(state, &library, &location.share_root, stick, playlist, false).unwrap();
+        let selection = super::playlist_export_selection(state, &library, &location.share_root, stick, &captured(stick), playlist, false).unwrap();
         super::write_export(stick, &selection, None, None, None, false, false, &mut |_| {}, &|| false).unwrap();
     }
 
     fn export_track_to(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, stick: &std::path::Path, track: &str) {
         let library = state.library().unwrap();
-        let selection = super::track_export_selection(state, &library, &location.share_root, stick, &[track.to_owned()]).unwrap();
+        let selection = super::track_export_selection(state, &library, &location.share_root, stick, &captured(stick), &[track.to_owned()]).unwrap();
         super::write_export(stick, &selection, None, None, None, false, false, &mut |_| {}, &|| false).unwrap();
     }
 
@@ -6016,7 +6035,7 @@ mod tests {
 
         let publish = || {
             let library = state.library().unwrap();
-            let selection = super::track_export_selection(&state, &library, &location.share_root, stick, &ids).unwrap();
+            let selection = super::track_export_selection(&state, &library, &location.share_root, stick, &captured(stick), &ids).unwrap();
             // Use the normal selection and catalog writer directly. The app
             // wrapper's process guard protects real sticks, and this unit
             // writes only to its disposable test directory.
@@ -6306,7 +6325,7 @@ mod tests {
         let (earlier, added) = (rbl_db::fixture::track_id(39), rbl_db::fixture::track_id(38));
         let library = state.library().unwrap();
         let select = |tracks: &[String]| super::track_export_selection(
-            &state, &library, &location.share_root, stick, tracks,
+            &state, &library, &location.share_root, stick, &captured(stick), tracks,
         ).unwrap();
         // Writes the disposable stick directly, as the duplicate-origin unit
         // does, so a running rekordbox does not stop the fixture.
@@ -6368,7 +6387,7 @@ mod tests {
             selection.tracks.iter().any(|track| track.id == loose_id)
         };
         let preview = |cleanup| selection.for_stick_inspected(
-            &state, &library, share, stick, cleanup, false, None,
+            &state, &library, share, stick, cleanup, None,
         ).unwrap();
 
         for (path, _) in &old_record {
@@ -6388,10 +6407,72 @@ mod tests {
         assert!(!has_loose(&preview(true)), "cleanup explicitly discards loose selections");
         assert!(has_loose(&preview(false)), "preview keeps the verified legacy loose track");
         assert_eq!(std::fs::read(receipt).unwrap(), legacy, "preparing a selection leaves the receipt unchanged");
-        assert!(has_loose(&selection.for_stick(&state, &library, share, stick, false).unwrap()));
+        assert!(has_loose(&selection.for_stick_bound(&state, &library, share, stick, false, &captured(stick)).unwrap()));
         assert!(has_loose(&super::playlist_export_selection(
-            &state, &library, share, stick, &playlist, false,
+            &state, &library, share, stick, &captured(stick), &playlist, false,
         ).unwrap()));
+    }
+
+    #[test]
+    fn export_playlist_and_folder_refuse_a_replaced_mount_before_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut folder = String::new();
+        let (state, location, _unused) = export_rig(dir.path(), |w| {
+            folder = w.create_folder("F", rbl_db::write::ROOT).unwrap();
+            let inside = w.create_playlist("P", &folder).unwrap();
+            w.add_tracks(&inside, &[rbl_db::fixture::track_id(30)]).unwrap();
+        });
+        let library = state.library().unwrap();
+        for chosen in [rbl_db::fixture::playlist_id(0), folder] {
+            crate::test_stick::refuses_a_replaced_mount_and_recovers_the_reserved_one(true, &|stick, volume| {
+                super::playlist_export_selection(&state, &library, &location.share_root, stick, volume, &chosen, false).map(drop).map_err(|e| e.full_message())
+            });
+        }
+    }
+
+    #[test]
+    fn export_track_refuses_a_replaced_mount_before_and_during_the_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, _unused) = export_rig(dir.path(), |_| {});
+        let library = state.library().unwrap();
+        let track = rbl_db::fixture::track_id(1);
+        crate::test_stick::refuses_a_replaced_mount_and_recovers_the_reserved_one(false, &|stick, volume| {
+            super::track_export_selection(&state, &library, &location.share_root, stick, volume, std::slice::from_ref(&track)).map(drop).map_err(|e| e.full_message())
+        });
+
+        // A selection made earlier still cannot write to what replaced the
+        // stick: the export recovers and publishes bound to the same volume.
+        let scratch = tempfile::tempdir().unwrap();
+        let selection = super::track_export_selection(
+            &state, &library, &location.share_root, scratch.path(), &captured(scratch.path()), std::slice::from_ref(&track),
+        ).unwrap();
+        let r = crate::test_stick::reserved_then_replaced();
+        let error = super::write_export(
+            &r.usb, &selection, None, None, Some(&r.volume), false, false, &mut |_| {}, &|| false,
+        ).unwrap_err();
+        assert!(!rbl_db::is_rekordbox_app_running(), "rekordbox is running, so this proved nothing: {error:?}");
+        assert_eq!(crate::test_stick::tree(&r.usb), r.other_before, "the export wrote to the other disk");
+        assert_eq!(crate::test_stick::tree(&r.original), r.original_before);
+
+        // The reserved stick itself still recovers and takes the export.
+        std::fs::remove_dir_all(&r.usb).unwrap();
+        std::fs::rename(&r.original, &r.usb).unwrap();
+        std::fs::remove_dir(r.usb.join("second")).unwrap();
+        super::write_export(&r.usb, &selection, None, None, Some(&r.volume), false, false, &mut |_| {}, &|| false).unwrap();
+        assert!(!r.usb.join(".rbxport-publication").exists());
+        assert_eq!(std::fs::read(r.usb.join("first")).unwrap(), b"new first mine");
+    }
+
+    #[test]
+    fn sync_selection_refuses_a_replaced_mount_before_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, _unused) = export_rig(dir.path(), |_| {});
+        let library = state.library().unwrap();
+        let playlists = [rbl_db::fixture::playlist_id(0)];
+        let selection = super::ExportSelection::from_playlists(&state, &library, &location.share_root, &playlists, false).unwrap();
+        crate::test_stick::refuses_a_replaced_mount_and_recovers_the_reserved_one(true, &|stick, volume| {
+            selection.for_stick_bound(&state, &library, &location.share_root, stick, false, volume).map(drop).map_err(|e| e.full_message())
+        });
     }
 
     /// An edit made with three tracks selected writes all three, and one
