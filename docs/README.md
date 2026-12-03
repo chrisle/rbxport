@@ -41,6 +41,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [LINK behavior and hardware coverage](reference/link-testing.md): device dialects, behavior catalog, and physical checks.
 - [Analysis crate](../crates/rbl-analysis/README.md): algorithm reading path and evaluation tools.
 - [Waveform calibration](reference/waveform-analysis.md): measured overview behavior and its limits.
+- [Audio timeline](reference/audio-timeline.md): where decoded audio starts and ends for MP3 and AAC `.m4a`, and what is not known.
 - [Waveform hover destinations](reference/waveform-hover.md): independent seek feedback and unchanged detail-waveform gestures.
 - [Playback crate](../crates/rbl-deck/README.md): thread model, code map, and test workflow.
 - [Playback test fixtures](../crates/rbl-deck/tests/fixtures/README.md): generated audio and regeneration.

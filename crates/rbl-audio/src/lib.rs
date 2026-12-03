@@ -101,25 +101,68 @@ pub struct MonoStream {
     mono: Vec<f32>,
     /// The same frames as 16-bit stereo: see [`MonoStream::next_frames`].
     stereo: Vec<[i16; 2]>,
-    /// What is left of the file's lead on rekordbox's timeline: frames of
-    /// silence still to hand out when positive, decoded frames still to drop
-    /// when negative. See [`rekordbox_lead`].
-    lead: i64,
+    /// Frames of silence still to hand out before the first decoded one.
+    /// See [`timeline`].
+    silence: u64,
+    /// Decoded frames still to drop from the front: an MP3's frames that
+    /// rekordbox does not map, or an AAC track's declared priming.
+    skip: u64,
+    /// Decoded frames still to hand out, when the container declares where
+    /// the music ends: an AAC track's valid length.
+    remaining: Option<u64>,
     /// How many frames the container says the file holds, lead included,
     /// when it says.
     expected: Option<u64>,
 }
 
-/// Source-rate frames rekordbox's timeline for a file runs ahead of what
-/// symphonia decodes from it, zero for anything but an MP3 that rekordbox
-/// maps differently. Every time analysis writes (beats, cues, waveform
-/// columns) and every time read back for audio is on rekordbox's timeline,
-/// so decoding for either starts this much later. See [`rbl_core::mpeg`].
-fn rekordbox_lead(path: &Path, codec: symphonia::core::codecs::CodecType) -> i64 {
-    if codec != symphonia::core::codecs::CODEC_TYPE_MP3 {
-        return 0;
+/// Where a file's timeline starts and ends against the frames symphonia
+/// decodes from it, in source-rate frames. Every time analysis writes (beats,
+/// cues, waveform columns) and every time read back for audio is on this
+/// timeline, so all decoding (analysis, waveform, the player's deck, a range
+/// export) goes through [`timeline`] and starts and ends in the same place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Timeline {
+    /// Silence the track opens with, before the first kept decoded frame.
+    pub silence: u64,
+    /// Decoded frames dropped from the start.
+    pub skip: u64,
+    /// Where the decoded stream ends, counted from its first decoded frame,
+    /// when the container says.
+    pub end: Option<u64>,
+    /// `end` is a declared valid length decoding stops at, not just the
+    /// container's total.
+    pub cut_at_end: bool,
+}
+
+impl Timeline {
+    /// Decoded frames the track keeps, when the container declares a valid length.
+    pub fn kept(&self) -> Option<u64> {
+        self.cut_at_end.then(|| self.end.map(|end| end.saturating_sub(self.skip))).flatten()
     }
-    std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file))
+}
+
+/// The timeline of a file whose first audio track is `codec` at `sample_rate`:
+///
+/// - an MP3 starts where rekordbox's does, see [`rbl_core::mpeg`];
+/// - AAC in an MP4 starts after the encoder priming its edit list (or an
+///   `iTunSMPB` tag) declares, and ends at the valid length it declares, with
+///   a leading empty edit as silence. See [`rbl_core::mp4`]. Raw ADTS `.aac`
+///   is not an MP4 and is left as decoded;
+/// - anything else, ALAC included, is as decoded. ALAC carries no priming of
+///   its own, and no evidence says its edit list is used the same way.
+pub fn timeline(path: &Path, codec: symphonia::core::codecs::CodecType, sample_rate: u32) -> Timeline {
+    use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_MP3};
+    if codec == CODEC_TYPE_MP3 {
+        let lead = std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file));
+        return Timeline { silence: lead.max(0).unsigned_abs(), skip: lead.min(0).unsigned_abs(), ..Timeline::default() };
+    }
+    if codec == CODEC_TYPE_AAC {
+        let timing = std::fs::File::open(path).ok().and_then(|mut file| rbl_core::mp4::aac_timing(&mut file, sample_rate));
+        if let Some(t) = timing {
+            return Timeline { silence: t.silence, skip: t.skip, end: t.end, cut_at_end: t.cut_at_end };
+        }
+    }
+    Timeline::default()
 }
 
 impl MonoStream {
@@ -152,9 +195,25 @@ impl MonoStream {
             .codec_params
             .channels
             .map_or(2, |c| u16::try_from(c.count()).unwrap_or(2));
-        let lead = rekordbox_lead(path, track.codec_params.codec);
-        let expected = track.codec_params.n_frames.map(|frames| frames.saturating_add_signed(lead));
-        Ok(Self { format, decoder, track_id, sample_rate, source_channels, buffer: None, mono: Vec::new(), stereo: Vec::new(), lead, expected })
+        let timeline = timeline(path, track.codec_params.codec, sample_rate);
+        let expected = timeline
+            .end
+            .or(track.codec_params.n_frames)
+            .map(|frames| frames.saturating_add(timeline.silence).saturating_sub(timeline.skip));
+        Ok(Self {
+            format,
+            decoder,
+            track_id,
+            sample_rate,
+            source_channels,
+            buffer: None,
+            mono: Vec::new(),
+            stereo: Vec::new(),
+            silence: timeline.silence,
+            skip: timeline.skip,
+            remaining: timeline.kept(),
+            expected,
+        })
     }
 
     /// How many samples the stream is expected to hand out in all, from the
@@ -189,16 +248,19 @@ impl MonoStream {
     /// there ends it. A damaged packet mid-file is skipped rather than
     /// discarding what came before it.
     pub fn next_chunk(&mut self) -> Option<&[f32]> {
-        if self.lead > 0 {
-            let lead = usize::try_from(self.lead).unwrap_or(0);
+        if self.silence > 0 {
+            let lead = usize::try_from(self.silence).unwrap_or(0);
             self.mono.clear();
             self.mono.resize(lead, 0.0);
             self.stereo.clear();
             self.stereo.resize(lead, [0, 0]);
-            self.lead = 0;
+            self.silence = 0;
             return Some(&self.mono);
         }
         loop {
+            if self.remaining == Some(0) {
+                return None;
+            }
             let packet = self.format.next_packet().ok()?;
             if packet.track_id() != self.track_id {
                 continue;
@@ -243,15 +305,19 @@ impl MonoStream {
         }
     }
 
-    /// Drops what a negative lead still owes from the front of `mono`, and
-    /// says whether anything is left to hand out.
+    /// Drops what the start still owes from the front of `mono`, keeps no
+    /// more than the declared length allows, and says whether anything is
+    /// left to hand out.
     fn drop_lead(&mut self) -> bool {
-        if self.lead < 0 {
-            let owed = usize::try_from(self.lead.unsigned_abs()).unwrap_or(usize::MAX);
-            let dropped = owed.min(self.mono.len());
-            self.mono.drain(..dropped);
-            self.stereo.drain(..dropped);
-            self.lead += dropped as i64;
+        let dropped = usize::try_from(self.skip).unwrap_or(usize::MAX).min(self.mono.len());
+        self.mono.drain(..dropped);
+        self.stereo.drain(..dropped);
+        self.skip -= dropped as u64;
+        if let Some(remaining) = self.remaining.as_mut() {
+            let keep = usize::try_from(*remaining).unwrap_or(usize::MAX).min(self.mono.len());
+            self.mono.truncate(keep);
+            self.stereo.truncate(keep);
+            *remaining -= keep as u64;
         }
         !self.mono.is_empty()
     }
@@ -296,20 +362,20 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
     // Interleaved frames of the range, as `i16`.
     let mut pcm: Vec<i16> = Vec::new();
     let mut buffer: Option<SampleBuffer<f32>> = None;
-    // The range is on rekordbox's timeline, where the first decoded frame is
-    // at the file's lead; before it is silence. See [`rekordbox_lead`].
-    let lead = rekordbox_lead(source, track.codec_params.codec);
-    let mut frame_at = lead;
+    // The range is on the file's timeline (see [`timeline`]): it opens with
+    // `silence`, and the decoded frames before `skip` or from the declared end
+    // are not on it. A decoded frame `d` is the track's frame `d - skip + silence`.
+    let timeline = timeline(source, track.codec_params.codec, sample_rate);
     let mut first = (from_secs * f64::from(sample_rate)) as u64;
     let mut last = (to_secs * f64::from(sample_rate)) as u64;
+    // The silence is written once the channel count is certain: a container
+    // may not declare it before the first packet is decoded.
+    let mut quiet = if first < timeline.silence { (timeline.silence.min(last) - first) as usize } else { 0 };
+    let kept_to = timeline.cut_at_end.then_some(timeline.end).flatten().unwrap_or(u64::MAX);
+    let mut decoded_at = 0u64;
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
             continue;
-        }
-        if frame_at > first as i64 && pcm.is_empty() {
-            // The range opens inside a positive lead: its silence first.
-            let quiet = (frame_at.min(last as i64) - first as i64) as usize;
-            pcm.resize(quiet * channels, 0);
         }
         let silent: Vec<f32>;
         let samples = match decoder.decode(&packet) {
@@ -332,22 +398,43 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
             }
             Err(_) => break,
         };
-        let count = (samples.len() / channels) as i64;
-        let packet_start = frame_at;
-        frame_at += count;
-        if frame_at <= first as i64 {
+        if quiet > 0 {
+            pcm.resize(quiet * channels, 0);
+            quiet = 0;
+        }
+        let count = (samples.len() / channels) as u64;
+        let packet_start = decoded_at;
+        decoded_at += count;
+        // The decoded frames of this packet that are on the track.
+        let kept_from = packet_start.max(timeline.skip);
+        let kept_end = decoded_at.min(kept_to);
+        if kept_end <= kept_from {
+            if packet_start >= kept_to {
+                break;
+            }
             continue;
         }
-        let take_from = (first as i64 - packet_start).max(0) as usize;
-        let take_to = ((last as i64 - packet_start).max(0) as usize).min(count as usize);
+        let on_track = |decoded: u64| decoded - timeline.skip + timeline.silence;
+        let (from, to) = (on_track(kept_from), on_track(kept_end));
+        if last <= from {
+            break;
+        }
+        if to <= first {
+            continue;
+        }
+        let take_from = (first.max(from) - from + (kept_from - packet_start)) as usize;
+        let take_to = (last.min(to) - from + (kept_from - packet_start)) as usize;
         for frame in samples.chunks(channels).take(take_to).skip(take_from) {
             for &sample in frame {
                 pcm.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
             }
         }
-        if frame_at >= last as i64 {
+        if to >= last {
             break;
         }
+    }
+    if quiet > 0 {
+        pcm.resize(quiet * channels, 0);
     }
     if pcm.is_empty() {
         return Err(AudioError::Unsupported("no audio in the range".into()));
