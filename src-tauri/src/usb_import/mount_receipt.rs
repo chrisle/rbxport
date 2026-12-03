@@ -27,6 +27,10 @@ pub(super) struct Store {
     legacy_mount: String,
     image: Option<CatalogImage>,
     rewrite: Option<OrdinalRewrite>,
+    /// The USB carries no sealed history epoch (a stock or older export). Its
+    /// lineage is the stick's persistent volume plus the history number and
+    /// ordered rows, so an earlier receipt-less import must also be refused.
+    unverified: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,7 +101,15 @@ impl Store {
             legacy_mount,
             image: None,
             rewrite: None,
+            unverified: false,
         }
+    }
+
+    /// Lineage for a stick without a sealed epoch (#581). The epoch handed to
+    /// `new` must come from [`unverified_epoch`].
+    pub(super) fn unverified(mut self) -> Self {
+        self.unverified = true;
+        self
     }
 
     pub(super) fn with_catalog_image(mut self, image: CatalogImage, rewrite: Option<OrdinalRewrite>) -> Self {
@@ -240,6 +252,14 @@ impl Store {
         )?;
         if ambiguous {
             return Err(conflict());
+        }
+        if self.unverified && earlier_mount_import_exists(writer, &session.name)? {
+            // An older build imported a history of this name under another
+            // mount identity, without a receipt. Counting this one could
+            // count the same plays a second time.
+            return Err(DbError::Conflict(
+                "An earlier import of this USB history is already in Histories without a receipt; it was left unchanged so its plays are not counted twice.".into(),
+            ));
         }
         // A crash after the native commit must leave the route to its UUID
         // recoverable before considering a previous import on any mount.
@@ -474,6 +494,28 @@ impl Store {
         }
         Ok(created)
     }
+}
+
+/// The epoch for a stick without a sealed one: its persistent volume identity.
+pub(super) fn unverified_epoch(persistent_volume: &str) -> String {
+    format!("unverified-usb-history-v1:{persistent_volume}")
+}
+
+/// A history an earlier build imported under a mount-derived identity. These
+/// carry the fixed legacy UUID prefix; a receipt-backed history never does.
+/// A soft-deleted one counts: the user removed it, and a replay must not
+/// bring it back with new play counts.
+fn earlier_mount_import_exists(writer: &Writer, name: &str) -> rusqlite::Result<bool> {
+    writer.library().connection().query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM djmdHistory
+            WHERE ParentID='root' AND Attribute=0
+              AND UUID LIKE '00000000-0000-4000-8000-%'
+              AND substr(Name, 1, length(?1)) = ?1
+         )",
+        [format!("{name} (USB ")],
+        |row| row.get(0),
+    )
 }
 
 fn legacy_append(previous: &Receipt, current: &Receipt) -> bool {
@@ -995,6 +1037,107 @@ mod tests {
             .unwrap()
             .is_some_and(|found| found == receipt));
         assert!(!attempt_path(&path).exists());
+    }
+
+    /// #581: a stock or older stick keys its lineage on the stick, the history
+    /// number and the ordered rows, never on the name, and an interrupted
+    /// import neither doubles the plays nor the counts.
+    #[test]
+    fn unverified_lineage_retries_once_after_a_commit_or_a_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(
+            temp.path(),
+            rbl_db::fixture::Shape { history_sessions: 0, ..Default::default() },
+        )
+        .unwrap();
+        let root = temp.path().join("backups");
+        let mut writer = Writer::open(location.clone(), root.clone()).unwrap();
+        let db_id = rbl_db::export_info::db_id(writer.library().connection()).unwrap();
+        let store = Store::new(
+            &root, &location.master_db, db_id, Some("stock stick"),
+            &unverified_epoch("stock stick"), "mount".into(),
+        )
+        .unverified();
+        let session = |name: &str| History {
+            id: 7, parent: 0, name: name.into(), folder: false, sequence: 7, tracks: vec![1, 2],
+        };
+        let source = HistorySource {
+            format: HistoryFormat::OneLibrary,
+            session_id: 7,
+            plays: [1, 2].iter().enumerate().map(|(index, &content_id)| HistoryPlay {
+                ordinal: Some(i64::try_from(index).unwrap() + 1),
+                content_id,
+            }).collect(),
+        };
+        let recordings = (1..=2)
+            .map(|id| (id, Recording {
+                path: format!("Contents/{id}.mp3"),
+                master: Some((db_id, u64::from(id))),
+                fallback: None,
+            }))
+            .collect::<HashMap<_, _>>();
+        let tracks = [Some(rbl_db::fixture::track_id(0)), Some(rbl_db::fixture::track_id(1))];
+        let count = |writer: &Writer, id: &str| -> i64 {
+            writer.library().connection().query_row(
+                "SELECT COALESCE(DJPlayCount, 0) FROM djmdContent WHERE ID=?1", [id], |row| row.get(0),
+            ).unwrap()
+        };
+        let plays = |writer: &Writer| -> i64 {
+            writer.library().connection().query_row(
+                "SELECT COUNT(*) FROM djmdSongHistory WHERE rb_local_deleted=0", [], |row| row.get(0),
+            ).unwrap()
+        };
+        let baseline = [count(&writer, tracks[0].as_ref().unwrap()), count(&writer, tracks[1].as_ref().unwrap())];
+        let key = source_key(&source);
+        let (uuid, _) = store.source_identity(key);
+        let path = store.receipt_path(key);
+        let observed = observations(&source, &recordings);
+        let slots = observed_slots(&uuid, &observed, &tracks).unwrap();
+        let additions: Vec<_> = slots.iter()
+            .map(|(slot, track, _)| (slot.clone(), track.clone().unwrap()))
+            .collect();
+        let receipt = Receipt {
+            source: key,
+            display_name: String::new(),
+            uuid: uuid.clone(),
+            observed,
+            issued: additions.iter().map(|(slot, _)| slot.clone()).collect(),
+            original_legacy_uuid: None,
+            source_image: None,
+        };
+        let pending = |before: i64, written: i64| Attempt {
+            before,
+            written,
+            database: collection_file(&location.master_db).unwrap(),
+            prior_parent: None,
+            additions: additions.clone(),
+            receipt: receipt.clone(),
+        };
+        std::fs::create_dir_all(&store.folder).unwrap();
+
+        // Rollback: the attempt was recorded and the native write never
+        // committed. The retry must write the session once.
+        let counter = writer.usb_history_update_count().unwrap();
+        save(&attempt_path(&path), &pending(counter, counter + 1)).unwrap();
+        assert_eq!(store.import(&mut writer, &session("Night"), &source, &recordings, &[], &tracks).unwrap(), 2);
+        assert_eq!(plays(&writer), 2);
+        assert_eq!([count(&writer, tracks[0].as_ref().unwrap()), count(&writer, tracks[1].as_ref().unwrap())],
+            [baseline[0] + 1, baseline[1] + 1]);
+        assert!(!attempt_path(&path).exists());
+
+        // Commit: the native write landed but the receipt did not. The retry
+        // settles the attempt and neither inserts nor counts again, even
+        // under a new name.
+        let saved: Receipt = read(&path).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let after = writer.usb_history_update_count().unwrap();
+        save(&attempt_path(&path), &pending(counter, after)).unwrap();
+        assert_eq!(store.import(&mut writer, &session("Night, renamed"), &source, &recordings, &[], &tracks).unwrap(), 0);
+        assert_eq!(read::<Receipt>(&path).unwrap().unwrap().issued, saved.issued);
+        assert!(!attempt_path(&path).exists());
+        assert_eq!(plays(&writer), 2);
+        assert_eq!([count(&writer, tracks[0].as_ref().unwrap()), count(&writer, tracks[1].as_ref().unwrap())],
+            [baseline[0] + 1, baseline[1] + 1]);
     }
 
     #[test]
