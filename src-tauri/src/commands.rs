@@ -1681,17 +1681,21 @@ pub async fn estimate_sync(
             .into_iter()
             .map(|path| {
                 let selected = selection.as_ref().map_or(0, |selection| selection.tracks.len());
-                let plan = if rbl_devices::access_denied(std::path::Path::new(&path)) {
-                    // The drive is listed without any permission, so a refused
-                    // one reaches here looking fine (#803).
-                    Err(("stick", rbl_export::ExportError::Io(
-                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, rbl_devices::access_denied_message()),
-                    )))
+                let plan = if let Some(refused) = refused_destination_error(std::path::Path::new(&path)) {
+                    Err(("stick", refused))
                 } else {
                     estimate_stick_plan(
                         &selection, std::path::Path::new(&path), xdj_r1_support.unwrap_or(false), compatibility_format,
                         |selection| selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), None),
                     )
+                };
+                if let Err((stage, _)) = &plan {
+                    // The step only: the message can hold a private path or
+                    // library detail, and it reaches the user on the stick's
+                    // own row.
+                    tracing::warn!(stage, "sync estimate failed for a stick");
+                }
+                let plan = plan.map_err(|(_, error)| error);
                 };
                 if let Err((stage, _)) = &plan {
                     // The step only: the message can hold a private path or
@@ -2347,6 +2351,16 @@ fn check_reserved_stick(volume: &rbl_core::durable::VolumeIdentity, stick: &std:
     Ok(())
 }
 
+/// The estimate error for a drive the OS lists but refuses this app, or
+/// `None` when its root opens (or is missing, which is not "denied"). The drive
+/// is listed without any permission, so a refused one reaches the estimate
+/// looking fine (#803).
+fn refused_destination_error(destination: &std::path::Path) -> Option<rbl_export::ExportError> {
+    rbl_devices::access_denied(destination).then(|| rbl_export::ExportError::Io(
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, rbl_devices::access_denied_message()),
+    ))
+}
+
 fn capture_export_volume(destination: &std::path::Path) -> AppResult<rbl_core::durable::VolumeIdentity> {
     if rbl_devices::access_denied(destination) {
         return Err(AppError::new(ErrorKind::ReadOnly, rbl_devices::access_denied_message()));
@@ -2633,6 +2647,23 @@ fn write_export_registered<R: tauri::Runtime>(
     result
 }
 
+/// [`sync_error`] for a sync to `destination`. A permission refusal is blamed
+/// on the drive only when the drive's own root is refused to this app right
+/// now (macOS Removable Volumes, #803). `ExportError::Io` also carries a
+/// source track the account cannot read, which is not the drive's fault, so
+/// the error alone is not evidence.
+fn sync_error_at(destination: &std::path::Path, e: &rbl_export::ExportError) -> AppError {
+    if cfg!(target_os = "macos") {
+        if let rbl_export::ExportError::Io(io) = e {
+            if io.kind() == std::io::ErrorKind::PermissionDenied && rbl_devices::access_denied(destination) {
+                return AppError::new(ErrorKind::ReadOnly, rbl_devices::access_denied_message())
+                    .with_detail(format!("({io})"));
+            }
+        }
+    }
+    sync_error(e)
+}
+
 /// What a failed sync says. A stick that filled up says so in rekordbox's
 /// words, "Not enough space available on the device" (its export's message
 /// for running out of room, rekordbox 7.2.19
@@ -2645,10 +2676,6 @@ fn sync_error(e: &rbl_export::ExportError) -> AppError {
         rbl_export::ExportError::Io(io) if io.kind() == std::io::ErrorKind::StorageFull => AppError::new(
             ErrorKind::ReadOnly,
             "Not enough space available on the device",
-        ).with_detail(format!("({io})")),
-        rbl_export::ExportError::Io(io) if cfg!(target_os = "macos") && io.kind() == std::io::ErrorKind::PermissionDenied => AppError::new(
-            ErrorKind::ReadOnly,
-            rbl_devices::access_denied_message(),
         ).with_detail(format!("({io})")),
         rbl_export::ExportError::Io(io) if media_failed(io) => AppError::new(ErrorKind::Internal, MEDIA_FAILED)
             .with_detail(format!("({io})")),
@@ -2769,7 +2796,7 @@ fn write_export(
         progress,
         cancelled,
     )
-    .map_err(|e| sync_error(&e))?;
+    .map_err(|e| sync_error_at(destination, &e))?;
     if !report.verified { return Err(AppError::internal("The exported generation was not verified.")); }
 
     Ok(ExportReportDto {
@@ -5635,14 +5662,77 @@ mod tests {
         assert!(!error.message.contains("no longer connected"));
     }
 
-    #[cfg(target_os = "macos")]
+    /// A drive whose root this app is refused: `chmod 000` takes the same
+    /// `PermissionDenied` path as a declined Removable Volumes permission.
+    #[cfg(unix)]
+    fn refused_root() -> Option<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(root.path()).is_ok() {
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            return None; // running as root: nothing is refused
+        }
+        Some(root)
+    }
+
+    #[cfg(unix)]
+    fn restore(root: &tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
-    fn a_denied_write_on_macos_points_at_the_removable_volumes_permission() {
+    fn a_permission_refusal_alone_does_not_blame_the_drive() {
         let denied = std::io::Error::from_raw_os_error(1);
         assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
         let error = super::sync_error(&rbl_export::ExportError::Io(denied));
+        assert!(!error.message.contains("Removable Volumes"), "{}", error.message);
+        assert_eq!(error.message, "Operation not permitted (os error 1)");
+    }
+
+    #[test]
+    fn an_unreadable_source_track_on_an_open_drive_keeps_its_own_diagnosis() {
+        // The drive opens, so a PermissionDenied from the exporter came from
+        // somewhere else (a source track the account cannot read).
+        let stick = tempfile::tempdir().unwrap();
+        let denied = std::io::Error::from_raw_os_error(1);
+        let failure = rbl_export::ExportError::Io(denied);
+        let error = super::sync_error_at(stick.path(), &failure);
+        assert!(!error.message.contains("Removable Volumes"), "{}", error.message);
+        assert_eq!(error.message, failure.to_string());
+        assert_eq!(error.kind, crate::error::ErrorKind::Internal);
+        // A drive that is simply gone is not "denied" either.
+        let gone = stick.path().join("unplugged");
+        assert!(!super::sync_error_at(&gone, &failure).message.contains("Removable Volumes"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_denied_write_to_a_refused_drive_points_at_the_removable_volumes_permission() {
+        let Some(stick) = refused_root() else { return };
+        let failure = rbl_export::ExportError::Io(std::io::Error::from_raw_os_error(1));
+        let error = super::sync_error_at(stick.path(), &failure);
+        let other = super::sync_error_at(stick.path(), &rbl_export::ExportError::Io(std::io::Error::other("bad sector")));
+        restore(&stick);
+        assert_eq!(error.message, rbl_devices::access_denied_message());
         assert!(error.message.contains("Removable Volumes"), "{}", error.message);
         assert_eq!(error.detail.as_deref(), Some("(Operation not permitted (os error 1))"));
+        // Only a permission refusal is explained that way.
+        assert!(!other.message.contains("Removable Volumes"), "{}", other.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_estimate_for_a_refused_drive_names_the_permission() {
+        let Some(stick) = refused_root() else { return };
+        let refused = super::refused_destination_error(stick.path());
+        restore(&stick);
+        let refused = refused.expect("a refused drive has an estimate error");
+        assert_eq!(refused.to_string(), rbl_devices::access_denied_message());
+        // An open drive, or one that is gone, has no refusal to report.
+        assert!(super::refused_destination_error(stick.path()).is_none());
+        assert!(super::refused_destination_error(&stick.path().join("unplugged")).is_none());
     }
 
     #[test]
