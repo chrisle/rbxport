@@ -33,6 +33,16 @@
 //! A verification that is owed also looks for every audio file and every
 //! analysis companion, and the legacy recovery stamps every output, so those
 //! two modes copy the whole tree, as stand-ins except for the list above.
+//!
+//! Every stand-in exists, with its length and time, because recovery looks
+//! each one up; none can be skipped. A stand-in is a hole only if the file
+//! system is told so: on Windows it is flagged sparse (`FSCTL_SET_SPARSE`)
+//! before it is sized, since a plain `set_len` allocates the whole length on
+//! NTFS; elsewhere `set_len` leaves a hole. [`Sparse`] runs that step and then
+//! confirms it (the sparse attribute on Windows, under half the length in
+//! blocks on Unix for files of 1 MiB and more). When either fails, as on a
+//! temp directory on FAT or exFAT, the partial file is removed and the dry run
+//! fails: the check refuses rather than write the audio to the temp disk.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -101,9 +111,30 @@ struct Replica<'a> {
     exact: BTreeSet<String>,
     /// Every file of the journal is byte for byte (the legacy recovery).
     whole_journal: bool,
+    /// How a stand-in is made a hole, and told to be one.
+    sparse: &'a Sparse,
 }
 
+/// How a stand-in becomes a hole. A file that is only given a length is a hole
+/// on most Unix file systems, but not on NTFS, where it takes its whole length
+/// in clusters until it is flagged sparse. Both steps are values so a test can
+/// prove the production path calls them, in order, and stops when they fail.
+pub(crate) struct Sparse {
+    /// Run on the new, empty file, before it is given its length.
+    mark: fn(&fs::File) -> io::Result<()>,
+    /// Run after the length is set; an error means the file holds its length
+    /// in blocks, which is refused rather than written to the temp disk.
+    confirm: fn(&fs::File, u64) -> io::Result<()>,
+}
+
+/// What this platform does; see [`host_mark`] and [`host_confirm`].
+pub(crate) const HOST: Sparse = Sparse { mark: host_mark, confirm: host_confirm };
+
 fn replicate(source: &Path, scratch: &Path) -> io::Result<()> {
+    replicate_with(source, scratch, &HOST)
+}
+
+fn replicate_with(source: &Path, scratch: &Path, sparse: &Sparse) -> io::Result<()> {
     let journal = source.join(PUBLICATION);
     let since = fs::metadata(journal.join("publication.json")).and_then(|m| m.modified()).ok()
         .and_then(|modified| modified.checked_add(Duration::from_secs(2)));
@@ -138,7 +169,7 @@ fn replicate(source: &Path, scratch: &Path) -> io::Result<()> {
         exact.extend(wanted.iter().map(|path| key(path)));
         exact.extend(legacy_reads(source, &journal));
     }
-    let copy = Replica { source, scratch, since, exact, whole_journal: legacy };
+    let copy = Replica { source, scratch, since, exact, whole_journal: legacy, sparse };
     copy.tree(&journal)?;
     if owed || legacy {
         // Verification looks for every audio file and analysis companion, and
@@ -309,12 +340,94 @@ impl Replica<'_> {
             fs::copy(from, to)?;
             fs::OpenOptions::new().write(true).open(to)?.set_modified(modified)?;
         } else {
-            let stand_in = fs::File::create(to)?;
-            stand_in.set_len(meta.len())?;
-            stand_in.set_modified(modified)?;
+            stand_in(to, meta.len(), modified, self.sparse)?;
         }
         Ok(())
     }
+}
+
+/// A file of `len` bytes that holds none of them, with the modification time
+/// of the file it stands for. It is flagged sparse before it is sized, and the
+/// result is checked: a file system that cannot hold a hole is an error here
+/// (the partial file is removed), never a stand-in as large as the audio.
+fn stand_in(to: &Path, len: u64, modified: SystemTime, sparse: &Sparse) -> io::Result<()> {
+    let file = fs::File::create(to)?;
+    let made = (sparse.mark)(&file)
+        .and_then(|()| file.set_len(len))
+        .and_then(|()| (sparse.confirm)(&file, len))
+        .and_then(|()| file.set_modified(modified));
+    if let Err(error) = made {
+        drop(file);
+        drop(fs::remove_file(to));
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Windows: `FSCTL_SET_SPARSE`. `File::create` plus `set_len` leaves an NTFS
+/// file fully allocated, so without this a dry run would take the size of the
+/// audio library in temp space. A file system without sparse files (FAT,
+/// exFAT) refuses it, and so does the dry run.
+#[cfg(windows)]
+#[allow(unsafe_code)] // One documented system call; there is no safe wrapper in std.
+fn host_mark(file: &fs::File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::{
+        Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE},
+        IO::DeviceIoControl,
+    };
+    let request = FILE_SET_SPARSE_BUFFER { SetSparse: true };
+    let mut returned = 0_u32;
+    // SAFETY: the handle is the open file's and outlives the call; the input
+    // is a live FILE_SET_SPARSE_BUFFER of the size passed; there is no output
+    // buffer and no OVERLAPPED, so the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle().cast(),
+            FSCTL_SET_SPARSE,
+            (&raw const request).cast(),
+            u32::try_from(size_of::<FILE_SET_SPARSE_BUFFER>()).unwrap_or(1),
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)] // The same signature as the Windows call.
+fn host_mark(_: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Windows: the file carries the sparse attribute. Elsewhere: it holds under
+/// half its length in blocks (a sparse-capable file system holds none).
+#[cfg(windows)]
+fn host_confirm(file: &fs::File, _: u64) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE == 0 {
+        return Err(io::Error::other("the temp file system did not make the stand-in sparse"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn host_confirm(file: &fs::File, len: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // Small files are not worth a verdict: a block is the file system's unit.
+    if len >= 1 << 20 && file.metadata()?.blocks().saturating_mul(512) >= len / 2 {
+        return Err(io::Error::other("the temp file system cannot hold a sparse stand-in"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+#[allow(clippy::unnecessary_wraps)]
+fn host_confirm(_: &fs::File, _: u64) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -662,5 +775,113 @@ mod tests {
             assert_stand_in(stick.path(), copy.path(), file.strip_prefix(stick.path()).unwrap());
         }
         assert!(crate::verification::verify(copy.path()).unwrap().is_ok());
+    }
+
+    thread_local! {
+        /// What the injected steps saw: ("mark"|"confirm", length at that moment).
+        static CALLS: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn note(step: &'static str, file: &fs::File) {
+        CALLS.with(|calls| calls.borrow_mut().push((step, file.metadata().unwrap().len())));
+    }
+
+    fn mark_seen(file: &fs::File) -> io::Result<()> { note("mark", file); Ok(()) }
+    fn confirm_seen(file: &fs::File, _: u64) -> io::Result<()> { note("confirm", file); Ok(()) }
+    fn mark_refused(_: &fs::File) -> io::Result<()> { Err(io::Error::other("sparse refused")) }
+    fn confirm_refused(_: &fs::File, _: u64) -> io::Result<()> { Err(io::Error::other("not sparse")) }
+
+    fn tree_listing(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+        files(root).into_iter().map(|p| {
+            let meta = fs::metadata(&p).unwrap();
+            (p.strip_prefix(root).unwrap().to_owned(), meta.len(), meta.modified().unwrap())
+        }).collect()
+    }
+
+    /// Every stand-in goes through the sparse steps: marked while still empty,
+    /// sized, then confirmed at its full length. Files copied byte for byte
+    /// never do. The tree the copy leaves is the same as with the host's own.
+    #[test]
+    fn every_stand_in_is_marked_sparse_before_it_is_sized_and_decisions_are_unchanged() {
+        let (stick, _source) = stick(3 << 20);
+        owe_a_verification(stick.path());
+        CALLS.with(|calls| calls.borrow_mut().clear());
+        let seen = Sparse { mark: mark_seen, confirm: confirm_seen };
+        let scratch = tempfile::tempdir().unwrap();
+        replicate_with(stick.path(), scratch.path(), &seen).unwrap();
+        let calls = CALLS.with(|calls| calls.borrow().clone());
+        let marks: Vec<u64> = calls.iter().filter(|c| c.0 == "mark").map(|c| c.1).collect();
+        let confirms: Vec<u64> = calls.iter().filter(|c| c.0 == "confirm").map(|c| c.1).collect();
+        assert!(marks.len() >= 3, "the audio files are stand-ins: {calls:?}");
+        assert!(marks.iter().all(|len| *len == 0), "marked after it was sized: {marks:?}");
+        assert_eq!(confirms.len(), marks.len());
+        assert_eq!(confirms.iter().filter(|len| **len == 3 << 20).count(), 3, "each audio stand-in is confirmed at full length");
+        assert_eq!(tree_listing(scratch.path()), tree_listing(replica(stick.path()).path()), "same files, lengths and times as the host's own steps");
+        for relative in ["PIONEER/rekordbox/export.pdb", "PIONEER/rekordbox/exportLibrary.db"] {
+            if stick.path().join(relative).exists() { assert_exact(stick.path(), scratch.path(), Path::new(relative)); }
+        }
+    }
+
+    /// A sparse step that fails stops the dry run with its error and leaves no
+    /// sized stand-in behind: the audio is never written to the temp disk.
+    #[test]
+    fn a_stand_in_that_cannot_be_made_sparse_fails_the_dry_run_and_leaves_no_file() {
+        let (stick, _source) = stick(3 << 20);
+        owe_a_verification(stick.path());
+        for (name, sparse) in [
+            ("mark", Sparse { mark: mark_refused, confirm: confirm_seen }),
+            ("confirm", Sparse { mark: mark_seen, confirm: confirm_refused }),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let error = replicate_with(stick.path(), scratch.path(), &sparse).unwrap_err();
+            assert!(error.to_string().contains("sparse refused") || error.to_string().contains("not sparse"), "{name}: {error}");
+            let sized: Vec<_> = tree_listing(scratch.path()).into_iter().filter(|f| f.1 >= 3 << 20).collect();
+            assert!(sized.is_empty(), "{name}: left {sized:?}");
+        }
+    }
+
+    /// The host's own confirmation, as the production path runs it.
+    #[test]
+    fn the_host_check_refuses_a_stand_in_that_holds_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.bin");
+        let file = fs::File::create(&path).unwrap();
+        // Written, not holed: it holds every byte.
+        io::Write::write_all(&mut &file, &vec![7_u8; 2 << 20]).unwrap();
+        file.sync_all().unwrap();
+        // Refused on Unix (every block held) and on Windows (no sparse attribute).
+        assert!((HOST.confirm)(&file, 2 << 20).is_err(), "a stand-in that holds its length must be refused");
+    }
+
+    /// Windows: the real call. A stand-in made by the production path carries
+    /// the sparse attribute, keeps its length and time, and a refusal by the
+    /// file system is an error.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_production_stand_in_carries_the_sparse_attribute() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.mp3");
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        stand_in(&path, 512 << 20, modified, &HOST).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.len(), 512 << 20);
+        assert_eq!(meta.modified().unwrap(), modified);
+        assert_ne!(meta.file_attributes() & 0x200, 0, "FILE_ATTRIBUTE_SPARSE_FILE");
+    }
+
+    /// Where blocks are measurable: audio of any size is a hole, with the same
+    /// length and time as the audio it stands for.
+    #[cfg(unix)]
+    #[test]
+    fn large_audio_takes_negligible_temp_blocks() {
+        let (stick, _source) = stick(8 << 20);
+        owe_a_verification(stick.path());
+        let copy = replica(stick.path());
+        let audio: Vec<PathBuf> = files(stick.path()).into_iter().filter(|p| fs::metadata(p).unwrap().len() == 8 << 20).collect();
+        assert_eq!(audio.len(), 3, "the stick holds three audio files");
+        for path in audio {
+            assert_stand_in(stick.path(), copy.path(), path.strip_prefix(stick.path()).unwrap());
+        }
     }
 }
