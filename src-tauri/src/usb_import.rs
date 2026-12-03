@@ -38,23 +38,46 @@ fn stage_budget_add(used: &mut u64, bytes: usize, limit: u64) -> AppResult<()> {
     Ok(())
 }
 
+/// Removes one abandoned staging directory. Another import can finish and
+/// delete its own stage at any step here, so each step may report NotFound.
+fn recover_stage(path: &Path, root: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(path)?.file_type().is_dir() || path.canonicalize()?.parent() != Some(root) { return Ok(()); }
+    let marker_path = path.join(STAGE_MARKER);
+    if !std::fs::symlink_metadata(&marker_path).is_ok_and(|m| m.file_type().is_file()) { return Ok(()); }
+    let mut marker = std::fs::OpenOptions::new().read(true).write(true).open(&marker_path)?;
+    if fs2::FileExt::try_lock_exclusive(&marker).is_err() { return Ok(()); }
+    if !marker_has_owner_content(&mut marker)? { return Ok(()); }
+    // Close the marker before removing its directory on Windows. The
+    // exclusive lock proves another importer is not using this stage.
+    drop(marker);
+    std::fs::remove_dir_all(path)
+}
+
+/// Clears abandoned stages of earlier imports. A stage that vanishes while
+/// it is examined was removed by its owner, so it is not a failure (#468).
 fn recover_stale_stages(backup_dir: &Path) -> AppResult<()> {
-    if !backup_dir.exists() { return Ok(()); }
-    let root = backup_dir.canonicalize().map_err(err)?;
-    for entry in std::fs::read_dir(backup_dir).map_err(err)? {
-        let entry = entry.map_err(err)?;
+    let vanished = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let root = match backup_dir.canonicalize() {
+        Ok(root) => root,
+        Err(e) if vanished(&e) => return Ok(()),
+        Err(e) => return Err(err(format!("{}: {e}", backup_dir.display()))),
+    };
+    let entries = match std::fs::read_dir(backup_dir) {
+        Ok(entries) => entries,
+        Err(e) if vanished(&e) => return Ok(()),
+        Err(e) => return Err(err(format!("{}: {e}", backup_dir.display()))),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if vanished(&e) => continue,
+            Err(e) => return Err(err(format!("{}: {e}", backup_dir.display()))),
+        };
         if !entry.file_name().to_string_lossy().starts_with(STAGE_PREFIX) { continue; }
-        let path = entry.path();
-        if !entry.file_type().map_err(err)?.is_dir() || path.canonicalize().map_err(err)?.parent() != Some(root.as_path()) { continue; }
-        let marker_path = path.join(STAGE_MARKER);
-        if !std::fs::symlink_metadata(&marker_path).is_ok_and(|m| m.file_type().is_file()) { continue; }
-        let mut marker = std::fs::OpenOptions::new().read(true).write(true).open(&marker_path).map_err(err)?;
-        if fs2::FileExt::try_lock_exclusive(&marker).is_err() { continue; }
-        if !marker_has_owner_content(&mut marker).map_err(err)? { continue; }
-        // Close the marker before removing its directory on Windows. The
-        // exclusive lock proves another importer is not using this stage.
-        drop(marker);
-        std::fs::remove_dir_all(&path).map_err(err)?;
+        match recover_stage(&entry.path(), &root) {
+            Err(e) if !vanished(&e) => return Err(err(format!("{}: {e}", entry.path().display()))),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -951,6 +974,29 @@ mod tests {
         drop(live);
         recover_stale_stages(backup).unwrap();
         assert!(!active.exists());
+    }
+    #[test]
+    fn stage_recovery_tolerates_stages_removed_by_their_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().canonicalize().unwrap();
+        // A stage that is gone by the time it is examined is not an error.
+        let gone = backup.join(format!("{STAGE_PREFIX}gone"));
+        assert_eq!(recover_stage(&gone, &backup).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        // A directory without its marker is left alone.
+        let unmarked = backup.join(format!("{STAGE_PREFIX}unmarked"));
+        std::fs::create_dir(&unmarked).unwrap();
+        recover_stage(&unmarked, &backup).unwrap();
+        assert!(unmarked.exists());
+        // A backup directory that vanished has nothing to recover.
+        recover_stale_stages(&backup.join("missing")).unwrap();
+    }
+    #[test]
+    fn stage_recovery_errors_name_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+        let message = recover_stale_stages(&file).unwrap_err().to_string();
+        assert!(message.contains("not-a-directory"), "{message}");
     }
     #[test]
     fn marker_content_is_read_through_the_locking_handle() {
