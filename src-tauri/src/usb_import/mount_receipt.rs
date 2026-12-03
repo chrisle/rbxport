@@ -29,7 +29,8 @@ pub(super) struct Store {
     rewrite: Option<OrdinalRewrite>,
     /// The USB carries no sealed history epoch (a stock or older export). Its
     /// lineage is the stick's persistent volume plus the history number and
-    /// ordered rows, so an earlier receipt-less import must also be refused.
+    /// ordered rows. An earlier receipt-less import is matched only by its
+    /// ordered plays, never by name alone.
     unverified: bool,
 }
 
@@ -253,13 +254,20 @@ impl Store {
         if ambiguous {
             return Err(conflict());
         }
-        if self.unverified && earlier_mount_import_exists(writer, &session.name)? {
-            // An older build imported a history of this name under another
-            // mount identity, without a receipt. Counting this one could
-            // count the same plays a second time.
-            return Err(DbError::Conflict(
-                "An earlier import of this USB history is already in Histories without a receipt; it was left unchanged so its plays are not counted twice.".into(),
-            ));
+        if self.unverified {
+            match earlier_mount_import(writer, &session.name, tracks)? {
+                // The same ordered plays are already in Histories (or were
+                // removed from it) from a build that kept no receipt. Leave
+                // them as they are and count nothing.
+                EarlierImport::SameRows => return Ok(0),
+                // The same-named earlier import is a prefix of this session
+                // or the reverse: one may extend the other, and a receipt-less
+                // record cannot say which plays were counted.
+                EarlierImport::Overlaps => return Err(DbError::Conflict(
+                    "An earlier import of this USB history is already in Histories without a receipt; it was left unchanged so its plays are not counted twice.".into(),
+                )),
+                EarlierImport::None => (),
+            }
         }
         // A crash after the native commit must leave the route to its UUID
         // recoverable before considering a previous import on any mount.
@@ -501,21 +509,60 @@ pub(super) fn unverified_epoch(persistent_volume: &str) -> String {
     format!("unverified-usb-history-v1:{persistent_volume}")
 }
 
-/// A history an earlier build imported under a mount-derived identity. These
-/// carry the fixed legacy UUID prefix; a receipt-backed history never does.
-/// A soft-deleted one counts: the user removed it, and a replay must not
-/// bring it back with new play counts.
-fn earlier_mount_import_exists(writer: &Writer, name: &str) -> rusqlite::Result<bool> {
-    writer.library().connection().query_row(
-        "SELECT EXISTS (
-            SELECT 1 FROM djmdHistory
-            WHERE ParentID='root' AND Attribute=0
-              AND UUID LIKE '00000000-0000-4000-8000-%'
-              AND substr(Name, 1, length(?1)) = ?1
-         )",
-        [format!("{name} (USB ")],
-        |row| row.get(0),
-    )
+enum EarlierImport {
+    None,
+    SameRows,
+    Overlaps,
+}
+
+/// Looks for a history an earlier build imported under a mount-derived
+/// identity (the fixed legacy UUID prefix; a receipt-backed history never has
+/// it). Such a record keeps no volume or history number, so the only evidence
+/// that ties it to this session is its ordered plays:
+/// - identical ordered plays (an unmatched play fits any), whatever the name, are the same session
+///   (a rename or a replay), live or soft-deleted;
+/// - a same-named history whose plays are a prefix of this session's, or the
+///   reverse, may be the same session at another time.
+///
+/// A same name with unrelated plays, or a soft-deleted history with other
+/// plays, is not evidence: a different stick's session is not refused by name.
+fn earlier_mount_import(writer: &Writer, name: &str, tracks: &[Option<String>]) -> rusqlite::Result<EarlierImport> {
+    let conn = writer.library().connection();
+    let mut histories = conn.prepare(
+        "SELECT ID, Name, rb_local_deleted FROM djmdHistory
+         WHERE ParentID='root' AND Attribute=0 AND UUID LIKE '00000000-0000-4000-8000-%'",
+    )?;
+    let earlier = histories
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)? != 0)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let prefix = format!("{name} (USB ");
+    let mut result = EarlierImport::None;
+    for (id, earlier_name, deleted) in earlier {
+        // A removed history keeps its rows, soft-deleted; a live one's
+        // removed plays no longer belong to it.
+        let mut plays = conn.prepare(
+            "SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND (?2 OR rb_local_deleted=0) ORDER BY TrackNo",
+        )?;
+        let rows = plays.query_map(rusqlite::params![id, deleted], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            continue;
+        }
+        // A play this library cannot match yet fits any earlier row.
+        let fits = |left: &[String], right: &[Option<String>]| {
+            left.len() <= right.len() && left.iter().zip(right).all(|(a, b)| b.as_ref().is_none_or(|b| a == b))
+        };
+        if rows.len() == tracks.len() && fits(&rows, tracks) {
+            return Ok(EarlierImport::SameRows);
+        }
+        let shorter = rows.len() < tracks.len() && fits(&rows, tracks);
+        let longer = tracks.len() < rows.len()
+            && tracks.iter().zip(&rows).all(|(b, a)| b.as_ref().is_none_or(|b| a == b));
+        if earlier_name.starts_with(&prefix) && (shorter || longer) {
+            result = EarlierImport::Overlaps;
+        }
+    }
+    Ok(result)
 }
 
 fn legacy_append(previous: &Receipt, current: &Receipt) -> bool {
@@ -1138,6 +1185,102 @@ mod tests {
         assert_eq!(plays(&writer), 2);
         assert_eq!([count(&writer, tracks[0].as_ref().unwrap()), count(&writer, tracks[1].as_ref().unwrap())],
             [baseline[0] + 1, baseline[1] + 1]);
+    }
+
+    /// #581: a receipt-less earlier import is tied to a session only by its
+    /// ordered plays (and a same name for an extension), never by name alone.
+    #[test]
+    fn unverified_lineage_refuses_only_on_ordered_row_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(
+            temp.path(),
+            rbl_db::fixture::Shape { history_sessions: 0, tracks: 4, ..Default::default() },
+        )
+        .unwrap();
+        let root = temp.path().join("backups");
+        let mut writer = Writer::open(location.clone(), root.clone()).unwrap();
+        let db_id = rbl_db::export_info::db_id(writer.library().connection()).unwrap();
+        let ids: Vec<String> = (0..4).map(rbl_db::fixture::track_id).collect();
+        let recordings = (1..=4u32)
+            .map(|id| (id, Recording {
+                path: format!("Contents/{id}.mp3"),
+                master: Some((db_id, u64::from(id))),
+                fallback: None,
+            }))
+            .collect::<HashMap<_, _>>();
+        let attempt = |writer: &mut Writer, volume: &str, number: i64, name: &str, rows: &[u32]| {
+            let store = Store::new(
+                &root, &location.master_db, db_id, Some(volume), &unverified_epoch(volume), format!("mount {volume}"),
+            ).unverified();
+            let session = History { id: number, parent: 0, name: name.into(), folder: false, sequence: number, tracks: rows.to_vec() };
+            let source = HistorySource {
+                format: HistoryFormat::OneLibrary,
+                session_id: number,
+                plays: rows.iter().enumerate().map(|(index, &content_id)| HistoryPlay {
+                    ordinal: Some(i64::try_from(index).unwrap() + 1),
+                    content_id,
+                }).collect(),
+            };
+            let tracks: Vec<_> = rows.iter().map(|&row| Some(ids[row as usize - 1].clone())).collect();
+            store.import(writer, &session, &source, &recordings, &[], &tracks)
+        };
+        let earlier = |writer: &mut Writer, name: &str, uuid: &str, rows: &[u32], deleted: bool| {
+            let tracks: Vec<_> = rows.iter().map(|&row| ids[row as usize - 1].clone()).collect();
+            writer.import_usb_history(name, uuid, &tracks).unwrap();
+            if deleted {
+                writer.library().connection().execute(
+                    "UPDATE djmdHistory SET rb_local_deleted=1 WHERE UUID=?1", [uuid],
+                ).unwrap();
+            }
+        };
+        let live = |writer: &Writer| -> i64 {
+            writer.library().connection().query_row(
+                "SELECT COUNT(*) FROM djmdSongHistory WHERE rb_local_deleted=0", [], |row| row.get(0),
+            ).unwrap()
+        };
+        let played = |writer: &Writer, index: usize| -> i64 {
+            writer.library().connection().query_row(
+                "SELECT COALESCE(DJPlayCount, 0) FROM djmdContent WHERE ID=?1", [&ids[index]], |row| row.get(0),
+            ).unwrap()
+        };
+        const A: &str = "00000000-0000-4000-8000-00000000000a";
+        const D: &str = "00000000-0000-4000-8000-00000000000d";
+
+        // Stick A imported "HISTORY 001" (tracks 1,2) with an older build.
+        earlier(&mut writer, "HISTORY 001 (USB 00000a)", A, &[1, 2], false);
+        assert_eq!(live(&writer), 2);
+        let base = played(&writer, 2);
+
+        // Stick B, another persistent volume, has an unrelated session of the
+        // same name: it is imported and counted, not refused by name.
+        assert_eq!(attempt(&mut writer, "stick B", 1, "HISTORY 001", &[3, 4]).unwrap(), 2);
+        assert_eq!(live(&writer), 4);
+        assert_eq!(played(&writer, 2), base + 1);
+
+        // Another volume with a different session sharing only A's first play
+        // is an extension of A's by name, so it stays on the stick.
+        assert!(matches!(attempt(&mut writer, "stick C", 1, "HISTORY 001", &[1, 2, 3]), Err(DbError::Conflict(_))));
+        assert_eq!(live(&writer), 4);
+
+        // The same ordered plays under a new name, a repeat, or a reused number
+        // with the same rows is the earlier import: nothing is added or counted.
+        let counts = [played(&writer, 0), played(&writer, 1)];
+        assert_eq!(attempt(&mut writer, "stick A", 1, "Renamed", &[1, 2]).unwrap(), 0);
+        assert_eq!(attempt(&mut writer, "stick A", 9, "HISTORY 001", &[1, 2]).unwrap(), 0);
+        assert_eq!([played(&writer, 0), played(&writer, 1)], counts);
+        assert_eq!(live(&writer), 4);
+
+        // A reused number with different rows is a new session.
+        assert_eq!(attempt(&mut writer, "stick A", 1, "Next", &[2, 4]).unwrap(), 2);
+        assert_eq!(live(&writer), 6);
+
+        // A soft-deleted earlier import with other rows is no evidence...
+        earlier(&mut writer, "Gone (USB 00000d)", D, &[3], true);
+        assert_eq!(attempt(&mut writer, "stick D", 1, "Gone", &[4, 1]).unwrap(), 2);
+        // ...but the same rows are the removed import, and are not brought back.
+        let before = live(&writer);
+        assert_eq!(attempt(&mut writer, "stick D", 2, "Gone again", &[3]).unwrap(), 0);
+        assert_eq!(live(&writer), before);
     }
 
     #[test]
