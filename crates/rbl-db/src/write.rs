@@ -370,12 +370,6 @@ pub struct Writer {
     backup_dir: PathBuf,
     backup_taken: bool,
     automatic_backups: bool,
-    /// The open's own process scan found no rekordbox and may stand in for
-    /// the first [`Self::prepare`]. Only [`Writer::open_and_edit`] sets it,
-    /// only for the length of its closure, and it is cleared when the closure
-    /// ends. No public constructor sets it, so a `Writer` a caller holds
-    /// always scans before its first transaction.
-    open_scan_valid: bool,
 }
 
 /// What one action changed. Returned so a caller can report it and a test can
@@ -1049,72 +1043,15 @@ impl Writer {
         Self::with_library(library, backup_dir)
     }
 
-    /// Opens the library for writing and runs `edit` as one bounded
-    /// operation, scanning for rekordbox once for the whole of it.
-    ///
-    /// The open's process scan stands in for the pre-transaction check of the
-    /// first transaction `edit` runs. The writer exists only inside the
-    /// closure and cannot be returned from it, and the authorization is
-    /// cleared the moment the closure ends, so nothing outside this call can
-    /// hold it. It is spent by that first transaction: every later one
-    /// scans again. An open that did not scan (unsafe writes) vouches for
-    /// nothing. [`Self::open`] and [`Self::open_cached`] never vouch.
-    pub fn open_and_edit<T>(
-        location: crate::LibraryLocation,
-        backup_dir: impl Into<PathBuf>,
-        cache: Option<(&dyn Fn(&mut dyn FnMut(&mut crate::WriteKeyCache)), rbl_core::durable::FileIdentity)>,
-        edit: impl FnOnce(&mut Self) -> T,
-    ) -> Result<T> {
-        // The key cache is lent only for the open: the caller's lock on it is
-        // not held while `edit` runs.
-        let opened = match cache {
-            Some((with_cache, file)) => {
-                let mut opened = None;
-                let mut location = Some(location);
-                with_cache(&mut |keys| {
-                    opened = location.take().map(|location| Library::open_inner_scanned(
-                        location, OpenMode::ReadWrite, Some(keys), Some(file)));
-                });
-                opened.unwrap_or_else(|| Err(DbError::Open("no key cache".to_owned())))
-            }
-            None => Library::open_inner_scanned(location, OpenMode::ReadWrite, None, None),
-        };
-        let (library, scanned_clear) = opened?;
-        Self::edit_scoped(library, backup_dir.into(), scanned_clear, edit)
-    }
-
-    fn edit_scoped<T>(
-        library: Library, backup_dir: PathBuf, scanned_clear: bool,
-        edit: impl FnOnce(&mut Self) -> T,
-    ) -> Result<T> {
-        let mut writer = Self::with_library(library, backup_dir)?;
-        writer.open_scan_valid = scanned_clear;
-        let outcome = edit(&mut writer);
-        writer.open_scan_valid = false;
-        Ok(outcome)
-    }
-
     #[cfg(test)]
     fn open_counting(
         location: crate::LibraryLocation, backup_dir: PathBuf, allow_running: bool,
         running: &dyn Fn() -> bool,
     ) -> Result<Self> {
-        let (library, _) = Library::open_guarded(
+        let library = Library::open_guarded(
             location, OpenMode::ReadWrite, None, None, false, allow_running, running,
         )?;
         Self::with_library(library, backup_dir)
-    }
-
-    /// [`Self::open_and_edit`] with the scan injectable for tests.
-    #[cfg(test)]
-    fn open_and_edit_counting<T>(
-        location: crate::LibraryLocation, backup_dir: PathBuf, allow_running: bool,
-        running: &dyn Fn() -> bool, edit: impl FnOnce(&mut Self) -> T,
-    ) -> Result<T> {
-        let (library, scanned_clear) = Library::open_guarded(
-            location, OpenMode::ReadWrite, None, None, false, allow_running, running,
-        )?;
-        Self::edit_scoped(library, backup_dir, scanned_clear, edit)
     }
 
     fn with_library(library: Library, backup_dir: impl Into<PathBuf>) -> Result<Self> {
@@ -1130,7 +1067,6 @@ impl Writer {
             backup_dir: backup_dir.into(),
             backup_taken: false,
             automatic_backups: true,
-            open_scan_valid: false,
         })
     }
 
@@ -6260,16 +6196,14 @@ impl Writer {
 
     /// [`Self::prepare`] with the process scan injectable for tests.
     ///
-    /// Inside [`Writer::open_and_edit`] the open's scan covers the first
-    /// transaction, so that edit scans once. It is spent there: every later
-    /// transaction scans again, and a writer from any other constructor
-    /// always scans. `prepare` has never honoured unsafe writes and still
-    /// does not.
+    /// Every transaction scans, immediately before it, whatever the open
+    /// did or however long the writer has been held: nothing is carried
+    /// from the open and there is no time window. `prepare` has never
+    /// honoured unsafe writes and still does not.
     fn prepare_with(&mut self, running: &dyn Fn() -> bool) -> Result<()> {
         // Only the installed library needs this: rekordbox holds that file's
         // WAL, and nothing else's.
-        let verified_at_open = std::mem::take(&mut self.open_scan_valid);
-        if self.library.location().is_real_install && !verified_at_open && running() {
+        if self.library.location().is_real_install && running() {
             return Err(DbError::WriteRefused(
                 "rekordbox is running. Quit it before making changes.".to_owned(),
             ));
@@ -8645,25 +8579,25 @@ mod guard_scan_tests {
     }
 
     #[test]
-    fn real_install_edit_scans_once_then_every_later_entry_rechecks() {
+    fn rekordbox_started_during_slow_pre_write_work_refuses_the_first_prepare() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let scans = Cell::new(0_u32);
-        let clear = || { scans.set(scans.get() + 1); false };
-        Writer::open_and_edit_counting(
-            location(dir.path(), true), dir.path().join("backups"), false, &clear,
-            |writer| {
-                writer.disable_automatic_backups();
-                assert_eq!(scans.get(), 1, "open scans");
-                writer.prepare_with(&clear).expect("first transaction");
-                assert_eq!(scans.get(), 1, "the open's scan covers the edit's first transaction");
-                writer.prepare_with(&clear).expect("second transaction");
-                assert_eq!(scans.get(), 2, "a later transaction scans again");
-            },
-        ).expect("open");
+        let rekordbox_running = Cell::new(false);
+        let probe = || rekordbox_running.get();
+        let mut writer = Writer::open_counting(
+            location(dir.path(), true), dir.path().join("backups"), false, &probe,
+        ).expect("opens while rekordbox is not running");
+        writer.disable_automatic_backups();
+        // Slow USB / file work between the open and the first write, during
+        // which rekordbox launches.
+        rekordbox_running.set(true);
+        assert!(refused(writer.prepare_with(&probe)), "the first prepare sees it");
+        // Quitting it again lets the same writer through: nothing is latched.
+        rekordbox_running.set(false);
+        writer.prepare_with(&probe).expect("clear again");
     }
 
     #[test]
-    fn a_public_writer_scans_before_its_first_transaction() {
+    fn every_prepare_scans_on_a_real_install() {
         let dir = tempfile::tempdir().expect("tempdir");
         let scans = Cell::new(0_u32);
         let clear = || { scans.set(scans.get() + 1); false };
@@ -8671,49 +8605,11 @@ mod guard_scan_tests {
             location(dir.path(), true), dir.path().join("backups"), false, &clear,
         ).expect("open");
         writer.disable_automatic_backups();
-        assert_eq!(scans.get(), 1);
-        // Held for as long as the caller likes, it was never authorized:
-        // rekordbox started since the open is seen by the first transaction.
-        assert!(refused(writer.prepare_with(&|| true)));
-        writer.prepare_with(&clear).expect("clear again");
-        assert_eq!(scans.get(), 2);
-    }
-
-    #[test]
-    fn only_the_scoped_entry_carries_authorization() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (d2, d3) = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
-        let public = Writer::open_counting(
-            location(dir.path(), true), dir.path().join("backups"), false, &|| false,
-        ).expect("open");
-        assert!(!public.open_scan_valid, "a writer a caller holds carries none");
-        drop(public);
-        // The scoped writer is lent to the closure, which cannot return it
-        // (the borrow is higher-ranked); the flag is cleared as it ends.
-        let inside = Writer::open_and_edit_counting(
-            location(d2.path(), true), d2.path().join("backups"), false, &|| false,
-            |writer| writer.open_scan_valid,
-        ).expect("scoped");
-        assert!(inside, "valid only inside the scope");
-        // An unsafe-writes open scanned nothing, so there is nothing to carry.
-        let unscanned = Writer::open_and_edit_counting(
-            location(d3.path(), true), d3.path().join("backups"), true, &|| true,
-            |writer| writer.open_scan_valid,
-        ).expect("scoped");
-        assert!(!unscanned);
-    }
-
-    #[test]
-    fn rekordbox_started_after_open_blocks_every_later_transaction() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        Writer::open_and_edit_counting(
-            location(dir.path(), true), dir.path().join("backups"), false, &|| false,
-            |writer| {
-                writer.disable_automatic_backups();
-                writer.prepare_with(&|| false).expect("spends the open's scan");
-                assert!(refused(writer.prepare_with(&|| true)));
-            },
-        ).expect("open");
+        assert_eq!(scans.get(), 1, "open scans");
+        for expected in 2..=5 {
+            writer.prepare_with(&clear).expect("transaction");
+            assert_eq!(scans.get(), expected, "each prepare scans");
+        }
     }
 
     #[test]
@@ -8738,20 +8634,18 @@ mod guard_scan_tests {
     }
 
     #[test]
-    fn unsafe_writes_open_does_not_vouch_for_prepare() {
+    fn unsafe_writes_open_still_scans_in_prepare() {
         let dir = tempfile::tempdir().expect("tempdir");
         let scans = Cell::new(0_u32);
         let running = || { scans.set(scans.get() + 1); true };
-        Writer::open_and_edit_counting(
+        let mut writer = Writer::open_counting(
             location(dir.path(), true), dir.path().join("backups"), true, &running,
-            |writer| {
-                writer.disable_automatic_backups();
-                assert_eq!(scans.get(), 0);
-                // prepare has never honoured unsafe writes: it still refuses.
-                assert!(refused(writer.prepare_with(&running)));
-                assert_eq!(scans.get(), 1);
-            },
         ).expect("unsafe writes open past a running rekordbox");
+        writer.disable_automatic_backups();
+        assert_eq!(scans.get(), 0);
+        // prepare has never honoured unsafe writes: it still refuses.
+        assert!(refused(writer.prepare_with(&running)));
+        assert_eq!(scans.get(), 1);
     }
 
     #[test]

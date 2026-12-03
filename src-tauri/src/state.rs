@@ -602,29 +602,26 @@ impl AppState {
                 .map_err(|e| rbl_db::DbError::WriteRefused(e.to_string()))?;
         }
         let gate_ms = started.elapsed().as_millis();
-        // One scoped operation: the open's process scan covers this edit's
-        // first transaction and nothing after the closure returns.
-        let keys = |open: &mut dyn FnMut(&mut rbl_db::WriteKeyCache)| open(&mut self.writer_key.lock());
-        let cache = expected_file.map(|file| (&keys as &dyn Fn(&mut dyn FnMut(&mut rbl_db::WriteKeyCache)), file));
-        let (result, wrote) = rbl_db::write::Writer::open_and_edit(
-            location, self.backup_dir.clone(), cache,
-            |writer| {
-                self.writer_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                writer.disable_automatic_backups();
-                let open_ms = started.elapsed().as_millis();
-                let result = edit(writer);
-                let edit_ms = started.elapsed().as_millis();
-                // Counted before the refresh, which only reads. A failed edit that
-                // changed rows before it stopped counts too: its rows may not all
-                // have been put back.
-                let wrote = writer.library().connection().total_changes() > 0;
-                let result = result.and_then(|value| refresh(writer.library(), value));
-                tracing::debug!(gate_ms, open_ms = open_ms - gate_ms,
-                    edit_ms = edit_ms - open_ms, refresh_ms = started.elapsed().as_millis() - edit_ms,
-                    "library write phases");
-                (result, wrote)
-            },
-        )?;
+        let mut writer = if expected_file.is_some() {
+            rbl_db::write::Writer::open_cached(
+                location, self.backup_dir.clone(), &mut self.writer_key.lock(), expected_file,
+            )?
+        } else {
+            rbl_db::write::Writer::open(location, self.backup_dir.clone())?
+        };
+        self.writer_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        writer.disable_automatic_backups();
+        let open_ms = started.elapsed().as_millis();
+        let result = edit(&mut writer);
+        let edit_ms = started.elapsed().as_millis();
+        // Counted before the refresh, which only reads. A failed edit that
+        // changed rows before it stopped counts too: its rows may not all
+        // have been put back.
+        let wrote = writer.library().connection().total_changes() > 0;
+        let result = result.and_then(|value| refresh(writer.library(), value));
+        tracing::debug!(gate_ms, open_ms = open_ms - gate_ms,
+            edit_ms = edit_ms - open_ms, refresh_ms = started.elapsed().as_millis() - edit_ms,
+            "library write phases");
         if wrote && !owns_history {
             self.end_redo_branch();
         }
