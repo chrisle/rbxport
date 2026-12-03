@@ -869,6 +869,64 @@ fn read_legacy_into(out: &mut Snapshot, pdb: &Path, history: &mut Vec<ReadHistor
     Ok(())
 }
 /// The `OneLibrary` (`exportLibrary.db`) side of [`Snapshot::read_at`].
+/// The My Tags in a catalog, with the positions the sync works in.
+fn read_my_tags(conn: &rusqlite::Connection) -> Result<Vec<crate::SourceMyTag>> {
+    let mut tags=conn.prepare("SELECT myTag_id, COALESCE(sequenceNo,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(myTag_id_parent,0) FROM myTag ORDER BY myTag_id").map_err(|error| read_error("myTag", error))?;
+    let tags = tags
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(1)?, crate::SourceMyTag {
+                id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                seq: 0,
+                name: r.get(2)?,
+                attribute: r.get(3)?,
+                parent: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+            }))
+        })
+        .map_err(|error| read_error("myTag", error))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| read_error("myTag", error))?;
+    // [OBS] Rekordbox 7.2.19 orders USB My Tags by signed sequenceNo and
+    // includes a row with -1 ahead of zero. Shift only those sibling groups
+    // so that the existing unsigned positions retain the same relative order.
+    let shifted_groups: BTreeSet<_> = tags.iter()
+        .filter(|(sequence, _)| *sequence == -1)
+        .map(|(_, tag)| tag_group(tag))
+        .collect();
+    let tags = tags.into_iter()
+        .map(|(sequence, mut tag)| {
+            let shift = i64::from(shifted_groups.contains(&tag_group(&tag)));
+            tag.seq = sequence.checked_add(shift).and_then(|position| u32::try_from(position).ok())
+                .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, sequence))?;
+            Ok(tag)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| read_error("myTag", error))?;
+    Ok(tags)
+}
+
+/// The My Tags committed to the `exportLibrary.db` at `path` (with any
+/// `-wal` beside it), read from a private copy so that nothing on the device
+/// is created, locked or written. `Ok(None)` when no catalog is there.
+pub(crate) fn my_tags_read_only(path: &Path) -> Result<Option<Vec<crate::SourceMyTag>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let copy = tempfile::tempdir()?;
+    let target = copy.path().join("exportLibrary.db");
+    std::fs::write(&target, bytes)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match std::fs::read(&wal) {
+        Ok(frames) => std::fs::write(copy.path().join("exportLibrary.db-wal"), frames)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let db = rbl_onelibrary::ExportLibrary::open_read_only(&target).map_err(sql)?;
+    read_my_tags(db.connection()).map(Some)
+}
+
 fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
     let db = rbl_onelibrary::ExportLibrary::open_read_only(path).map_err(sql)?;
     let conn = db.connection();
@@ -996,36 +1054,7 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
             .map_err(sql)?;
         history.push(ReadHistory::new(h, HistoryFormat::OneLibrary, plays, preserve_sources));
     }
-    let mut tags=conn.prepare("SELECT myTag_id, COALESCE(sequenceNo,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(myTag_id_parent,0) FROM myTag ORDER BY myTag_id").map_err(|error| read_error("myTag", error))?;
-    let tags = tags
-        .query_map([], |r| {
-            Ok((r.get::<_, i64>(1)?, crate::SourceMyTag {
-                id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                seq: 0,
-                name: r.get(2)?,
-                attribute: r.get(3)?,
-                parent: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-            }))
-        })
-        .map_err(|error| read_error("myTag", error))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| read_error("myTag", error))?;
-    // [OBS] Rekordbox 7.2.19 orders USB My Tags by signed sequenceNo and
-    // includes a row with -1 ahead of zero. Shift only those sibling groups
-    // so that the existing unsigned positions retain the same relative order.
-    let shifted_groups: BTreeSet<_> = tags.iter()
-        .filter(|(sequence, _)| *sequence == -1)
-        .map(|(_, tag)| tag_group(tag))
-        .collect();
-    out.my_tags = tags.into_iter()
-        .map(|(sequence, mut tag)| {
-            let shift = i64::from(shifted_groups.contains(&tag_group(&tag)));
-            tag.seq = sequence.checked_add(shift).and_then(|position| u32::try_from(position).ok())
-                .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, sequence))?;
-            Ok(tag)
-        })
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|error| read_error("myTag", error))?;
+    out.my_tags = read_my_tags(conn)?;
     let mut tags = conn
         .prepare(
             "SELECT content_id, myTag_id FROM myTag_content ORDER BY content_id, myTag_id",

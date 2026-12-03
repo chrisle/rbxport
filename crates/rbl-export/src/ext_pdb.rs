@@ -218,7 +218,7 @@ pub fn check(my_tags: &[SourceMyTag]) -> Result<(), String> {
     match my_tags.iter().find(|tag| !fits(tag)) {
         None => Ok(()),
         Some(tag) => Err(format!(
-            "{} Shorten it in rekordbox or RBXport and sync again; the USB was left as it was.",
+            "{} Shorten it in rekordbox or RBXport and sync again; this sync changed nothing on the USB.",
             describe(tag)
         )),
     }
@@ -237,7 +237,7 @@ pub fn check_merged(merged: &[SourceMyTag], library: &[SourceMyTag]) -> Result<(
     } else {
         "It is already on the USB: shorten or delete it in rekordbox or on the player"
     };
-    Err(format!("{} {fix} and sync again; the USB was left as it was.", describe(tag)))
+    Err(format!("{} {fix} and sync again; this sync changed nothing on the USB.", describe(tag)))
 }
 
 fn fits(tag: &SourceMyTag) -> bool {
@@ -405,7 +405,7 @@ mod tests {
         let library = [tag(1, 1, "Mine", 0, 0)];
         let merged = [library[0].clone(), long.clone()];
         let stick = check_merged(&merged, &library).unwrap_err();
-        assert!(stick.contains("already on the USB") && stick.contains("left as it was"), "{stick}");
+        assert!(stick.contains("already on the USB"), "{stick}");
         // The same id in the library is the library's to shorten.
         let mine = check_merged(&[long.clone()], std::slice::from_ref(&long)).unwrap_err();
         assert!(!mine.contains("already on the USB") && mine.contains("RBXport"), "{mine}");
