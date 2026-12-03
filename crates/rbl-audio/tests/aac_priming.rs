@@ -17,7 +17,7 @@
 //! analysis of an AAC file has been compared. This test pins the decoder's
 //! behaviour so a change to it (e.g. enabling gapless) is deliberate and
 //! reviewed against that comparison, not an accident.
-#![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+#![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
 
@@ -46,7 +46,7 @@ fn decoded_aac_keeps_the_encoder_priming_the_file_declares() {
     assert_eq!(audio.sample_rate, RATE);
 
     let first_burst = audio.samples.iter().position(|s| s.abs() > 0.2).unwrap();
-    let on_timeline = (f64::from(RATE) * 0.5) as usize;
+    let on_timeline = RATE as usize / 2;
     // The burst's sine starts at zero, so allow a couple of samples of rise.
     let late = first_burst - on_timeline;
     assert!(
