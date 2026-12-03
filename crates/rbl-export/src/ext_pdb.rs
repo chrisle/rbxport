@@ -200,8 +200,28 @@ fn song_tag_row(track: u32, tag_id: u32) -> Vec<u8> {
     row
 }
 
-fn tag_row(tag: &SourceMyTag) -> Vec<u8> {
-    let category = tag.attribute == 1;
+/// Refuses a My Tag whose name the row cannot describe: it records where the
+/// name starts and ends in one byte each, so the end must be at most 255.
+/// Written as 0 instead, the player would read the tag's name from nowhere.
+///
+/// # Errors
+/// The message names the first tag too long for its row.
+pub fn check(my_tags: &[SourceMyTag]) -> Result<(), String> {
+    for tag in my_tags {
+        let (_, end, _) = tag_offsets(tag);
+        if end > usize::from(u8::MAX) {
+            let start: String = tag.name.chars().take(40).collect();
+            return Err(format!(
+                "The My Tag '{start}…' has a name too long for exportExt.pdb ({} characters). Shorten it in rekordbox or RBXport and sync again; the USB was left as it was.",
+                tag.name.chars().count()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where a tag's encoded name starts and ends in its row.
+fn tag_offsets(tag: &SourceMyTag) -> (usize, usize, Vec<u8>) {
     let name: Vec<u8> = if tag.name.is_ascii() && tag.name.len() < 0x7e {
         short_ascii(&tag.name)
     } else {
@@ -210,7 +230,12 @@ fn tag_row(tag: &SourceMyTag) -> Vec<u8> {
     // A short string sits right after the offsets; a long one starts on
     // the even byte after.
     let name_at: usize = if name[0] == 0x90 || name[0] == 0x40 { 0x20 } else { 0x1f };
-    let end = name_at + name.len();
+    (name_at, name_at + name.len(), name)
+}
+
+fn tag_row(tag: &SourceMyTag) -> Vec<u8> {
+    let category = tag.attribute == 1;
+    let (name_at, end, name) = tag_offsets(tag);
     let len = (0x20 + name.len() + 8).div_ceil(4) * 4;
     let mut row = vec![0_u8; len.max(end + 1)];
     row[0..2].copy_from_slice(&0x0680_u16.to_le_bytes());
@@ -243,6 +268,21 @@ mod tests {
 
     fn tag(id: u64, seq: u32, name: &str, attribute: u8, parent: u64) -> SourceMyTag {
         SourceMyTag { id, seq, name: name.to_owned(), attribute, parent }
+    }
+
+    #[test]
+    fn a_name_whose_offsets_do_not_fit_a_byte_is_refused_not_zeroed() {
+        // The row names where its text starts and ends in single bytes, so a
+        // UTF-16 name past 109 units (or ASCII past 125) cannot be described.
+        assert!(check(&[tag(1, 1, &"é".repeat(109), 0, 0)]).is_ok());
+        assert!(check(&[tag(1, 1, &"a".repeat(125), 0, 0)]).is_ok());
+        let long = "é".repeat(110);
+        let refused = check(&[tag(1, 1, "Fine", 0, 0), tag(2, 2, &long, 0, 0)]).unwrap_err();
+        assert!(refused.contains("é"), "{refused}");
+        assert!(check(&[tag(3, 1, &"a".repeat(126), 0, 0)]).is_err());
+        // The longest accepted name is described by real offsets.
+        let row = tag_row(&tag(1, 1, &"é".repeat(109), 0, 0));
+        assert_eq!(usize::from(row[0x1e]), 0x20 + 4 + 2 * 109);
     }
 
     #[test]
