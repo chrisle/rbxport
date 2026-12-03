@@ -2518,6 +2518,8 @@ fn export_cancellable_inner(
         )));
     }
 
+    ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
+
     progress(&ExportProgress { stage: "database", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
     incremental::count(true, false, false);
     let pdb = build_pdb(&PdbTables {
@@ -3019,6 +3021,7 @@ pub fn create_library_with_root(
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));
     }
+    ext_pdb::check(my_tags).map_err(ExportError::Conflict)?;
     recover(destination)?;
     let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
     let root_name = export_root_name_with(destination, preferred_root)?;
@@ -4428,6 +4431,21 @@ mod tests {
             std::fs::create_dir(&settings).unwrap();
             assert!(!super::empty_history_export_tree(root, name).unwrap());
         }
+    }
+
+    #[test]
+    fn a_my_tag_name_too_long_for_its_row_stops_the_sync_and_leaves_the_stick() {
+        use super::{create_library, export_with_options, ExportOptions, ExportError, SourceMyTag};
+
+        let tags = [SourceMyTag { id: 1, seq: 1, name: "é".repeat(110), attribute: 0, parent: 0 }];
+        let device = tempfile::tempdir().unwrap();
+        let root = device.path();
+        let blank = create_library(root, None, &tags, None);
+        assert!(matches!(blank, Err(ExportError::Conflict(ref m)) if m.contains("My Tag")), "{blank:?}");
+        let synced = export_with_options(root, &[], &[], &tags, &ExportOptions::default(), &mut |_| {});
+        assert!(matches!(synced, Err(ExportError::Conflict(ref m)) if m.contains("My Tag")), "{synced:?}");
+        assert!(!root.join("PIONEER/rekordbox/exportExt.pdb").exists());
+        assert!(!root.join("PIONEER/rekordbox/export.pdb").exists());
     }
 
     #[test]
