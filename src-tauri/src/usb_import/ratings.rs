@@ -1,6 +1,8 @@
 //! Only device edits since our export baseline can replace desktop ratings.
 use std::{collections::{BTreeMap, HashMap}, path::Path};
+use rbl_db::write::RatingRestore;
 use rbl_export::{Manifest, snapshot::Snapshot};
+use rusqlite::OptionalExtension;
 use super::{AppResult, AppState, ImportReport, err, write_error};
 
 /// The rating edits an import resolved but has not written yet.
@@ -64,38 +66,65 @@ pub(super) fn plan(state: &AppState, root: &Path, manifest: Option<&Manifest>, m
     let baseline_ratings: HashMap<_, _> = baseline.one.as_ref().or(baseline.legacy.as_ref())
         .into_iter().flat_map(|library| &library.tracks).map(|track| (track.id, track.rating)).collect();
     let mut plan = Plan::default();
+    // Two device tracks can resolve to one library track; it is edited once.
+    let mut wanted: HashMap<String, u32> = HashMap::new();
     // Resolve against the live database under the edit gate, not the cached index.
     for (export_id, rating) in changes {
         let Some(id) = matched.get(&export_id) else { continue; };
+        if let Some(other) = wanted.insert(id.clone(), rating) {
+            if other != rating {
+                return Err(err(format!("Two device tracks are the library track {id} but disagree on its rating ({other} and {rating}). Reconcile its ratings in rekordbox before importing.")));
+            }
+            continue;
+        }
         let desktop = state.read_db(|db| Ok(db.connection().query_row(
-            "SELECT COALESCE(Rating,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [id], |row| row.get::<_, u32>(0))?)).map_err(write_error)?;
+            "SELECT COALESCE(Rating,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [id], |row| row.get::<_, u32>(0)).optional()?)).map_err(write_error)?;
+        let Some(desktop) = desktop else {
+            report.skipped += 1;
+            report.warnings.push(format!("Track {export_id} rating was skipped: the track is no longer in the library."));
+            continue;
+        };
         if desktop == rating { continue; }
+        // A rating outside 0-5 stars could not be put back if the import failed.
+        let valid = |value: u32| u8::try_from(value).ok().filter(|stars| *stars <= 5);
+        let (Some(previous), Some(stars)) = (valid(desktop), valid(rating)) else {
+            report.skipped += 1;
+            report.warnings.push(format!("Track {export_id} rating was skipped: the library holds {desktop} stars, which is not a 0-5 rating."));
+            continue;
+        };
         if baseline_ratings.get(&export_id).is_some_and(|old| *old != desktop) { plan.conflicts += 1; }
-        plan.edits.push((id.clone(), u8::try_from(rating).map_err(err)?));
-        plan.previous.push((id.clone(), u8::try_from(desktop).map_err(err)?));
+        plan.edits.push((id.clone(), stars));
+        plan.previous.push((id.clone(), previous));
     }
     Ok(plan)
 }
 
 /// Writes the planned ratings in one transaction and returns what puts
 /// them back, for the caller to use if a later step of the import fails.
-pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> AppResult<Vec<(String, u8)>> {
+pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> AppResult<Vec<RatingRestore>> {
+    let mut restores = Vec::new();
     if !plan.edits.is_empty() {
-        state.write(|writer| writer.set_ratings(&plan.edits)).map_err(write_error)?;
+        let usns = state.write(|writer| writer.set_ratings(&plan.edits)).map_err(write_error)?;
+        restores = plan.edits.iter().zip(&plan.previous).zip(usns)
+            .map(|(((id, written_stars), (_, stars)), written_usn)| RatingRestore { id: id.clone(), stars: *stars, written_stars: *written_stars, written_usn })
+            .collect();
         report.ratings = plan.edits.len();
     }
     if plan.conflicts > 0 {
         let noun = if plan.conflicts == 1 { "rating" } else { "ratings" };
         report.warnings.push(format!("Device ratings replaced {} {noun} also edited in your library.", plan.conflicts));
     }
-    Ok(plan.previous)
+    Ok(restores)
 }
 
-/// Puts back the stars `apply` replaced. The import still holds the edit
-/// gate, so no other edit has touched these rows since.
-pub(super) fn restore(state: &AppState, previous: &[(String, u8)]) -> AppResult<()> {
-    if previous.is_empty() { return Ok(()); }
-    state.write(|writer| writer.set_ratings(previous)).map_err(write_error)
+/// Puts back the stars `apply` replaced, for each row still holding what
+/// `apply` wrote, and returns the ids of rows left alone because something
+/// edited them since. The caller must still hold the import's edit gate, so
+/// no gated edit can run between the import's writes and this.
+pub(super) fn restore(state: &AppState, rows: &[RatingRestore]) -> AppResult<Vec<String>> {
+    debug_assert!(rows.is_empty() || state.edit_gate.is_owned_by_current_thread(), "ratings are restored under the import's edit gate");
+    if rows.is_empty() { return Ok(Vec::new()); }
+    state.write(|writer| writer.restore_ratings(rows)).map_err(write_error)
 }
 
 #[cfg(test)]
