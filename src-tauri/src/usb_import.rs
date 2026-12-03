@@ -249,7 +249,7 @@ fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Pa
 /// the ones stored, was changed since and is kept (#1233).
 #[derive(Default)]
 struct Undo {
-    ratings: Vec<ratings::Replaced>,
+    ratings: Vec<rbl_db::write::RatingRestore>,
     settings: Vec<StoredSetting>,
     settings_dir_created: Option<PathBuf>,
 }
@@ -269,7 +269,11 @@ impl Undo {
     /// and then put back.
     fn run(&mut self, state: &AppState) -> Result<(), Vec<String>> {
         let mut failed = Vec::new();
-        if let Err(e) = ratings::restore(state, &self.ratings) { failed.push(e.message); }
+        match ratings::restore(state, &self.ratings) {
+            Ok(left) if !left.is_empty() => failed.push(format!("{} rating(s) were edited after the import wrote them and were left as they are", left.len())),
+            Ok(_) => {}
+            Err(e) => failed.push(format!("the library ratings were not put back ({})", e.message)),
+        }
         self.ratings.clear();
         for stored in self.settings.drain(..).rev() {
             if let Err(e) = stored.restore() { failed.push(e); }
@@ -287,8 +291,12 @@ impl StoredSetting {
         let path = self.path.display();
         match std::fs::read(&self.path) {
             Ok(current) if current == self.written => {}
-            Ok(_) => { tracing::info!(file = %path, "kept settings file changed since the failed USB import wrote it"); return Ok(()); }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(current) if self.previous.as_ref() == Some(&current) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.previous.is_none() => return Ok(()),
+            Ok(_) => return Err(format!("{path} was changed after the import wrote it and was left as it is")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{path} was removed after the import wrote it and was left absent"));
+            }
             Err(e) => return Err(format!("Could not check settings file {path} before putting it back: {e}")),
         }
         let restored = match &self.previous {

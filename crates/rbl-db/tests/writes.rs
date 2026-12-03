@@ -8,7 +8,7 @@
 use rbl_db::fixture::{self, playlist_id, track_id, Shape};
 use rbl_db::write::{
     CueRevision, FolderClash,
-    AnalysisRegistration, Changed, TrackField, Unsupported, Writer, ANALYSED_FULL, ATTRIBUTE_FOLDER,
+    AnalysisRegistration, Changed, RatingRestore, TrackField, Unsupported, Writer, ANALYSED_FULL, ATTRIBUTE_FOLDER,
     ATTRIBUTE_PLAYLIST, ROOT,
 };
 use rbl_db::{DbError, Library, OpenMode};
@@ -6410,4 +6410,42 @@ fn confirmed_heading_redo_refuses_new_descendants_and_memberships() {
         .collect::<Vec<_>>();
     assert_eq!(f.children(ROOT), expected_roots);
     assert!(expected_roots.contains(&sibling));
+}
+
+fn rating_row(f: &Fixture, id: &str) -> (i64, i64) {
+    f.writer.library().connection()
+        .query_row("SELECT COALESCE(Rating,0), rb_local_usn FROM djmdContent WHERE ID=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+}
+
+#[test]
+fn set_ratings_refuses_a_repeated_or_missing_track_and_writes_nothing() {
+    let mut f = fixture();
+    let before = (rating_row(&f, &track_id(0)), rating_row(&f, &track_id(1)));
+    let twice = f.writer.set_ratings(&[(track_id(0), 4), (track_id(0), 5)]);
+    assert!(matches!(twice, Err(DbError::WriteRefused(_))), "{twice:?}");
+    let missing = f.writer.set_ratings(&[(track_id(0), 4), ("no-such-track".to_owned(), 1), (track_id(1), 3)]);
+    assert!(matches!(missing, Err(DbError::WriteRefused(_))), "{missing:?}");
+    let stars = f.writer.set_ratings(&[(track_id(0), 6)]);
+    assert!(matches!(stars, Err(DbError::WriteRefused(_))), "{stars:?}");
+    assert_eq!((rating_row(&f, &track_id(0)), rating_row(&f, &track_id(1))), before);
+}
+
+#[test]
+fn restore_ratings_leaves_a_row_edited_since_the_write() {
+    let mut f = fixture();
+    let (a, b) = (track_id(0), track_id(1));
+    let previous = (rating_row(&f, &a).0, rating_row(&f, &b).0);
+    let usns = f.writer.set_ratings(&[(a.clone(), 5), (b.clone(), 4)]).unwrap();
+    assert_eq!(usns.len(), 2);
+    // Another edit of the first row, to the stars the import wrote.
+    f.writer.set_rating(&a, 5).unwrap();
+    let to_restore = |id: &str, old: i64, stars: u8, usn: i64| RatingRestore {
+        id: id.to_owned(), stars: u8::try_from(old).unwrap(), written_stars: stars, written_usn: usn };
+    let left = f.writer.restore_ratings(&[to_restore(&a, previous.0, 5, usns[0]), to_restore(&b, previous.1, 4, usns[1])]).unwrap();
+    assert_eq!(left, vec![a.clone()]);
+    assert_eq!(rating_row(&f, &a).0, 5, "the later edit stays");
+    assert_eq!(rating_row(&f, &b).0, previous.1, "the untouched row is put back");
+    let invalid = f.writer.restore_ratings(&[RatingRestore { id: b, stars: 9, written_stars: 4, written_usn: 0 }]);
+    assert!(matches!(invalid, Err(DbError::WriteRefused(_))));
 }
