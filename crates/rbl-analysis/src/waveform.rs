@@ -7,6 +7,30 @@
 /// Columns per second, matching rekordbox's detail waveform resolution.
 pub const COLUMNS_PER_SEC: f64 = 150.0;
 
+/// The sample at which column `column` ends (and `column + 1` begins): the
+/// nearest sample to `column / COLUMNS_PER_SEC` seconds, ties rounding up.
+/// Exact when `COLUMNS_PER_SEC` divides `sample_rate` (44.1 kHz, 48 kHz), so
+/// those columns are unchanged; other rates get columns that vary by at most
+/// one sample instead of a fixed truncated size that drifts off the k/150 s
+/// grid as the track plays.
+fn column_boundary(column: u64, sample_rate: u32) -> usize {
+    let cps = COLUMNS_PER_SEC as u64;
+    let rate = u64::from(sample_rate);
+    ((column * rate + cps / 2) / cps) as usize
+}
+
+/// The number of columns needed to cover `total_samples`, i.e.
+/// `ceil(total_samples * COLUMNS_PER_SEC / sample_rate)`.
+fn column_count(total_samples: usize, sample_rate: u32) -> usize {
+    if total_samples == 0 {
+        return 0;
+    }
+    let cps = COLUMNS_PER_SEC as u64;
+    let rate = u64::from(sample_rate.max(1));
+    let total = total_samples as u64;
+    (total * cps).div_ceil(rate) as usize
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WaveformColumn {
     pub low: u8,
@@ -193,10 +217,11 @@ fn overview(samples: &[f32], rate: u32) -> Vec<[u8; 3]> {
     let mut high_hp = OverviewFilter::new(rate, 2000.0, true);
     let low_coeff = (-2.0 * std::f64::consts::PI * 200.0 / f64::from(rate)).exp();
     let mut low = 0.0;
-    let hop = (rate as usize / 150).max(1);
     let mut energy = 0.0;
     let mut level = 0.0;
     let mut frames = 0_usize;
+    let mut frame_start = 0_usize;
+    let mut next_boundary = column_boundary(1, rate).max(1);
     for (i, &sample) in samples.iter().enumerate() {
         let x = f64::from(sample);
         low = x * (1.0 - low_coeff) + low * low_coeff;
@@ -210,11 +235,15 @@ fn overview(samples: &[f32], rate: u32) -> Vec<[u8; 3]> {
         raw[bucket][2] += high.abs();
         counts[bucket] += 1;
         energy += x * x;
-        if (i + 1) % hop == 0 || i + 1 == samples.len() {
-            let count = i % hop + 1;
+        // Level in the same frames the detail columns use, so the leveling
+        // target stays aligned with the columns at every sample rate.
+        if i + 1 == next_boundary || i + 1 == samples.len() {
+            let count = i + 1 - frame_start;
             level += (energy / count as f64).sqrt();
             frames += 1;
+            frame_start = i + 1;
             energy = 0.0;
+            next_boundary = column_boundary((frames + 1) as u64, rate).max(frame_start + 1);
         }
     }
     finish_overview(raw, &counts, level, frames, COLOUR_PREVIEW_COLUMNS)
@@ -257,12 +286,19 @@ pub fn compute(samples: &[f32], sample_rate: u32) -> Waveform {
     if samples.is_empty() || sample_rate == 0 {
         return Waveform { columns: Vec::new(), columns_per_sec: COLUMNS_PER_SEC, overview: vec![[0; 3]; COLOUR_PREVIEW_COLUMNS] };
     }
-    let per_column = (f64::from(sample_rate) / COLUMNS_PER_SEC).max(1.0) as usize;
-    let column_count = samples.len().div_ceil(per_column);
-    let mut columns = Vec::with_capacity(column_count);
+    let total_columns = column_count(samples.len(), sample_rate);
+    let mut columns = Vec::with_capacity(total_columns);
     let mut bands = Bands::new(sample_rate as f32);
 
-    for chunk in samples.chunks(per_column) {
+    let mut start = 0_usize;
+    for k in 1..=total_columns {
+        // The last column always runs to the end, regardless of rounding.
+        let end = if k == total_columns {
+            samples.len()
+        } else {
+            column_boundary(k as u64, sample_rate).max(start + 1).min(samples.len())
+        };
+        let chunk = &samples[start..end];
         let (mut low, mut mid, mut high, mut peak) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
         for &sample in chunk {
             let (l, m, h) = bands.split(sample);
@@ -278,6 +314,7 @@ pub fn compute(samples: &[f32], sample_rate: u32) -> Waveform {
             high: to_u8(high),
             peak: to_u8(peak),
         });
+        start = end;
     }
 
     Waveform { columns, columns_per_sec: COLUMNS_PER_SEC, overview: overview(samples, sample_rate) }
@@ -287,27 +324,32 @@ pub fn compute(samples: &[f32], sample_rate: u32) -> Waveform {
 /// to be held whole.
 ///
 /// The detail columns are exactly what [`compute`] gives for the same
-/// samples: the band filters run on across the pieces, and a column spans
-/// them. The overview cannot be bucketed sample by sample, since its 1,200
-/// buckets divide a length that is only known at the end; it is summed per
-/// detail column instead and the columns bucketed at the end, which moves a
+/// samples: the band filters run on across the pieces, and a column closes
+/// at the same `rate/150 s` boundary [`compute`] would chunk at, so a
+/// column's width still varies by at most one sample instead of drifting.
+/// The overview cannot be bucketed sample by sample, since its 1,200 buckets
+/// divide a length that is only known at the end; it is summed per detail
+/// column instead and the columns bucketed at the end, which moves a
 /// bucket's edge by under 1/150 s. Only used where that is nothing: past the
 /// half hour [`compute`] is given, where a bucket is several seconds wide.
 pub struct Builder {
-    per_column: usize,
+    sample_rate: u32,
     bands: Bands,
     /// The column being filled: samples in it, and its four maxima.
     fill: usize,
+    /// The sample index (of the whole stream) at which the open column closes.
+    next_boundary: usize,
     open: [f32; 4],
     columns: Vec<WaveformColumn>,
-    // The overview's filters, as in `overview`, and its sums per column.
+    // The overview's filters, as in `overview`, and its sums and sample
+    // count per column.
     mid_filters: [OverviewFilter; 2],
     high_hp: OverviewFilter,
     low_coeff: f64,
     low: f64,
     sums: [f64; 3],
     energy: f64,
-    hops: Vec<[f64; 3]>,
+    hops: Vec<([f64; 3], usize)>,
     level: f64,
     samples: usize,
     peak: f32,
@@ -317,9 +359,10 @@ impl Builder {
     pub fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(1);
         Self {
-            per_column: (f64::from(rate) / COLUMNS_PER_SEC).max(1.0) as usize,
+            sample_rate: rate,
             bands: Bands::new(rate as f32),
             fill: 0,
+            next_boundary: column_boundary(1, rate).max(1),
             open: [0.0; 4],
             columns: Vec::new(),
             mid_filters: [OverviewFilter::new(rate, 200.0, true), OverviewFilter::new(rate, 2000.0, false)],
@@ -355,11 +398,11 @@ impl Builder {
             self.energy += x * x;
 
             self.fill += 1;
-            if self.fill == self.per_column {
+            self.samples += 1;
+            if self.samples == self.next_boundary {
                 self.close_column();
             }
         }
-        self.samples += samples.len();
         self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
     }
 
@@ -367,12 +410,14 @@ impl Builder {
         let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         let [low, mid, high, peak] = self.open;
         self.columns.push(WaveformColumn { low: to_u8(low), mid: to_u8(mid), high: to_u8(high), peak: to_u8(peak) });
-        self.hops.push(self.sums);
+        self.hops.push((self.sums, self.fill));
         self.level += (self.energy / self.fill as f64).sqrt();
         self.open = [0.0; 4];
         self.sums = [0.0; 3];
         self.energy = 0.0;
         self.fill = 0;
+        self.next_boundary =
+            column_boundary((self.columns.len() + 1) as u64, self.sample_rate).max(self.samples + 1);
     }
 
     /// Samples folded in so far.
@@ -391,11 +436,10 @@ impl Builder {
             return compute(&[], 1);
         }
         // The last, short column, as `compute`'s last chunk is.
-        let last = self.fill;
-        if last > 0 {
+        if self.fill > 0 {
             self.close_column();
         }
-        let overview = self.overview_over(self.samples, last);
+        let overview = self.overview_over(self.samples);
         Waveform { columns: self.columns, columns_per_sec: COLUMNS_PER_SEC, overview }
     }
 
@@ -408,33 +452,33 @@ impl Builder {
     /// that `total_samples` names, the layout follows what was pushed.
     #[must_use]
     pub fn snapshot(&self, total_samples: usize) -> Waveform {
-        let heard = self.columns.len() * self.per_column;
+        let heard = self.samples - self.fill;
         let total = total_samples.max(heard);
         if heard == 0 {
             return Waveform {
-                columns: vec![WaveformColumn::default(); total.div_ceil(self.per_column)],
+                columns: vec![WaveformColumn::default(); column_count(total, self.sample_rate)],
                 columns_per_sec: COLUMNS_PER_SEC,
                 overview: vec![[0; 3]; COLOUR_PREVIEW_COLUMNS],
             };
         }
         let mut columns = self.columns.clone();
-        columns.resize(total.div_ceil(self.per_column), WaveformColumn::default());
-        Waveform { columns, columns_per_sec: COLUMNS_PER_SEC, overview: self.overview_over(total, 0) }
+        columns.resize(column_count(total, self.sample_rate), WaveformColumn::default());
+        Waveform { columns, columns_per_sec: COLUMNS_PER_SEC, overview: self.overview_over(total) }
     }
 
-    /// The 1,200-bucket overview of the closed columns over `total` samples,
-    /// the last column holding `last` samples when it is a short one.
-    fn overview_over(&self, total: usize, last: usize) -> Vec<[u8; 3]> {
+    /// The 1,200-bucket overview of the closed columns over `total` samples.
+    fn overview_over(&self, total: usize) -> Vec<[u8; 3]> {
         let mut raw = vec![[0.0_f64; 3]; COLOUR_PREVIEW_COLUMNS];
         let mut counts = vec![0_usize; COLOUR_PREVIEW_COLUMNS];
-        for (index, sums) in self.hops.iter().enumerate() {
-            let first = index * self.per_column;
-            let count = if index + 1 == self.hops.len() && last > 0 { last } else { self.per_column };
+        let mut first = 0_usize;
+        for (sums, count) in &self.hops {
+            let count = *count;
             // The bucket of the column's middle sample.
             let middle = first + count / 2;
             let bucket = (((middle + 1) * COLOUR_PREVIEW_COLUMNS - 1) / total).min(COLOUR_PREVIEW_COLUMNS - 1);
             for band in 0..3 { raw[bucket][band] += sums[band]; }
             counts[bucket] += count;
+            first += count;
         }
         // The bucket the last column landed in, and every one before it.
         let reached = counts.iter().rposition(|&count| count > 0).map_or(0, |bucket| bucket + 1);
@@ -454,6 +498,83 @@ mod pack_tests {
             columns_per_sec: COLUMNS_PER_SEC,
             overview: Vec::new(),
         }
+    }
+
+    const RATES: [u32; 7] = [44_100, 48_000, 32_000, 22_050, 16_000, 11_025, 8_000];
+
+    #[test]
+    fn column_boundaries_never_drift_more_than_one_sample_over_five_minutes() {
+        for &rate in &RATES {
+            // Five minutes of columns: enough to show the ~0.45 s drift #1221
+            // reported at 32 kHz, if it were still there.
+            let five_minutes = (300.0 * COLUMNS_PER_SEC).round() as u64;
+            for k in 0..=five_minutes {
+                let actual = column_boundary(k, rate) as f64;
+                let expected = k as f64 * f64::from(rate) / COLUMNS_PER_SEC;
+                assert!(
+                    (actual - expected).abs() <= 1.0,
+                    "rate {rate}: column {k} boundary {actual} is more than 1 sample from {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn column_boundaries_are_exact_when_150_divides_the_rate() {
+        for &rate in &[44_100_u32, 48_000] {
+            let per_column = u64::from(rate) / 150;
+            for k in 0..1000_u64 {
+                assert_eq!(column_boundary(k, rate), (k * per_column) as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn compute_covers_every_sample_with_columns_matching_the_timeline() {
+        for &rate in &RATES {
+            let n = rate as usize * 5; // 5 s, enough for several columns.
+            let samples = vec![0.0_f32; n];
+            let w = compute(&samples, rate);
+            assert_eq!(w.columns.len(), column_count(n, rate), "rate {rate}: column count");
+            let mut consumed = 0_usize;
+            for k in 0..w.columns.len() {
+                let start = column_boundary(k as u64, rate).min(n);
+                let end =
+                    if k + 1 == w.columns.len() { n } else { column_boundary((k + 1) as u64, rate).min(n) };
+                assert!(end > start, "rate {rate}: column {k} must hold at least one sample");
+                assert_eq!(start, consumed, "rate {rate}: column {k} starts right after the previous one");
+                consumed = end;
+            }
+            assert_eq!(consumed, n, "rate {rate}: columns cover every sample with no gap or overlap");
+        }
+    }
+
+    #[test]
+    fn streaming_and_batch_builders_agree_at_every_rate() {
+        for &rate in &RATES {
+            // A length and a push size that don't line up with a column.
+            let n = rate as usize * 7 + 37;
+            let samples: Vec<f32> =
+                (0..n).map(|i| (i as f32 * 0.013).sin() * 0.5 + (i as f32 * 0.071).sin() * 0.2).collect();
+            let whole = compute(&samples, rate);
+            let mut builder = Builder::new(rate);
+            for piece in samples.chunks(777) {
+                builder.push(piece);
+            }
+            let streamed = builder.finish();
+            assert_eq!(streamed.columns, whole.columns, "rate {rate}: streaming and batch columns agree");
+        }
+    }
+
+    #[test]
+    fn rates_the_old_truncation_shortchanged_get_more_columns_now() {
+        // At 32 kHz the old `floor(rate/150)` sizing gave 213-sample columns
+        // (150.23 cols/s); five minutes of audio should now resolve to
+        // `ceil(duration * 150)` columns, not the shorter truncated count.
+        let rate = 32_000_u32;
+        let n = rate as usize * 300;
+        let w = compute(&vec![0.0_f32; n], rate);
+        assert_eq!(w.columns.len(), 45_000, "5 minutes * 150 cols/s, independent of hop truncation");
     }
 
     #[test]
