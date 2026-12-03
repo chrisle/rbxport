@@ -205,8 +205,14 @@ pub fn is_spotify_track_uri(path: &str) -> bool {
 /// Windows rejects a Spotify track URI stored in `FolderPath` as an invalid
 /// filesystem name. Treat that specific source as unavailable after preflight.
 pub(super) fn unavailable_spotify_audio(path: &Path, error: &std::io::Error) -> bool {
+    unavailable_spotify_audio_on(cfg!(windows), path, error)
+}
+
+/// [`unavailable_spotify_audio`] with the platform stated, so the rule can be
+/// tested on any host.
+pub(super) fn unavailable_spotify_audio_on(windows: bool, path: &Path, error: &std::io::Error) -> bool {
     const ERROR_INVALID_NAME: i32 = 123;
-    cfg!(windows)
+    windows
         && error.raw_os_error() == Some(ERROR_INVALID_NAME)
         && path.to_str().is_some_and(is_spotify_track_uri)
 }
