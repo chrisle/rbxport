@@ -77,9 +77,16 @@ pub(super) fn plan(state: &AppState, root: &Path, manifest: Option<&Manifest>, m
     Ok(plan)
 }
 
+/// A rating the import wrote: what it replaced and what it stored.
+pub(super) struct Replaced {
+    id: String,
+    previous: u8,
+    written: u8,
+}
+
 /// Writes the planned ratings in one transaction and returns what puts
 /// them back, for the caller to use if a later step of the import fails.
-pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> AppResult<Vec<(String, u8)>> {
+pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> AppResult<Vec<Replaced>> {
     if !plan.edits.is_empty() {
         state.write(|writer| writer.set_ratings(&plan.edits)).map_err(write_error)?;
         report.ratings = plan.edits.len();
@@ -88,14 +95,29 @@ pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> 
         let noun = if plan.conflicts == 1 { "rating" } else { "ratings" };
         report.warnings.push(format!("Device ratings replaced {} {noun} also edited in your library.", plan.conflicts));
     }
-    Ok(plan.previous)
+    Ok(plan.edits.into_iter().zip(plan.previous).map(|((id, written), (_, previous))| Replaced { id, previous, written }).collect())
 }
 
-/// Puts back the stars `apply` replaced. The import still holds the edit
-/// gate, so no other edit has touched these rows since.
-pub(super) fn restore(state: &AppState, previous: &[(String, u8)]) -> AppResult<()> {
-    if previous.is_empty() { return Ok(()); }
-    state.write(|writer| writer.set_ratings(previous)).map_err(write_error)
+/// Puts back the stars `apply` replaced, on each track that still holds the
+/// stars `apply` wrote. A track rated since is left as its owner set it.
+/// Call it while the import still holds the edit gate, so no edit lands
+/// between the check and the write.
+pub(super) fn restore(state: &AppState, written: &[Replaced]) -> AppResult<()> {
+    if written.is_empty() { return Ok(()); }
+    let step = |e: &dyn std::fmt::Display| err(format!("Could not put back the ratings of the imported tracks: {e}"));
+    let mut back = Vec::new();
+    for rating in written {
+        let current = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COALESCE(Rating,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [&rating.id], |row| row.get::<_, u32>(0))?))
+            .map_err(|e| step(&format!("track {}: {e}", rating.id)))?;
+        if current == u32::from(rating.written) { back.push((rating.id.clone(), rating.previous)); }
+        else { tracing::info!(track = %rating.id, "kept a rating changed since the failed USB import wrote it"); }
+    }
+    if back.is_empty() { return Ok(()); }
+    state.write(|writer| writer.set_ratings(&back)).map_err(|e| {
+        let tracks: Vec<_> = back.iter().map(|(id, _)| id.as_str()).collect();
+        step(&format!("tracks {}: {}", tracks.join(", "), write_error(e).message))
+    })
 }
 
 #[cfg(test)]

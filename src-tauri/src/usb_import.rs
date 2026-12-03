@@ -252,49 +252,89 @@ fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 #[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
 fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
-    let mut undo = Undo::default();
-    let result = import_steps(state, editor, root, volume, cues, history, settings, ratings, stage_limit, volume_probe, &mut undo);
-    if let Err(error) = &result {
-        // A failed import keeps none of the ratings or settings it wrote.
-        // Cue and history imports keep their own per-track recovery.
-        if let Err(restore) = undo.run(state) {
-            tracing::error!(error = %restore.message, "could not put back what a failed USB import wrote");
-            return Err(err(format!("{} Some imported ratings or settings could not be put back: {}", error.message, restore.message)));
-        }
-    }
-    result
+    import_steps(state, editor, root, volume, cues, history, settings, ratings, stage_limit, volume_probe)
 }
 
 /// What a failed import puts back: the ratings it replaced and the stored
-/// settings files it overwrote (`None`: the file did not exist).
+/// settings files it overwrote.
+///
+/// Only what the import itself wrote is put back: a rating whose stars are
+/// no longer the ones written, or a settings file whose bytes are no longer
+/// the ones stored, was changed since and is kept (#1233).
 #[derive(Default)]
 struct Undo {
-    ratings: Vec<(String, u8)>,
-    settings: Vec<(PathBuf, Option<Vec<u8>>)>,
+    ratings: Vec<ratings::Replaced>,
+    settings: Vec<StoredSetting>,
     settings_dir_created: Option<PathBuf>,
 }
 
+/// A settings file the import stored.
+struct StoredSetting {
+    path: PathBuf,
+    /// What the file held before (`None`: it did not exist).
+    previous: Option<Vec<u8>>,
+    written: Vec<u8>,
+}
+
 impl Undo {
-    fn run(&mut self, state: &AppState) -> AppResult<()> {
-        let mut failure = None;
-        if let Err(e) = ratings::restore(state, &self.ratings) { failure = Some(e); }
+    /// Runs every step, whatever an earlier one did, and names each that
+    /// failed. The import must still hold the edit gate, the analysis-file
+    /// guard and the stick's read lock: nothing else edits what is checked
+    /// and then put back.
+    fn run(&mut self, state: &AppState) -> Result<(), Vec<String>> {
+        let mut failed = Vec::new();
+        if let Err(e) = ratings::restore(state, &self.ratings) { failed.push(e.message); }
         self.ratings.clear();
-        for (path, previous) in self.settings.drain(..).rev() {
-            let restored = match previous {
-                Some(bytes) => crate::durable::write(&path, &bytes),
-                None => match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                    _ => Ok(()),
-                },
-            };
-            if let Err(e) = restored { failure.get_or_insert_with(|| err(e)); }
+        for stored in self.settings.drain(..).rev() {
+            if let Err(e) = stored.restore() { failed.push(e); }
         }
         if let Some(dir) = self.settings_dir_created.take() {
             // Only an empty folder this import made; anything else stays.
             let _ = std::fs::remove_dir(dir);
         }
-        failure.map_or(Ok(()), Err)
+        if failed.is_empty() { Ok(()) } else { Err(failed) }
     }
+}
+
+impl StoredSetting {
+    fn restore(&self) -> Result<(), String> {
+        let path = self.path.display();
+        match std::fs::read(&self.path) {
+            Ok(current) if current == self.written => {}
+            Ok(_) => { tracing::info!(file = %path, "kept settings file changed since the failed USB import wrote it"); return Ok(()); }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Could not check settings file {path} before putting it back: {e}")),
+        }
+        let restored = match &self.previous {
+            Some(bytes) => crate::durable::write(&self.path, bytes),
+            None => std::fs::remove_file(&self.path),
+        };
+        restored.map_err(|e| format!("Could not put back settings file {path}: {e}"))
+    }
+}
+
+/// Puts back what a failed import wrote, while its guards are still held,
+/// and returns the error to report: `error`, with each step that could not
+/// be put back named.
+fn roll_back(state: &AppState, undo: &mut Undo, error: AppError) -> AppError {
+    #[cfg(test)]
+    BEFORE_ROLLBACK.with(|hook| if let Some(hook) = hook.borrow_mut().take() { hook(state); });
+    // Cue and history imports keep their own per-track recovery.
+    match undo.run(state) {
+        Ok(()) => error,
+        Err(failed) => {
+            tracing::error!(steps = %failed.join("; "), "could not put back what a failed USB import wrote");
+            err(format!("{} Some imported ratings or settings could not be put back: {}", error.message, failed.join("; ")))
+        }
+    }
+}
+
+#[cfg(test)]
+type RollbackHook = Box<dyn FnOnce(&AppState)>;
+#[cfg(test)]
+thread_local! {
+    /// Runs on the importing thread when a rollback starts, with the import's guards still held.
+    static BEFORE_ROLLBACK: std::cell::RefCell<Option<RollbackHook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Every settings file of the stick, read and checked before any is stored.
@@ -323,7 +363,7 @@ fn store_settings(destination: &Path, files: &[(&'static str, Vec<u8>)], undo: &
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(err(e)),
         };
-        undo.settings.push((path.clone(), previous));
+        undo.settings.push(StoredSetting { path: path.clone(), previous, written: bytes.clone() });
         crate::durable::write(&path, bytes).map_err(err)?;
         report.settings += 1;
     }
@@ -333,7 +373,7 @@ fn store_settings(destination: &Path, files: &[(&'static str, Vec<u8>)], undo: &
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 #[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
 #[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
-fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>, undo: &mut Undo) -> AppResult<ImportReport> {
+fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
     // The stick first, the library after: an import waiting here for an
     // export to finish writing the stick must not hold the library's edit
     // gate, or every analysis and the next sync's preparation wait behind
@@ -353,6 +393,18 @@ fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path,
     let export = root.join(name);
     let _gate = state.edit_gate.lock();
     let _files = state.analysis_write.lock();
+    // A failed import puts back its ratings and settings here, before the
+    // guards above drop, so no edit can slip between the check and the write (#1233).
+    let mut undo = Undo::default();
+    let result = import_locked(state, editor, root, &export, cues, history, settings, ratings, stage_limit, volume_probe, history_only, history_root, &mut undo);
+    result.map_err(|error| roll_back(state, &mut undo, error))
+}
+
+/// The steps of an import that run under its guards.
+#[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
+#[allow(clippy::too_many_arguments, reason = "continues import_steps under its guards")]
+#[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
+fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, export: &Path, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>, history_only: bool, history_root: Option<&rbl_core::durable::VolumeIdentity>, undo: &mut Undo) -> AppResult<ImportReport> {
     let mut report = ImportReport::default();
     let location = state.location()?;
     crate::file_journal::recover(state.backup_dir(), &location)?;
@@ -386,7 +438,7 @@ fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path,
     // Resolve every rating and read every settings file before any requested
     // import writes: what fails here, or in the cue preflight, changes nothing.
     let mut rating_plan = if ratings { Some(ratings::plan(state, root, manifest.as_ref(), &rating_tracks, db_id, &mut report)?) } else { None };
-    let mut settings_files = if settings { read_settings(root, &export)? } else { Vec::new() };
+    let mut settings_files = if settings { read_settings(root, export)? } else { Vec::new() };
     if cues && tracks.is_empty() { return Err(err("No tracks from this library were found on the device.")); }
     if cues {
         report.skipped += gone;

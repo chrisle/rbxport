@@ -327,6 +327,123 @@ fn a_history_failure_after_the_ratings_were_written_puts_them_back() {
     assert_eq!(stars(fixture.ratings()), stars(before));
 }
 
+// #1233: a failed import puts back its ratings and settings while it still
+// holds the edit gate, the analysis-file guard and the stick's read lock, and
+// only where they still hold what it wrote.
+
+thread_local! {
+    static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The stick looks the same at the first probe and another disk at the
+/// second, which fails the history step after the ratings and settings were written.
+fn flickering(_: &std::path::Path) -> Option<String> {
+    let n = PROBES.with(|probes| { probes.set(probes.get() + 1); probes.get() });
+    Some(if n % 2 == 1 { "first" } else { "second" }.into())
+}
+
+impl Fixture {
+    /// An import of ratings (and settings), that fails once they are written.
+    fn fail_after_writing(&self, settings: bool) -> crate::AppError {
+        PROBES.with(|probes| probes.set(0));
+        let editor = GridEditor::at(self.state.backup_dir());
+        let result = crate::usb_import::import_with_volume_probe(&self.state, &editor, &self.usb, false, true, settings, true, crate::usb_import::MAX_IMPORT_STAGE_BYTES, flickering);
+        assert!(PROBES.with(std::cell::Cell::get) > 0, "the failure came from the history step");
+        result.unwrap_err()
+    }
+}
+
+fn before_rollback(hook: impl FnOnce(&AppState) + 'static) {
+    crate::usb_import::BEFORE_ROLLBACK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn rolled_back() -> bool {
+    crate::usb_import::BEFORE_ROLLBACK.with(|slot| slot.borrow().is_none())
+}
+
+#[test]
+fn a_failed_import_puts_its_writes_back_before_it_releases_its_guards() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    let before = fixture.ratings();
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lock_file = fixture.usb.join(".rbxport-write.lock");
+    {
+        let held = std::sync::Arc::clone(&held);
+        before_rollback(move |state| {
+            // Another thread: the gate is reentrant for the importing one.
+            let all_held = std::thread::scope(|scope| scope.spawn(|| {
+                let device = std::fs::OpenOptions::new().read(true).write(true).open(&lock_file).unwrap();
+                state.edit_gate.try_lock().is_none() && state.analysis_write.try_lock().is_none()
+                    && fs2::FileExt::try_lock_exclusive(&device).is_err()
+            }).join().unwrap());
+            // The stars are still the ones the import wrote when the rollback starts.
+            let stars = state.read_db(|db| Ok(db.connection().query_row("SELECT Rating FROM djmdContent WHERE ID=?1", [rbl_db::fixture::track_id(0)], |row| row.get::<_, u8>(0))?)).unwrap();
+            held.store(all_held && stars == 5, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    fixture.fail_after_writing(false);
+    assert!(rolled_back(), "the rollback ran inside the import");
+    assert!(held.load(std::sync::atomic::Ordering::SeqCst), "the gate, the analysis-file guard and the stick's lock are held when the rollback starts");
+    let stars = |ratings: Vec<(u8, i64)>| ratings.into_iter().map(|(stars, _)| stars).collect::<Vec<_>>();
+    assert_eq!(stars(fixture.ratings()), stars(before));
+}
+
+#[test]
+fn a_rating_edited_after_the_import_wrote_it_survives_the_rollback() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    before_rollback(|state| {
+        // An edit that lands after the import's write: track 0 is rated 3.
+        state.write(|writer| writer.set_rating(&rbl_db::fixture::track_id(0), 3)).unwrap();
+    });
+    fixture.fail_after_writing(false);
+    assert!(rolled_back());
+    // Track 0 keeps the newer edit; track 1 still holds what the import wrote, so it is put back.
+    assert_eq!((fixture.desktop(0).0, fixture.desktop(1).0, fixture.desktop(2).0), (3, 2, 2));
+}
+
+#[test]
+fn a_settings_file_changed_after_the_import_stored_it_survives_the_rollback() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    std::fs::create_dir_all(fixture.stash()).unwrap();
+    std::fs::write(fixture.stash().join("MYSETTING.DAT"), my_setting(1)).unwrap();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING.DAT"), my_setting(7)).unwrap();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING2.DAT"), my_setting(8)).unwrap();
+    let stash = fixture.stash();
+    before_rollback(move |_| std::fs::write(stash.join("MYSETTING.DAT"), my_setting(9)).unwrap());
+    fixture.fail_after_writing(true);
+    assert!(rolled_back());
+    assert_eq!(std::fs::read(fixture.stash().join("MYSETTING.DAT")).unwrap(), my_setting(9), "the newer file stays");
+    assert!(!fixture.stash().join("MYSETTING2.DAT").exists(), "a file still holding what the import wrote is removed");
+}
+
+#[test]
+fn a_rollback_that_fails_names_each_step_that_failed_and_still_runs_the_rest() {
+    let fixture = Fixture::new();
+    fixture.device_edits();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING.DAT"), my_setting(7)).unwrap();
+    std::fs::write(fixture.usb.join("PIONEER/MYSETTING2.DAT"), my_setting(8)).unwrap();
+    let stash = fixture.stash();
+    before_rollback(move |state| {
+        // The ratings cannot be written back (as when rekordbox started in between).
+        let db = rbl_db::Library::open(state.location().unwrap(), rbl_db::OpenMode::ReadWrite).unwrap();
+        db.connection().execute_batch("CREATE TRIGGER refuse_restore BEFORE UPDATE OF Rating ON djmdContent BEGIN SELECT RAISE(ABORT, 'refused'); END").unwrap();
+        // One settings file cannot even be read back.
+        std::fs::remove_file(stash.join("MYSETTING.DAT")).unwrap();
+        std::fs::create_dir(stash.join("MYSETTING.DAT")).unwrap();
+    });
+    let error = fixture.fail_after_writing(true);
+    assert!(rolled_back());
+    assert!(error.message.contains("could not be put back"), "{}", error.message);
+    assert!(error.message.contains("ratings of the imported tracks"), "{}", error.message);
+    assert!(error.message.contains(&rbl_db::fixture::track_id(0)), "{}", error.message);
+    assert!(error.message.contains("MYSETTING.DAT"), "{}", error.message);
+    assert!(!error.message.contains("MYSETTING2.DAT"), "{}", error.message);
+    assert!(!fixture.stash().join("MYSETTING2.DAT").exists(), "a failed step does not stop the others");
+}
+
 #[test]
 fn a_successful_import_still_stores_ratings_and_every_settings_file() {
     let fixture = Fixture::new();
