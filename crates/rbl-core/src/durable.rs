@@ -3762,4 +3762,51 @@ mod tests {
         write_file(&folder.join("a"), b"a");
         identity.check(root).unwrap();
     }
+
+    /// Wiring: the three production comparisons (`root_unchanged`,
+    /// `VolumeIdentity::check`, `Publication::check_root`) must each accept a
+    /// drifted FAT mount-root handle and refuse a folder or another device.
+    /// A different inode on the same device stands in for the drift.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_production_root_checks_apply_the_fat_root_drift_tolerance() {
+        let Some(stick) = fat_mount() else {
+            eprintln!("skipping: hdiutil could not create or attach a FAT image here");
+            return;
+        };
+        let root = &stick.mount;
+        let folder = root.join("PIONEER");
+        std::fs::create_dir(&folder).unwrap();
+        let drifted = || same_file::Handle::from_path(&folder).unwrap();
+        let root_handle = || same_file::Handle::from_path(root).unwrap();
+        let boot = tempfile::tempdir().unwrap();
+        let elsewhere = || same_file::Handle::from_path(boot.path()).unwrap();
+        assert_ne!(root_handle(), drifted());
+
+        // root_unchanged
+        assert!(root_unchanged(root, &root_handle()).unwrap());
+        assert!(root_unchanged(root, &drifted()).unwrap());
+        assert!(!root_unchanged(root, &elsewhere()).unwrap());
+        assert!(root_unchanged(&folder, &drifted()).unwrap());
+        assert!(!root_unchanged(&folder, &root_handle()).unwrap());
+
+        // VolumeIdentity::check
+        let identity = VolumeIdentity::from_handle(drifted());
+        identity.check(root).unwrap();
+        assert!(VolumeIdentity::from_handle(root_handle()).check(&folder).is_err());
+        assert!(VolumeIdentity::from_handle(elsewhere()).check(root).is_err());
+        assert!(VolumeIdentity::from_handle(elsewhere()).check(&folder).is_err());
+
+        // Publication::check_root
+        let mut publication = Publication::new(root, ".journal").unwrap();
+        publication.check_root().unwrap();
+        publication.root_handle = drifted();
+        publication.check_root().unwrap();
+        publication.root_handle = elsewhere();
+        assert!(publication.check_root().is_err());
+        drop(publication);
+        let mut inside = Publication::new(&folder, ".journal").unwrap();
+        inside.root_handle = root_handle();
+        assert!(inside.check_root().is_err());
+    }
 }

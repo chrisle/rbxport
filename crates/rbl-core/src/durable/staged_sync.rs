@@ -166,6 +166,11 @@ mod macos {
             return Ok(None);
         }
         let root = File::open(&publication.root)?;
+        // Deliberately exact, unlike `root_unchanged`: the batch syncs through
+        // this open descriptor, and the FAT-root drift tolerance judges a
+        // path, which could name a different directory than the descriptor.
+        // A FAT root whose inode drifted therefore takes the serial path,
+        // which is safe and reports its own errors (#778).
         if same_file::Handle::from_file(root.try_clone()?)? != publication.root_handle {
             return Ok(None);
         }
