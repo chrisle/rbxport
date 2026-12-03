@@ -1491,7 +1491,7 @@ fn export_cancellable_inner(
     if destination.join(PUBLICATION).exists() {
         progress(&ExportProgress { stage: "recovering", ..Default::default() });
     }
-    recover_bound(destination, expected_volume)?;
+    recover_checked(destination, expected_volume)?;
     let publication = rbl_core::durable::Publication::new_bound(destination, PUBLICATION, expected_volume)?;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     let db_id = db_id_override.unwrap_or_else(|| sync.map_or(0, |s| s.db_id));
@@ -3649,13 +3649,28 @@ const PUBLICATION: &str = ".rbxport-publication";
 /// starts from the device as it is now.
 pub fn recovery_pending(destination: &Path) -> bool { destination.join(PUBLICATION).exists() }
 
-pub fn recover(destination: &Path) -> std::io::Result<()> { recover_bound(destination, None) }
+/// Recovers `destination` by path alone, with no volume to check it against.
+///
+/// For callers that hold no reservation: a browse, a verify, the panels that
+/// edit one device on demand. A workflow that reserved or captured the
+/// stick's [`VolumeIdentity`](rbl_core::durable::VolumeIdentity) must call
+/// [`recover_bound`] instead, or a mount path that vanished or now names
+/// another disk is recovered as if it were the stick (#662).
+pub fn recover(destination: &Path) -> std::io::Result<()> { recover_checked(destination, None) }
 
 /// [`recover`] for a destination whose volume a job captured at its start.
 /// Every step that locks, replays, rolls back, sets aside or retires a journal
 /// first requires `destination` to still name that volume, so a mount path
 /// that vanished or now names another disk is refused instead of recovered (#662).
-pub fn recover_bound(destination: &Path, bound: Option<&rbl_core::durable::VolumeIdentity>) -> std::io::Result<()> {
+///
+/// This is an identity check before and after each lock, not an atomic
+/// guarantee: std has no descriptor-relative operations, so a swap between a
+/// check and the next path operation is still possible; the next check refuses it.
+pub fn recover_bound(destination: &Path, volume: &rbl_core::durable::VolumeIdentity) -> std::io::Result<()> {
+    recover_checked(destination, Some(volume))
+}
+
+fn recover_checked(destination: &Path, bound: Option<&rbl_core::durable::VolumeIdentity>) -> std::io::Result<()> {
     if let Some(volume) = bound { volume.check(destination)?; }
     let recovered = if legacy_recovery::pending(destination) {
         rbl_core::durable::Publication::recover_with_bound(destination, PUBLICATION, bound, legacy_recovery::recover)

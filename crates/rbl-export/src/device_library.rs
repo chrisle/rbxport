@@ -761,7 +761,7 @@ pub fn apply(root: &Path, format: Format, edit: &Edit) -> Result<Applied> {
 
     let volume = VolumeIdentity::capture(root)?;
     let selected = if db_dir(root).is_ok() {
-        crate::recover(root)?;
+        crate::recover_bound(root, &volume)?;
         PlaylistCatalog { dir: db_dir(root)?, settings_split: false }
     } else {
         playlist_catalog(root)?
@@ -776,8 +776,7 @@ pub fn apply(root: &Path, format: Format, edit: &Edit) -> Result<Applied> {
     let publication = if selected.settings_split {
         Publication::new_checked(root, PUBLICATION, &volume)?
     } else {
-        volume.check(root)?;
-        Publication::new(root, PUBLICATION)?
+        Publication::new_bound(root, PUBLICATION, Some(&volume))?
     };
     volume.check(root)?;
     let catalog_changed = || refused("The device library changed while it was being edited. Nothing was changed; try again.");

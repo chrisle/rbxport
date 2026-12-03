@@ -303,7 +303,15 @@ playlists or history (#304).
    destination is not a directory (`NotFound`).
 2. Captures a `VolumeIdentity`, an open handle on the mount root. Every later
    step checks it, so a different stick mounted at the same path is refused
-   rather than written.
+   rather than written. This includes the recovery that runs before an export
+   (`rbl_export::recover_bound`, `Publication::new_bound`) for Export Playlist,
+   Export Folder, Export Track and the Sync Manager, and the recovery and read
+   lock of a USB import. The check runs before and after each lock; it is not
+   atomic, because std has no descriptor-relative operations, so a swap
+   between a check and the next path operation is refused by the next check
+   rather than prevented. Entry points that hold no reservation (the settings
+   panel, `create_library`, `verify`, device-library reads and grid edits)
+   still recover by path alone with `rbl_export::recover` (#662).
 3. Inserts an `AtomicBool` into `EXPORT_CANCEL`. A second export to the same
    path, or to another path on the same volume, is refused with "An export to
    this device is already running." If no other job is running, it clears
