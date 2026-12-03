@@ -197,7 +197,7 @@ pub fn parse(bytes: &[u8]) -> Option<SyncRecord> {
 // before the parsed map overwrites one. Ordinary readers keep the same record.
 pub(crate) fn parse_with_master_id_check(bytes: &[u8], check_master_ids: bool) -> Option<(SyncRecord, bool)> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let sync = text.find("<Sync ")?;
+    let sync = tags(text, "<Sync").next()?;
     let header = &text[sync..text[sync..].find('>').map_or(text.len(), |end| sync + end)];
     let db_id = attribute(header, "DBID")?.parse().ok()?;
     let automatic = attribute(header, "AutomaticSync") == Some("1");
@@ -207,7 +207,8 @@ pub(crate) fn parse_with_master_id_check(bytes: &[u8], check_master_ids: bool) -
     let mut timestamps = BTreeMap::new();
     let mut seen_master_ids = check_master_ids.then(BTreeSet::new);
     let mut unique_master_ids = true;
-    for node in text.split("<NODE ").skip(1) {
+    for start in tags(text, "<NODE") {
+        let node = &text[start..];
         let node = &node[..node.find('>').unwrap_or(node.len())];
         let master_id = attribute(node, "Id").and_then(|s| u64::from_str_radix(s, 16).ok());
         if let (Some(ids), Some(id)) = (seen_master_ids.as_mut(), master_id) {
@@ -232,17 +233,29 @@ pub(crate) fn parse_with_master_id_check(bytes: &[u8], check_master_ids: bool) -
     Some((SyncRecord { folders, device_ids, db_id, automatic, ticked, timestamps }, unique_master_ids))
 }
 
-/// The value of `name="…"` in one tag, if there.
+/// Where each `open` tag (`<Sync`, `<NODE`) begins its attributes: just after
+/// the tag name, which XML separates from the first attribute by any
+/// whitespace, not only a space. A longer name (`<Syncs`) is no match.
+fn tags<'a>(text: &'a str, open: &'static str) -> impl Iterator<Item = usize> + 'a {
+    text.match_indices(open).filter_map(move |(at, _)| {
+        let end = at + open.len();
+        text.as_bytes().get(end).is_some_and(u8::is_ascii_whitespace).then_some(end)
+    })
+}
+
+/// The value of `name="…"` (or `name='…'`, with any whitespace around the
+/// `=`, as XML allows) in one tag, if there.
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = tag;
     while let Some(at) = rest.find(name) {
         let after = &rest[at + name.len()..];
-        // The name must start a word and be followed by `="`, or it is part
-        // of another attribute's name (`Id` inside `Dev_ID`, say).
+        // The name must start a word and be followed by `=` and a quote, or
+        // it is part of another attribute's name (`Id` inside `Dev_ID`, say).
         let starts_word = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric() && rest.as_bytes()[at - 1] != b'_';
         if starts_word {
-            if let Some(value) = after.strip_prefix("=\"") {
-                return value.find('"').map(|end| &value[..end]);
+            let value = after.trim_start().strip_prefix('=').map(str::trim_start);
+            if let Some((quote, value)) = value.and_then(|v| Some((v.chars().next().filter(|c| matches!(c, '"' | '\''))?, v))) {
+                return value[1..].find(quote).map(|end| &value[1..=end]);
             }
         }
         rest = after;
@@ -340,5 +353,63 @@ mod tests {
         assert!(nodes[4].contains("Id=\"40\" ParentId=\"10\" Attribute=\"4\""));
         assert!(text.contains("AutomaticSync=\"0\""));
         assert!(!text.contains("Id=\"50\""));
+    }
+
+    /// The same record as [`REFERENCE`] in other well-formed XML spellings.
+    fn respelled(db: u64) -> Vec<String> {
+        let reference = REFERENCE.replace("1912725212", &db.to_string());
+        vec![
+            reference.replace("<Sync DBID", "<Sync\tDBID").replace("<NODE Id", "<NODE\tId"),
+            reference.replace("<Sync DBID", "<Sync\r\n  DBID").replace("<NODE Id", "<NODE\r\n      Id"),
+            reference.replace('"', "'"),
+            reference.replace("DBID=", "DBID = ").replace("Id=", "Id = "),
+        ]
+    }
+
+    #[test]
+    fn well_formed_spellings_of_the_record_read_as_the_reference_does() {
+        let expected = parse(REFERENCE.as_bytes()).unwrap();
+        for text in respelled(1_912_725_212) {
+            let record = parse(text.as_bytes()).unwrap_or_else(|| panic!("unreadable:\n{text}"));
+            assert_eq!((record.db_id, &record.ticked, &record.device_ids, &record.timestamps),
+                (expected.db_id, &expected.ticked, &expected.device_ids, &expected.timestamps), "{text}");
+            assert!(record.automatic);
+        }
+        // Not records: another tag name, an unquoted or non-numeric id.
+        for text in [REFERENCE.replace("<Sync ", "<Syncs "), REFERENCE.replace("\"1912725212\"", "1912725212"),
+            REFERENCE.replace("1912725212", " 1912725212"), REFERENCE.replace("DBID=", "XDBID=")] {
+            assert!(parse(text.as_bytes()).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_respelled_receipt_still_proves_or_refutes_the_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::export_root(root.path()).join("rekordbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |classic: &str, plus: &str| {
+            std::fs::write(dir.join("playlists3.sync"), classic).unwrap();
+            std::fs::write(dir.join("playlists3Plus.sync"), plus).unwrap();
+        };
+        for (mine, other) in respelled(42).iter().zip(respelled(43)) {
+            write(mine, mine);
+            assert_eq!(read_for_owner(root.path(), 42).map(|r| r.db_id), Some(42), "{mine}");
+            assert!(read_for_owner(root.path(), 43).is_none());
+            // One receipt for another library still blocks, whichever file it is.
+            write(mine, &other);
+            assert!(read_for_owner(root.path(), 42).is_none() && read_for_owner(root.path(), 43).is_none());
+            write(&other, mine);
+            assert!(read_for_owner(root.path(), 42).is_none());
+        }
+        // The refusal this settles (#842): a manifest from another library
+        // is superseded once rekordbox's receipts, however spelled, name
+        // the selected master.
+        let manifest: crate::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 2, "written": "", "db_id": 41,
+        })).unwrap();
+        let spelled = respelled(42);
+        write(&spelled[0], &spelled[1]);
+        assert!(manifest.superseded_by(root.path(), 42));
+        assert!(!manifest.superseded_by(root.path(), 43));
     }
 }
