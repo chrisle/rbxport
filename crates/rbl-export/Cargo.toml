@@ -25,6 +25,10 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# The destination's filesystem type: `msdos`/`exfat` on macOS, `vfat` on
+# Linux, `FAT32`/`exFAT` on Windows (plan.rs, `filesystem_kind`). Already in
+# the lock through rbl-devices.
+sysinfo = { version = "0.32", default-features = false, features = ["disk"] }
 
 [dev-dependencies]
 flate2 = "1"
@@ -39,10 +43,5 @@ rbl-onelibrary = { path = "../rbl-onelibrary" }
 
 # `statfs`, for the type of a mounted test volume (`tests/removable_media.rs`).
 # Already in the lock through rbl-core.
-# `statfs` names the filesystem, which says whether macOS keeps AppleDouble
-# companions on it (plan.rs). Already in the lock through rbl-core.
-[target.'cfg(target_os = "macos")'.dependencies]
-rustix = { version = "1", features = ["fs"] }
-
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rustix = { version = "1", features = ["fs"] }

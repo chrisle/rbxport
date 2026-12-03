@@ -241,21 +241,63 @@ pub fn allocation_unit(destination: &Path) -> u64 {
         .map_or(4096, |unit| unit.max(4096))
 }
 
+/// The filesystem `destination` is on, as the OS names it: `msdos` or
+/// `exfat` on macOS, `vfat` on Linux, `FAT32`/`exFAT`/`NTFS` and the like on
+/// Windows. `None` where no mounted disk's mount point is an ancestor of
+/// `destination` (a path that does not exist yet, among other reasons).
+fn filesystem_kind(destination: &Path) -> Option<String> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .list()
+        .iter()
+        .filter(|disk| destination.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().components().count())
+        .map(|disk| disk.file_system().to_string_lossy().into_owned())
+}
+
 /// Whether macOS keeps an `AppleDouble` `._` companion for each file and folder
 /// written to `destination`: it does on FAT32 and exFAT, which cannot hold
 /// extended attributes, and every file an app writes carries one
 /// (`com.apple.provenance`) [OBS macOS 26, #591].
 #[cfg(target_os = "macos")]
-#[allow(clippy::cast_sign_loss, reason = "a C name's bytes, whichever sign c_char has")]
 fn appledouble(destination: &Path) -> bool {
-    rustix::fs::statfs(destination).is_ok_and(|stat| {
-        let name: Vec<u8> = stat.f_fstypename.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
-        matches!(name.as_slice(), b"msdos" | b"exfat")
-    })
+    matches!(filesystem_kind(destination).as_deref(), Some("msdos" | "exfat"))
 }
 
 #[cfg(not(target_os = "macos"))]
 fn appledouble(_: &Path) -> bool { false }
+
+#[cfg(test)]
+std::thread_local! {
+    static FAT_LIMIT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Forces [`fat_limited`] to answer `forced` for the body of `within`, so a
+/// test can exercise the FAT32 per-file preflight (#1228) without a real
+/// FAT32 or exFAT volume. Test-only: this does not exercise real
+/// filesystem-type detection on mac/Linux/Windows, which stays UNKNOWN until
+/// observed on each platform.
+#[cfg(test)]
+pub(crate) fn fat_limited_forced<T>(forced: bool, within: impl FnOnce() -> T) -> T {
+    FAT_LIMIT_OVERRIDE.with(|cell| cell.set(Some(forced)));
+    let result = within();
+    FAT_LIMIT_OVERRIDE.with(|cell| cell.set(None));
+    result
+}
+
+/// Whether `destination` is on a FAT12/16/32 volume: `msdos` on macOS,
+/// `vfat` on Linux, `FAT32` on Windows. FAT's directory entry stores a
+/// file's size in 32 bits, so one file is capped there at
+/// [`crate::FAT_MAX_FILE_BYTES`]; exFAT and every other filesystem rbxport
+/// writes to have no such cap (#1228).
+pub(crate) fn fat_limited(destination: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FAT_LIMIT_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    filesystem_kind(destination)
+        .is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "msdos" | "vfat" | "fat32"))
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

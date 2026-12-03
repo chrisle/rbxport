@@ -72,6 +72,10 @@ pub enum ExportError {
     /// Reading a device's `exportLibrary.db` failed. Nothing was written.
     #[error("could not read exportLibrary.db: {0}")]
     OneLibraryRead(String),
+    /// A planned file is at or over FAT12/16/32's per-file limit (#1228):
+    /// path, planned bytes, the limit.
+    #[error("{0} is {1} bytes, at or over the FAT32 {2}-byte per-file limit")]
+    FileTooLarge(PathBuf, u64, u64),
 }
 
 fn audio_probe_error(error: rbl_audio::AudioError) -> ExportError {
@@ -1477,6 +1481,80 @@ fn empty_history_export_tree(destination: &Path, root_name: &str) -> std::io::Re
     Ok(true)
 }
 
+/// FAT12/16/32 store a file's size in a 32-bit directory-entry field, so one
+/// file is capped at `2^32 - 1` bytes there; exFAT and every other
+/// filesystem rbxport writes to have no such cap (#1228).
+pub const FAT_MAX_FILE_BYTES: u64 = 4_294_967_295;
+
+/// Bytes a second of WAV/AIFF compatibility conversion writes: PCM audio at
+/// 44.1 kHz, 16-bit, stereo (`44_100 * 2 * 2`).
+const CONVERSION_BYTES_PER_SEC: u64 = 176_400;
+
+/// Added on top of `CONVERSION_BYTES_PER_SEC` in [`estimated_conversion_bytes`]:
+/// `duration_sec` is truncated to whole seconds, so a track with a fractional
+/// remainder is rounded up by one second here, and a flat 1 KiB covers the
+/// WAV/AIFF header and chunk overhead, which runs to tens of bytes. Both push
+/// the estimate above the real file, never below it, so the preflight never
+/// lets through a conversion the stick would actually refuse (#1228).
+const CONVERSION_MARGIN_BYTES: u64 = 1024;
+
+/// The estimated size of a `duration_sec`-long WAV/AIFF compatibility
+/// conversion; see `CONVERSION_MARGIN_BYTES` for the margin that keeps this
+/// at or above the real output.
+fn estimated_conversion_bytes(duration_sec: u16) -> u64 {
+    (u64::from(duration_sec) + 1) * CONVERSION_BYTES_PER_SEC + CONVERSION_MARGIN_BYTES
+}
+
+/// What `track` is expected to take on the destination: a WAV/AIFF
+/// compatibility conversion's estimated output, or the source file's own
+/// size for a direct copy. An Mp3 conversion's compressed output has no
+/// fixed-rate estimate, so it is left unchecked here, same as before #1228;
+/// a lossy encode of a reasonable track is in no practical danger of
+/// reaching the FAT limit. `None` where the source cannot be read at all,
+/// which the rest of the export reports in its own way.
+fn planned_track_bytes(track: &SourceTrack, compatibility: Option<CompatibilityFormat>, cache: Option<&cache::PreparationCache>) -> Option<u64> {
+    let target = compatibility.filter(|_| !track.device.as_ref().is_some_and(|d| d.preserve));
+    let converts = target.is_some()
+        && cache.map_or_else(
+            || rbl_audio::compatibility::needs_conversion(&track.source_path).unwrap_or(false),
+            |cache| cache.needs_conversion(&track.source_path).unwrap_or(false),
+        );
+    match target {
+        Some(CompatibilityFormat::Wav | CompatibilityFormat::Aiff) if converts => Some(estimated_conversion_bytes(track.duration_sec)),
+        Some(CompatibilityFormat::Mp3) if converts => None,
+        _ => std::fs::metadata(&track.source_path).ok().map(|metadata| metadata.len()),
+    }
+}
+
+/// Checks every planned file against the FAT12/16/32 per-file limit before
+/// `export_cancellable_inner` creates directories, recovers, takes the
+/// publication lock or reports progress (#1228). exFAT and other
+/// filesystems (`fat_limited` answering `false`) are never limited here.
+/// `fat_limited` is a parameter so a test can simulate a FAT32 destination
+/// without a real one; production calls it with [`plan::fat_limited`].
+fn check_fat_file_limits(
+    destination: &Path,
+    tracks: &[SourceTrack],
+    compatibility: Option<CompatibilityFormat>,
+    cache: Option<&cache::PreparationCache>,
+    fat_limited: impl Fn(&Path) -> bool,
+) -> Result<()> {
+    if !fat_limited(destination) {
+        return Ok(());
+    }
+    for track in tracks {
+        if track.source_unavailable {
+            continue;
+        }
+        if let Some(bytes) = planned_track_bytes(track, compatibility, cache) {
+            if bytes >= FAT_MAX_FILE_BYTES {
+                return Err(ExportError::FileTooLarge(track.source_path.clone(), bytes, FAT_MAX_FILE_BYTES));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines, reason = "ordered export publication pipeline")]
 fn export_cancellable_inner(
     destination: &Path,
@@ -1493,6 +1571,7 @@ fn export_cancellable_inner(
     let started = std::time::Instant::now();
     let requested_tracks = tracks;
     let &ExportOptions { defaults, sync, compatibility, root, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override, xdj_r1_support, .. } = options;
+    check_fat_file_limits(destination, tracks, compatibility, cache, plan::fat_limited)?;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));
@@ -5949,6 +6028,113 @@ mod tests {
         assert_eq!(intern.id("two"), 2);
         assert_eq!(intern.id("four"), 4);
         assert_eq!(intern.id("one"), 1);
+    }
+
+    /// FAT12/16/32 cap a file at [`FAT_MAX_FILE_BYTES`] (#1228). These use
+    /// sparse files (`set_len`, no real bytes written) and
+    /// [`plan::fat_limited_forced`] to simulate a FAT32 or exFAT destination
+    /// without a real one or any real USB write; native filesystem-type
+    /// detection on mac/Linux/Windows stays UNKNOWN until observed.
+    mod fat_file_limit {
+        use crate::{
+            check_fat_file_limits, estimated_conversion_bytes, export_with_options, plan, CompatibilityFormat,
+            ExportError, ExportOptions, ExportProgress, SourcePlaylist, SourceTrack, CONVERSION_BYTES_PER_SEC,
+            CONVERSION_MARGIN_BYTES, FAT_MAX_FILE_BYTES, PUBLICATION,
+        };
+        use std::path::Path;
+
+        /// A track whose source is a sparse file of exactly `bytes`: its
+        /// metadata reports `bytes` without the content actually taking that
+        /// space on disk or being read.
+        fn sparse_track(id: u64, source: &Path, bytes: u64) -> SourceTrack {
+            let file = std::fs::File::create(source).unwrap();
+            file.set_len(bytes).unwrap();
+            SourceTrack { id, source_path: source.to_owned(), title: format!("Track {id}"), artist: "Artist".into(), duration_sec: 120, ..Default::default() }
+        }
+
+        #[test]
+        fn a_file_at_the_limit_is_refused_and_a_file_one_byte_under_is_allowed() {
+            let src = tempfile::tempdir().unwrap();
+            let over = sparse_track(1, &src.path().join("over.mp3"), FAT_MAX_FILE_BYTES);
+            let under = sparse_track(2, &src.path().join("under.mp3"), FAT_MAX_FILE_BYTES - 1);
+            let dest = tempfile::tempdir().unwrap();
+
+            let error = check_fat_file_limits(dest.path(), std::slice::from_ref(&over), None, None, |_| true).unwrap_err();
+            assert!(matches!(&error, ExportError::FileTooLarge(path, bytes, limit)
+                if path == &over.source_path && *bytes == FAT_MAX_FILE_BYTES && *limit == FAT_MAX_FILE_BYTES), "{error:?}");
+
+            check_fat_file_limits(dest.path(), std::slice::from_ref(&under), None, None, |_| true)
+                .unwrap_or_else(|e| panic!("a file one byte under the limit must be allowed: {e}"));
+        }
+
+        #[test]
+        fn exfat_and_every_other_filesystem_is_never_limited() {
+            let src = tempfile::tempdir().unwrap();
+            let huge = sparse_track(1, &src.path().join("huge.mp3"), FAT_MAX_FILE_BYTES * 2);
+            let dest = tempfile::tempdir().unwrap();
+            check_fat_file_limits(dest.path(), std::slice::from_ref(&huge), None, None, |_| false)
+                .unwrap_or_else(|e| panic!("exFAT and other filesystems must not be limited: {e}"));
+        }
+
+        #[test]
+        fn the_error_names_the_file_and_the_limit() {
+            let src = tempfile::tempdir().unwrap();
+            let over = sparse_track(1, &src.path().join("over.mp3"), FAT_MAX_FILE_BYTES);
+            let dest = tempfile::tempdir().unwrap();
+            let error = check_fat_file_limits(dest.path(), std::slice::from_ref(&over), None, None, |_| true).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(&over.source_path.display().to_string()), "{message}");
+            assert!(message.contains(&FAT_MAX_FILE_BYTES.to_string()), "{message}");
+        }
+
+        /// `estimated_conversion_bytes`'s margin: a second added for
+        /// `duration_sec`'s whole-second truncation, plus a flat 1 KiB for
+        /// the WAV/AIFF header and chunk overhead, both pushing the estimate
+        /// above the real output rather than under it (#1228).
+        #[test]
+        fn the_conversion_estimate_rounds_up_for_duration_truncation_and_header_overhead() {
+            assert_eq!(estimated_conversion_bytes(0), CONVERSION_BYTES_PER_SEC + CONVERSION_MARGIN_BYTES);
+            assert_eq!(estimated_conversion_bytes(10), 11 * CONVERSION_BYTES_PER_SEC + CONVERSION_MARGIN_BYTES);
+        }
+
+        /// A WAV compatibility conversion that would run roughly 6.8 hours
+        /// (the issue's own figure for reaching 4 GiB at 176,400 B/s) is
+        /// refused by its estimate, not by reading or converting the source.
+        #[test]
+        fn a_long_wav_conversion_is_refused_by_its_estimate() {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac");
+            let duration_sec = u16::try_from(FAT_MAX_FILE_BYTES / CONVERSION_BYTES_PER_SEC).unwrap();
+            let track = SourceTrack { id: 1, source_path: source, duration_sec, ..Default::default() };
+            let dest = tempfile::tempdir().unwrap();
+            let error = check_fat_file_limits(dest.path(), std::slice::from_ref(&track), Some(CompatibilityFormat::Wav), None, |_| true).unwrap_err();
+            assert!(matches!(error, ExportError::FileTooLarge(_, _, limit) if limit == FAT_MAX_FILE_BYTES), "{error:?}");
+        }
+
+        /// The full pipeline, not just the isolated check: a forced FAT32
+        /// destination with an over-limit file is refused before
+        /// `export_cancellable_inner` creates a directory, recovers, takes
+        /// the publication lock or reports progress (#1228).
+        #[test]
+        fn an_oversized_file_on_a_forced_fat32_destination_is_refused_before_any_side_effect() {
+            let src = tempfile::tempdir().unwrap();
+            let over = sparse_track(1, &src.path().join("over.mp3"), FAT_MAX_FILE_BYTES);
+            let playlists = [SourcePlaylist { id: 1, name: "Set".into(), track_indices: vec![0], ..Default::default() }];
+            let dest = tempfile::tempdir().unwrap();
+            let mut progressed = false;
+            let result = plan::fat_limited_forced(true, || {
+                export_with_options(
+                    dest.path(), std::slice::from_ref(&over), &playlists, &[], &ExportOptions::default(),
+                    &mut |_: &ExportProgress| progressed = true,
+                )
+            });
+            let error = result.unwrap_err();
+            assert!(matches!(&error, ExportError::FileTooLarge(path, bytes, limit)
+                if path == &over.source_path && *bytes == FAT_MAX_FILE_BYTES && *limit == FAT_MAX_FILE_BYTES), "{error:?}");
+            assert!(!progressed, "progress must not run before the size check");
+            assert!(!dest.path().join("Contents").exists(), "no directory must be created");
+            assert!(!dest.path().join("PIONEER").exists(), "no directory must be created");
+            assert!(!dest.path().join(PUBLICATION).exists(), "no publication lock must be taken");
+        }
     }
 }
 
