@@ -1803,6 +1803,9 @@ fn export_cancellable_inner(
         .unwrap_or_default();
 
     let mut report = ExportReport::default();
+    // Tracks this sync goes on without. Their sources are not published, so a
+    // later change to one cannot make the published generation stale.
+    let mut left_out: BTreeSet<usize> = BTreeSet::new();
     let mut analysis_recipes = BTreeMap::new();
     let mut artwork_recipes = BTreeMap::new();
     let mut obsolete = Vec::new();
@@ -1915,6 +1918,7 @@ fn export_cancellable_inner(
         if cancelled() { return Err(ExportError::Cancelled); }
         if let Some(error) = &track.preparation_error {
             fail_track(&mut report, track, error);
+            left_out.insert(index);
             continue;
         }
         if track.source_unavailable {
@@ -1928,7 +1932,7 @@ fn export_cancellable_inner(
             in_place, adopted, retained_audio, moved, moved_copy_stamp, source_receipt_matches, copy_now, source_hash,
             existing_audio_hash, unchanged, .. } = match audio? {
             prepared_audio::AudioPreparation::Missing => { report.skipped.push(track.title.clone()); continue; }
-            prepared_audio::AudioPreparation::Failed(error) => { fail_track(&mut report, track, &error); continue; }
+            prepared_audio::AudioPreparation::Failed(error) => { fail_track(&mut report, track, &error); left_out.insert(index); continue; }
             prepared_audio::AudioPreparation::Ready(ready) => ready,
         };
         let preserved = track.device.as_ref().is_some_and(|d| d.preserve);
@@ -2080,6 +2084,7 @@ fn export_cancellable_inner(
                     if carried.is_some() { report.tracks_updated -= 1; } else { report.tracks_added -= 1; }
                     if let Some(c) = carried { stale.insert(key, c); }
                     fail_track(&mut report, track, &format!("Could not copy it to the USB: {e}"));
+                    left_out.insert(index);
                     continue;
                 }
             }
@@ -2817,7 +2822,7 @@ fn export_cancellable_inner(
         Some("databases")
     } else if snapshot::analysis_stamp(destination, &before)? != analysis_before {
         Some("analysis")
-    } else if incremental::inputs(requested_tracks)? != source_revisions {
+    } else if !sources_unchanged(requested_tracks, tracks, &left_out, &source_revisions)? {
         Some("source")
     } else if checkpoint.is_some_and(|(observed, retained_wal)| {
         !incremental::checkpoint_still_matches(destination, &one_library, &wal, &observed, retained_wal.as_deref())
@@ -3588,6 +3593,30 @@ pub fn copy_my_settings(destination: &Path, source: &Path) -> Result<usize> {
         written += 1;
     }
     Ok(written)
+}
+
+/// Whether every source a published track depends on still has the revision
+/// the sync started from. A track left out of this sync (its source changed
+/// while being prepared, or could not be read) is not published, so its source
+/// and analysis files are not compared, unless a published track shares them.
+/// Its start-of-sync stamp stays in the receipt, so the next sync looks again.
+fn sources_unchanged(
+    requested: &[SourceTrack],
+    planned: &[SourceTrack],
+    left_out: &BTreeSet<usize>,
+    started: &BTreeMap<String, Option<incremental::FileRevision>>,
+) -> Result<bool> {
+    let sources = |kept: bool| -> BTreeSet<&Path> {
+        planned.iter().enumerate()
+            .filter(|(index, _)| left_out.contains(index) != kept)
+            .map(|(_, track)| track.source_path.as_path())
+            .collect()
+    };
+    let (kept, dropped) = (sources(true), sources(false));
+    let depends: Vec<SourceTrack> = requested.iter()
+        .filter(|track| !dropped.contains(track.source_path.as_path()) || kept.contains(track.source_path.as_path()))
+        .cloned().collect();
+    Ok(incremental::inputs(&depends)?.iter().all(|(path, revision)| started.get(path) == Some(revision)))
 }
 
 /// An I/O error that says what was being done when it happened, keeping its
@@ -6246,5 +6275,24 @@ mod one_library_read_path_tests {
         let raw: i64 = db.connection()
             .query_row("SELECT inMpegFrameNumber FROM cue WHERE content_id = 7", [], |r| r.get(0)).unwrap();
         assert_eq!(raw, 4242);
+    }
+
+    #[test]
+    fn a_left_out_track_releases_its_source_unless_a_published_track_shares_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = |id: u64, name: &str| {
+            let path = dir.path().join(name);
+            if !path.exists() { std::fs::write(&path, b"first").unwrap(); }
+            SourceTrack { id, source_path: path, ..Default::default() }
+        };
+        let tracks = vec![track(1, "a.flac"), track(2, "b.flac"), track(3, "b.flac")];
+        let started = incremental::inputs(&tracks).unwrap();
+        std::fs::write(&tracks[1].source_path, b"changed after the stamp").unwrap();
+        let check = |left_out: &[usize]| sources_unchanged(&tracks, &tracks, &left_out.iter().copied().collect(), &started).unwrap();
+        assert!(!check(&[]), "a published track's source changed");
+        assert!(!check(&[1]), "track 3 still publishes the shared source");
+        assert!(check(&[1, 2]), "every track on the changed source is left out");
+        std::fs::write(&tracks[0].source_path, b"changed too").unwrap();
+        assert!(!check(&[1, 2]), "an unrelated published source changed");
     }
 }
