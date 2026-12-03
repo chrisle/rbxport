@@ -481,8 +481,18 @@ fn is_fat_mount_root(root: &Path) -> bool {
         return false;
     }
     let (Ok(stat), Ok(canonical)) = (rustix::fs::statfs(root), root.canonicalize()) else { return false };
-    let mount: Vec<u8> = stat.f_mntonname.iter().map_while(|c| u8::try_from(*c).ok().filter(|c| *c != 0)).collect();
+    let mount = mount_path_bytes(&stat.f_mntonname);
     Path::new(std::ffi::OsStr::from_bytes(&mount)) == canonical
+}
+
+/// The raw bytes of a NUL-terminated `f_mntonname`. `c_char` is signed on
+/// macOS, so each element is reinterpreted (not range-converted): a UTF-8
+/// byte of 0x80 or more must survive, or a volume named `DJ Müsic` would be
+/// cut short and never match its own mount root. Bytes after the first NUL
+/// are ignored; with no NUL the whole buffer is used.
+#[cfg(target_os = "macos")]
+fn mount_path_bytes(raw: &[std::ffi::c_char]) -> Vec<u8> {
+    raw.iter().map(|c| *c as u8).take_while(|b| *b != 0).collect()
 }
 
 /// An ephemeral grouping key for an already-open file. Not a durable receipt:
@@ -3761,6 +3771,46 @@ mod tests {
         let identity = VolumeIdentity::capture(root).unwrap();
         write_file(&folder.join("a"), b"a");
         identity.check(root).unwrap();
+    }
+
+    /// #778: `f_mntonname` is `c_char`, signed on macOS; non-ASCII volume names
+    /// must keep every byte up to the first NUL.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mount_path_bytes_keeps_signed_bytes_up_to_the_nul() {
+        use std::ffi::{c_char, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        fn raw(bytes: &[u8], len: usize) -> Vec<c_char> {
+            let mut v = vec![0_u8; len];
+            v[..bytes.len()].copy_from_slice(bytes);
+            v.into_iter().map(|b| b as c_char).collect()
+        }
+        // ASCII is unchanged, and an empty buffer or leading NUL gives nothing.
+        assert_eq!(mount_path_bytes(&raw(b"/Volumes/DJ\0tail", 32)), b"/Volumes/DJ");
+        assert_eq!(mount_path_bytes(&[]), b"");
+        assert_eq!(mount_path_bytes(&[0, b'a' as c_char]), b"");
+        // No NUL: the whole buffer.
+        assert_eq!(mount_path_bytes(&raw(b"/Volumes/X", 10)), b"/Volumes/X");
+        // Every high byte survives, including 0x80 and 0xff.
+        let all: Vec<u8> = (1..=255u8).collect();
+        assert_eq!(mount_path_bytes(&raw(&all, 300)), all);
+        // Precomposed, CJK, uppercase accent and NFD names round-trip exactly
+        // and stay distinct from each other.
+        let names = ["DJ M\u{fc}sic", "\u{97f3}\u{697d}", "CAF\u{c9}", "DJ Mu\u{308}sic", "CAFE\u{301}"];
+        let mut seen = Vec::new();
+        for name in names {
+            let path = format!("/Volumes/{name}");
+            let got = mount_path_bytes(&raw(path.as_bytes(), 1024));
+            assert_eq!(got, path.as_bytes());
+            assert_eq!(Path::new(OsStr::from_bytes(&got)), Path::new(&path));
+            assert!(!seen.contains(&got));
+            seen.push(got);
+        }
+        // Embedded termination stops before the multibyte tail.
+        let cut = "/Volumes/M\u{fc}\0\u{fc}x";
+        assert_eq!(mount_path_bytes(&raw(cut.as_bytes(), 64)), "/Volumes/M\u{fc}".as_bytes());
+        // A different byte never compares equal (no truncation to a prefix).
+        assert_ne!(Path::new(OsStr::from_bytes(&mount_path_bytes(&raw("/Volumes/M\u{fc}".as_bytes(), 64)))), Path::new("/Volumes/M"));
     }
 
     /// Wiring: the three production comparisons (`root_unchanged`,
