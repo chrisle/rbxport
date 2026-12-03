@@ -185,9 +185,10 @@ fn records(mount: &Path) -> impl Iterator<Item = SyncRecord> {
     ["playlists3.sync", "playlists3Plus.sync"].into_iter().filter_map(move |name| std::fs::read(root.join(name)).ok().and_then(|b| parse(&b)))
 }
 
-/// Parses a record's bytes. The file is small and regular enough that
-/// reading its attributes by name is the whole of the job; an XML parser
-/// would be a dependency for one tag.
+/// Parses a record's bytes with [`scan`], a small well-formedness-checking XML
+/// reader: the file is one tag with a list of tags, which does not justify a
+/// dependency, but it does need reading as XML and not as text. A receipt that
+/// is not well-formed, or is ambiguous, is no receipt (`None`).
 #[must_use]
 pub fn parse(bytes: &[u8]) -> Option<SyncRecord> {
     parse_with_master_id_check(bytes, false).map(|(record, _)| record)
@@ -196,20 +197,18 @@ pub fn parse(bytes: &[u8]) -> Option<SyncRecord> {
 // The first-sync namespace inference needs to know about duplicate raw NODEs
 // before the parsed map overwrites one. Ordinary readers keep the same record.
 pub(crate) fn parse_with_master_id_check(bytes: &[u8], check_master_ids: bool) -> Option<(SyncRecord, bool)> {
+    // UTF-16 and any other non-UTF-8 encoding fail here or in `scan`.
     let text = std::str::from_utf8(bytes).ok()?;
-    let sync = tags(text, "<Sync").next()?;
-    let header = &text[sync..text[sync..].find('>').map_or(text.len(), |end| sync + end)];
-    let db_id = attribute(header, "DBID")?.parse().ok()?;
-    let automatic = attribute(header, "AutomaticSync") == Some("1");
+    let doc = scan(text)?;
+    let db_id = attribute(&doc.sync, "DBID")?.parse().ok()?;
+    let automatic = attribute(&doc.sync, "AutomaticSync") == Some("1");
     let mut ticked = Vec::new();
     let mut device_ids = BTreeMap::new();
     let mut folders = BTreeSet::new();
     let mut timestamps = BTreeMap::new();
     let mut seen_master_ids = check_master_ids.then(BTreeSet::new);
     let mut unique_master_ids = true;
-    for start in tags(text, "<NODE") {
-        let node = &text[start..];
-        let node = &node[..node.find('>').unwrap_or(node.len())];
+    for node in &doc.nodes {
         let master_id = attribute(node, "Id").and_then(|s| u64::from_str_radix(s, 16).ok());
         if let (Some(ids), Some(id)) = (seen_master_ids.as_mut(), master_id) {
             unique_master_ids &= ids.insert(id);
@@ -233,34 +232,197 @@ pub(crate) fn parse_with_master_id_check(bytes: &[u8], check_master_ids: bool) -
     Some((SyncRecord { folders, device_ids, db_id, automatic, ticked, timestamps }, unique_master_ids))
 }
 
-/// Where each `open` tag (`<Sync`, `<NODE`) begins its attributes: just after
-/// the tag name, which XML separates from the first attribute by any
-/// whitespace, not only a space. A longer name (`<Syncs`) is no match.
-fn tags<'a>(text: &'a str, open: &'static str) -> impl Iterator<Item = usize> + 'a {
-    text.match_indices(open).filter_map(move |(at, _)| {
-        let end = at + open.len();
-        text.as_bytes().get(end).is_some_and(u8::is_ascii_whitespace).then_some(end)
-    })
+/// One element's attributes, in document order, names unique.
+type Attributes<'a> = Vec<(&'a str, &'a str)>;
+
+/// The `<Sync>` element and the `<NODE>` elements inside it.
+struct Document<'a> {
+    sync: Attributes<'a>,
+    nodes: Vec<Attributes<'a>>,
 }
 
-/// The value of `name="…"` (or `name='…'`, with any whitespace around the
-/// `=`, as XML allows) in one tag, if there.
-fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = tag;
-    while let Some(at) = rest.find(name) {
-        let after = &rest[at + name.len()..];
-        // The name must start a word and be followed by `=` and a quote, or
-        // it is part of another attribute's name (`Id` inside `Dev_ID`, say).
-        let starts_word = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric() && rest.as_bytes()[at - 1] != b'_';
-        if starts_word {
-            let value = after.trim_start().strip_prefix('=').map(str::trim_start);
-            if let Some((quote, value)) = value.and_then(|v| Some((v.chars().next().filter(|c| matches!(c, '"' | '\''))?, v))) {
-                return value[1..].find(quote).map(|end| &value[1..=end]);
+fn attribute<'a>(attributes: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
+    attributes.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+}
+
+/// Deepest element nesting read; a receipt is three deep.
+const MAX_DEPTH: usize = 32;
+
+/// XML whitespace: space, tab, CR, LF (and nothing else, unlike `char`'s).
+const fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, '_' | ':') || !c.is_ascii()
+}
+
+fn is_name_char(c: char) -> bool {
+    is_name_start(c) || c.is_ascii_digit() || matches!(c, '-' | '.')
+}
+
+/// Reads `text` as one well-formed XML document whose root element is `Sync`.
+/// `None` for anything else, so that a doubtful receipt never names an owner:
+///
+/// - comments, CDATA sections, processing instructions and the XML
+///   declaration are skipped as units, so a tag spelled inside one is not a
+///   tag; a DOCTYPE (entities, external subsets) is refused;
+/// - an element is a `<` followed by a name, then attributes each preceded by
+///   whitespace, `name`, optional whitespace, `=`, optional whitespace and a
+///   quoted value; a `>` inside a value is value text; the tag must be
+///   closed by `>` or `/>`, and a duplicate attribute name is an error;
+/// - end tags must match, and the document must end with its root closed;
+/// - the only elements read are the root `Sync`, which must be the sole `Sync`
+///   element, and `NODE` elements under it, by exact name (`ns:Sync`,
+///   `Syncs` are other elements); any namespace declaration is refused, as it
+///   could make the names mean something else;
+/// - control characters other than tab, CR and LF (a NUL, say, from UTF-16
+///   read as bytes) are not XML, and a declared encoding other than UTF-8 is
+///   refused.
+fn scan(text: &str) -> Option<Document<'_>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n') && !('\u{80}'..='\u{9f}').contains(&c)) {
+        return None;
+    }
+    let mut at = 0;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut doc = Document { sync: Vec::new(), nodes: Vec::new() };
+    let (mut roots, mut syncs) = (0, 0);
+    while at < text.len() {
+        let rest = &text[at..];
+        let Some(lt) = rest.find('<') else {
+            // Trailing text: only whitespace may stand outside the root.
+            return (stack.is_empty() && roots == 1 && rest.bytes().all(is_space) && syncs == 1).then_some(doc);
+        };
+        let chars = &rest[..lt];
+        if chars.contains("]]>") || (stack.is_empty() && !chars.bytes().all(is_space)) {
+            return None;
+        }
+        at += lt;
+        let rest = &text[at..];
+        if let Some(body) = rest.strip_prefix("<!--") {
+            let end = body.find("--")?;
+            if !body[end..].starts_with("-->") {
+                return None; // `--` inside a comment is not XML
+            }
+            at += 4 + end + 3;
+        } else if let Some(body) = rest.strip_prefix("<![CDATA[") {
+            if stack.is_empty() {
+                return None;
+            }
+            at += 9 + body.find("]]>")? + 3;
+        } else if let Some(body) = rest.strip_prefix("<?") {
+            let end = body.find("?>")?;
+            let (target, data) = split_name(&body[..end])?;
+            if target.eq_ignore_ascii_case("xml") {
+                if at != 0 && !(at == '\u{feff}'.len_utf8() && text.starts_with('\u{feff}')) || !declaration_ok(data) {
+                    return None;
+                }
+            } else if !data.is_empty() && !data.as_bytes().first().is_some_and(|b| is_space(*b)) {
+                return None;
+            }
+            at += 2 + end + 2;
+        } else if rest.starts_with("<!") {
+            return None; // DOCTYPE and other declarations
+        } else if let Some(body) = rest.strip_prefix("</") {
+            let end = body.find('>')?;
+            let name = body[..end].trim_end_matches(|c: char| c.is_ascii() && is_space(c as u8));
+            if stack.pop() != Some(name) {
+                return None;
+            }
+            at += 2 + end + 1;
+        } else {
+            let (name, attributes, used, empty) = start_tag(&rest[1..])?;
+            at += 1 + used;
+            if stack.is_empty() {
+                roots += 1;
+                if roots > 1 || name != "Sync" {
+                    return None;
+                }
+            }
+            if attributes.iter().any(|(n, _)| *n == "xmlns" || n.starts_with("xmlns:")) {
+                return None;
+            }
+            if name == "Sync" {
+                syncs += 1;
+                if syncs > 1 {
+                    return None;
+                }
+                doc.sync = attributes;
+            } else if name == "NODE" && !stack.is_empty() {
+                doc.nodes.push(attributes);
+            }
+            if !empty {
+                if stack.len() >= MAX_DEPTH {
+                    return None;
+                }
+                stack.push(name);
             }
         }
-        rest = after;
     }
-    None
+    (stack.is_empty() && roots == 1 && syncs == 1).then_some(doc)
+}
+
+/// A name at the start of `s` and what follows it.
+fn split_name(s: &str) -> Option<(&str, &str)> {
+    let mut chars = s.char_indices();
+    if !chars.next().is_some_and(|(_, c)| is_name_start(c)) {
+        return None;
+    }
+    let end = chars.find(|(_, c)| !is_name_char(*c)).map_or(s.len(), |(i, _)| i);
+    Some(s.split_at(end))
+}
+
+/// Reads one start tag from just after its `<`: the name, the attributes, the
+/// bytes used including the closing `>` and whether it was `/>`.
+fn start_tag(s: &str) -> Option<(&str, Attributes<'_>, usize, bool)> {
+    let (name, _) = split_name(s)?;
+    let bytes = s.as_bytes();
+    let mut at = name.len();
+    let mut attributes: Attributes = Vec::new();
+    loop {
+        let spaced = bytes.get(at).is_some_and(|b| is_space(*b));
+        while bytes.get(at).is_some_and(|b| is_space(*b)) {
+            at += 1;
+        }
+        match bytes.get(at)? {
+            b'>' => return Some((name, attributes, at + 1, false)),
+            b'/' if bytes.get(at + 1) == Some(&b'>') => return Some((name, attributes, at + 2, true)),
+            _ if !spaced => return None, // attributes are separated by whitespace
+            _ => {}
+        }
+        let (key, _) = split_name(&s[at..])?;
+        at += key.len();
+        while bytes.get(at).is_some_and(|b| is_space(*b)) {
+            at += 1;
+        }
+        if bytes.get(at) != Some(&b'=') {
+            return None;
+        }
+        at += 1;
+        while bytes.get(at).is_some_and(|b| is_space(*b)) {
+            at += 1;
+        }
+        let quote = *bytes.get(at).filter(|b| matches!(**b, b'"' | b'\''))?;
+        let len = bytes[at + 1..].iter().position(|b| *b == quote)?;
+        let value = &s[at + 1..at + 1 + len];
+        if value.contains('<') || attributes.iter().any(|(n, _)| *n == key) {
+            return None;
+        }
+        attributes.push((key, value));
+        at += len + 2;
+    }
+}
+
+/// Whether the pseudo-attributes of an XML declaration are well-formed and
+/// say UTF-8 (the only encoding this reads).
+fn declaration_ok(data: &str) -> bool {
+    // Borrow `start_tag`'s attribute grammar by closing a synthetic tag.
+    let synthetic = format!("x{data}>");
+    let Some(("x", attributes, used, false)) = start_tag(&synthetic) else { return false };
+    used == synthetic.len()
+        && attribute(&attributes, "version").is_some_and(|v| v.starts_with("1."))
+        && attribute(&attributes, "encoding").is_none_or(|e| e.eq_ignore_ascii_case("utf-8"))
 }
 
 /// Writes both files under `destination`, keeping the times the previous
@@ -380,6 +542,135 @@ mod tests {
             REFERENCE.replace("1912725212", " 1912725212"), REFERENCE.replace("DBID=", "XDBID=")] {
             assert!(parse(text.as_bytes()).is_none(), "{text}");
         }
+    }
+
+    /// Receipts that must never read, each naming `DBID` 42 somewhere a
+    /// substring scan would find it.
+    fn lookalikes() -> Vec<(&'static str, String)> {
+        let sync = |attrs: &str| format!("<Sync {attrs}><Playlists/></Sync>");
+        let good = sync("DBID=\"42\" AutomaticSync=\"1\"");
+        vec![
+            ("sync in a comment", format!("<!-- <Sync DBID=\"42\"> -->{}", sync("AutomaticSync=\"1\""))),
+            ("sync in CDATA", format!("<Root><![CDATA[<Sync DBID=\"42\">]]></Root>")),
+            ("sync in a processing instruction", format!("<?pi <Sync DBID=\"42\"> ?>{}", sync("AutomaticSync=\"1\""))),
+            ("sync in the declaration", "<?xml version=\"1.0\" note=\"<Sync DBID='42'>\"?><Sync/>".into()),
+            ("sync in an attribute value", "<Sync AutomaticSync=\"<Sync DBID='42'>\"/>".into()),
+            ("sync in text", "<Root>x <Sync DBID=\"42\"> y</Root>".into()),
+            ("sync not the root", format!("<Wrapper>{good}</Wrapper>")),
+            ("namespaced element", "<ns:Sync DBID=\"42\"></ns:Sync>".into()),
+            ("namespace declared", "<Sync xmlns=\"urn:other\" DBID=\"42\"></Sync>".into()),
+            ("prefix declared", "<Sync xmlns:x=\"urn:other\" DBID=\"42\"></Sync>".into()),
+            ("longer tag name", "<SyncX DBID=\"42\"></SyncX>".into()),
+            ("dbid only in another attribute's value", sync("Note=\"DBID='42'\"")),
+            ("dbid as a suffix of another name", sync("XDBID=\"42\"")),
+            ("dbid as a prefix of another name", sync("DBIDX=\"42\"")),
+            ("dbid as a namespaced name", sync("x:DBID=\"42\"")),
+            ("dbid in the next element", "<Sync AutomaticSync=\"1\"><Playlists DBID=\"42\"/></Sync>".into()),
+            ("duplicate dbid", sync("DBID=\"42\" DBID=\"43\"")),
+            ("duplicate dbid, same value", sync("DBID=\"42\" DBID=\"42\"")),
+            ("two sync elements", format!("<Root>{good}{good}</Root>")),
+            ("nested sync", "<Sync DBID=\"42\"><Sync DBID=\"43\"/></Sync>".into()),
+            ("two roots", format!("{good}{good}")),
+            ("unclosed tag", "<Sync DBID=\"42\"".into()),
+            ("unclosed after attributes", "<Sync DBID=\"42\" AutomaticSync=\"1\" ".into()),
+            ("truncated before the root closes", "<Sync DBID=\"42\"><Playlists>".into()),
+            ("mismatched end tag", "<Sync DBID=\"42\"><Playlists></Sync></Playlists>".into()),
+            ("unterminated value", "<Sync DBID=\"42>".into()),
+            ("mismatched quotes", "<Sync DBID=\"42'></Sync>".into()),
+            ("unquoted value", "<Sync DBID=42></Sync>".into()),
+            ("no separator between attributes", "<Sync DBID=\"42\"AutomaticSync=\"1\"></Sync>".into()),
+            ("attribute without a value", "<Sync DBID=\"42\" AutomaticSync></Sync>".into()),
+            ("less-than in a value", "<Sync DBID=\"42\" A=\"<\"></Sync>".into()),
+            ("unterminated comment", format!("{good}<!-- ")),
+            ("unterminated CDATA", "<Sync DBID=\"42\"><![CDATA[ ]]</Sync>".into()),
+            ("unterminated instruction", format!("{good}<?pi ")),
+            ("DOCTYPE", format!("<!DOCTYPE Sync [<!ENTITY a \"b\">]>{good}")),
+            ("text after the root", format!("{good} trailing")),
+            ("text before the root", format!("junk {good}")),
+            ("declaration after content", format!(" {}<?xml version=\"1.0\"?>", "<Sync DBID=\"42\"></Sync>")),
+            ("declaration naming another encoding", format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>{good}")),
+            ("declaration without a version", format!("<?xml encoding=\"UTF-8\"?>{good}")),
+            ("empty", String::new()),
+        ]
+    }
+
+    #[test]
+    fn a_receipt_that_is_not_well_formed_or_is_ambiguous_does_not_read() {
+        for (why, text) in lookalikes() {
+            assert!(parse(text.as_bytes()).is_none(), "{why}:\n{text}");
+        }
+        // Not UTF-8: invalid bytes, and UTF-16 with or without its mark.
+        let utf16 = |bom: &[u8], units: Vec<u16>| [bom, &units.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<_>>()].concat();
+        let ascii: Vec<u16> = REFERENCE.encode_utf16().collect();
+        for bytes in [
+            utf16(&[0xff, 0xfe], ascii.clone()),
+            utf16(&[], ascii.clone()),
+            [REFERENCE.as_bytes(), &[0xff, 0xfe]].concat(),
+            REFERENCE.replace("FFB7D23B", "FFB7\u{0}D23B").into_bytes(),
+            REFERENCE.as_bytes().iter().copied().flat_map(|b| [0, b]).collect(),
+        ] {
+            assert!(parse(&bytes).is_none());
+        }
+        let mut cut = REFERENCE.to_string();
+        while cut.pop().is_some() {
+            if cut.len() < REFERENCE.len() - "\r\n".len() {
+                assert!(parse(cut.as_bytes()).is_none(), "{cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn well_formed_variants_still_read() {
+        let expected = parse(REFERENCE.as_bytes()).unwrap();
+        let mut variants = respelled(1_912_725_212);
+        variants.extend([
+            // Attribute order, a byte-order mark, comments and instructions
+            // around and inside the record, CDATA, `>` inside a value, an
+            // empty element spelled both ways, a close tag with spaces.
+            REFERENCE.replace("DBID=\"1912725212\" AutomaticSync=\"1\"", "AutomaticSync=\"1\" DBID=\"1912725212\""),
+            format!("\u{feff}{REFERENCE}"),
+            REFERENCE.replacen("<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "<?xml version='1.0' encoding='utf-8' standalone='yes'?><!-- <Sync DBID=\"1\"> --><?pi <Sync DBID=\"2\"> ?>", 1),
+            REFERENCE.replace("<Playlists>", "<Playlists><!-- <NODE Id=\"7\" CheckType=\"1\"> --><![CDATA[ <NODE Id=\"8\" CheckType=\"1\"> ]]>"),
+            REFERENCE.replace("Timestamp=\"0\">", "Timestamp=\"0\" Note=\"a > b\">").replace("CheckType=\"2\"/>", "CheckType=\"2\"></NODE>"),
+            REFERENCE.replace("<Sync ", "<Sync  ").replace("</Sync>", "</Sync  >").replace("\"/>", "\" />"),
+            REFERENCE.replace("</Sync>", "</Sync><!-- done -->\n"),
+            REFERENCE.replace("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\r\n", ""),
+        ]);
+        for text in variants {
+            let record = parse(text.as_bytes()).unwrap_or_else(|| panic!("unreadable:\n{text}"));
+            assert_eq!((record.db_id, &record.ticked, &record.device_ids, &record.timestamps),
+                (expected.db_id, &expected.ticked, &expected.device_ids, &expected.timestamps), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_that_does_not_read_proves_nothing_about_the_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::export_root(root.path()).join("rekordbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = REFERENCE.replace("1912725212", "42");
+        let manifest: crate::Manifest = serde_json::from_value(serde_json::json!({
+            "version": 2, "written": "", "db_id": 41,
+        })).unwrap();
+        for (why, bad) in lookalikes() {
+            // A lookalike naming the selected master is not proof on its own...
+            std::fs::write(dir.join("playlists3.sync"), &bad).unwrap();
+            let _ = std::fs::remove_file(dir.join("playlists3Plus.sync"));
+            assert!(read_for_owner(root.path(), 42).is_none(), "{why}");
+            assert!(!manifest.superseded_by(root.path(), 42), "{why}");
+            // ...and next to a genuine receipt it neither adds a reading nor
+            // overrides it: the genuine one stands alone, as before.
+            std::fs::write(dir.join("playlists3Plus.sync"), &mine).unwrap();
+            assert_eq!(read_for_owner(root.path(), 42).map(|r| r.db_id), Some(42), "{why}");
+            assert!(manifest.superseded_by(root.path(), 42), "{why}");
+            assert!(read_for_owner(root.path(), 43).is_none(), "{why}");
+        }
+        // A genuine receipt for another library, beside a lookalike for the
+        // selected one, does not prove the selected one.
+        std::fs::write(dir.join("playlists3.sync"), "<!-- <Sync DBID=\"42\"> -->").unwrap();
+        std::fs::write(dir.join("playlists3Plus.sync"), REFERENCE.replace("1912725212", "43")).unwrap();
+        assert!(read_for_owner(root.path(), 42).is_none());
+        assert!(!manifest.superseded_by(root.path(), 42));
     }
 
     #[test]
