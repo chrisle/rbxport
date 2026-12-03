@@ -15,6 +15,15 @@ fn err(e: impl std::fmt::Display) -> AppError {
 // ANLZ is rendered in memory by the parser and the journal. Refuse a single
 // oversized file before reading it, so staging also has a per-track bound.
 const MAX_IMPORT_ANLZ_BYTES: u64 = 64 * 1024 * 1024;
+// Leave room on the staging volume for the journal and publication.
+const STAGE_FREE_RESERVE: u64 = 256 * 1024 * 1024;
+
+fn ensure_stage_space(free: Option<u64>, bytes: u64) -> AppResult<()> {
+    if free.is_some_and(|free| bytes > free.saturating_sub(STAGE_FREE_RESERVE)) {
+        return Err(err("USB import staging needs more free space on the library backup volume. Free some disk space and import again."));
+    }
+    Ok(())
+}
 const STAGE_PREFIX: &str = "usb-import-v1-";
 const STAGE_MARKER: &str = "owner.lock";
 const STAGE_MARKER_CONTENT: &str = "rbxport usb import stage v1";
@@ -654,15 +663,20 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
             let slot = prepared.len();
             // A physical order repair does not replace accepted cue rows.
             let order_only = grid_order_changed && !grid_changed && !cues_changed && !bpm_changed && cues_match;
+            let cue_bytes = (!grid_only && !order_only).then(|| source_cues.to_bytes());
+            let staged_bytes = files.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>()
+                + cue_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            if staged_bytes != 0 {
+                ensure_stage_space(fs2::available_space(staging.path()).ok(), staged_bytes)?;
+            }
             let payload = if grid_only {
                 ImportPayload::Grid { expected_bpm: previous_bpm, analysis_path: relative }
-            } else if order_only {
-                ImportPayload::Order { expected_bpm: previous_bpm, analysis_path: relative }
-            } else {
+            } else if let Some(cue_bytes) = cue_bytes {
                 let cue_path = staging.path().join(format!("{slot}.cues"));
-                let cue_bytes = source_cues.to_bytes();
                 std::fs::write(&cue_path, cue_bytes).map_err(err)?;
                 ImportPayload::Cues(cue_path)
+            } else {
+                ImportPayload::Order { expected_bpm: previous_bpm, analysis_path: relative }
             };
             let mut staged_files = Vec::new();
             for (index, (target, bytes)) in files.into_iter().enumerate() {
@@ -1334,6 +1348,16 @@ mod tests {
         }
         assert!(!std::fs::read_dir(state.backup_dir()).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(STAGE_PREFIX)));
     }
+    #[test]
+    fn stage_limit_follows_free_space_rather_than_a_fixed_size() {
+        const PAYLOAD: u64 = 600 * 1024 * 1024;
+        assert!(ensure_stage_space(Some(STAGE_FREE_RESERVE + PAYLOAD), PAYLOAD).is_ok());
+        assert!(ensure_stage_space(None, PAYLOAD).is_ok());
+        assert!(ensure_stage_space(Some(STAGE_FREE_RESERVE - 1), 1).is_err());
+        let error = ensure_stage_space(Some(STAGE_FREE_RESERVE + PAYLOAD - 1), PAYLOAD).unwrap_err();
+        assert!(error.message.contains("Free some disk space"));
+    }
+
     #[test]
     fn malformed_later_cue_frame_preserves_both_tracks() {
         for damage in ["marker", "short length", "overrun", "trailing", "count 1/0", "count 2/1", "DAT count 2/1"] {
