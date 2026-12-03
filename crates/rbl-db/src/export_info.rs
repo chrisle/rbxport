@@ -134,7 +134,11 @@ pub fn playlist_entries_changed(conn: &Connection, ids: &[u64]) -> Result<Playli
     for chunk in ids.chunks(900) {
         let marks = vec!["?"; chunk.len()].join(",");
         let mut stmt = conn.prepare(&format!(
-            "SELECT PlaylistID, COALESCE(rb_local_deleted, 0), created_at, updated_at FROM djmdSongPlaylist
+            // An entry is live only where the flag equals 0, as the library
+            // loader's `rb_local_deleted = 0` has it, whatever the storage
+            // class: a flag that is a fraction, text or a blob is removed,
+            // not a failure of every playlist that holds an entry (#834).
+            "SELECT PlaylistID, CASE WHEN COALESCE(rb_local_deleted, 0) = 0 THEN 0 ELSE 1 END, created_at, updated_at FROM djmdSongPlaylist
              WHERE PlaylistID IN ({marks})"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -531,10 +535,35 @@ mod tests {
         assert_eq!(changed.len(), 2);
         assert_eq!(changed.get(&3), Some(&1_791_846_371_399));
         assert_eq!(changed.get(&4), Some(&1_791_847_083_154));
-        assert!(matches!(
-            playlist_entries_changed(&conn, &[5]),
-            Err(crate::DbError::Sqlite(rusqlite::Error::InvalidColumnType(1, _, _)))
-        ));
+    }
+
+    /// #834: an entry whose `rb_local_deleted` is stored as a fraction, text
+    /// or a blob is not live to the library loader (`rb_local_deleted = 0`),
+    /// which loads the playlist regardless. The export read rejected the
+    /// column's storage class and so stopped the estimate and sync of every
+    /// playlist with entries; such an entry now counts as removed.
+    #[test]
+    fn an_entry_flag_of_any_storage_class_does_not_stop_the_playlist_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdSongPlaylist (
+                PlaylistID TEXT, created_at TEXT, updated_at TEXT, rb_local_deleted TINYINT(1)
+             );
+             INSERT INTO djmdSongPlaylist VALUES
+                ('1', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:00:00.000 +00:00', 0),
+                ('1', '2026-10-12 23:01:00.000 +00:00', '2026-10-12 23:05:00.000 +00:00', 'invalid'),
+                ('2', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:06:00.000 +00:00', 1.5),
+                ('3', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:07:00.000 +00:00', x'00ff'),
+                ('4', '2026-10-12 23:00:00.000 +00:00', '2026-10-12 23:00:00.000 +00:00', NULL);",
+        )
+        .unwrap();
+        let changes = playlist_entries_changed(&conn, &[1, 2, 3, 4]).unwrap();
+        let at = |stamp: &str| rbl_core::time::parse_millis(stamp).unwrap();
+        let changed = changes.latest;
+        assert_eq!(changed.get(&1), Some(&at("2026-10-12 23:05:00.000 +00:00")), "the odd flag is a removal");
+        assert_eq!(changed.get(&2), Some(&at("2026-10-12 23:06:00.000 +00:00")));
+        assert_eq!(changed.get(&3), Some(&at("2026-10-12 23:07:00.000 +00:00")));
+        assert_eq!(changed.get(&4), Some(&at("2026-10-12 23:00:00.000 +00:00")), "NULL stays live");
     }
 
     #[test]
