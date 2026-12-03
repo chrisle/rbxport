@@ -327,22 +327,6 @@ impl Library {
             location, mode, cache, expected_file,
             test_mode(), unsafe_writes_enabled(), &is_rekordbox_running,
         )
-        .map(|(library, _)| library)
-    }
-
-    /// The open for [`write::Writer::open_and_edit`]: also reports whether
-    /// this open itself enumerated processes and found no rekordbox. Only
-    /// that scoped entry may act on the flag.
-    pub(crate) fn open_inner_scanned(
-        location: LibraryLocation,
-        mode: OpenMode,
-        cache: Option<&mut WriteKeyCache>,
-        expected_file: Option<rbl_core::durable::FileIdentity>,
-    ) -> Result<(Self, bool)> {
-        Self::open_guarded(
-            location, mode, cache, expected_file,
-            test_mode(), unsafe_writes_enabled(), &is_rekordbox_running,
-        )
     }
 
     /// The open with its guard inputs explicit, so a test can count scans.
@@ -354,18 +338,13 @@ impl Library {
         in_test_mode: bool,
         allow_running: bool,
         running: &dyn Fn() -> bool,
-    ) -> Result<(Self, bool)> {
-        let mut absent_at_open = false;
+    ) -> Result<Self> {
         if mode == OpenMode::ReadWrite {
             if let Some(reason) = write_refusal_reason_with_process_check(
                 location.is_real_install,
                 in_test_mode,
                 allow_running,
-                || {
-                    let found = running();
-                    absent_at_open = !found;
-                    found
-                },
+                running,
             ) {
                 return Err(DbError::WriteRefused(reason.into()));
             }
@@ -422,7 +401,7 @@ impl Library {
             }
             return Self::open_guarded(location, mode, None, current_file, in_test_mode, allow_running, running);
         }
-        opened.map(|library| (library, absent_at_open))
+        opened
     }
 
     fn check_writer_file(
