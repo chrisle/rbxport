@@ -15,7 +15,14 @@ fn err(e: impl std::fmt::Display) -> AppError {
 // ANLZ is rendered in memory by the parser and the journal. Refuse a single
 // oversized file before reading it, so staging also has a per-track bound.
 const MAX_IMPORT_ANLZ_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_IMPORT_STAGE_BYTES: u64 = 512 * 1024 * 1024;
+// Staged output lives on the library's own volume, so what bounds it is that
+// volume's free space, not a fixed size: a stick of a few thousand tracks
+// stages more than 512 MiB of analysis files and was refused outright (#1214).
+// A caller may still pass a lower limit.
+const MAX_IMPORT_STAGE_BYTES: u64 = u64::MAX;
+// Left free on the library volume for the database, its journal and the writes
+// that follow the preflight.
+const STAGE_FREE_RESERVE: u64 = 256 * 1024 * 1024;
 const STAGE_PREFIX: &str = "usb-import-v1-";
 const STAGE_MARKER: &str = "owner.lock";
 const STAGE_MARKER_CONTENT: &str = "rbxport usb import stage v1";
@@ -31,10 +38,17 @@ fn marker_has_owner_content(marker: &mut std::fs::File) -> std::io::Result<bool>
     Ok(bytes == STAGE_MARKER_CONTENT.as_bytes())
 }
 
+/// The most the import may stage: `requested`, and no more than the volume's
+/// free space less a reserve. A volume whose free space cannot be read is
+/// bound by `requested` alone.
+fn stage_limit_for(free: Option<u64>, requested: u64) -> u64 {
+    free.map_or(requested, |free| requested.min(free.saturating_sub(STAGE_FREE_RESERVE)))
+}
+
 fn stage_budget_add(used: &mut u64, bytes: usize, limit: u64) -> AppResult<()> {
     *used = used.checked_add(u64::try_from(bytes).map_err(err)?)
         .filter(|total| *total <= limit)
-        .ok_or_else(|| err("USB import staging exceeds the 512 MiB aggregate limit"))?;
+        .ok_or_else(|| err(format!("USB import staging exceeds the aggregate limit of {} MiB (the library volume's free space less a reserve). Free some disk space and import again", limit / (1024 * 1024))))?;
     Ok(())
 }
 
@@ -450,6 +464,7 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         // Use the library's on-disk backup volume: /tmp can be tmpfs and
         // would turn a large import back into an unbounded memory consumer.
         std::fs::create_dir_all(state.backup_dir()).map_err(err)?;
+        let stage_limit = stage_limit_for(fs2::available_space(state.backup_dir()).ok(), stage_limit);
         let staging = tempfile::Builder::new().prefix(STAGE_PREFIX)
             .tempdir_in(state.backup_dir()).map_err(err)?;
         let marker_path = staging.path().join(STAGE_MARKER);
@@ -1340,6 +1355,22 @@ mod tests {
         assert_eq!(targets.iter().map(|target| (std::fs::read(target).unwrap(), std::fs::read(target.with_extension("EXT")).unwrap())).collect::<Vec<_>>(), before);
         assert_eq!(snapshot(), before_db, "aggregate preflight changed local cues or track metadata");
         assert!(!std::fs::read_dir(state.backup_dir()).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(STAGE_PREFIX)));
+    }
+    #[test]
+    fn stage_limit_follows_free_space_rather_than_a_fixed_size() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Staging past the old fixed 512 MiB cap is allowed where the volume has room.
+        assert!(stage_limit_for(Some(100 * GIB), MAX_IMPORT_STAGE_BYTES) > 512 * 1024 * 1024);
+        assert_eq!(stage_limit_for(Some(100 * GIB), MAX_IMPORT_STAGE_BYTES), 100 * GIB - STAGE_FREE_RESERVE);
+        // A full volume admits nothing, a caller's lower limit still holds, and an
+        // unreadable volume is bound by the request alone.
+        assert_eq!(stage_limit_for(Some(STAGE_FREE_RESERVE / 2), MAX_IMPORT_STAGE_BYTES), 0);
+        assert_eq!(stage_limit_for(Some(100 * GIB), 4096), 4096);
+        assert_eq!(stage_limit_for(None, 4096), 4096);
+        let mut used = 0;
+        stage_budget_add(&mut used, 600 * 1024 * 1024, stage_limit_for(Some(100 * GIB), MAX_IMPORT_STAGE_BYTES)).unwrap();
+        let error = stage_budget_add(&mut used, 1, 0).unwrap_err().to_string();
+        assert!(error.contains("aggregate limit") && error.contains("Free some disk space"), "{error}");
     }
     #[test]
     fn malformed_later_cue_frame_preserves_both_tracks() {
