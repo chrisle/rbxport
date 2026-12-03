@@ -11,10 +11,13 @@
 //! The copy sits in the temp directory and holds the journal and every file
 //! the journal can touch (the whole device when a verification is owed or the
 //! legacy recovery is pending, since those read more). The device is only
-//! read: nothing is created, locked, renamed or written on it. Bulk files
-//! that no decision of recovery reads the bytes of are stood in for by sparse
-//! files of the same length and modification time; whatever changed after the
-//! publication began, and every catalog, is copied byte for byte.
+//! read: nothing is created, locked, renamed or written on it. When a
+//! verification is owed or the legacy recovery is pending, every file is
+//! copied byte for byte, because the verification parses the ANLZ files and
+//! hashes the R1 manifest files. Otherwise bulk files that no decision of
+//! recovery reads the bytes of are stood in for by sparse files of the same
+//! length and modification time; whatever changed after the publication
+//! began, and every catalog, is copied byte for byte.
 
 use std::{
     collections::BTreeMap,
@@ -75,7 +78,10 @@ fn replicate(source: &Path, scratch: &Path) -> io::Result<()> {
         .and_then(|modified| modified.checked_add(Duration::from_secs(2)));
     let legacy = crate::legacy_recovery::pending(source);
     let whole = legacy || rbl_core::durable::Publication::validation_pending(source, PUBLICATION);
-    let copy = Replica { source, scratch, since, everything_exact: legacy };
+    // A verification owed parses every ANLZ file and hashes the R1 manifest
+    // files, so whenever one is owed (or the legacy recovery reads more) every
+    // byte of the device is copied: a stand-in would change its outcome.
+    let copy = Replica { source, scratch, since, everything_exact: whole };
     copy.tree(&journal)?;
     if whole {
         for entry in fs::read_dir(source)? {
@@ -184,5 +190,55 @@ impl Replica<'_> {
             fs::OpenOptions::new().write(true).open(to)?.set_modified(modified)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn large(root: &Path) -> PathBuf {
+        let file = root.join("PIONEER/USBANLZ/P000/00000001/ANLZ0000.DAT");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let bytes: Vec<u8> = (0..(BULK + 4096)).map(|i| (i % 251) as u8 + 1).collect();
+        fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    fn replica(source: &Path) -> tempfile::TempDir {
+        let scratch = tempfile::tempdir().unwrap();
+        replicate(source, scratch.path()).unwrap();
+        scratch
+    }
+
+    /// Verification reads every byte of the analysis and manifest files, so a
+    /// stick that owes one is copied exactly, whatever the size.
+    #[test]
+    fn a_large_file_is_copied_byte_for_byte_while_a_verification_is_owed() {
+        let device = tempfile::tempdir().unwrap();
+        let file = large(device.path());
+        fs::create_dir_all(device.path().join(PUBLICATION)).unwrap();
+        fs::write(device.path().join(PUBLICATION).join("publication.json"), b"[]").unwrap();
+        fs::write(device.path().join(PUBLICATION).join(".verification-required"), b"1").unwrap();
+        let copy = replica(device.path());
+        let relative = file.strip_prefix(device.path()).unwrap();
+        assert_eq!(fs::read(copy.path().join(relative)).unwrap(), fs::read(&file).unwrap());
+    }
+
+    /// Where no verification is owed recovery never reads such a file, so the
+    /// copy keeps only its length and modification time.
+    #[test]
+    fn a_large_file_recovery_never_reads_is_a_stand_in_when_no_verification_is_owed() {
+        let device = tempfile::tempdir().unwrap();
+        let file = large(device.path());
+        fs::create_dir_all(device.path().join(PUBLICATION)).unwrap();
+        let relative = file.strip_prefix(device.path()).unwrap();
+        let entries = serde_json::json!([{"path": relative, "present": true, "had_target": true, "exact": true}]);
+        fs::write(device.path().join(PUBLICATION).join("publication.json"), serde_json::to_vec(&entries).unwrap()).unwrap();
+        let copy = replica(device.path());
+        let stand_in = fs::read(copy.path().join(relative)).unwrap();
+        assert_eq!(stand_in.len() as u64, fs::metadata(&file).unwrap().len());
+        assert!(stand_in.iter().all(|b| *b == 0));
     }
 }

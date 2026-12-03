@@ -407,7 +407,7 @@ mod tests {
         let stick = check_merged(&merged, &library).unwrap_err();
         assert!(stick.contains("already on the USB"), "{stick}");
         // The same id in the library is the library's to shorten.
-        let mine = check_merged(&[long.clone()], std::slice::from_ref(&long)).unwrap_err();
+        let mine = check_merged(std::slice::from_ref(&long), std::slice::from_ref(&long)).unwrap_err();
         assert!(!mine.contains("already on the USB") && mine.contains("RBXport"), "{mine}");
         // Renaming the library's copy replaces the stick's: the merge uses it.
         let renamed = [tag(5, 1, "Short", 0, 0)];

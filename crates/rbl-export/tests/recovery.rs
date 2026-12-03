@@ -540,6 +540,55 @@ fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
 
 /// A lost image: recovery restores the previous file over a missing live one
 /// before it stops, so what it leaves is the previous catalog.
+/// The first exported `ANLZ*.DAT` on the stick, grown past the 4 MiB a copy
+/// might otherwise stand in for with zeros: a valid file with one more
+/// section the parser skips, its declared length corrected.
+fn grow_an_analysis_file(root: &Path) -> std::path::PathBuf {
+    let path = walk_files(&root.join("PIONEER/USBANLZ")).into_iter().find(|p| p.extension().is_some_and(|e| e == "DAT")).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let extra = 5 << 20;
+    bytes.extend_from_slice(b"PZZZ");
+    bytes.extend_from_slice(&12_u32.to_be_bytes());
+    bytes.extend_from_slice(&(12_u32 + extra).to_be_bytes());
+    bytes.resize(bytes.len() + extra as usize, 0);
+    let total = bytes.len() as u32;
+    bytes[8..12].copy_from_slice(&total.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(rbl_anlz::parse(&bytes).is_ok(), "the grown file must be a valid analysis file");
+    assert!(rbl_anlz::parse(&vec![0; bytes.len()]).is_err(), "a zero stand-in of the same length must not parse");
+    path
+}
+
+/// A publication that finished and owes its verification, whose live catalog
+/// is the bad one over a good previous: verification passing finalizes the bad
+/// catalog, failing restores the good one. The verification parses every
+/// analysis file, so a valid file over 4 MiB must be read as it is, not as a
+/// zero-filled stand-in, or the dry run would see a failure the stick does not
+/// have and let the sync recover into a bad catalog.
+#[test]
+fn a_verification_owed_reads_a_large_analysis_file_as_it_is() {
+    let rig = Rig::new();
+    rig.live(&rig.bad);
+    rig.journal(&[], &[(CATALOG, &rig.good)], &[".verification-required"]);
+    let analysis = grow_an_analysis_file(rig.root());
+    // Recovery verifies, finalizes the bad catalog: refused, nothing changed.
+    rig.assert_gate_matches_recovery("verification passes over a large analysis file, bad live", true);
+    rig.assert_refused_by_sync("verification passes over a large analysis file, bad live");
+
+    // The same stick whose large file is genuinely damaged: verification
+    // fails, the good previous catalog returns, nothing is refused.
+    let mut bytes = std::fs::read(&analysis).unwrap();
+    bytes[..4].copy_from_slice(b"XXXX");
+    std::fs::write(&analysis, bytes).unwrap();
+    rig.assert_gate_matches_recovery("verification fails over a damaged large analysis file", false);
+    // The first sync's recovery reports the rollback it made (not a My Tag
+    // refusal); the catalog it restored is the good one, and the next syncs.
+    let first = sync_with_tags(rig.root(), &rig.all, &rig.mine, &mut Vec::new());
+    assert!(matches!(&first, Err(e) if e.to_string().contains("did not verify")), "{first:?}");
+    assert!(!has_long_tag(&live_path(&rig)));
+    rig.assert_syncs_through("after the rollback of a damaged large analysis file");
+}
+
 #[test]
 fn a_missing_staged_image_is_judged_by_what_recovery_restores() {
     let rig = Rig::new();
