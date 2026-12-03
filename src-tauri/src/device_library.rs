@@ -408,6 +408,11 @@ pub async fn device_playlist_collection_tracks(
 }
 
 fn collection_track_rows(mount: &Path, library: &device::Library, db_id: u64, tracks: &[String]) -> Vec<Option<String>> {
+    // A library with no id matches no row: a stick row written without a
+    // `masterDbId` carries 0 and would read as this library's (#774).
+    if db_id == 0 {
+        return vec![None; tracks.len()];
+    }
     let mut rows = std::collections::HashMap::new();
     for track in &library.tracks {
         if track.master_db_id == db_id && track.master_content_id != 0 {
@@ -2715,6 +2720,11 @@ mod tests {
         assert_eq!(collection_track_rows(dest.path(), &library, 77, &["102".into(), "999".into(), "not-an-id".into()]),
             [Some(rbl_index::folder::loose_id(&audio_path(dest.path(), &library.tracks[1].path))), None, None]);
         assert_eq!(collection_track_rows(dest.path(), &library, 78, &["101".into()]), [None]);
+        // A library with no id owns no row, including one a stick wrote with
+        // no `masterDbId` (#774).
+        library.tracks[2].master_db_id = 0;
+        library.tracks[2].master_content_id = 103;
+        assert_eq!(collection_track_rows(dest.path(), &library, 0, &["103".into(), "101".into()]), [None, None]);
     }
 
     #[test]

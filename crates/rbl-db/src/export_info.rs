@@ -58,24 +58,91 @@ pub fn my_tags(conn: &Connection) -> Result<Vec<MyTagRow>> {
         .collect())
 }
 
+/// An identity column (`djmdProperty.DBID`, a cloud property's `ID`) as the
+/// positive whole number it names, whatever SQLite storage class holds it
+/// (#774), or `None` when the column is NULL.
+///
+/// An id is ownership: a stick's manifest and sync record are matched to the
+/// library by it, and 0 means "no id" to every one of those matches. So a
+/// value that is present must be read exactly or refused; it is never
+/// rounded, clamped or defaulted into 0, which would let two libraries with
+/// damaged ids own each other's sticks.
+///
+/// | stored | read as |
+/// |---|---|
+/// | NULL | `None` |
+/// | integer 1..=max | itself |
+/// | real, integral, 1..=2^53 | that integer |
+/// | text or blob, UTF-8, ASCII digits only after trimming ASCII whitespace, optionally followed by `.0`s, 1..=max | that number (leading zeros allowed) |
+/// | 0, negative, fractional, NaN/inf, a real above 2^53, above `max` | refused |
+/// | empty or blank text/blob, signs, exponents, separators, non-UTF-8 | refused |
+fn identity(value: rusqlite::types::ValueRef<'_>, max: u64) -> std::result::Result<Option<u64>, String> {
+    use rusqlite::types::ValueRef;
+    /// Largest integer a real holds exactly.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let n = match value {
+        ValueRef::Null => return Ok(None),
+        ValueRef::Integer(v) => u64::try_from(v).map_err(|_| format!("holds the negative number {v}"))?,
+        ValueRef::Real(v) => {
+            if !v.is_finite() || v.fract() != 0.0 || !(0.0..=EXACT).contains(&v) {
+                return Err(format!("holds the real {v}, which is not a whole id"));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "checked whole and within 0..=2^53")]
+            let n = v as u64;
+            n
+        }
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            let spelled = std::str::from_utf8(bytes).map_err(|_| "holds bytes that are not UTF-8".to_owned())?;
+            let digits = spelled.trim_matches(|c: char| c.is_ascii_whitespace());
+            // A real kept as text by a text-affinity column spells `1234.0`.
+            let digits = match digits.split_once('.') {
+                Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+                _ => digits,
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("holds {spelled:?}, which is not a whole number"));
+            }
+            digits.parse::<u64>().map_err(|_| format!("holds {digits}, which is out of range"))?
+        }
+    };
+    match n {
+        0 => Err("holds 0, which names no library".to_owned()),
+        n if n > max => Err(format!("holds {n}, above the largest id {max}")),
+        n => Ok(Some(n)),
+    }
+}
+
+/// Reads the first row of `sql` as an identity; `Ok(None)` when no row or a NULL.
+fn read_identity(conn: &Connection, sql: &str, column: &str, max: u64) -> Result<u64> {
+    let read = conn
+        .query_row(sql, [], |r| Ok(identity(r.get_ref(0)?, max)))
+        .optional()?;
+    match read {
+        None | Some(Ok(None)) => Ok(0),
+        Some(Ok(Some(id))) => Ok(id),
+        Some(Err(why)) => Err(crate::DbError::Schema(format!(
+            "{column} {why}; refusing to treat this library as owner of a USB"
+        ))),
+    }
+}
+
 /// `djmdProperty.DBID`, the library's own id, which a stick's sync record
-/// names so rekordbox knows which library synced it. 0 when the row is
-/// missing or not a number.
+/// names so rekordbox knows which library synced it.
+///
+/// 0 only when the library has no id: no `djmdProperty` table, no row, or a
+/// NULL. A stored value that is not a positive whole number is an error, not
+/// 0 (see [`identity`]).
 pub fn db_id(conn: &Connection) -> Result<u64> {
     if !has_table(conn, "djmdProperty") {
         return Ok(0);
     }
-    // Whatever class the column holds, as the library index reads one (#774).
-    let id: Option<String> = conn
-        .query_row("SELECT DBID FROM djmdProperty LIMIT 1", [], |r| Ok(text(r.get_ref(0)?)))
-        .optional()?
-        .flatten();
-    Ok(id.and_then(|id| id.parse().ok()).unwrap_or(0))
+    read_identity(conn, "SELECT DBID FROM djmdProperty LIMIT 1", "djmdProperty.DBID", u64::MAX)
 }
 
 /// What rekordbox 7 calls the library's cloud database id: the `ID` of the
 /// live `djmdCloudProperty` row whose `Reserved1` is `SyncService`, or 0 when
-/// there is none.
+/// there is none. A stored id that is not a positive whole number within 32
+/// bits is an error, as for [`db_id`].
 ///
 /// [OBS static, rekordbox 7.2.19 arm64] `AppSyncDBController::getCloudDBID`
 /// (`0x100a4a040`) returns the id of the property
@@ -90,15 +157,15 @@ pub fn cloud_db_id(conn: &Connection) -> Result<u32> {
     if !has_table(conn, "djmdCloudProperty") {
         return Ok(0);
     }
-    let id: Option<String> = conn
-        .query_row(
-            "SELECT ID FROM djmdCloudProperty WHERE Reserved1 = 'SyncService' AND COALESCE(rb_local_deleted, 0) = 0 LIMIT 1",
-            [],
-            |r| Ok(text(r.get_ref(0)?)),
-        )
-        .optional()?
-        .flatten();
-    Ok(id.and_then(|id| id.parse().ok()).unwrap_or(0))
+    // A value above `u32::MAX` is refused, not truncated: the sync record
+    // holds 32 bits.
+    let id = read_identity(
+        conn,
+        "SELECT ID FROM djmdCloudProperty WHERE Reserved1 = 'SyncService' AND COALESCE(rb_local_deleted, 0) = 0 LIMIT 1",
+        "djmdCloudProperty.ID",
+        u64::from(u32::MAX),
+    )?;
+    Ok(u32::try_from(id).unwrap_or(0))
 }
 
 /// When each of `ids`' entries last changed, as milliseconds since the
@@ -472,35 +539,97 @@ mod tests {
 
     use super::{cloud_db_id, db_id, playlist_entries_changed, track_extras, AnalysisFacts};
 
-    /// #774: the library's own id and its cloud service's id were read as
-    /// text only, so a row holding either as a blob (a tool that bound bytes)
-    /// or, in a column without text affinity, as an integer stopped every
-    /// estimate and sync of any selection before a stick was looked at. They
-    /// read as the number their text spells, the same as a text column.
+    fn library_with(decl: &str, stored: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE djmdProperty (DBID {decl});
+             INSERT INTO djmdProperty VALUES ({stored});
+             CREATE TABLE djmdCloudProperty (ID {decl}, Reserved1 TEXT, rb_local_deleted INTEGER);
+             INSERT INTO djmdCloudProperty VALUES ({stored}, 'SyncService', 0);"
+        ))
+        .unwrap();
+        conn
+    }
+
+    /// #774: a legitimate id reads whatever class holds it, so no estimate or
+    /// sync stops with "Invalid column type" before a stick is looked at.
     #[test]
-    fn a_library_id_stored_in_any_class_does_not_stop_the_export() {
+    fn a_library_id_in_any_numeric_class_reads_as_its_number() {
         for (decl, stored, expected) in [
             ("TEXT", "'1234'", 1234_u64),
+            ("TEXT", "' 1234\n'", 1234),
+            ("TEXT", "'0001234'", 1234),
             ("TEXT", "x'31323334'", 1234),
-            ("TEXT", "x''", 0),
+            ("BLOB", "x'2031323334'", 1234),
             ("", "1234", 1234),
             ("INTEGER", "1234", 1234),
-            ("BLOB", "x'31323334'", 1234),
-            ("", "12.5", 0),
-            ("", "'abc'", 0),
-            ("", "x'fffe'", 0),
-            ("", "NULL", 0),
+            ("", "1234.0", 1234),
+            ("TEXT", "'1234.0'", 1234),
+            ("TEXT", "'1234.000'", 1234),
+            ("TEXT", "x'313233342e30'", 1234),
+            ("", "4294967295", 4_294_967_295),
+            ("TEXT", "'4294967295'", 4_294_967_295),
         ] {
-            let conn = Connection::open_in_memory().unwrap();
-            conn.execute_batch(&format!(
-                "CREATE TABLE djmdProperty (DBID {decl});
-                 INSERT INTO djmdProperty VALUES ({stored});
-                 CREATE TABLE djmdCloudProperty (ID {decl}, Reserved1 TEXT, rb_local_deleted INTEGER);
-                 INSERT INTO djmdCloudProperty VALUES ({stored}, 'SyncService', 0);"
-            ))
-            .unwrap();
+            let conn = library_with(decl, stored);
             assert_eq!(db_id(&conn).unwrap(), expected, "DBID {decl} {stored}");
-            assert_eq!(cloud_db_id(&conn).unwrap(), u32::try_from(expected).unwrap_or(0), "cloud ID {decl} {stored}");
+            assert_eq!(u64::from(cloud_db_id(&conn).unwrap()), expected, "cloud ID {decl} {stored}");
+        }
+        // A 64-bit library id is not truncated, and is not a valid cloud id.
+        let conn = library_with("TEXT", "'18446744073709551615'");
+        assert_eq!(db_id(&conn).unwrap(), u64::MAX);
+        assert!(cloud_db_id(&conn).is_err());
+    }
+
+    /// No id is 0: no table, no row, NULL. Anything else present that is not
+    /// a positive whole number is refused, never 0, because 0 is the "no id"
+    /// every manifest/record ownership match treats as unowned or legacy.
+    #[test]
+    fn a_present_library_id_that_is_not_a_whole_number_is_refused_not_zero() {
+        let none = Connection::open_in_memory().unwrap();
+        assert_eq!(db_id(&none).unwrap(), 0);
+        assert_eq!(cloud_db_id(&none).unwrap(), 0);
+        let null = library_with("", "NULL");
+        assert_eq!((db_id(&null).unwrap(), cloud_db_id(&null).unwrap()), (0, 0));
+        null.execute_batch("DELETE FROM djmdProperty; DELETE FROM djmdCloudProperty").unwrap();
+        assert_eq!((db_id(&null).unwrap(), cloud_db_id(&null).unwrap()), (0, 0));
+
+        for (decl, stored) in [
+            ("", "0"),
+            ("", "0.0"),
+            ("TEXT", "'0'"),
+            ("TEXT", "''"),
+            ("TEXT", "'   '"),
+            ("BLOB", "x''"),
+            ("", "-5"),
+            ("TEXT", "'-5'"),
+            ("TEXT", "'+5'"),
+            ("", "12.5"),
+            ("TEXT", "'12.5'"),
+            ("TEXT", "'12.'"),
+            ("TEXT", "'.0'"),
+            ("TEXT", "'0.0'"),
+            ("TEXT", "'1.2.0'"),
+            ("TEXT", "'1e3'"),
+            ("TEXT", "'1,234'"),
+            ("TEXT", "'abc'"),
+            ("TEXT", "'12abc'"),
+            ("", "x'fffe'"),
+            ("", "x'3132ff'"),
+            ("", "x'3100'"),
+            ("", "9.3e18"),
+            ("", "1e300"),
+            ("", "-0.5"),
+            ("TEXT", "'18446744073709551616'"),
+        ] {
+            let conn = library_with(decl, stored);
+            assert!(db_id(&conn).is_err(), "DBID {decl} {stored} must be refused");
+            assert!(cloud_db_id(&conn).is_err(), "cloud ID {decl} {stored} must be refused");
+        }
+        // Over 32 bits is a valid library id but not a cloud id.
+        for stored in ["4294967296", "'4294967296'", "x'34323934393637323936'"] {
+            let conn = library_with("", stored);
+            assert_eq!(db_id(&conn).unwrap(), 4_294_967_296);
+            assert!(cloud_db_id(&conn).is_err(), "cloud ID {stored}");
         }
     }
 
