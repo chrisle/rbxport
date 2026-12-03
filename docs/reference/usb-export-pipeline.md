@@ -312,6 +312,13 @@ playlists or history (#304).
    rather than prevented. Entry points that hold no reservation (the settings
    panel, `create_library`, `verify`, device-library reads and grid edits)
    still recover by path alone with `rbl_export::recover` (#662).
+   The handle is the root's device and inode, with one exception: a FAT mount
+   root has no inode on disk, and the FAT driver in macOS 15.1.1 gives it a
+   new one after every write [OBS 2026-12-03, macOS 15.1.1 virtual machine, a
+   virtual USB stick and a disk image; macOS 15.7.7 keeps inode 2]. For that
+   root alone (`root_unchanged` in `durable.rs`) a changed inode on the same
+   device is not a change (#778); a path that names another device, or any
+   other folder, must still match exactly.
 3. Inserts an `AtomicBool` into `EXPORT_CANCEL`. A second export to the same
    path, or to another path on the same volume, is refused with "An export to
    this device is already running." If no other job is running, it clears
