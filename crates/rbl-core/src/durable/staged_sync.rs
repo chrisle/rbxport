@@ -533,6 +533,21 @@ mod macos {
             }
         }
 
+        /// macOS 13.0 answers the final `F_FULLFSYNC` on exFAT with ENOTTY
+        /// (#525): a missing barrier, so the batch falls back to serial.
+        #[test]
+        fn staged_barrier_falls_back_when_the_driver_has_no_full_flush() {
+            let root = tempfile::tempdir().unwrap();
+            let (publication, files, directories) = staged(root.path());
+            let batch = prepare(&publication, &files, &directories, |_| Ok(true))
+                .unwrap()
+                .unwrap();
+            let synced = batch
+                .sync_with(&|file| rustix::fs::fsync(file), &|_| Err(rustix::io::Errno::NOTTY))
+                .unwrap();
+            assert!(!synced, "fallback, not done");
+        }
+
         /// An EIO from a per-entry `fsync` is the staged data not reaching
         /// the device: it fails the commit before intent, naming the path,
         /// and `F_FULLFSYNC` is never asked. The rejected-barrier rule does

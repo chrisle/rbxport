@@ -121,12 +121,19 @@ pub(crate) fn full_sync_after_fsync(
     }
 }
 
-/// EIO, read as a rejected drive-cache flush. Only meaningful for an
+/// An `F_FULLFSYNC` failure that means the drive-cache barrier is not
+/// available, not that data was lost: EIO (the drive rejected the cache
+/// flush) or ENOTTY (the driver has no handler for the `fcntl`, "Inappropriate
+/// ioctl for device"; macOS 13.0 does this on exFAT sticks, which Bitcoin
+/// Core logged as `fcntl F_FULLFSYNC failed: 25` [bitcoin/bitcoin#26455]).
+/// SQLite falls back to `fsync` on any failure here. Only meaningful for an
 /// `F_FULLFSYNC` that [`full_sync_after_fsync`] asked after a successful
 /// `fsync`; never call it on any other error.
 #[cfg(target_vendor = "apple")]
 fn barrier_rejected(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
+    [rustix::io::Errno::IO, rustix::io::Errno::NOTTY]
+        .iter()
+        .any(|code| error.raw_os_error() == Some(code.raw_os_error()))
 }
 
 /// Whether the filesystem rejected an operation it does not implement
@@ -1918,6 +1925,33 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(Errno::IO.raw_os_error()));
         assert!(!asked, "F_FULLFSYNC must not run after the write failed");
         assert!(plain.next().is_none());
+    }
+
+    /// macOS 13.0 answers `F_FULLFSYNC` on an exFAT stick with ENOTTY
+    /// (os error 25), which the export reported as a failed database flush
+    /// (#525). The data is already `fsync`ed, so it is a missing barrier.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn an_unhandled_full_flush_after_fsync_falls_back() {
+        use rustix::io::Errno;
+        let notty = Errno::NOTTY.raw_os_error();
+        let mut plain = [Ok(()), Ok(())].into_iter();
+        apple_flush(|| plain.next().unwrap(), || Err(os_error(notty))).unwrap();
+        assert!(plain.next().is_none(), "fsync before and after the barrier");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("exportLibrary.db")).unwrap();
+        flush_with(&file, |_| Err(os_error(notty))).unwrap();
+        // The same rule keeps a directory flush from failing the export.
+        let mut plain = [Ok(()), Ok(())].into_iter();
+        assert_eq!(
+            full_sync_after_fsync(|| plain.next().unwrap(), || Err(os_error(notty))).unwrap(),
+            DriveBarrier::Missing
+        );
+        // ENOTTY from the `fsync` itself is not a barrier answer.
+        let mut plain = [Err(Errno::NOTTY)].into_iter();
+        let error = apple_flush(|| plain.next().unwrap(), || Ok(())).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(notty));
     }
 
     /// A stick on the pre-FSKit FAT driver that rejects SYNCHRONIZE CACHE
