@@ -24,6 +24,19 @@ pub struct Waveform {
     pub overview: Vec<[u8; 3]>,
 }
 
+/// The sample at which detail column `column` starts: `column / 150` seconds
+/// in, rounded down. A column is `rate / 150` samples wide, which is not a
+/// whole number at 32, 16 or 11.025 kHz: truncating the width would make
+/// every column too short and run the drawing ahead of the track.
+fn column_edge(rate: u32, column: usize) -> usize {
+    (column as u64 * u64::from(rate) / 150) as usize
+}
+
+/// How many detail columns `samples` fill, the last one possibly short.
+fn column_count(rate: u32, samples: usize) -> usize {
+    (samples as u64 * 150).div_ceil(u64::from(rate.max(1))) as usize
+}
+
 /// One-pole filters, enough to separate three bands cheaply and stably.
 struct Bands {
     low_state: f32,
@@ -193,7 +206,8 @@ fn overview(samples: &[f32], rate: u32) -> Vec<[u8; 3]> {
     let mut high_hp = OverviewFilter::new(rate, 2000.0, true);
     let low_coeff = (-2.0 * std::f64::consts::PI * 200.0 / f64::from(rate)).exp();
     let mut low = 0.0;
-    let hop = (rate as usize / 150).max(1);
+    let mut hop_start = 0;
+    let mut hop_end = column_edge(rate, 1).max(1);
     let mut energy = 0.0;
     let mut level = 0.0;
     let mut frames = 0_usize;
@@ -210,11 +224,12 @@ fn overview(samples: &[f32], rate: u32) -> Vec<[u8; 3]> {
         raw[bucket][2] += high.abs();
         counts[bucket] += 1;
         energy += x * x;
-        if (i + 1) % hop == 0 || i + 1 == samples.len() {
-            let count = i % hop + 1;
-            level += (energy / count as f64).sqrt();
+        if i + 1 == hop_end || i + 1 == samples.len() {
+            level += (energy / (i + 1 - hop_start) as f64).sqrt();
             frames += 1;
             energy = 0.0;
+            hop_start = i + 1;
+            hop_end = column_edge(rate, frames + 1).max(hop_start + 1);
         }
     }
     finish_overview(raw, &counts, level, frames, COLOUR_PREVIEW_COLUMNS)
@@ -257,12 +272,14 @@ pub fn compute(samples: &[f32], sample_rate: u32) -> Waveform {
     if samples.is_empty() || sample_rate == 0 {
         return Waveform { columns: Vec::new(), columns_per_sec: COLUMNS_PER_SEC, overview: vec![[0; 3]; COLOUR_PREVIEW_COLUMNS] };
     }
-    let per_column = (f64::from(sample_rate) / COLUMNS_PER_SEC).max(1.0) as usize;
-    let column_count = samples.len().div_ceil(per_column);
-    let mut columns = Vec::with_capacity(column_count);
+    let mut columns = Vec::with_capacity(column_count(sample_rate, samples.len()));
     let mut bands = Bands::new(sample_rate as f32);
 
-    for chunk in samples.chunks(per_column) {
+    let mut start = 0;
+    while start < samples.len() {
+        let end = column_edge(sample_rate, columns.len() + 1).max(start + 1).min(samples.len());
+        let chunk = &samples[start..end];
+        start = end;
         let (mut low, mut mid, mut high, mut peak) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
         for &sample in chunk {
             let (l, m, h) = bands.split(sample);
@@ -294,7 +311,7 @@ pub fn compute(samples: &[f32], sample_rate: u32) -> Waveform {
 /// bucket's edge by under 1/150 s. Only used where that is nothing: past the
 /// half hour [`compute`] is given, where a bucket is several seconds wide.
 pub struct Builder {
-    per_column: usize,
+    rate: u32,
     bands: Bands,
     /// The column being filled: samples in it, and its four maxima.
     fill: usize,
@@ -317,7 +334,7 @@ impl Builder {
     pub fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(1);
         Self {
-            per_column: (f64::from(rate) / COLUMNS_PER_SEC).max(1.0) as usize,
+            rate,
             bands: Bands::new(rate as f32),
             fill: 0,
             open: [0.0; 4],
@@ -355,12 +372,17 @@ impl Builder {
             self.energy += x * x;
 
             self.fill += 1;
-            if self.fill == self.per_column {
+            if self.fill == self.width(self.columns.len()) {
                 self.close_column();
             }
         }
         self.samples += samples.len();
         self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
+    }
+
+    /// Samples in detail column `index`, as [`compute`] cuts it.
+    fn width(&self, index: usize) -> usize {
+        (column_edge(self.rate, index + 1) - column_edge(self.rate, index)).max(1)
     }
 
     fn close_column(&mut self) {
@@ -408,17 +430,17 @@ impl Builder {
     /// that `total_samples` names, the layout follows what was pushed.
     #[must_use]
     pub fn snapshot(&self, total_samples: usize) -> Waveform {
-        let heard = self.columns.len() * self.per_column;
+        let heard = column_edge(self.rate, self.columns.len());
         let total = total_samples.max(heard);
         if heard == 0 {
             return Waveform {
-                columns: vec![WaveformColumn::default(); total.div_ceil(self.per_column)],
+                columns: vec![WaveformColumn::default(); column_count(self.rate, total)],
                 columns_per_sec: COLUMNS_PER_SEC,
                 overview: vec![[0; 3]; COLOUR_PREVIEW_COLUMNS],
             };
         }
         let mut columns = self.columns.clone();
-        columns.resize(total.div_ceil(self.per_column), WaveformColumn::default());
+        columns.resize(column_count(self.rate, total), WaveformColumn::default());
         Waveform { columns, columns_per_sec: COLUMNS_PER_SEC, overview: self.overview_over(total, 0) }
     }
 
@@ -428,8 +450,8 @@ impl Builder {
         let mut raw = vec![[0.0_f64; 3]; COLOUR_PREVIEW_COLUMNS];
         let mut counts = vec![0_usize; COLOUR_PREVIEW_COLUMNS];
         for (index, sums) in self.hops.iter().enumerate() {
-            let first = index * self.per_column;
-            let count = if index + 1 == self.hops.len() && last > 0 { last } else { self.per_column };
+            let first = column_edge(self.rate, index);
+            let count = if index + 1 == self.hops.len() && last > 0 { last } else { self.width(index) };
             // The bucket of the column's middle sample.
             let middle = first + count / 2;
             let bucket = (((middle + 1) * COLOUR_PREVIEW_COLUMNS - 1) / total).min(COLOUR_PREVIEW_COLUMNS - 1);
@@ -535,6 +557,31 @@ mod pack_tests {
             .map(|(&a, &b)| usize::from(a.abs_diff(b))).sum();
         assert!(off <= 3 * 280 / 10, "the heard quarter is drawn at the finished level: {off}");
         assert!(quarter.overview[310..].iter().flatten().all(|&v| v == 0), "and nothing past it");
+    }
+
+    #[test]
+    fn a_column_is_a_150th_of_a_second_at_rates_150_does_not_divide() {
+        // 32 kHz is 213.33 samples a column: a 213-sample column put this
+        // click, at exactly 50 s, in column 7,511 rather than 7,500, 0.07 s late.
+        for (rate, seconds) in [(32_000_u32, 60_usize), (16_000, 60), (11_025, 60), (44_100, 10)] {
+            let len = rate as usize * seconds;
+            let mut samples = vec![0.0_f32; len];
+            let click = rate as usize * (seconds * 5 / 6);
+            samples[click] = 1.0;
+            let whole = compute(&samples, rate);
+            assert_eq!(whole.columns.len(), seconds * 150, "{rate}: a column for every 150th of the track");
+            let loud: Vec<usize> = whole.columns.iter().enumerate().filter(|(_, c)| c.peak == 255).map(|(i, _)| i).collect();
+            assert_eq!(loud, [seconds * 5 / 6 * 150], "{rate}: the click is in the column that starts at its time");
+
+            let mut builder = Builder::new(rate);
+            for piece in samples.chunks(1_152) { builder.push(piece); }
+            assert_eq!(builder.snapshot(len).columns.len(), seconds * 150, "{rate}: a snapshot is laid out the same");
+            let streamed = builder.finish();
+            assert_eq!(streamed.columns, whole.columns, "{rate}: the builder cuts the same columns");
+            assert_eq!(streamed.overview.len(), COLOUR_PREVIEW_COLUMNS);
+        }
+        // A short last column still exists, and no column is empty.
+        assert_eq!(compute(&vec![0.5; 32_000 + 100], 32_000).columns.len(), 150 + 1);
     }
 
     #[test]
