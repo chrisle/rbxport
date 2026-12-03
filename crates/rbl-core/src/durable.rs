@@ -299,14 +299,51 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
         at = parent;
     }
     std::fs::create_dir_all(path)?;
-    for dir in missing.iter().rev() {
-        sync_dir(
+    // The parents hold nothing but the new directory entries, so their order
+    // does not matter: one drive-cache barrier covers them all (#794).
+    let parents: Vec<&Path> = missing
+        .iter()
+        .rev()
+        .map(|dir| {
             dir.parent()
                 .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new(".")),
-        )?;
+                .unwrap_or_else(|| Path::new("."))
+        })
+        .collect();
+    sync_dirs(&parents)
+}
+
+/// [`sync_dir`] for several directories with one drive-cache barrier: each
+/// directory but the last gets a plain `fsync` (data and entries reach the
+/// device), then the last gets the full [`flush`]. On macOS `F_FULLFSYNC` asks
+/// the drive to flush its whole cache, so it covers the earlier directories
+/// too; on a FAT stick that barrier costs far more than the `fsync`s (#794).
+/// Failures are judged as in [`sync_dir`]: `ENOTSUP` is skipped, anything else
+/// fails.
+pub fn sync_dirs(paths: &[&Path]) -> std::io::Result<()> {
+    let Some((last, rest)) = paths.split_last() else { return Ok(()) };
+    for path in rest {
+        #[cfg(unix)]
+        if let Err(error) = plain_sync(&std::fs::File::open(path)?) {
+            if !unsupported(&error) {
+                return Err(error);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
     }
-    Ok(())
+    sync_dir(last)
+}
+
+/// `fsync` without the drive-cache barrier [`flush`] adds.
+#[cfg(all(unix, target_vendor = "apple"))]
+fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
+    rustix::io::retry_on_intr(|| rustix::fs::fsync(file)).map_err(std::io::Error::from)
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
 }
 
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1590,6 +1627,31 @@ impl<'a> RelocationPaths<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_dir_all_makes_every_missing_level_and_is_repeatable() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("PIONEER/USBANLZ/P001/0001");
+        create_dir_all(&deep).unwrap();
+        assert!(deep.is_dir());
+        create_dir_all(&deep).unwrap();
+        assert!(deep.is_dir());
+    }
+
+    #[test]
+    fn sync_dirs_accepts_none_one_or_many_and_fails_for_a_missing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        sync_dirs(&[]).unwrap();
+        sync_dirs(&[&a]).unwrap();
+        sync_dirs(&[&a, &b, root.path()]).unwrap();
+        let missing = root.path().join("missing");
+        assert!(sync_dirs(&[&missing, &a]).is_err());
+        assert!(sync_dirs(&[&a, &missing]).is_err());
+    }
 
     #[test]
     fn a_non_waiting_read_lease_does_not_create_a_lock_or_bypass_a_writer() {
