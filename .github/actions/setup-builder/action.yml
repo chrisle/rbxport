@@ -32,6 +32,13 @@ runs:
         node-version: 24
         cache: pnpm
 
+    # The AppImage bundles this host's WebKitGTK; releases older than 2.54 can
+    # crash at exit (#566). Warn only: see scripts/webkitgtk-baseline.mjs.
+    - name: Report the WebKitGTK version
+      if: runner.os == 'Linux'
+      shell: bash
+      run: node scripts/webkitgtk-baseline.mjs "$(pkg-config --modversion webkit2gtk-4.1)"
+
     - name: Ensure rustup
       if: runner.os != 'Windows'
       shell: bash
