@@ -2744,6 +2744,12 @@ fn export_cancellable_inner(
             if unchanged { files.push(candidate.into()); }
         }
     }
+    // Covers no remaining track names (#466). Each is a whole image: all four
+    // files, only when the receipt still vouches for every one of them.
+    for path in reclaimable_artwork(destination, root_name, previous.as_ref(), &manifest.tracks, &trusted) {
+        obsolete.push((path.clone(), false));
+        files.push(path.into());
+    }
     files.sort(); files.dedup();
     let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
         copy_staged_observed(from, to, &mut |done, total| {
@@ -3190,6 +3196,38 @@ struct OneLibraryTrack {
     /// The artwork's id in the `artwork` table and the `image` table; 0 none.
     image_id: u32,
     my_tags: Vec<u64>,
+}
+
+/// The cover files a sync may take off the stick: those of images the
+/// previous generation's tracks named and no track of this one does. A cover
+/// the stick merely carried, or one of rekordbox's own tracks, is not ours,
+/// and an image is reclaimed whole or not at all, only while the previous
+/// receipt still matches all four files.
+fn reclaimable_artwork(
+    destination: &Path, root_name: &str, previous: Option<&Manifest>, current: &[ManifestTrack], trusted: &BTreeSet<String>,
+) -> Vec<String> {
+    let live: BTreeSet<u32> = current.iter().map(|t| artwork_id_from_path(&t.artwork)).collect();
+    let mut ids = BTreeSet::new();
+    for entry in previous.map(|m| m.tracks.as_slice()).unwrap_or_default() {
+        let id = artwork_id_from_path(&entry.artwork);
+        if id != 0 && !live.contains(&id) && !carried_entry(destination, entry) && !owns_library_file(destination, entry) {
+            ids.insert(id);
+        }
+    }
+    // A carried or library track still on the stick may hold a cover the
+    // owned entry shared, even if this sync no longer lists it.
+    let mut held = BTreeSet::new();
+    for entry in previous.map(|m| m.tracks.as_slice()).unwrap_or_default() {
+        if carried_entry(destination, entry) || owns_library_file(destination, entry) {
+            held.insert(artwork_id_from_path(&entry.artwork));
+        }
+    }
+    ids.into_iter().filter(|id| !held.contains(id)).filter_map(|id| {
+        let names: Vec<String> = artwork_names(id).into_iter()
+            .map(|(name, _)| name.replacen("/PIONEER/", &format!("/{root_name}/"), 1).trim_start_matches('/').to_owned())
+            .collect();
+        names.iter().all(|name| trusted.contains(name)).then_some(names)
+    }).flatten().collect()
 }
 
 /// Where an image's files go on the stick, and what the databases name.
@@ -4316,6 +4354,95 @@ mod tests {
         assert!(repeat.verified && repeat.up_to_date);
         assert_eq!(repeat.artwork_files, 0);
         assert_eq!(artwork(), expected_artwork);
+    }
+
+    /// Cover files of tracks a later sync no longer carries (#466): reclaimed
+    /// only when no remaining track names them and the receipt still vouches
+    /// for the bytes.
+    #[test]
+    fn sync_reclaims_cover_files_no_remaining_track_names() {
+        use super::{ExportOptions, SourcePlaylist, SourceTrack, SyncSource, export_with_options};
+        use std::{collections::BTreeSet, fs};
+
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let cover = |name: &str, shade: u8| {
+            let dir = source.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            for (file, size) in [("artwork.jpg", 320), ("artwork_s.jpg", 80), ("artwork_m.jpg", 240)] {
+                image::RgbImage::from_pixel(size, size, image::Rgb([shade, 117, 205]))
+                    .save(dir.join(file)).unwrap();
+            }
+            dir.join("artwork.jpg")
+        };
+        let covers = [cover("one", 10), cover("two", 90), cover("three", 170)];
+        let track = |id: u64, art: usize| {
+            let audio = source.path().join(format!("T{id}.mp3"));
+            fs::write(&audio, [u8::try_from(id).unwrap(); 4096]).unwrap();
+            SourceTrack {
+                id, source_path: audio, title: format!("T{id}"), artwork: Some(covers[art].clone()),
+                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/fixture.mp3").finish())],
+                ..Default::default()
+            }
+        };
+        // T1 and T2 share a cover; T3 and T4 each have their own.
+        let all = [track(1, 0), track(2, 0), track(3, 1), track(4, 2)];
+        let sync = SyncSource { db_id: 466, ..Default::default() };
+        let options = ExportOptions { sync: Some(&sync), ..Default::default() };
+        let run = |picked: &[usize], retarget: Option<(usize, usize)>| {
+            let mut tracks: Vec<SourceTrack> = picked.iter().map(|&i| all[i].clone()).collect();
+            if let Some((index, art)) = retarget { tracks[index].artwork = Some(covers[art].clone()); }
+            let playlist = [SourcePlaylist { id: 7, name: "P".into(), track_indices: (0..tracks.len()).collect(), ..Default::default() }];
+            let report = export_with_options(root, &tracks, &playlist, &[], &options, &mut |_| {}).unwrap();
+            assert!(report.verified);
+            assert!(verify(root).unwrap().is_ok());
+        };
+        let files = || -> BTreeSet<String> {
+            let mut found = BTreeSet::new();
+            let mut pending = vec![root.join("PIONEER/Artwork")];
+            while let Some(dir) = pending.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else { continue };
+                for entry in entries {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() { pending.push(path); } else {
+                        found.insert(path.file_name().unwrap().to_string_lossy().into_owned());
+                    }
+                }
+            }
+            found
+        };
+        let set = |ids: &[u32]| -> BTreeSet<String> {
+            ids.iter().flat_map(|id| [format!("a{id}.jpg"), format!("a{id}_m.jpg"), format!("b{id}.jpg"), format!("b{id}_m.jpg")]).collect()
+        };
+
+        run(&[0, 1, 2, 3], None);
+        assert_eq!(files(), set(&[1, 2, 3]));
+        // Removing one of two tracks on a shared cover keeps the cover.
+        run(&[0, 2, 3], None);
+        assert_eq!(files(), set(&[1, 2, 3]));
+        // Removing the only track on a cover reclaims its four files.
+        run(&[0, 3], None);
+        assert_eq!(files(), set(&[1, 3]));
+        // Moving a track onto a cover another track holds abandons its own.
+        run(&[0, 3], Some((1, 0)));
+        assert_eq!(files(), set(&[1]));
+        // A file edited since the receipt is not ours to delete.
+        run(&[0, 3], None);
+        // Ids are assigned afresh, so read the cover's id back off the stick.
+        let own = files().into_iter().find(|n| n != "a1.jpg" && n.starts_with('a') && !n.contains('_')).unwrap();
+        let own_id: u32 = own[1..own.len() - 4].parse().unwrap();
+        assert_eq!(files(), set(&[1, own_id]));
+        let edited = root.join(format!("PIONEER/Artwork/{:05}/{own}", own_id / 20 + 1));
+        assert!(edited.is_file());
+        fs::write(&edited, b"edited by another writer").unwrap();
+        run(&[0], None);
+        // An image is reclaimed whole or not at all, so its other three files stay too.
+        assert_eq!(files(), set(&[1, own_id]));
+        // Removing every track reclaims the rest, bar the image we do not own.
+        run(&[], None);
+        assert_eq!(files(), set(&[own_id]));
+        assert_eq!(fs::read(&edited).unwrap(), b"edited by another writer");
     }
 
     #[test]
