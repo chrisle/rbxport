@@ -442,6 +442,7 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
     if cues && tracks.is_empty() { return Err(err("No tracks from this library were found on the device.")); }
     if cues {
         report.skipped += gone;
+        resolve_duplicate_rows(&mut tracks, &rating_tracks, &mut report);
         // Open the guarded writer even for an empty device; read-only must not look like success.
         state.write(|_| Ok(())).map_err(write_error)?;
         // Parse every eligible ANLZ before publishing any cue/grid changes. A
@@ -949,6 +950,40 @@ fn apply_cue_batch(
         report.tracks += 1;
     }
     Ok(())
+}
+
+/// Leaves one stick row for each library track the stick names more than
+/// once, so cue application no longer depends on the order the rows are
+/// visited in (each row carries its own analysis, and the one applied last
+/// used to win, a different one from run to run).
+///
+/// A row the manifest recorded for the track, by the audio source it was
+/// copied from, is the row this app wrote for it and is kept over any other
+/// (`owned`). Without that, rows that share one analysis file carry the same
+/// cues, so the lowest id stands for them. Rows with different analysis and
+/// no manifest record to tell them apart are all set aside with a warning:
+/// importing either would be a guess, and the stick keeps them.
+fn resolve_duplicate_rows(tracks: &mut HashMap<u32, (String, String)>, owned: &HashMap<u32, String>, report: &mut ImportReport) {
+    let mut by_track: std::collections::BTreeMap<String, Vec<u32>> = std::collections::BTreeMap::new();
+    for (row, (master, _)) in tracks.iter() { by_track.entry(master.clone()).or_default().push(*row); }
+    let mut dropped = Vec::new();
+    for (master, mut rows) in by_track {
+        if rows.len() < 2 { continue; }
+        rows.sort_unstable();
+        let mut candidates: Vec<u32> = rows.iter().copied().filter(|row| owned.contains_key(row)).collect();
+        if candidates.is_empty() { candidates.clone_from(&rows); }
+        let mut analyses: Vec<&str> = candidates.iter().map(|row| tracks[row].1.as_str()).collect();
+        analyses.sort_unstable();
+        analyses.dedup();
+        let keep = (analyses.len() == 1).then(|| candidates[0]);
+        report.warnings.push(match keep {
+            Some(row) => format!("Library track {master} is named by more than one USB track; only the cues of USB track {row} were imported."),
+            None => format!("Library track {master} is named by more than one USB track and nothing says which is yours; their cues were left out of the import."),
+        });
+        dropped.extend(rows.into_iter().filter(|row| Some(*row) != keep));
+    }
+    report.skipped += dropped.len();
+    for row in dropped { tracks.remove(&row); }
 }
 
 /// Drops the stick's tracks whose library id names no live `djmdContent`
@@ -1826,6 +1861,118 @@ mod tests {
             Ok(rows)
         }).unwrap();
         assert_eq!(imported, vec![live]);
+    }
+
+    /// Two stick rows can name one library track (rekordbox writes the
+    /// collection ids back into a row it imported, and an export keeps a
+    /// device-only row beside the library's own). Each carries its own
+    /// analysis, so the cues that land in the library must not depend on
+    /// which row the importer happens to visit last.
+    struct DuplicateRows { _dir: tempfile::TempDir, state: AppState, usb: PathBuf, id: String }
+
+    impl DuplicateRows {
+        /// Stick rows 1 and 2 both name library track 0. `analysis` gives
+        /// each row's analysis directory and `cues_at` the memory cue its
+        /// files carry; `owned` is the row the manifest records for it.
+        fn new(analysis: [&str; 2], cues_at: [u32; 2], owned: Option<u32>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            let (library, _) = rbl_index::load(&db).unwrap();
+            let db_id = rbl_db::export_info::db_id(db.connection()).unwrap();
+            let id = rbl_db::fixture::track_id(0);
+            let source: String = db.connection().query_row("SELECT FolderPath FROM djmdContent WHERE ID=?1", [&id], |r| r.get(0)).unwrap();
+            let state = AppState::with_backups(dir.path().join("backups"));
+            state.set_library(library, false, db.schema().db_version, 0, location.clone());
+            drop(db);
+            let relative = state.write(|w| w.analysis_data_path_for(&id)).unwrap();
+            state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration { bpm_x100: 12800, key: None, analysis_data_path: &relative })).unwrap();
+            let target = rbl_anlz::resolve(&location.share_root, &relative);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let mut original = rbl_anlz::write::AnlzBuilder::new();
+            original.path("/original.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(true);
+            std::fs::write(&target, original.finish()).unwrap();
+
+            let usb = dir.path().join("usb");
+            let one = usb.join(".PIONEER/rekordbox/exportLibrary.db");
+            std::fs::create_dir_all(one.parent().unwrap()).unwrap();
+            let mut builder = rbl_onelibrary::build::Builder::create(&one).unwrap();
+            for (index, row) in [1_i64, 2].into_iter().enumerate() {
+                let folder = format!("/.PIONEER/USBANLZ/{}", analysis[index]);
+                let files = usb.join(folder.trim_start_matches('/'));
+                std::fs::create_dir_all(&files).unwrap();
+                write_stick(&files, &[stick_cue(0, cues_at[index], None, 0, "")]);
+                builder.add_track(&rbl_onelibrary::build::Track {
+                    content_id: row, master_db_id: i64::try_from(db_id).unwrap(), master_content_id: id.parse().unwrap(),
+                    title: format!("Row {row}"), path: format!("/Contents/{row}.mp3"), analysis_path: format!("{folder}/ANLZ0000.DAT"),
+                    ..Default::default()
+                }).unwrap();
+            }
+            builder.finish("Playlist 1 HFS+", "2026-10-09", 0).unwrap();
+            if let Some(export_id) = owned {
+                rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack {
+                    analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: vec!["DAT".into(), "EXT".into()], audio_hash: 0,
+                    export_id, library_id: id.parse().unwrap(), source, audio: "audio.mp3".into(), anlz_dir: String::new(), size: 0, modified: 0, analysis: 0,
+                    artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
+                }] }.save(&usb).unwrap();
+            }
+            Self { _dir: dir, state, usb, id }
+        }
+
+        fn import(&self) -> ImportReport {
+            let editor = crate::grid::GridEditor::at(self.state.backup_dir());
+            import(&self.state, &editor, &self.usb, true, false, false, false).unwrap()
+        }
+
+        fn memory_cues(&self) -> Vec<i64> {
+            self.state.read_db(|db| {
+                let mut q = db.connection().prepare("SELECT InMsec FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0 ORDER BY InMsec")?;
+                let rows = q.query_map([&self.id], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }).unwrap()
+        }
+    }
+
+    #[test]
+    fn duplicate_rows_import_the_cues_of_the_row_the_manifest_owns() {
+        // Whichever order the rows are visited in, the owned row wins, and
+        // the other stays on the stick. Fresh state each time, so the
+        // map's random seed differs.
+        for owned in [1, 2] {
+            for _ in 0..8 {
+                let rows = DuplicateRows::new(["P000/00000001", "P000/00000002"], [1111, 2222], Some(owned));
+                let first = rows.import();
+                assert_eq!((first.tracks, first.skipped), (1, 1), "one library track is written once; the other row is set aside");
+                assert_eq!(rows.memory_cues(), vec![if owned == 1 { 1111 } else { 2222 }]);
+                assert!(first.warnings.iter().any(|w| w.contains("more than one USB track")), "{:?}", first.warnings);
+                let again = rows.import();
+                assert_eq!((again.tracks, again.unchanged), (0, 1), "a repeat import settles");
+                assert_eq!(rows.memory_cues(), vec![if owned == 1 { 1111 } else { 2222 }]);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_rows_nobody_owns_with_different_analysis_are_left_unimported() {
+        for _ in 0..8 {
+            let rows = DuplicateRows::new(["P000/00000001", "P000/00000002"], [1111, 2222], None);
+            let first = rows.import();
+            assert_eq!((first.tracks, first.skipped), (0, 2), "{:?}", first.warnings);
+            assert!(first.warnings.iter().any(|w| w.contains("more than one USB track")), "{:?}", first.warnings);
+            assert_eq!(rows.memory_cues(), Vec::<i64>::new(), "no guess about which row's cues are right");
+        }
+    }
+
+    #[test]
+    fn duplicate_rows_sharing_one_analysis_import_once() {
+        for _ in 0..8 {
+            let rows = DuplicateRows::new(["P000/00000001", "P000/00000001"], [3333, 3333], None);
+            let first = rows.import();
+            assert_eq!(first.tracks, 1, "{:?}", first.warnings);
+            assert_eq!(rows.memory_cues(), vec![3333]);
+            let again = rows.import();
+            assert_eq!((again.tracks, again.unchanged), (0, 1));
+        }
     }
 
     fn history_import_fixture(dir: &Path) -> (AppState, std::path::PathBuf) {
