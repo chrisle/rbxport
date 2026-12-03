@@ -237,3 +237,87 @@ fn a_stick_whose_files_look_newer_than_this_clock_still_syncs() {
     assert_eq!((again.tracks, again.removed), (2, 1));
     assert!(verify(root).unwrap().is_ok());
 }
+
+/// Every path under `root` with its bytes (None for a directory).
+fn tree_of(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_owned();
+            if path.is_dir() {
+                out.insert(relative, None);
+                walk(root, &path, out);
+            } else {
+                out.insert(relative, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn sync_with_tags(root: &Path, tracks: &[SourceTrack], my_tags: &[rbl_export::SourceMyTag], stages: &mut Vec<&'static str>) -> rbl_export::Result<rbl_export::ExportReport> {
+    let source = SyncSource { db_id: 123, tree: Vec::new(), automatic: false, cloud_db_id: 0 };
+    export_full(root, tracks, &[], my_tags, None, Some(&source), &mut |p| stages.push(p.stage))
+}
+
+fn set_stick_tag(root: &Path, id: i64, name: &str) {
+    let conn = rbl_onelibrary::playlists::open_read_write(&root.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+    conn.execute("INSERT OR REPLACE INTO myTag(myTag_id, sequenceNo, name, attribute, myTag_id_parent) VALUES (?1, 5, ?2, 0, 0)", (id, name)).unwrap();
+}
+
+/// A tag only the stick holds, too long for exportExt.pdb, is refused by a
+/// read of the catalog alone: no lock, no cleanup of a leftover stage, no
+/// progress and no journal settled, whatever else is waiting on the stick.
+#[test]
+fn a_stick_only_overlong_tag_is_refused_before_a_lock_cleanup_or_recovery_and_syncs_once_shortened() {
+    let stick = common::stick();
+    let root = stick.path();
+    let src = tempfile::tempdir().unwrap();
+    let all = tracks(src.path());
+    let mine = [rbl_export::SourceMyTag { id: 1, seq: 1, name: "Mine".into(), attribute: 0, parent: 0 }];
+    sync_with_tags(root, &all[..2], &mine, &mut Vec::new()).unwrap();
+    set_stick_tag(root, 77, &"é".repeat(110));
+    let lock = root.join(".rbxport-write.lock");
+    let _ = std::fs::remove_file(&lock);
+    let stage = root.join(".rbxport-staging-leftover");
+    std::fs::create_dir_all(stage.join("PIONEER")).unwrap();
+    std::fs::write(stage.join("PIONEER/stale.bin"), b"left by a crash").unwrap();
+
+    let refuse = |expect_interrupted: bool| {
+        let before = tree_of(root);
+        let mut stages = Vec::new();
+        let message = match sync_with_tags(root, &all, &mine, &mut stages) {
+            Err(rbl_export::ExportError::Conflict(message)) => message,
+            other => panic!("expected the My Tag refusal, got {other:?}"),
+        };
+        assert!(message.contains("already on the USB") && message.contains("110 UTF-16 units"), "{message}");
+        assert!(message.contains("changed nothing"), "{message}");
+        assert_eq!(message.contains("interrupted sync"), expect_interrupted, "{message}");
+        assert!(stages.is_empty(), "no progress is reported: {stages:?}");
+        assert!(!lock.exists(), "no lock is created");
+        assert!(stage.exists(), "the leftover stage is not cleaned up");
+        assert_eq!(tree_of(root), before, "every path and byte, journal and stage included, is as it was");
+    };
+
+    // No journal.
+    refuse(false);
+
+    // A pending journal whose staged catalog is byte-identical to the stick's.
+    let catalog = "PIONEER/rekordbox/exportLibrary.db";
+    let image = std::fs::read(root.join(catalog)).unwrap();
+    journal(root, serde_json::json!([{"path": catalog, "present": true, "had_target": true, "exact": true}]), &[(catalog, &image)], &[]);
+    refuse(true);
+    assert!(rbl_export::recovery_pending(root), "the journal was not settled");
+
+    // Shortened on the stick, the interrupted publication is settled and the sync goes through.
+    set_stick_tag(root, 77, &"é".repeat(109));
+    std::fs::write(root.join(".rbxport-publication").join(catalog), std::fs::read(root.join(catalog)).unwrap()).unwrap();
+    let mut stages = Vec::new();
+    sync_with_tags(root, &all, &mine, &mut stages).unwrap();
+    assert!(stages.contains(&"recovering"), "{stages:?}");
+    assert!(!rbl_export::recovery_pending(root));
+    assert!(!stage.exists(), "an ordinary sync cleans the leftover stage up");
+    assert!(verify(root).unwrap().is_ok());
+}
