@@ -37,6 +37,11 @@ rbl-audio = { path = "../rbl-audio" }
 rbl-analysis = { path = "../rbl-analysis" }
 rbl-onelibrary = { path = "../rbl-onelibrary" }
 
+# `FSCTL_SET_SPARSE`, which makes the dry run's stand-in files holes on NTFS
+# (`recovery_dry_run`). Already in the lock through rbl-core.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 # `statfs`, for the type of a mounted test volume (`tests/removable_media.rs`).
 # Already in the lock through rbl-core.
 # `statfs` names the filesystem, which says whether macOS keeps AppleDouble
