@@ -88,8 +88,24 @@ pub enum DeckError {
     Device(String),
     #[error("unsupported or unreadable audio: {0}")]
     Decode(String),
-    #[error(transparent)]
+    #[error("{}", io_message(.0))]
     Io(#[from] std::io::Error),
+}
+
+/// What a person sees for a file the deck could not open. An operating
+/// system refusal to read a file reads as "Operation not permitted (os error
+/// 1)" on macOS, which does not say that the system's privacy settings
+/// decide it, or where to change them (#526).
+fn io_message(error: &std::io::Error) -> String {
+    if error.kind() != std::io::ErrorKind::PermissionDenied {
+        return error.to_string();
+    }
+    let advice = if cfg!(target_os = "macos") {
+        "macOS did not let RBXport read this file. Allow RBXport access to its folder or drive in System Settings > Privacy & Security (Files and Folders, or Full Disk Access)."
+    } else {
+        "The system did not let RBXport read this file. Check the file's permissions and any access settings for its folder or drive."
+    };
+    format!("{advice} ({error})")
 }
 
 pub type Result<T> = std::result::Result<T, DeckError>;
@@ -1225,5 +1241,39 @@ mod master_tests {
         master.report(0.7, 0.7);
         assert_eq!(master.peaks(), (0.7, 0.7));
         assert_eq!(master.peaks(), (0.0, 0.0), "silence since the last read");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod deck_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_read_names_where_to_allow_it_and_keeps_the_system_error() {
+        let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = DeckError::from(refused).to_string();
+        assert!(text.contains("Allow RBXport") || text.contains("Check the file's permissions"), "{text}");
+        assert!(text.contains("permission denied"), "the system's own wording stays: {text}");
+    }
+
+    #[test]
+    fn other_io_errors_keep_their_own_message() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(DeckError::from(missing).to_string(), std::io::Error::from(std::io::ErrorKind::NotFound).to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_reports_the_guidance_when_the_deck_opens_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.wav");
+        std::fs::write(&path, b"RIFF").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() { return; } // running as root
+        let error = decode::Streamer::open(&path, 44_100).err().unwrap();
+        assert!(matches!(&error, DeckError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        assert!(error.to_string().contains("RBXport"), "{error}");
     }
 }
