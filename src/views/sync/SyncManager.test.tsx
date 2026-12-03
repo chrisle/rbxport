@@ -1387,6 +1387,18 @@ it("keeps devices and conversion progress visible while a stick's library read w
   expect(host.querySelector('[aria-label="USB C library"]')?.textContent).toContain("Converted playlist");
 });
 
+it("says why a listed drive the OS refuses RBXport looks empty and cannot be read (#803)", async () => {
+  const refused = { ...stick("USB C"), accessDenied: true };
+  listDevices.mockResolvedValue([...DEVICES, refused]);
+  act(() => { devicesChanged?.(); });
+  await settle();
+  expect(box("USB C")).not.toBeNull();
+  const alert = [...host.querySelectorAll('[role="alert"]')].find(node => node.textContent?.includes("Removable Volumes"));
+  expect(alert?.textContent).toContain("was not allowed to open this drive");
+  // Only the refused drive carries it.
+  expect(host.textContent?.match(/Removable Volumes/g)).toHaveLength(1);
+});
+
 it("connection changes refresh only the device list; SYNC never imports (#199)", async () => {
   expect(importUsb).not.toHaveBeenCalled();
   listDevices.mockResolvedValueOnce([...DEVICES, stick("USB C")]);

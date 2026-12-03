@@ -117,3 +117,40 @@ fn a_stick_being_written_is_reported_busy_without_waiting_for_the_export() {
     drop(writing);
     assert!(matches!(rbl_devices::inspect_now(stick.path()), rbl_devices::Inspection::Found(_)));
 }
+
+/// The drive is listed from what the OS already knows, which needs no
+/// permission. A drive the OS then refuses this app (macOS's Removable
+/// Volumes permission, or a root the account cannot open) must not read as a
+/// stick with no export on it (#803).
+#[cfg(unix)]
+#[test]
+fn a_volume_the_os_refuses_is_reported_denied_rather_than_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = tempfile::tempdir().unwrap();
+    let stick = tempfile::tempdir().unwrap();
+    let tracks = vec![track(src.path(), 1, "One")];
+    let playlists = vec![SourcePlaylist { name: "Set".into(), track_indices: vec![0], ..Default::default() }];
+    export(stick.path(), &tracks, &playlists).unwrap();
+    assert!(!rbl_devices::access_denied(stick.path()));
+
+    std::fs::set_permissions(stick.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = std::fs::read_dir(stick.path()).is_err();
+    let (now, plain, denied) = (rbl_devices::inspect_now(stick.path()), rbl_devices::inspect(stick.path()), rbl_devices::access_denied(stick.path()));
+    std::fs::set_permissions(stick.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !refused {
+        // Running as root: the OS grants everything, so there is no refusal to report.
+        return;
+    }
+    assert!(denied);
+    assert_eq!(now, rbl_devices::Inspection::AccessDenied);
+    assert_eq!(plain, None);
+    // Permission restored: the export it holds is read again.
+    assert!(matches!(rbl_devices::inspect_now(stick.path()), rbl_devices::Inspection::Found(_)));
+}
+
+#[test]
+fn a_missing_volume_is_not_a_denied_one() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!rbl_devices::access_denied(&dir.path().join("unplugged")));
+    assert_eq!(rbl_devices::inspect_now(&dir.path().join("unplugged")), rbl_devices::Inspection::Empty);
+}

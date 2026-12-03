@@ -1436,6 +1436,11 @@ export interface Device {
   export: DeviceExport | null;
   /** An export is writing to it, so what it holds could not be read. */
   busy?: boolean;
+  /**
+   * The OS lists the drive but refuses this app its contents (on macOS, the
+   * Removable Volumes permission), so it only looks empty.
+   */
+  accessDenied?: boolean;
 }
 
 /** One of the two libraries a stick can hold: `export.pdb` or `exportLibrary.db`. */
