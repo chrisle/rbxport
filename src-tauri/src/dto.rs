@@ -444,6 +444,9 @@ pub struct DeviceDto {
     pub export: Option<DeviceExportDto>,
     /// An export is writing to it, so what it holds could not be read.
     pub busy: bool,
+    /// The operating system refuses this app the drive's contents (on macOS,
+    /// the Removable Volumes permission), so it only looks empty (#803).
+    pub access_denied: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -1183,6 +1183,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                     {adding === 0 && freeing > 0 ? <span>{t("Frees {size}", { size: formatSpace(freeing) })}</span> : null}
                     <span>{free}</span>
                   </div>
+                  {device.accessDenied ? <p className={styles.exportError} role="alert">
+                    RBXport was not allowed to open this drive. On a Mac, allow RBXport to use Removable Volumes in System Settings &gt; Privacy &amp; Security &gt; Files &amp; Folders (or Full Disk Access); otherwise check that your account can read and write it. Then click Refresh.
+                  </p> : null}
                   {calculating || estimate ? <p className={styles.estimate} aria-live="polite">
                     {calculating ? t("Calculating space…") : estimate?.error || (estimate && <>
                       {estimate.unknownSize ? t("Space estimate is incomplete") : t("{space} left after sync", { space: spaceAfterSync })}

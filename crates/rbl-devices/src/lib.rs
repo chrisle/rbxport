@@ -218,7 +218,7 @@ fn is_drive_root(text: &str) -> bool {
 pub fn inspect(mount_point: &Path) -> Option<DeviceExport> {
     match inspect_now(mount_point) {
         Inspection::Found(found) => Some(found),
-        Inspection::Empty | Inspection::Busy => None,
+        Inspection::Empty | Inspection::Busy | Inspection::AccessDenied => None,
     }
 }
 
@@ -230,6 +230,33 @@ pub enum Inspection {
     Found(DeviceExport),
     /// An export is writing to it, so its contents are not readable yet.
     Busy,
+    /// The operating system refuses this app the volume's contents: on macOS
+    /// the Removable Volumes privacy permission was declined, elsewhere the
+    /// account cannot open it. Nothing on it can be read or written, so it
+    /// must not be reported as a stick holding no export (#803).
+    AccessDenied,
+}
+
+/// Whether the operating system refuses this app the contents of the volume at
+/// `mount_point`. The volume is listed from what the OS already knows, which
+/// needs no permission, so a drive the user declined access to is still
+/// listed and looks empty unless this is asked. Only a refusal to open the
+/// root counts; a volume that is missing or fails for any other reason is not
+/// "denied".
+#[must_use]
+pub fn access_denied(mount_point: &Path) -> bool {
+    matches!(std::fs::read_dir(mount_point), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// What to tell the user when [`access_denied`] is true: what refused, and
+/// where that is changed.
+#[must_use]
+pub const fn access_denied_message() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS did not let RBXport open this drive. In System Settings > Privacy & Security > Files & Folders (or Full Disk Access), allow RBXport to use Removable Volumes, then click Refresh."
+    } else {
+        "RBXport was not allowed to open this drive. Check that your account can read and write it, then click Refresh."
+    }
 }
 
 /// [`inspect`] that never waits on a writer. An export holds the stick's
@@ -238,6 +265,7 @@ pub enum Inspection {
 /// ended (#798).
 #[must_use]
 pub fn inspect_now(mount_point: &Path) -> Inspection {
+    if access_denied(mount_point) { return Inspection::AccessDenied; }
     // Discovery is read-only. Recover pending publications only during an explicit operation.
     let _lease = match rbl_core::durable::try_read_lease(mount_point) {
         Ok(lease) => lease,

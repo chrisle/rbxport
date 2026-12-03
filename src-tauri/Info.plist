@@ -7,6 +7,10 @@
   <key>NSNetworkVolumesUsageDescription</key>
   <string>rbxport needs access to network volumes to read music files in your rekordbox library.</string>
 
+  <!-- Explain the system prompt shown the first time a USB drive or external SSD is opened to sync it. -->
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>rbxport needs access to removable drives to sync your rekordbox library to a USB stick or external SSD.</string>
+
   <!-- Turn on Cocoa Scripting and point it at the bundled dictionary. -->
   <key>NSAppleScriptEnabled</key>
   <true/>
