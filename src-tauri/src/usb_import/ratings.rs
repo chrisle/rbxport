@@ -99,25 +99,37 @@ pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> 
 }
 
 /// Puts back the stars `apply` replaced, on each track that still holds the
-/// stars `apply` wrote. A track rated since is left as its owner set it.
+/// stars `apply` wrote. A track rated since is left as its owner set it, and a
+/// track deleted or purged since is skipped: it changed after the import too.
+/// One track that cannot be read or written never stops the others; every such
+/// failure is collected and named in the returned error.
 /// Call it while the import still holds the edit gate, so no edit lands
 /// between the check and the write.
 pub(super) fn restore(state: &AppState, written: &[Replaced]) -> AppResult<()> {
+    use rusqlite::OptionalExtension;
     if written.is_empty() { return Ok(()); }
-    let step = |e: &dyn std::fmt::Display| err(format!("Could not put back the ratings of the imported tracks: {e}"));
+    let mut failed = Vec::new();
     let mut back = Vec::new();
     for rating in written {
         let current = state.read_db(|db| Ok(db.connection().query_row(
-            "SELECT COALESCE(Rating,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [&rating.id], |row| row.get::<_, u32>(0))?))
-            .map_err(|e| step(&format!("track {}: {e}", rating.id)))?;
-        if current == u32::from(rating.written) { back.push((rating.id.clone(), rating.previous)); }
-        else { tracing::info!(track = %rating.id, "kept a rating changed since the failed USB import wrote it"); }
+            "SELECT COALESCE(Rating,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [&rating.id], |row| row.get::<_, u32>(0)).optional()?));
+        match current {
+            Ok(Some(current)) if current == u32::from(rating.written) => back.push((rating.id.clone(), rating.previous)),
+            Ok(Some(_)) => tracing::info!(track = %rating.id, "kept a rating changed since the failed USB import wrote it"),
+            Ok(None) => tracing::info!(track = %rating.id, "skipped a track deleted since the failed USB import rated it"),
+            Err(e) => failed.push(format!("track {}: {}", rating.id, write_error(e).message)),
+        }
     }
-    if back.is_empty() { return Ok(()); }
-    state.write(|writer| writer.set_ratings(&back)).map_err(|e| {
-        let tracks: Vec<_> = back.iter().map(|(id, _)| id.as_str()).collect();
-        step(&format!("tracks {}: {}", tracks.join(", "), write_error(e).message))
-    })
+    if !back.is_empty() && state.write(|writer| writer.set_ratings(&back)).is_err() {
+        // The batch is one transaction; retry each track so one bad row cannot hold back the rest.
+        for (id, previous) in &back {
+            if let Err(e) = state.write(|writer| writer.set_ratings(&[(id.clone(), *previous)])) {
+                failed.push(format!("track {id}: {}", write_error(e).message));
+            }
+        }
+    }
+    if failed.is_empty() { return Ok(()); }
+    Err(err(format!("Could not put back the ratings of the imported tracks: {}", failed.join("; "))))
 }
 
 #[cfg(test)]

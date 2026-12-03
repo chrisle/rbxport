@@ -444,6 +444,55 @@ fn a_rollback_that_fails_names_each_step_that_failed_and_still_runs_the_rest() {
     assert!(!fixture.stash().join("MYSETTING2.DAT").exists(), "a failed step does not stop the others");
 }
 
+impl Fixture {
+    /// Device edits that replace the library's stars on all three tracks.
+    fn device_edits_all(&self) {
+        self.one("UPDATE content SET rating=5 WHERE content_id IN (1,2,3)");
+        for id in 1..=3 { self.legacy(id, 5); }
+    }
+}
+
+/// Runs `sql` on the library from a second connection when the rollback starts.
+fn change_library_before_rollback(sql: String) {
+    before_rollback(move |state| {
+        let db = rbl_db::Library::open(state.location().unwrap(), rbl_db::OpenMode::ReadWrite).unwrap();
+        db.connection().execute_batch(&sql).unwrap();
+    });
+}
+
+#[test]
+fn a_track_deleted_or_purged_before_the_rollback_does_not_stop_the_other_ratings_coming_back() {
+    let middle = rbl_db::fixture::track_id(1);
+    for sql in [
+        format!("UPDATE djmdContent SET rb_local_deleted=1 WHERE ID='{middle}'"),
+        format!("PRAGMA foreign_keys=OFF; DELETE FROM djmdContent WHERE ID='{middle}'"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.device_edits_all();
+        change_library_before_rollback(sql.clone());
+        // The rollback skips the missing track, restores the rest, and reports no failure.
+        let error = fixture.fail_after_writing(false);
+        assert!(rolled_back());
+        assert!(!error.message.contains("could not be put back"), "{sql}: {}", error.message);
+        assert_eq!((fixture.desktop(0).0, fixture.desktop(2).0), (2, 2), "{sql}");
+    }
+}
+
+#[test]
+fn an_unreadable_track_is_named_and_the_other_ratings_still_come_back() {
+    let fixture = Fixture::new();
+    fixture.device_edits_all();
+    let broken = rbl_db::fixture::track_id(1);
+    // A rating no read can turn into stars: an unexpected per-track error.
+    change_library_before_rollback(format!("UPDATE djmdContent SET Rating='not stars' WHERE ID='{broken}'"));
+    let error = fixture.fail_after_writing(false);
+    assert!(rolled_back());
+    assert!(error.message.contains("ratings of the imported tracks"), "{}", error.message);
+    assert!(error.message.contains(&broken), "{}", error.message);
+    assert!(!error.message.contains(&rbl_db::fixture::track_id(0)), "{}", error.message);
+    assert_eq!((fixture.desktop(0).0, fixture.desktop(2).0), (2, 2));
+}
+
 #[test]
 fn a_successful_import_still_stores_ratings_and_every_settings_file() {
     let fixture = Fixture::new();
