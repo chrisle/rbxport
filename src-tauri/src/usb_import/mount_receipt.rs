@@ -538,28 +538,41 @@ fn earlier_mount_import(writer: &Writer, name: &str, tracks: &[Option<String>]) 
     let prefix = format!("{name} (USB ");
     let mut result = EarlierImport::None;
     for (id, earlier_name, deleted) in earlier {
-        // A removed history keeps its rows, soft-deleted; a live one's
-        // removed plays no longer belong to it.
+        // Ordered rows with their removal flag. A removed history keeps its
+        // rows, soft-deleted. A live one may have had plays removed after the
+        // import, so it is judged both by its live rows and by its full row
+        // set: either may be what the stick's session matched.
         let mut plays = conn.prepare(
-            "SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND (?2 OR rb_local_deleted=0) ORDER BY TrackNo",
+            "SELECT ContentID, rb_local_deleted FROM djmdSongHistory WHERE HistoryID=?1 ORDER BY TrackNo",
         )?;
-        let rows = plays.query_map(rusqlite::params![id, deleted], |row| row.get::<_, String>(0))?
+        let all = plays
+            .query_map([&id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
-            continue;
+        let full: Vec<String> = all.iter().map(|(content, _)| content.clone()).collect();
+        let mut candidates = vec![full];
+        if !deleted {
+            let live: Vec<String> = all.into_iter().filter(|(_, removed)| !removed).map(|(content, _)| content).collect();
+            if live.len() != candidates[0].len() {
+                candidates.push(live);
+            }
         }
-        // A play this library cannot match yet fits any earlier row.
-        let fits = |left: &[String], right: &[Option<String>]| {
-            left.len() <= right.len() && left.iter().zip(right).all(|(a, b)| b.as_ref().is_none_or(|b| a == b))
-        };
-        if rows.len() == tracks.len() && fits(&rows, tracks) {
-            return Ok(EarlierImport::SameRows);
-        }
-        let shorter = rows.len() < tracks.len() && fits(&rows, tracks);
-        let longer = tracks.len() < rows.len()
-            && tracks.iter().zip(&rows).all(|(b, a)| b.as_ref().is_none_or(|b| a == b));
-        if earlier_name.starts_with(&prefix) && (shorter || longer) {
-            result = EarlierImport::Overlaps;
+        for rows in candidates {
+            if rows.is_empty() {
+                continue;
+            }
+            // A play this library cannot match yet fits any earlier row.
+            let fits = |left: &[String], right: &[Option<String>]| {
+                left.len() <= right.len() && left.iter().zip(right).all(|(a, b)| b.as_ref().is_none_or(|b| a == b))
+            };
+            if rows.len() == tracks.len() && fits(&rows, tracks) {
+                return Ok(EarlierImport::SameRows);
+            }
+            let shorter = rows.len() < tracks.len() && fits(&rows, tracks);
+            let longer = tracks.len() < rows.len()
+                && tracks.iter().zip(&rows).all(|(b, a)| b.as_ref().is_none_or(|b| a == b));
+            if earlier_name.starts_with(&prefix) && (shorter || longer) {
+                result = EarlierImport::Overlaps;
+            }
         }
     }
     Ok(result)
