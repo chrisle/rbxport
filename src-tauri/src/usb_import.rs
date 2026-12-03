@@ -15,7 +15,6 @@ fn err(e: impl std::fmt::Display) -> AppError {
 // ANLZ is rendered in memory by the parser and the journal. Refuse a single
 // oversized file before reading it, so staging also has a per-track bound.
 const MAX_IMPORT_ANLZ_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_IMPORT_STAGE_BYTES: u64 = 512 * 1024 * 1024;
 const STAGE_PREFIX: &str = "usb-import-v1-";
 const STAGE_MARKER: &str = "owner.lock";
 const STAGE_MARKER_CONTENT: &str = "rbxport usb import stage v1";
@@ -29,13 +28,6 @@ fn marker_has_owner_content(marker: &mut std::fs::File) -> std::io::Result<bool>
     let mut bytes = Vec::new();
     marker.by_ref().take(STAGE_MARKER_CONTENT.len() as u64 + 1).read_to_end(&mut bytes)?;
     Ok(bytes == STAGE_MARKER_CONTENT.as_bytes())
-}
-
-fn stage_budget_add(used: &mut u64, bytes: usize, limit: u64) -> AppResult<()> {
-    *used = used.checked_add(u64::try_from(bytes).map_err(err)?)
-        .filter(|total| *total <= limit)
-        .ok_or_else(|| err("USB import staging exceeds the 512 MiB aggregate limit"))?;
-    Ok(())
 }
 
 /// Removes one abandoned staging directory. Another import can finish and
@@ -202,7 +194,7 @@ pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Stat
     if !rbl_devices::list().iter().any(|d| d.mount_point == Path::new(&path)) { return Err(err("Device is no longer connected")); }
     let editor = Arc::clone(&app.state::<Arc<crate::grid::GridEditor>>());
     let log_path = path.clone();
-    let result = blocking("import_usb", move || import_reserved(&worker, &editor, Path::new(&path), &volume, cues, history, settings, ratings, MAX_IMPORT_STAGE_BYTES, rbl_devices::persistent_volume_id)).await;
+    let result = blocking("import_usb", move || import_reserved(&worker, &editor, Path::new(&path), &volume, cues, history, settings, ratings, rbl_devices::persistent_volume_id)).await;
     match result {
         Ok(result) => {
             if result.tracks > 0 || result.histories > 0 || result.ratings > 0 {
@@ -231,28 +223,22 @@ pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Stat
 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool) -> AppResult<ImportReport> {
-    import_with_stage_budget(state, editor, root, cues, history, settings, ratings, MAX_IMPORT_STAGE_BYTES)
+    import_with_volume_probe(state, editor, root, cues, history, settings, ratings, rbl_devices::persistent_volume_id)
 }
 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
-#[allow(clippy::too_many_arguments, reason = "the stage limit allows disposable budget regression tests")]
-fn import_with_stage_budget(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64) -> AppResult<ImportReport> {
-    import_with_volume_probe(state, editor, root, cues, history, settings, ratings, stage_limit, rbl_devices::persistent_volume_id)
-}
-
-#[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
-#[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
-fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
+#[allow(clippy::too_many_arguments, reason = "regression fixtures inject volume identity")]
+fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
     let volume = rbl_core::durable::VolumeIdentity::capture(root).map_err(err)?;
-    import_reserved(state, editor, root, &volume, cues, history, settings, ratings, stage_limit, volume_probe)
+    import_reserved(state, editor, root, &volume, cues, history, settings, ratings, volume_probe)
 }
 
 /// The import of the stick `volume` captured. Its recovery, and the history
 /// check after it, refuse a `root` that vanished or now names another disk.
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
-#[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
-fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
-    import_steps(state, editor, root, volume, cues, history, settings, ratings, stage_limit, volume_probe)
+#[allow(clippy::too_many_arguments, reason = "regression fixtures inject volume identity")]
+fn import_reserved(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
+    import_steps(state, editor, root, volume, cues, history, settings, ratings, volume_probe)
 }
 
 /// What a failed import puts back: the ratings it replaced and the stored
@@ -371,9 +357,9 @@ fn store_settings(destination: &Path, files: &[(&'static str, Vec<u8>)], undo: &
 }
 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
-#[allow(clippy::too_many_arguments, reason = "regression fixtures inject stage limits and volume identity")]
+#[allow(clippy::too_many_arguments, reason = "regression fixtures inject volume identity")]
 #[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
-fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
+fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, volume: &rbl_core::durable::VolumeIdentity, cues: bool, history: bool, settings: bool, ratings: bool, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
     // The stick first, the library after: an import waiting here for an
     // export to finish writing the stick must not hold the library's edit
     // gate, or every analysis and the next sync's preparation wait behind
@@ -396,7 +382,7 @@ fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path,
     // A failed import puts back its ratings and settings here, before the
     // guards above drop, so no edit can slip between the check and the write (#1233).
     let mut undo = Undo::default();
-    let result = import_locked(state, editor, root, &export, cues, history, settings, ratings, stage_limit, volume_probe, history_only, history_root, &mut undo);
+    let result = import_locked(state, editor, root, &export, cues, history, settings, ratings, volume_probe, history_only, history_root, &mut undo);
     result.map_err(|error| roll_back(state, &mut undo, error))
 }
 
@@ -404,7 +390,7 @@ fn import_steps(state: &AppState, editor: &crate::grid::GridEditor, root: &Path,
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 #[allow(clippy::too_many_arguments, reason = "continues import_steps under its guards")]
 #[allow(clippy::too_many_lines, reason = "the existing import sequence keeps its preflight and journal together")]
-fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, export: &Path, cues: bool, history: bool, settings: bool, ratings: bool, stage_limit: u64, volume_probe: fn(&Path) -> Option<String>, history_only: bool, history_root: Option<&rbl_core::durable::VolumeIdentity>, undo: &mut Undo) -> AppResult<ImportReport> {
+fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, export: &Path, cues: bool, history: bool, settings: bool, ratings: bool, volume_probe: fn(&Path) -> Option<String>, history_only: bool, history_root: Option<&rbl_core::durable::VolumeIdentity>, undo: &mut Undo) -> AppResult<ImportReport> {
     let mut report = ImportReport::default();
     let location = state.location()?;
     crate::file_journal::recover(state.backup_dir(), &location)?;
@@ -456,7 +442,6 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         std::fs::write(&marker_path, STAGE_MARKER_CONTENT).map_err(err)?;
         let marker = std::fs::OpenOptions::new().read(true).write(true).open(&marker_path).map_err(err)?;
         fs2::FileExt::lock_exclusive(&marker).map_err(err)?;
-        let mut staged_bytes = 0;
         let mut prepared = Vec::new();
         let mut grid_only_tracks = 0usize;
         let mut grid_images = HashMap::new();
@@ -656,11 +641,9 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
             } else {
                 let cue_path = staging.path().join(format!("{slot}.cues"));
                 let cue_bytes = source_cues.to_bytes();
-                stage_budget_add(&mut staged_bytes, cue_bytes.len(), stage_limit)?;
                 std::fs::write(&cue_path, cue_bytes).map_err(err)?;
                 ImportPayload::Cues(cue_path)
             };
-            for (_, bytes) in &files { stage_budget_add(&mut staged_bytes, bytes.len(), stage_limit)?; }
             let mut staged_files = Vec::new();
             for (index, (target, bytes)) in files.into_iter().enumerate() {
                 let staged = staging.path().join(format!("{slot}.{index}"));
@@ -1284,90 +1267,51 @@ mod tests {
             assert!(!marker_has_owner_content(&mut held).unwrap(), "{bad:?}");
         }
     }
+    /// The staged analysis files live on disk, so only each file (64 MiB) and
+    /// each applied batch (32 MiB) are bounded in memory. A library whose
+    /// changed analysis files add up to more than 512 MiB must still import
+    /// whole; the old aggregate cap refused it as "over 512 MiB" (#1214).
+    /// Verified: 5 tracks, 560 MiB staged, all imported with kept bytes intact.
     #[test]
-    fn aggregate_stage_limit_prevents_any_track_commit_and_cleans_up() {
-        let mut used = 0;
-        stage_budget_add(&mut used, 400, 1000).unwrap();
-        stage_budget_add(&mut used, 400, 1000).unwrap();
-        assert!(stage_budget_add(&mut used, 201, 1000).is_err());
-        assert_eq!(used, 800);
+    #[ignore = "writes about 2 GiB and takes minutes in a debug build; run with --ignored"]
+    fn staged_analysis_beyond_512_mib_in_total_still_imports_every_track() {
+        const SECTION_BYTES: usize = 56 << 20;
+        const TRACKS: usize = 5;
+        assert!(SECTION_BYTES < MAX_IMPORT_ANLZ_BYTES as usize);
         let dir = tempfile::tempdir().unwrap();
         let (state, location, usb, _) = library_and_stick(dir.path());
-        let ids = [rbl_db::fixture::track_id(0), rbl_db::fixture::track_id(1)];
         let mut targets = Vec::new();
-        for id in &ids {
-            let relative = state.write(|w| w.analysis_data_path_for(id)).unwrap();
-            state.write(|w| w.register_analysis(id, &rbl_db::write::AnalysisRegistration {
+        for index in 0..TRACKS {
+            let id = rbl_db::fixture::track_id(index);
+            let relative = state.write(|w| w.analysis_data_path_for(&id)).unwrap();
+            state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
                 bpm_x100: 12000, key: None, analysis_data_path: &relative,
             })).unwrap();
             let target = rbl_anlz::resolve(&location.share_root, &relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            let mut dat = rbl_anlz::write::AnlzBuilder::new();
-            dat.path("/original.mp3").cue_lists(false);
-            std::fs::write(&target, dat.finish()).unwrap();
-            let mut ext = rbl_anlz::write::AnlzBuilder::new();
-            ext.path("/original.mp3").cue_lists(true);
-            std::fs::write(target.with_extension("EXT"), ext.finish()).unwrap();
+            // Local DAT and EXT each carry a section the import keeps, so each
+            // track stages about 2 * SECTION_BYTES.
+            for (path, extended) in [(target.clone(), false), (target.with_extension("EXT"), true)] {
+                let mut anlz = rbl_anlz::write::AnlzBuilder::new();
+                anlz.path("/original.mp3").cue_lists(extended)
+                    .raw(rbl_core::FourCc::new(b"PXXX"), Vec::new(), vec![index as u8 + 1; SECTION_BYTES]);
+                std::fs::write(path, anlz.finish()).unwrap();
+            }
             targets.push(target);
         }
-        let before = targets.iter().map(|target| (std::fs::read(target).unwrap(), std::fs::read(target.with_extension("EXT")).unwrap())).collect::<Vec<_>>();
-        let snapshot = || ids.iter().map(|id| state.read_db(|db| {
-            let track = db.connection().query_row("SELECT BPM, AnalysisUpdated, rb_local_usn FROM djmdContent WHERE ID=?1", [id],
-                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?)))?;
-            let mut q = db.connection().prepare("SELECT InMsec, OutMsec, Kind, ColorTableIndex, Comment FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0 ORDER BY InMsec")?;
-            let cues = q.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((track, cues))
-        }).unwrap()).collect::<Vec<_>>();
-        let before_db = snapshot();
-        // The first track's complete staged payload is the boundary: it must
-        // fit, while the next track must cross the aggregate limit.
-        let first_stick = usb.join("PIONEER/USBANLZ/P000/00000001/ANLZ0000.DAT");
-        let source_dat = rbl_anlz::Anlz::read(&first_stick).unwrap();
-        let source_ext = rbl_anlz::Anlz::read(&first_stick.with_extension("EXT")).unwrap();
-        let mut first_stage_bytes = source_ext.to_bytes().len();
-        for extension in ["DAT", "EXT"] {
-            let mut dest = rbl_anlz::Anlz::read(&targets[0].with_extension(extension)).unwrap();
-            let src = if extension == "DAT" { &source_dat } else { &source_ext };
-            dest.sections.retain(|s| !s.is_cue_list());
-            dest.sections.extend(src.sections.iter().filter(|s| s.is_cue_list()).cloned());
-            if extension == "DAT" {
-                dest.sections.retain(|s| s.as_beat_grid().is_none());
-                if let Some(grid) = source_dat.section(b"PQTZ") { dest.sections.push(grid.clone()); }
-            }
-            first_stage_bytes += if extension == "EXT" {
-                dest.with_extended_grid_cleared().unwrap_or_else(|| dest.to_bytes()).len()
-            } else { dest.to_bytes().len() };
-        }
-        assert!(first_stage_bytes > 1);
-        // A fresh fixture with only the first track eligible must import at
-        // this exact limit. Otherwise the two-track error below could come
-        // from rejecting the first track before the second is considered.
-        let single_dir = tempfile::tempdir().unwrap();
-        let (single_state, single_location, single_usb, _) = library_and_stick(single_dir.path());
-        let first_id = &ids[0];
-        let relative = single_state.write(|w| w.analysis_data_path_for(first_id)).unwrap();
-        single_state.write(|w| w.register_analysis(first_id, &rbl_db::write::AnalysisRegistration {
-            bpm_x100: 12000, key: None, analysis_data_path: &relative,
-        })).unwrap();
-        let single_target = rbl_anlz::resolve(&single_location.share_root, &relative);
-        std::fs::create_dir_all(single_target.parent().unwrap()).unwrap();
-        let mut dat = rbl_anlz::write::AnlzBuilder::new();
-        dat.path("/original.mp3").cue_lists(false);
-        std::fs::write(&single_target, dat.finish()).unwrap();
-        let mut ext = rbl_anlz::write::AnlzBuilder::new();
-        ext.path("/original.mp3").cue_lists(true);
-        std::fs::write(single_target.with_extension("EXT"), ext.finish()).unwrap();
-        let single_editor = crate::grid::GridEditor::at(single_state.backup_dir());
-        let admitted = import_with_stage_budget(&single_state, &single_editor, &single_usb, true, false, false, false, first_stage_bytes as u64).unwrap();
-        assert_eq!(admitted.tracks, 1, "the first staged track must fit the exact aggregate limit");
-        assert_eq!(admitted.changed, vec![first_id.clone()]);
-
+        let local_total: u64 = targets.iter().map(|t| std::fs::metadata(t).unwrap().len() + std::fs::metadata(t.with_extension("EXT")).unwrap().len()).sum();
+        assert!(local_total > 512 << 20, "fixture must stage more than the old 512 MiB cap: {local_total}");
         let editor = crate::grid::GridEditor::at(state.backup_dir());
-        let error = import_with_stage_budget(&state, &editor, &usb, true, false, false, false, first_stage_bytes as u64).unwrap_err().to_string();
-        assert!(error.contains("aggregate limit"), "{error}");
-        assert_eq!(targets.iter().map(|target| (std::fs::read(target).unwrap(), std::fs::read(target.with_extension("EXT")).unwrap())).collect::<Vec<_>>(), before);
-        assert_eq!(snapshot(), before_db, "aggregate preflight changed local cues or track metadata");
+        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!(report.tracks, TRACKS);
+        for (index, target) in targets.iter().enumerate() {
+            for path in [target.clone(), target.with_extension("EXT")] {
+                let anlz = rbl_anlz::Anlz::read(&path).unwrap();
+                let kept = anlz.sections.iter().find(|s| s.tag.0 == *b"PXXX").expect("kept section");
+                assert!(kept.payload.len() == SECTION_BYTES && kept.payload.iter().all(|b| *b == index as u8 + 1), "{path:?} lost bytes");
+                assert!(anlz.sections.iter().any(|s| s.is_cue_list()), "{path:?} took no USB cues");
+            }
+        }
         assert!(!std::fs::read_dir(state.backup_dir()).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(STAGE_PREFIX)));
     }
     #[test]
@@ -2206,7 +2150,7 @@ mod tests {
         let initial_counts = play_counts();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
-            MAX_IMPORT_STAGE_BYTES, |_| None).unwrap();
+            |_| None).unwrap();
 
         let report = run();
         assert_eq!((report.histories, report.uncounted_history_plays, report.skipped), (4, 4, 0));
@@ -2224,7 +2168,7 @@ mod tests {
     fn stock_run<'a>(state: &'a AppState, usb: &'a Path) -> impl Fn() -> ImportReport + 'a {
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         move || import_with_volume_probe(state, &editor, usb, false, true, false, false,
-            MAX_IMPORT_STAGE_BYTES, |_| Some("stock fixture volume".to_owned())).unwrap()
+            |_| Some("stock fixture volume".to_owned())).unwrap()
     }
 
     fn collection_play_counts(state: &AppState) -> Vec<i64> {
@@ -2393,7 +2337,7 @@ mod tests {
         let initial_middle_count = play_count(&middle);
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
-            MAX_IMPORT_STAGE_BYTES, |_| Some("host fixture volume".to_owned())).unwrap();
+            |_| Some("host fixture volume".to_owned())).unwrap();
         let partial = run();
         assert_eq!((partial.histories, partial.skipped, partial.warnings.len()), (2, 1, 1));
         let initial = imported_history_rows(&state, "Partial");
@@ -2507,7 +2451,7 @@ mod tests {
         make_b_available(false);
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
-            MAX_IMPORT_STAGE_BYTES, |_| Some("host fixture volume".to_owned())).unwrap();
+            |_| Some("host fixture volume".to_owned())).unwrap();
         let report = run();
         assert_eq!((report.histories, report.skipped), (2, 1), "{:?}", report.warnings);
         let before = imported_history_rows(&state, "Sparse");
@@ -2595,7 +2539,7 @@ mod tests {
         }).unwrap();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let report = import_with_volume_probe(&state, &editor, &usb, false, true, false, false,
-            MAX_IMPORT_STAGE_BYTES, |_| Some("same verified host volume".to_owned())).unwrap();
+            |_| Some("same verified host volume".to_owned())).unwrap();
         // The earlier build's deleted import has no receipt, but its ordered
         // plays match this session (the unmatched play fits any), so it is
         // not brought back or counted; only the unmatched play is reported.
@@ -2655,7 +2599,7 @@ mod tests {
             let before = snapshot();
             let editor = crate::grid::GridEditor::at(state.backup_dir());
             let probe: fn(&Path) -> Option<String> = if volume == "v" { |_| Some("v".to_owned()) } else { |_| Some("other".to_owned()) };
-            let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false, MAX_IMPORT_STAGE_BYTES, probe).unwrap();
+            let run = || import_with_volume_probe(&state, &editor, &usb, false, true, false, false, probe).unwrap();
             let first = run();
             assert_eq!(first.histories, expected, "case {index}: {:?}", first.warnings);
             let after = snapshot();
@@ -3651,7 +3595,7 @@ mod tests {
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         crate::test_stick::refuses_a_replaced_mount_and_recovers_the_reserved_one(true, &|usb, volume| {
             // `settings` writes nothing else to the stick, so its tree is the evidence.
-            match import_reserved(&state, &editor, usb, volume, false, false, true, false, MAX_IMPORT_STAGE_BYTES, rbl_devices::persistent_volume_id) {
+            match import_reserved(&state, &editor, usb, volume, false, false, true, false, rbl_devices::persistent_volume_id) {
                 Err(error) if error.message.contains("Could not recover an interrupted export") => Err(error.message),
                 // Recovery passed; the library-less state refuses later.
                 _ => Ok(()),
@@ -4235,7 +4179,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_dat_grid_only_honors_lock_and_exact_stage_budget() {
+    fn legacy_dat_grid_only_honors_lock() {
         let dir = tempfile::tempdir().unwrap();
         let (state, _location, usb, local, _source) = legacy_grid_control_fixture(dir.path());
         let id = rbl_db::fixture::track_id(0);
@@ -4246,11 +4190,7 @@ mod tests {
         assert_eq!(import(&state, &editor, &usb, true, false, false, false).unwrap().tracks, 0);
         assert_eq!(std::fs::read(&local).unwrap(), before);
         state.write(|w| w.set_analysis_lock(&id, false)).unwrap();
-        assert!(import_with_stage_budget(&state, &editor, &usb, true, false, false, false, 0).is_err());
-        assert_eq!(std::fs::read(&local).unwrap(), before);
-        assert_eq!(state.write(|w| w.cue_rows(&id)).unwrap(), cues);
-        // No cue input or unchanged EXT is charged or staged for grid-only.
-        let report = import_with_stage_budget(&state, &editor, &usb, true, false, false, false, before.len() as u64).unwrap();
+        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
         assert_eq!(report.tracks, 1);
         assert_eq!(state.write(|w| w.cue_rows(&id)).unwrap(), cues);
     }
