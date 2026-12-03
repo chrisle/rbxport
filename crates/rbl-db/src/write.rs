@@ -372,6 +372,19 @@ pub struct Writer {
     automatic_backups: bool,
 }
 
+/// One rating [`Writer::restore_ratings`] puts back, with what the earlier
+/// [`Writer::set_ratings`] left in the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatingRestore {
+    pub id: String,
+    /// The stars to put back.
+    pub stars: u8,
+    /// The stars the row must still hold.
+    pub written_stars: u8,
+    /// The USN the row must still carry.
+    pub written_usn: i64,
+}
+
 /// What one action changed. Returned so a caller can report it and a test can
 /// assert on it without re-querying.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -4082,27 +4095,76 @@ impl Writer {
 
     /// Sets several tracks' ratings in one transaction: either every track
     /// takes its stars or none does. Each row gets its own USN, as
-    /// [`Self::set_rating`] gives it.
-    pub fn set_ratings(&mut self, ratings: &[(String, u8)]) -> Result<()> {
+    /// [`Self::set_rating`] gives it, and those USNs are returned in order so
+    /// a caller can later tell whether anything touched a row since.
+    ///
+    /// A track listed twice, or one the library no longer holds, refuses the
+    /// whole call rather than writing part of it.
+    pub fn set_ratings(&mut self, ratings: &[(String, u8)]) -> Result<Vec<i64>> {
         if let Some((_, stars)) = ratings.iter().find(|(_, stars)| *stars > 5) {
             return Err(DbError::WriteRefused(format!("{stars} is not a rating between 0 and 5")));
         }
-        if ratings.is_empty() { return Ok(()); }
+        let mut seen = std::collections::HashSet::new();
+        if let Some((id, _)) = ratings.iter().find(|(id, _)| !seen.insert(id.as_str())) {
+            return Err(DbError::WriteRefused(format!("track {id} is listed twice")));
+        }
+        if ratings.is_empty() { return Ok(Vec::new()); }
         self.prepare()?;
         let stamp = time::now();
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut usns = Vec::with_capacity(ratings.len());
         for (id, stars) in ratings {
             let usn = next_usn(&tx)?;
-            tx.execute(
+            let rows = tx.execute(
                 "UPDATE djmdContent SET Rating = ?1, rb_local_usn = ?2, updated_at = ?3
                  WHERE ID = ?4 AND rb_local_deleted = 0",
                 params![i64::from(*stars), usn, stamp, id],
             )?;
+            if rows != 1 {
+                return Err(DbError::WriteRefused(format!("track {id} is not in the library")));
+            }
+            set_counter(&tx, usn)?;
+            usns.push(usn);
+        }
+        tx.commit()?;
+        Ok(usns)
+    }
+
+    /// Puts back the stars [`Self::set_ratings`] replaced, for each row that
+    /// still holds exactly what that call wrote (its stars and its USN).
+    /// A row anything has touched since is left as it is, and its id is
+    /// returned, so a rollback never overwrites a later edit.
+    pub fn restore_ratings(&mut self, rows: &[RatingRestore]) -> Result<Vec<String>> {
+        if let Some(row) = rows.iter().find(|row| row.stars > 5 || row.written_stars > 5) {
+            return Err(DbError::WriteRefused(format!("{} is not a rating between 0 and 5", row.stars.max(row.written_stars))));
+        }
+        if rows.is_empty() { return Ok(Vec::new()); }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut left = Vec::new();
+        for row in rows {
+            let current = tx.query_row(
+                "SELECT COALESCE(Rating, 0), rb_local_usn FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+                [&row.id],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<i64>>(1)?)),
+            ).optional()?;
+            let Some(current) = current else { continue };
+            if current != (u32::from(row.written_stars), Some(row.written_usn)) {
+                left.push(row.id.clone());
+                continue;
+            }
+            let usn = next_usn(&tx)?;
+            tx.execute(
+                "UPDATE djmdContent SET Rating = ?1, rb_local_usn = ?2, updated_at = ?3 WHERE ID = ?4",
+                params![i64::from(row.stars), usn, stamp, row.id],
+            )?;
             set_counter(&tx, usn)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(left)
     }
 
     /// [`Self::set_rating`] as an edit to undo; a track already at `stars`
