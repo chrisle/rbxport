@@ -1636,6 +1636,26 @@ fn sync_one_device<R: tauri::Runtime>(
     }
 }
 
+/// The plan for one stick, or why there is none and at which step it failed
+/// (`"selection"`, `"stick"` or `"plan"`). A selection that could not be
+/// built, or a stick that cannot be inspected, is that stick's estimate error
+/// with its full message, never a rejection of the whole command (#774, #834).
+fn estimate_stick_plan<'a>(
+    selection: &'a AppResult<ExportSelection>,
+    destination: &std::path::Path,
+    xdj_r1_support: bool,
+    compatibility: Option<rbl_export::CompatibilityFormat>,
+    inspect: impl FnOnce(&'a ExportSelection) -> AppResult<std::borrow::Cow<'a, ExportSelection>>,
+) -> Result<rbl_export::plan::SyncPlan, (&'static str, rbl_export::ExportError)> {
+    let selection = selection.as_ref().map_err(|e| ("selection", rbl_export::ExportError::Conflict(e.full_message())))?;
+    let selection = inspect(selection).map_err(|e| ("stick", rbl_export::ExportError::Conflict(e.full_message())))?;
+    let options = rbl_export::ExportOptions {
+        xdj_r1_support, sync: Some(&selection.sync), compatibility,
+        cache: Some(&EXPORT_CACHE), invalid_playlist_timestamps: Some(&selection.invalid_playlist_timestamps), ..Default::default()
+    };
+    rbl_export::plan::preview(destination, &selection.tracks, &selection.playlists, &selection.my_tags, &options).map_err(|e| ("plan", e))
+}
+
 /// What syncing `playlists` would use and give back on each stick, from the
 /// record each one holds. Writes nothing to a stick or the library.
 #[tauri::command]
@@ -1661,18 +1681,17 @@ pub async fn estimate_sync(
             .into_iter()
             .map(|path| {
                 let selected = selection.as_ref().map_or(0, |selection| selection.tracks.len());
-                let plan = match &selection {
-                    Err(e) => Err(rbl_export::ExportError::Conflict(e.full_message())),
-                    Ok(selection) => {
-                        selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), None)
-                            .map_err(|e| rbl_export::ExportError::Conflict(e.to_string()))
-                            .and_then(|selection| {
-                                let options = rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), sync: Some(&selection.sync), compatibility: compatibility_format,
-                                    cache: Some(&EXPORT_CACHE), invalid_playlist_timestamps: Some(&selection.invalid_playlist_timestamps), ..Default::default() };
-                                rbl_export::plan::preview(std::path::Path::new(&path), &selection.tracks, &selection.playlists, &selection.my_tags, &options)
-                            })
-                    }
-                };
+                let plan = estimate_stick_plan(
+                    &selection, std::path::Path::new(&path), xdj_r1_support.unwrap_or(false), compatibility_format,
+                    |selection| selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), None),
+                );
+                if let Err((stage, _)) = &plan {
+                    // The step only: the message can hold a private path or
+                    // library detail, and it reaches the user on the stick's
+                    // own row.
+                    tracing::warn!(stage, "sync estimate failed for a stick");
+                }
+                let plan = plan.map_err(|(_, error)| error);
                 let (found, net, peak, database_bytes, asset_bytes, unknown_size, kept_existing, approximate, error) = match plan {
                     Ok(plan) => (plan.estimate, plan.net_additional_bytes, plan.peak_bytes, plan.database_bytes, plan.asset_bytes, plan.unknown_size, plan.kept_existing, plan.approximate, None),
                     Err(error) => (rbl_export::estimate::Estimate::default(), 0, 0, 0, 0, true, 0, true, Some(error.to_string())),
@@ -1682,6 +1701,7 @@ pub async fn estimate_sync(
                     %path, selected, copy_bytes = found.copy_bytes, reuse_bytes = found.reuse_bytes,
                     free_bytes = found.free_bytes, new = found.tracks_new, changed = found.tracks_changed,
                     kept = found.tracks_kept, removed = found.tracks_removed, missing = found.tracks_missing,
+                    failed = error.is_some(),
                     "sync estimate"
                 );
                 crate::dto::SyncEstimateDto {
@@ -6521,6 +6541,34 @@ mod tests {
         assert!(has_loose(&super::playlist_export_selection(
             &state, &library, share, stick, &captured(stick), &playlist, false,
         ).unwrap()));
+    }
+
+    #[test]
+    fn a_failed_selection_or_stick_is_that_sticks_estimate_error_not_a_rejection() {
+        use std::borrow::Cow;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let library = state.library().unwrap();
+        let share = &location.share_root;
+        let stick = stick_dir.path();
+
+        // A selection that cannot be built: every stick gets its message.
+        let missing = super::ExportSelection::from_playlists(&state, &library, share, &["999999999".to_owned()], false);
+        let (stage, error) = super::estimate_stick_plan(&missing, stick, false, None, |s| Ok(Cow::Borrowed(s))).err().unwrap();
+        assert_eq!(stage, "selection");
+        assert!(error.to_string().contains("That playlist is not in the library."), "{error}");
+
+        // A stick that cannot be inspected keeps the detail, not just the summary.
+        let selection = super::ExportSelection::from_playlists(&state, &library, share, &[rbl_db::fixture::playlist_id(0)], false);
+        let (stage, error) = super::estimate_stick_plan(&selection, stick, false, None, |_| {
+            Err(super::AppError::internal("stick record unreadable"))
+        }).err().unwrap();
+        assert_eq!(stage, "stick");
+        assert!(error.to_string().contains("Something went wrong inside rbxport."), "{error}");
+        assert!(error.to_string().contains("stick record unreadable"), "{error}");
+
+        // The healthy path still plans.
+        assert!(super::estimate_stick_plan(&selection, stick, false, None, |s| Ok(Cow::Borrowed(s))).is_ok());
     }
 
     #[test]
