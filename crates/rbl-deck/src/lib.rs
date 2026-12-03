@@ -88,22 +88,22 @@ pub enum DeckError {
     Device(String),
     #[error("unsupported or unreadable audio: {0}")]
     Decode(String),
-    #[error("{}", io_message(.0))]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The operating system refused to let the deck read the selected track.
+    #[error("{}", track_access_message(.0))]
+    TrackAccessDenied(std::io::Error),
 }
 
-/// What a person sees for a file the deck could not open. An operating
-/// system refusal to read a file reads as "Operation not permitted (os error
-/// 1)" on macOS, which does not say that the system's privacy settings
-/// decide it, or where to change them (#526).
-fn io_message(error: &std::io::Error) -> String {
-    if error.kind() != std::io::ErrorKind::PermissionDenied {
-        return error.to_string();
-    }
+/// What a person sees when the system refuses to open the selected track.
+/// This is best-effort recovery guidance (#526): a non-sandboxed app has no
+/// programmatic way to bypass a macOS privacy denial. The system's own error
+/// text is kept at the end.
+fn track_access_message(error: &std::io::Error) -> String {
     let advice = if cfg!(target_os = "macos") {
-        "macOS did not let RBXport read this file. Allow RBXport access to its folder or drive in System Settings > Privacy & Security (Files and Folders, or Full Disk Access)."
+        "macOS denied reading the selected track. Review RBXport's access in System Settings > Privacy & Security, or reselect or move the file. If that does not help, Full Disk Access is a manual last-resort setting."
     } else {
-        "The system did not let RBXport read this file. Check the file's permissions and any access settings for its folder or drive."
+        "The system denied reading the selected track. Check the file's permissions."
     };
     format!("{advice} ({error})")
 }
@@ -1249,12 +1249,25 @@ mod master_tests {
 mod deck_error_tests {
     use super::*;
 
+    fn denied() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    }
+
     #[test]
-    fn a_refused_read_names_where_to_allow_it_and_keeps_the_system_error() {
-        let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let text = DeckError::from(refused).to_string();
-        assert!(text.contains("Allow RBXport") || text.contains("Check the file's permissions"), "{text}");
-        assert!(text.contains("permission denied"), "the system's own wording stays: {text}");
+    fn a_refused_track_read_gives_guidance_and_keeps_the_system_error() {
+        let text = DeckError::TrackAccessDenied(denied()).to_string();
+        let advice = if cfg!(target_os = "macos") {
+            "macOS denied reading the selected track. Review RBXport's access in System Settings > Privacy & Security, or reselect or move the file. If that does not help, Full Disk Access is a manual last-resort setting."
+        } else {
+            "The system denied reading the selected track. Check the file's permissions."
+        };
+        assert_eq!(text, format!("{advice} ({})", denied()));
+    }
+
+    #[test]
+    fn unrelated_permission_shaped_io_errors_get_no_file_guidance() {
+        let text = DeckError::from(denied()).to_string();
+        assert_eq!(text, denied().to_string());
     }
 
     #[test]
@@ -1273,7 +1286,7 @@ mod deck_error_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::File::open(&path).is_ok() { return; } // running as root
         let error = decode::Streamer::open(&path, 44_100).err().unwrap();
-        assert!(matches!(&error, DeckError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
-        assert!(error.to_string().contains("RBXport"), "{error}");
+        assert!(matches!(&error, DeckError::TrackAccessDenied(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+        assert!(error.to_string().ends_with(&format!("({})", std::fs::File::open(&path).unwrap_err())), "{error}");
     }
 }

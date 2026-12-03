@@ -93,7 +93,13 @@ pub struct Streamer {
 impl Streamer {
     /// Opens a file and prepares it to be played at `device_rate`.
     pub fn open(path: &Path, device_rate: u32) -> Result<Self> {
-        let (source, aifc) = rbl_audio::aifc::open(path)?;
+        let (source, aifc) = rbl_audio::aifc::open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                DeckError::TrackAccessDenied(e)
+            } else {
+                DeckError::Io(e)
+            }
+        })?;
         let stream = MediaSourceStream::new(
             source,
             symphonia::core::io::MediaSourceStreamOptions::default(),
