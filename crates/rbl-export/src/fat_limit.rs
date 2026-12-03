@@ -2,16 +2,48 @@
 //!
 //! A FAT stick cannot hold a file of 4 GiB or more. A copy that reaches the
 //! limit fails only there, after the directories, the recovery, the lock and
-//! every copy before it, so the refusal is made first, from sizes the sync
-//! already reads without moving any audio: a direct copy is the source file's
-//! own size, and a compatibility conversion's size follows from the frame
-//! count its probe reads. exFAT and the other file systems have no such limit
-//! and are not asked for one.
+//! every copy before it, so every file the sync would write is shown to fit
+//! before anything on the stick is made, recovered, locked, staged or
+//! reported, and a file that does not fit refuses the whole sync.
+//!
+//! How a file is shown to fit, in order:
+//!
+//! - a direct copy is the source file's own size;
+//! - a conversion to WAV or AIFF from a codec whose frame count the probe
+//!   gives is exact (`frames * 4 + header`);
+//! - an MP3 conversion, and a conversion from a codec whose frame count the
+//!   decoder alone decides, has a safe upper bound from the frame count the
+//!   container declares, widened for what a decoder may add;
+//! - when no bound exists, or the bound is over the limit, the conversion is
+//!   measured by doing it into the preparation cache, or a local temporary
+//!   folder, never on the stick. The measurement stops at the limit.
+//!
+//! exFAT and the other file systems have no such limit and are not asked for
+//! one. When the operating system does not say what the file system is, no
+//! limit is applied (the one place this fails open).
 
 use std::path::Path;
 
 use crate::{cache::PreparationCache, CompatibilityFormat, ExportError, Result, SourceTrack};
-use rbl_audio::compatibility::Format;
+use rbl_audio::compatibility::{
+    convert_observed_limited_classified, AudioProperties, ConversionError, Format, RATE,
+};
+
+/// How far a decoder may run past the frame count a container declares,
+/// as a multiple (priming, padding, a count that is only an estimate).
+const DECLARED_FRAMES_FACTOR: u64 = 2;
+/// And as a fixed number of seconds, for a very short stream.
+const DECLARED_FRAMES_SLACK_SECONDS: u64 = 2;
+/// The bytes an MP3 holds beyond its audio frames: the Info frame, the
+/// encoder's delay and the final flush.
+const MP3_OVERHEAD: u64 = 16 * 1024;
+/// A 320 kbit/s frame of 1152 samples at 44.1 kHz is 1044.9 bytes, 1045 with
+/// its padding bit.
+const MP3_FRAME_BYTES: u64 = 1045;
+const MP3_FRAME_SAMPLES: u64 = 1152;
+/// A measurement that stopped this close to the limit stopped at the limit;
+/// further away it stopped because the temporary folder failed.
+const MEASURE_MARGIN: u64 = 256 << 10;
 
 /// How a file's size came about, for the message that names it.
 enum Output {
@@ -26,33 +58,182 @@ thread_local! {
     /// A file system standing in for the destination's, so a test needs no
     /// FAT image. `None` asks the operating system.
     pub(crate) static FILE_SYSTEM: std::cell::RefCell<Option<rbl_core::file_system::FileSystem>> = const { std::cell::RefCell::new(None) };
+    /// A smaller limit than FAT's, so a test can put a conversion of a few
+    /// kilobytes on either side of it. Used only when `FILE_SYSTEM` is FAT.
+    pub(crate) static LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The largest file `destination`'s file system holds, `None` for no limit.
-fn limit(destination: &Path) -> Option<u64> {
+pub(crate) fn limit(destination: &Path) -> Option<u64> {
     #[cfg(test)]
     if let Some(file_system) = FILE_SYSTEM.with(|injected| injected.borrow().clone()) {
-        return file_system.max_file_bytes();
+        return file_system
+            .max_file_bytes()
+            .map(|fat| LIMIT.with(|smaller| smaller.get()).unwrap_or(fat));
     }
     rbl_core::file_system::max_file_bytes(destination)
+}
+
+/// What a conversion to `target` is known to write.
+enum Size {
+    /// Exactly this many bytes.
+    Exact(u64),
+    /// No more than this many bytes.
+    AtMost(u64),
+    /// Nothing is known before decoding.
+    Unknown,
+}
+
+/// The frames a conversion writes at 44.1 kHz for `frames` read at `rate`.
+fn resampled(frames: u64, rate: u32) -> Option<u64> {
+    let rate = u64::from(rate).max(1);
+    frames
+        .checked_mul(u64::from(RATE))?
+        .checked_add(rate - 1)
+        .map(|n| n / rate)
+}
+
+fn pcm_bytes(frames: u64, target: Format) -> Option<u64> {
+    let header = if target == Format::Aiff { 54 } else { 44 };
+    frames.checked_mul(4)?.checked_add(header)
+}
+
+fn mp3_bytes(frames: u64) -> Option<u64> {
+    frames
+        .div_ceil(MP3_FRAME_SAMPLES)
+        .checked_add(4)?
+        .checked_mul(MP3_FRAME_BYTES)?
+        .checked_add(MP3_OVERHEAD)
+}
+
+/// What converting the track to `target` writes, as far as its probe says.
+fn size_of(properties: &AudioProperties, target: Format) -> Size {
+    let rate = properties.sample_rate.filter(|rate| *rate > 0);
+    if target != Format::Mp3 {
+        if let Some(bytes) = properties.converted_pcm_bytes(target) {
+            return Size::Exact(bytes);
+        }
+    }
+    let Some(rate) = rate else {
+        return Size::Unknown;
+    };
+    let slack = u64::from(RATE) * DECLARED_FRAMES_SLACK_SECONDS;
+    // The converter requires exactly the frames it was told to expect, so for
+    // those codecs the count is firm; any other count is a declaration.
+    let frames = match (properties.conversion_frames, properties.frames) {
+        (Some(frames), _) => resampled(frames, rate).and_then(|n| n.checked_add(slack)),
+        (None, Some(frames)) => resampled(frames, rate)
+            .and_then(|n| n.checked_mul(DECLARED_FRAMES_FACTOR))
+            .and_then(|n| n.checked_add(slack)),
+        (None, None) => None,
+    };
+    let bound = frames.and_then(|frames| match target {
+        Format::Mp3 => mp3_bytes(frames),
+        Format::Wav | Format::Aiff => pcm_bytes(frames, target),
+    });
+    // An estimate that overflows is an estimate that does not fit.
+    bound.map_or(Size::Unknown, Size::AtMost)
+}
+
+/// The outcome of doing a conversion away from the stick.
+enum Measured {
+    /// It came to this many bytes, which fit.
+    Fits,
+    /// It came to this many bytes (when it ran to the end), over the limit.
+    Over(Option<u64>),
+    /// The source cannot be decoded; the sync reports that, track by track.
+    Unreadable,
+}
+
+fn classify(bytes: u64, limit: u64) -> Measured {
+    if bytes > limit {
+        Measured::Over(Some(bytes))
+    } else {
+        Measured::Fits
+    }
+}
+
+/// Converts `track` to `target` away from the stick and says how big it is.
+///
+/// The preparation cache is used when there is one and the track may use it:
+/// a conversion already made is read off its receipt, and one made now is the
+/// one the sync will copy. A conversion the cache cannot hold (over its own
+/// size cap, unwritable) is made in a local temporary folder, and stopped
+/// when it passes the limit.
+fn measure(
+    track: &SourceTrack,
+    target: Format,
+    limit: u64,
+    cache: Option<&PreparationCache>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Measured> {
+    if let Some(cache) = cache.filter(|_| !track.cache_bypass) {
+        if let Some(bytes) = cache.converted_size(&track.source_path, target) {
+            return Ok(classify(bytes, limit));
+        }
+        match cache.with_converted(
+            &track.source_path,
+            target,
+            &mut |_, _| {},
+            cancelled,
+            |_, bytes, _| Ok(bytes),
+        ) {
+            Ok(bytes) => return Ok(classify(bytes, limit)),
+            Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+            Err(_) => {}
+        }
+    }
+    let folder = tempfile::tempdir().map_err(ExportError::Io)?;
+    let measured = folder
+        .path()
+        .join(format!("measured.{}", target.extension()));
+    let converted = convert_observed_limited_classified(
+        &track.source_path,
+        &measured,
+        target,
+        Some(limit),
+        &mut |_, _| !cancelled(),
+    );
+    match converted {
+        Ok(bytes) => Ok(classify(bytes, limit)),
+        Err(ConversionError::Cancelled) => Err(ExportError::Cancelled),
+        Err(ConversionError::Source(_)) => Ok(Measured::Unreadable),
+        Err(ConversionError::Destination(error)) => {
+            let written = std::fs::metadata(&measured).map_or(0, |meta| meta.len());
+            if error.kind() == std::io::ErrorKind::StorageFull
+                && written.saturating_add(MEASURE_MARGIN) > limit
+            {
+                Ok(Measured::Over(None))
+            } else {
+                // Nothing on the stick has been touched; a sync that cannot
+                // be shown to fit does not start.
+                Err(ExportError::Io(error))
+            }
+        }
+    }
 }
 
 /// Refuses a sync that would write a file the destination cannot hold,
 /// before it touches the destination.
 ///
 /// Only files the sync would write are checked: a track the stick already
-/// holds, or carries without its audio, is not copied. Nothing here moves
-/// audio; a probe that fails is left for the sync to report.
+/// holds, or carries without its audio, is not copied. A track that cannot be
+/// read is left for the sync to report. Nothing is written to, locked on or
+/// reported from the destination; a conversion whose size is not known from
+/// its probe is made away from it.
 pub(crate) fn refuse_oversize(
     destination: &Path,
     tracks: &[SourceTrack],
     compatibility: Option<CompatibilityFormat>,
     cache: Option<&PreparationCache>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let Some(limit) = limit(destination) else {
         return Ok(());
     };
-    let mut found: Vec<(&SourceTrack, u64, Output)> = Vec::new();
+    // `None` bytes: over the limit, by how much not known.
+    let mut found: Vec<(&SourceTrack, Option<u64>, Output)> = Vec::new();
+    let mut to_measure: Vec<(&SourceTrack, Format)> = Vec::new();
     for track in tracks
         .iter()
         .filter(|track| !track.device.as_ref().is_some_and(|device| device.preserve))
@@ -63,36 +244,67 @@ pub(crate) fn refuse_oversize(
         if !metadata.is_file() {
             continue;
         }
-        let size = metadata.len();
-        let (bytes, output) = match compatibility {
-            None => (size, Output::Copy),
-            Some(target) => {
-                let properties = match cache {
-                    Some(cache) => cache.properties(&track.source_path).ok(),
-                    None => rbl_audio::compatibility::inspect(&track.source_path).ok(),
-                };
-                match properties {
-                    Some(properties) if properties.compatible => (size, Output::Copy),
-                    Some(properties) => match converted_bytes(&properties, target.audio()) {
-                        Some(bytes) => (bytes, Output::Conversion(target.audio())),
-                        None => continue,
-                    },
-                    None => continue,
-                }
+        let copy = |found: &mut Vec<_>| {
+            // A source already on the stick is used where it is, not copied.
+            if metadata.len() > limit && crate::on_stick(destination, &track.source_path).is_none()
+            {
+                found.push((track, Some(metadata.len()), Output::Copy));
             }
         };
-        if bytes > limit && crate::on_stick(destination, &track.source_path).is_none() {
-            found.push((track, bytes, output));
+        let Some(target) = compatibility else {
+            copy(&mut found);
+            continue;
+        };
+        let properties = match cache {
+            Some(cache) => cache.properties(&track.source_path).ok(),
+            None => rbl_audio::compatibility::inspect(&track.source_path).ok(),
+        };
+        let Some(properties) = properties else {
+            continue;
+        };
+        if properties.compatible {
+            copy(&mut found);
+            continue;
+        }
+        let target = target.audio();
+        match size_of(&properties, target) {
+            Size::Exact(bytes) if bytes > limit => {
+                found.push((track, Some(bytes), Output::Conversion(target)));
+            }
+            Size::Exact(_) => {}
+            Size::AtMost(bytes) if bytes <= limit => {}
+            Size::AtMost(_) | Size::Unknown => to_measure.push((track, target)),
+        }
+    }
+    if found.is_empty() {
+        for (track, target) in to_measure {
+            if cancelled() {
+                return Err(ExportError::Cancelled);
+            }
+            match measure(track, target, limit, cache, cancelled)? {
+                Measured::Fits | Measured::Unreadable => {}
+                Measured::Over(bytes) => {
+                    found.push((track, bytes, Output::Conversion(target)));
+                    break;
+                }
+            }
         }
     }
     let Some((track, bytes, output)) = found.first() else {
         return Ok(());
     };
-    let what = match output {
-        Output::Copy => format!("'{}' is {bytes} bytes", track.title),
-        Output::Conversion(format) => format!(
+    let what = match (output, bytes) {
+        (Output::Copy, Some(bytes)) => format!("'{}' is {bytes} bytes", track.title),
+        (Output::Copy, None) => format!("'{}' is over the limit", track.title),
+        (Output::Conversion(format), Some(bytes)) => format!(
             "'{}' would be {bytes} bytes once converted to {}",
             track.title,
+            format.extension().to_uppercase()
+        ),
+        (Output::Conversion(format), None) => format!(
+            "'{}' would be {} bytes or more once converted to {}",
+            track.title,
+            limit.saturating_add(1),
             format.extension().to_uppercase()
         ),
     };
@@ -108,38 +320,40 @@ pub(crate) fn refuse_oversize(
     )))
 }
 
-/// Refuses to copy a finished conversion of `bytes` bytes that the
-/// destination cannot hold: the case `refuse_oversize` could not see because
-/// the decoded length is only known after decoding.
+/// Whether a conversion stopped by the size guard stopped at the
+/// destination's limit, rather than for want of space.
+pub(crate) fn guard_stopped(destination: &Path, staged: &Path, error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+        && limit(destination).is_some_and(|limit| {
+            std::fs::metadata(staged)
+                .map_or(0, |meta| meta.len())
+                .saturating_add(MEASURE_MARGIN)
+                > limit
+        })
+}
+
+/// The refusal for a conversion the size guard stopped at the limit.
+pub(crate) fn guard_refusal(destination: &Path, title: &str) -> ExportError {
+    let bytes = limit(destination).map_or(0, |limit| limit.saturating_add(1));
+    ExportError::Conflict(format!(
+        "'{title}' would be {bytes} bytes or more once converted, and a FAT32 stick holds no file of {bytes} bytes or more (4 GiB). \
+         Nothing more was written. Format the stick as exFAT or leave the track out of the sync."
+    ))
+}
+
+/// The refusal for a finished conversion of `bytes` bytes that the
+/// destination cannot hold. The sync has proved every conversion fits before
+/// it starts, so this is the check that a conversion made again since (a
+/// source that changed) still does; it stops the sync, it does not skip the
+/// track.
 pub(crate) fn refuse_converted(destination: &Path, title: &str, bytes: u64) -> Result<()> {
     match limit(destination) {
         Some(limit) if bytes > limit => Err(ExportError::Conflict(format!(
             "'{title}' is {bytes} bytes once converted, and a FAT32 stick holds no file of {} bytes or more (4 GiB). \
-             Format the stick as exFAT or leave the track out of the sync.",
+             Nothing more was written. Format the stick as exFAT or leave the track out of the sync.",
             limit.saturating_add(1)
         ))),
         _ => Ok(()),
-    }
-}
-
-/// What converting the track writes, when its probe says: exact for PCM, and
-/// for MP3 the bytes of the whole frames alone, which the real file only
-/// exceeds. `None` when the decoded length is not known before decoding.
-fn converted_bytes(
-    properties: &rbl_audio::compatibility::AudioProperties,
-    target: Format,
-) -> Option<u64> {
-    match target {
-        Format::Wav | Format::Aiff => properties.converted_pcm_bytes(target),
-        Format::Mp3 => {
-            let rate = u64::from(properties.sample_rate.filter(|rate| *rate > 0)?);
-            let frames = properties
-                .conversion_frames?
-                .checked_mul(u64::from(rbl_audio::compatibility::RATE))?
-                / rate;
-            // 320 kbit/s at 44.1 kHz is 1044.9 bytes for each 1152 samples.
-            (frames / 1152).checked_mul(1044)
-        }
     }
 }
 
@@ -148,7 +362,6 @@ fn converted_bytes(
 mod tests {
     use super::*;
     use crate::{ExportOptions, ExportProgress};
-    use rbl_audio::compatibility::AudioProperties;
     use rbl_core::file_system::FileSystem;
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
@@ -285,7 +498,7 @@ mod tests {
         let stick = tempfile::tempdir().unwrap();
         on(FileSystem::Fat, || {
             let below = [mix(source.path(), FAT)];
-            refuse_oversize(stick.path(), &below, None, None).unwrap();
+            refuse_oversize(stick.path(), &below, None, None, &|| false).unwrap();
             // The sync itself goes past the gate: it reports and makes the stick's folders.
             let (result, stages, left) = sync(stick.path(), &below);
             assert!(
@@ -299,7 +512,7 @@ mod tests {
 
             let at = [mix(source.path(), FAT + 1)];
             assert!(refused(
-                &refuse_oversize(stick.path(), &at, None, None).unwrap_err()
+                &refuse_oversize(stick.path(), &at, None, None, &|| false).unwrap_err()
             ));
         });
     }
@@ -315,7 +528,7 @@ mod tests {
             let stick = tempfile::tempdir().unwrap();
             let tracks = [mix(source.path(), FAT + 1)];
             on(file_system, || {
-                refuse_oversize(stick.path(), &tracks, None, None).unwrap();
+                refuse_oversize(stick.path(), &tracks, None, None, &|| false).unwrap();
                 let (result, stages, left) = sync(stick.path(), &tracks);
                 assert!(
                     result.as_ref().is_err_and(|error| !refused(error)),
@@ -339,7 +552,7 @@ mod tests {
         second.title = "Second".into();
         let tracks = [mix(source.path(), FAT + 1), second];
         on(FileSystem::Fat, || {
-            let message = refuse_oversize(stick.path(), &tracks, None, None)
+            let message = refuse_oversize(stick.path(), &tracks, None, None, &|| false)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -362,7 +575,14 @@ mod tests {
         });
         let missing = track(stick.path().join("missing.mp3"));
         on(FileSystem::Fat, || {
-            refuse_oversize(stick.path(), &[held, preserved, missing], None, None).unwrap();
+            refuse_oversize(
+                stick.path(),
+                &[held, preserved, missing],
+                None,
+                None,
+                &|| false,
+            )
+            .unwrap();
         });
     }
 
@@ -380,9 +600,9 @@ mod tests {
         mono_wav(&over, just_over);
         on(FileSystem::Fat, || {
             let wav = Some(CompatibilityFormat::Wav);
-            refuse_oversize(stick.path(), &[track(under.clone())], wav, None).unwrap();
-            let error =
-                refuse_oversize(stick.path(), &[track(over.clone())], wav, None).unwrap_err();
+            refuse_oversize(stick.path(), &[track(under.clone())], wav, None, &|| false).unwrap();
+            let error = refuse_oversize(stick.path(), &[track(over.clone())], wav, None, &|| false)
+                .unwrap_err();
             assert!(refused(&error), "{error}");
             assert!(
                 error.to_string().contains(&format!(
@@ -393,7 +613,7 @@ mod tests {
             );
             // The same conversion is not refused on a file system that holds it.
             on(FileSystem::Other("exfat".into()), || {
-                refuse_oversize(stick.path(), &[track(over.clone())], wav, None).unwrap()
+                refuse_oversize(stick.path(), &[track(over.clone())], wav, None, &|| false).unwrap()
             });
 
             // Through the sync itself, which refuses before it touches the stick.
@@ -432,46 +652,490 @@ mod tests {
         assert_eq!(std::fs::read_dir(stick.path()).unwrap().count(), 0);
     }
 
-    fn properties(rate: u32, frames: u64) -> AudioProperties {
-        AudioProperties {
-            mp4_file_type: None,
-            compatible: false,
-            sample_rate: Some(rate),
-            bit_depth: Some(24),
-            channels: Some(2),
-            frames: Some(frames),
-            mp3_gapless: None,
-            conversion_frames: Some(frames),
+    // ---- Conversions whose size is not known before they are made ----
+
+    /// An 8 kHz mono mu-law WAV of `data` bytes of silence. Its codec is one
+    /// whose decoded length the converter is not told, as for AAC or Vorbis,
+    /// and it is far from compatible, so converting it to 44.1 kHz stereo is
+    /// several times its size.
+    fn mulaw(path: &Path, data: u32) {
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&data.saturating_add(50).to_le_bytes());
+        file.extend_from_slice(b"WAVEfmt ");
+        file.extend_from_slice(&18_u32.to_le_bytes());
+        // mu-law, one channel, 8,000 frames a second, one byte a frame.
+        file.extend_from_slice(&7_u16.to_le_bytes());
+        file.extend_from_slice(&1_u16.to_le_bytes());
+        file.extend_from_slice(&8_000_u32.to_le_bytes());
+        file.extend_from_slice(&8_000_u32.to_le_bytes());
+        file.extend_from_slice(&1_u16.to_le_bytes());
+        file.extend_from_slice(&8_u16.to_le_bytes());
+        file.extend_from_slice(&0_u16.to_le_bytes());
+        file.extend_from_slice(b"fact");
+        file.extend_from_slice(&4_u32.to_le_bytes());
+        file.extend_from_slice(&data.to_le_bytes());
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(&data.to_le_bytes());
+        file.resize(file.len() + data as usize, 0xFF);
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// What converting `source` to `format` really writes.
+    fn converted_size(source: &Path, format: Format) -> u64 {
+        let folder = tempfile::tempdir().unwrap();
+        rbl_audio::compatibility::convert(
+            source,
+            &folder.path().join(format!("out.{}", format.extension())),
+            format,
+        )
+        .unwrap()
+    }
+
+    fn flac() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac")
+    }
+
+    /// Everything under `root`, by path, with each file's bytes.
+    fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, at: &Path, into: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(root).unwrap().to_owned();
+                if path.is_dir() {
+                    into.insert(relative, Vec::new());
+                    walk(root, &path, into);
+                } else {
+                    into.insert(relative, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut into = std::collections::BTreeMap::new();
+        walk(root, root, &mut into);
+        into
+    }
+
+    /// How the sync is run: with the cache and whether the track may use it.
+    #[derive(Clone, Copy, Debug)]
+    enum Way {
+        /// No cache: the converter writes where the sync stages.
+        Direct,
+        /// A cache with nothing in it.
+        CacheMiss,
+        /// A cache the conversion is already in.
+        CacheHit,
+        /// A cache, but a track that must not use it.
+        Bypass,
+        /// A cache too small to hold the conversion.
+        CacheTooSmall,
+    }
+
+    const WAYS: [Way; 5] = [
+        Way::Direct,
+        Way::CacheMiss,
+        Way::CacheHit,
+        Way::Bypass,
+        Way::CacheTooSmall,
+    ];
+
+    /// The outcome of a sync or preview of `track` as `way` runs it.
+    struct Run {
+        sync: Result<crate::ExportReport>,
+        preview: Result<crate::plan::SyncPlan>,
+        stages: Vec<String>,
+        before: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+        after: std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    }
+
+    /// Runs the real sync (and the preview) of one track converted to
+    /// `format` onto a FAT stick, `limit` the largest file the stick holds.
+    /// With `journal` the stick holds an unfinished journal, which any step
+    /// of the sync past the check would act on.
+    fn run(source: &Path, format: CompatibilityFormat, way: Way, limit: u64, journal: bool) -> Run {
+        let stick = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        if journal {
+            std::fs::write(stick.path().join(crate::PUBLICATION), b"unfinished").unwrap();
+        }
+        let cache = match way {
+            Way::Direct => None,
+            Way::CacheTooSmall => {
+                Some(PreparationCache::new(cache_dir.path().into()).with_conversion_limit(1024))
+            }
+            _ => Some(PreparationCache::new(cache_dir.path().into())),
+        };
+        let mut one = track(source.to_owned());
+        one.cache_bypass = matches!(way, Way::Bypass);
+        let options = ExportOptions {
+            compatibility: Some(format),
+            cache: cache.as_ref(),
+            ..Default::default()
+        };
+        if matches!(way, Way::CacheHit) {
+            // The conversion is already made and kept.
+            cache
+                .as_ref()
+                .unwrap()
+                .with_converted(
+                    source,
+                    format.audio(),
+                    &mut |_, _| {},
+                    &|| false,
+                    |_, _, _| Ok(()),
+                )
+                .unwrap();
+        }
+        let before = tree(stick.path());
+        let stages = RefCell::new(Vec::new());
+        LIMIT.with(|cell| cell.set(Some(limit)));
+        let preview =
+            crate::plan::preview(stick.path(), std::slice::from_ref(&one), &[], &[], &options);
+        let sync = crate::export_cancellable(
+            stick.path(),
+            &[one],
+            &[],
+            &[],
+            &options,
+            &mut |event| stages.borrow_mut().push(event.stage.to_owned()),
+            &|| false,
+        );
+        LIMIT.with(|cell| cell.set(None));
+        let after = tree(stick.path());
+        Run {
+            sync,
+            preview,
+            stages: stages.into_inner(),
+            before,
+            after,
         }
     }
 
+    fn refused_at(error: &ExportError, limit: u64) -> bool {
+        matches!(error, ExportError::Conflict(message)
+            if message.contains(&format!("FAT32 stick holds no file of {} bytes", limit + 1)))
+    }
+
+    /// The same sync, a file just under the limit and a file at the limit
+    /// (that is, over what the stick holds by one byte), for every way a
+    /// conversion is made, to both audio formats a codec of unknown length
+    /// can be converted to. The preview and the sync agree each time.
     #[test]
-    fn a_pcm_conversion_is_four_bytes_a_frame_and_its_header() {
-        let under = (FAT - 44) / 4;
-        assert_eq!(
-            converted_bytes(&properties(44_100, under), Format::Wav),
-            Some(under * 4 + 44)
+    fn an_unknown_length_codec_is_measured_before_the_stick_is_touched_whichever_way_it_is_converted(
+    ) {
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("voice.wav");
+        mulaw(&path, 8_000);
+        let probe = rbl_audio::compatibility::inspect(&path).unwrap();
+        // The point of the fixture: the converter is not told the length.
+        assert!(
+            !probe.compatible && probe.conversion_frames.is_none(),
+            "{probe:?}"
         );
-        assert!(converted_bytes(&properties(44_100, under), Format::Wav).unwrap() <= FAT);
-        assert!(converted_bytes(&properties(44_100, under + 1), Format::Wav).unwrap() > FAT);
-        // A 96 kHz source is resampled to 44.1 kHz first.
-        assert_eq!(
-            converted_bytes(&properties(96_000, 96_000 * 10), Format::Aiff),
-            Some(44_100 * 10 * 4 + 54)
+        assert!(probe.converted_pcm_bytes(Format::Wav).is_none());
+        for format in [CompatibilityFormat::Wav, CompatibilityFormat::Aiff] {
+            let size = converted_size(&path, format.audio());
+            for way in WAYS {
+                on(FileSystem::Fat, || {
+                    // Just under: one byte of room to spare is room enough.
+                    let fits = run(&path, format, way, size, false);
+                    assert!(
+                        fits.preview.is_ok(),
+                        "{format:?} {way:?} limit {size}: preview {:?}",
+                        fits.preview.as_ref().err()
+                    );
+                    assert!(
+                        fits.sync.is_ok(),
+                        "{format:?} {way:?} limit {size}: {:?}",
+                        fits.sync.as_ref().err()
+                    );
+                    assert!(!fits.stages.is_empty());
+
+                    // Over by one byte: refused, and nothing is changed.
+                    let over = run(&path, format, way, size - 1, true);
+                    let sync_error = over
+                        .sync
+                        .as_ref()
+                        .err()
+                        .unwrap_or_else(|| panic!("{format:?} {way:?}: not refused"));
+                    let preview_error = over
+                        .preview
+                        .as_ref()
+                        .err()
+                        .unwrap_or_else(|| panic!("{format:?} {way:?}: preview not refused"));
+                    for error in [sync_error, preview_error] {
+                        assert!(refused_at(error, size - 1), "{format:?} {way:?}: {error}");
+                    }
+                    assert_eq!(
+                        over.stages,
+                        Vec::<String>::new(),
+                        "{format:?} {way:?}: progress was reported"
+                    );
+                    assert_eq!(
+                        over.before, over.after,
+                        "{format:?} {way:?}: the stick was touched"
+                    );
+                    assert_eq!(
+                        over.after
+                            .get(Path::new(crate::PUBLICATION))
+                            .map(Vec::as_slice),
+                        Some(&b"unfinished"[..])
+                    );
+                });
+            }
+        }
+    }
+
+    /// The prior behaviour, spelled out: with no limit in force the same
+    /// conversion goes through, which is what a stick that holds it must do.
+    #[test]
+    fn the_same_conversion_is_taken_where_the_file_system_holds_it() {
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("voice.wav");
+        mulaw(&path, 8_000);
+        let size = converted_size(&path, Format::Wav);
+        for file_system in [FileSystem::Other("exfat".into()), FileSystem::Unknown] {
+            for way in WAYS {
+                on(file_system.clone(), || {
+                    let run = run(&path, CompatibilityFormat::Wav, way, size - 1, false);
+                    assert!(run.sync.is_ok(), "{way:?}: {:?}", run.sync.err());
+                    assert!(run.preview.is_ok());
+                });
+            }
+        }
+    }
+
+    /// A conversion that is remade between the check and the copy, and then
+    /// does not fit, stops the sync; it is not left out with a warning. Run
+    /// as the sync runs it, with the limit tightened once the sync is under
+    /// way, for each way a conversion is made.
+    #[test]
+    fn a_conversion_over_the_limit_after_the_check_stops_the_sync_for_every_way_it_is_made() {
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("voice.wav");
+        mulaw(&path, 8_000);
+        let size = converted_size(&path, Format::Wav);
+        for way in WAYS {
+            let stick = tempfile::tempdir().unwrap();
+            let cache_dir = tempfile::tempdir().unwrap();
+            let cache = match way {
+                Way::Direct => None,
+                Way::CacheTooSmall => {
+                    Some(PreparationCache::new(cache_dir.path().into()).with_conversion_limit(1024))
+                }
+                _ => Some(PreparationCache::new(cache_dir.path().into())),
+            };
+            let mut one = track(path.clone());
+            one.cache_bypass = matches!(way, Way::Bypass);
+            let options = ExportOptions {
+                compatibility: Some(CompatibilityFormat::Wav),
+                cache: cache.as_ref(),
+                ..Default::default()
+            };
+            if matches!(way, Way::CacheHit) {
+                cache
+                    .as_ref()
+                    .unwrap()
+                    .with_converted(&path, Format::Wav, &mut |_, _| {}, &|| false, |_, _, _| {
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            on(FileSystem::Fat, || {
+                LIMIT.with(|cell| cell.set(Some(size)));
+                let result = crate::export_cancellable(
+                    stick.path(),
+                    &[one],
+                    &[],
+                    &[],
+                    &options,
+                    // The check has passed by the first track's progress.
+                    &mut |event| {
+                        if event.stage == "copying" {
+                            LIMIT.with(|cell| cell.set(Some(size - 1)));
+                        }
+                    },
+                    &|| false,
+                );
+                LIMIT.with(|cell| cell.set(None));
+                let error =
+                    result.expect_err(&format!("{way:?}: the sync went on without the track"));
+                assert!(refused_at(&error, size - 1), "{way:?}: {error}");
+            });
+            // Nothing was published: no track, no audio.
+            assert!(
+                !tree(stick.path())
+                    .keys()
+                    .any(|path| path.extension().is_some_and(|e| e == "wav")),
+                "{way:?}"
+            );
+        }
+    }
+
+    /// A known frame count of a codec the converter decodes exactly, such as
+    /// FLAC, gives the exact size of a WAV or AIFF, and a bound over what an
+    /// MP3 comes to. The long case: the bound for a day of audio at 44.1 kHz
+    /// fits the stick, and the bound for 30 hours does not.
+    #[test]
+    fn the_estimates_are_exact_for_pcm_and_never_below_what_an_mp3_writes() {
+        let probe = rbl_audio::compatibility::inspect(&flac()).unwrap();
+        assert!(
+            !probe.compatible && probe.conversion_frames.is_some(),
+            "{probe:?}"
+        );
+        for format in [Format::Wav, Format::Aiff] {
+            let Size::Exact(bytes) = size_of(&probe, format) else {
+                panic!("{format:?} is not exact")
+            };
+            assert_eq!(bytes, converted_size(&flac(), format), "{format:?}");
+        }
+        let Size::AtMost(bound) = size_of(&probe, Format::Mp3) else {
+            panic!("MP3 has no bound")
+        };
+        let real = converted_size(&flac(), Format::Mp3);
+        assert!(
+            bound >= real,
+            "bound {bound} is under the {real} bytes written"
+        );
+        // Not absurdly above: the fixed slack of seconds and overhead, on a
+        // short file, and a small margin on a long one.
+        assert!(bound < real + 128 * 1024, "{bound} {real}");
+
+        let hours = |hours: u64| AudioProperties {
+            mp4_file_type: None,
+            compatible: false,
+            sample_rate: Some(44_100),
+            bit_depth: Some(24),
+            channels: Some(2),
+            frames: Some(44_100 * 3600 * hours),
+            mp3_gapless: None,
+            conversion_frames: Some(44_100 * 3600 * hours),
+        };
+        // 320 kbit/s is 144,000,000 bytes an hour.
+        let Size::AtMost(day) = size_of(&hours(24), Format::Mp3) else {
+            panic!()
+        };
+        assert!((3_456_000_000..FAT).contains(&day), "{day}");
+        let Size::AtMost(long) = size_of(&hours(30), Format::Mp3) else {
+            panic!()
+        };
+        assert!(long > FAT, "{long}");
+        // A length that overflows is a length that is not known to fit.
+        let huge = AudioProperties {
+            conversion_frames: Some(u64::MAX / 2),
+            frames: None,
+            ..hours(1)
+        };
+        assert!(matches!(size_of(&huge, Format::Mp3), Size::Unknown));
+    }
+
+    /// A codec whose length only the decoder knows (AAC, Vorbis, ...) has a
+    /// bound from the length its container declares, and none without one.
+    #[test]
+    fn a_declared_length_bounds_a_codec_of_unknown_length_and_no_length_bounds_nothing() {
+        let declared = |frames: Option<u64>| AudioProperties {
+            mp4_file_type: Some(4),
+            compatible: false,
+            sample_rate: Some(48_000),
+            bit_depth: None,
+            channels: Some(2),
+            frames,
+            mp3_gapless: None,
+            conversion_frames: None,
+        };
+        // Ten minutes of 48 kHz audio, resampled to 44.1 kHz stereo.
+        let ten_minutes = 48_000 * 600;
+        for format in [Format::Wav, Format::Aiff] {
+            let Size::AtMost(bound) = size_of(&declared(Some(ten_minutes)), format) else {
+                panic!()
+            };
+            let real = 44_100 * 600 * 4 + 54;
+            assert!(bound > real && bound < real * 3, "{bound} {real}");
+        }
+        assert!(matches!(
+            size_of(&declared(Some(ten_minutes)), Format::Mp3),
+            Size::AtMost(_)
+        ));
+        assert!(matches!(
+            size_of(&declared(None), Format::Wav),
+            Size::Unknown
+        ));
+        assert!(matches!(
+            size_of(&declared(None), Format::Mp3),
+            Size::Unknown
+        ));
+        let no_rate = AudioProperties {
+            sample_rate: None,
+            ..declared(Some(ten_minutes))
+        };
+        assert!(matches!(size_of(&no_rate, Format::Wav), Size::Unknown));
+    }
+
+    /// A conversion whose bound is under the limit is not made at all: the
+    /// check is cheap for the ordinary track.
+    #[test]
+    fn a_track_whose_bound_fits_is_not_decoded_to_be_checked() {
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("voice.wav");
+        mulaw(&path, 8_000);
+        let stick = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = PreparationCache::new(cache_dir.path().into());
+        on(FileSystem::Fat, || {
+            // The real FAT limit, far above this file's few hundred kilobytes.
+            refuse_oversize(
+                stick.path(),
+                &[track(path.clone())],
+                Some(CompatibilityFormat::Wav),
+                Some(&cache),
+                &|| false,
+            )
+            .unwrap();
+        });
+        assert!(
+            cache.converted_size(&path, Format::Wav).is_none(),
+            "the track was converted to be checked"
         );
     }
 
+    /// A cancelled check is a cancelled sync, not a refusal.
     #[test]
-    fn an_mp3_conversion_is_never_estimated_above_what_it_writes() {
-        let hour = properties(44_100, 44_100 * 3600);
-        let floor = converted_bytes(&hour, Format::Mp3).unwrap();
-        // 320 kbit/s is 144,000,000 bytes an hour.
-        assert!(floor <= 144_000_000 && floor > 143_000_000, "{floor}");
-        let unknown = AudioProperties {
-            conversion_frames: None,
-            ..hour
-        };
-        assert_eq!(converted_bytes(&unknown, Format::Mp3), None);
+    fn a_check_that_is_cancelled_while_measuring_stops_with_cancelled() {
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("voice.wav");
+        mulaw(&path, 8_000);
+        let stick = tempfile::tempdir().unwrap();
+        on(FileSystem::Fat, || {
+            LIMIT.with(|cell| cell.set(Some(1000)));
+            let result = refuse_oversize(
+                stick.path(),
+                &[track(path.clone())],
+                Some(CompatibilityFormat::Wav),
+                None,
+                &|| true,
+            );
+            LIMIT.with(|cell| cell.set(None));
+            assert!(matches!(result, Err(ExportError::Cancelled)), "{result:?}");
+        });
+    }
+
+    /// A source that cannot be decoded is not a file the stick cannot hold;
+    /// the sync reports it track by track as it always did.
+    #[test]
+    fn a_source_that_cannot_be_read_is_left_for_the_sync_to_report() {
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("broken.ogg");
+        std::fs::write(&path, b"not audio at all").unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        on(FileSystem::Fat, || {
+            refuse_oversize(
+                stick.path(),
+                &[track(path.clone())],
+                Some(CompatibilityFormat::Wav),
+                None,
+                &|| false,
+            )
+            .unwrap();
+        });
     }
 
     #[test]

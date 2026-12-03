@@ -1501,7 +1501,7 @@ fn export_cancellable_inner(
 
     // A file a FAT stick cannot hold is refused here, before anything on the
     // stick is made, recovered, locked or reported.
-    fat_limit::refuse_oversize(destination, tracks, compatibility, cache)?;
+    fat_limit::refuse_oversize(destination, tracks, compatibility, cache, cancelled)?;
 
     let root_name = export_root_name_with(destination, root)?;
     // Everything below creates folders by path: confirm the volume again just
@@ -1928,17 +1928,24 @@ fn export_cancellable_inner(
                     };
                     if let Some(cache) = cache.filter(|_| !track.cache_bypass) {
                         let shared_progress = std::cell::RefCell::new(&mut *progress);
+                        let fat_refusal = std::cell::Cell::new(None);
                         let prepared = cache.with_converted(&track.source_path, target, &mut |done, total| {
                             (*shared_progress.borrow_mut())(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
                         }, cancelled, |path, size, _| {
-                            // A decoded length unknown beforehand is known now,
-                            // before any of it reaches the stick.
-                            fat_limit::refuse_converted(destination, &track.title, size)?;
+                            // Shown to fit before the sync began; a conversion
+                            // remade since stops the sync before it is copied.
+                            if let Err(error) = fat_limit::refuse_converted(destination, &track.title, size) {
+                                fat_refusal.set(Some(error));
+                                return Ok(Err(CopyIoError::Destination(std::io::Error::other("over the destination's file size limit"))));
+                            }
                             Ok(copy_data_observed(path, &audio_dest, false, &mut |done, total| {
                                 (*shared_progress.borrow_mut())(&ExportProgress { stage: "copying", done: 0, total: 0, title: track.title.clone(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, tracks_done: index, tracks_total: tracks.len() });
                                 !cancelled()
                             }))
                         });
+                        // A file the stick cannot hold stops the sync; it is
+                        // never a track to leave out.
+                        if let Some(refusal) = fat_refusal.take() { return Err(refusal); }
                         // Cache preparation can read the original from this stick.
                         // Reading the prepared cache file is a separate operation.
                         let copied = match prepared {
@@ -3541,8 +3548,10 @@ fn destination_audio_read_failed(destination: &Path, source: &Path, error: &std:
 fn stage_direct_conversion(track: &SourceTrack, destination: &Path, staged_audio: &Path,
     format: rbl_audio::compatibility::Format, carried: bool,
     progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<std::io::Result<u64>> {
-    use rbl_audio::compatibility::{convert_observed_classified, ConversionError};
-    let converted = convert_observed_classified(&track.source_path, staged_audio, format, progress);
+    use rbl_audio::compatibility::{convert_observed_limited_classified, ConversionError};
+    // Every conversion was shown to fit before the sync began; the limit is
+    // the last guard, so no file past it is ever written to the stick.
+    let converted = convert_observed_limited_classified(&track.source_path, staged_audio, format, fat_limit::limit(destination), progress);
     #[cfg(all(test, any(unix, windows)))]
     let converted = converted.and_then(|bytes| {
         inject_copy_error(&track.source_path, CopyFault::Read)
@@ -3555,6 +3564,10 @@ fn stage_direct_conversion(track: &SourceTrack, destination: &Path, staged_audio
     }));
     match converted {
         Err(ConversionError::Cancelled) => Err(ExportError::Cancelled),
+        // The size guard stopped it at the destination's file size limit:
+        // the sync stops with that said, as the check before it would have.
+        Err(ConversionError::Destination(error)) if fat_limit::guard_stopped(destination, staged_audio, &error) => Err(
+            fat_limit::guard_refusal(destination, &track.title)),
         Err(ConversionError::Destination(error)) if is_usb_media_io(&error)
             || error.kind() == std::io::ErrorKind::StorageFull => Err(error.into()),
         Err(ConversionError::Destination(error)) if is_device_gone(&error) => Err(ExportError::DeviceGone),

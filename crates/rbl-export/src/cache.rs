@@ -270,6 +270,14 @@ impl PreparationCache {
         rbl_core::durable::write(&receipt_path, &serde_json::to_vec(&receipt).map_err(std::io::Error::other)?)?;
         Ok(path)
     }
+    /// A cache that holds no single conversion over `limit` bytes, so a test
+    /// can make one that the cache cannot keep.
+    #[cfg(test)]
+    pub(crate) fn with_conversion_limit(mut self, limit: u64) -> Self {
+        self.conversion_temp_limit = limit;
+        self
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self { root, conversion_temp_limit: CONVERSION_TEMP_LIMIT, consumers: Mutex::new(()), gates: Mutex::new(HashMap::new()), probes: Mutex::new(HashMap::new()), hashes: Mutex::new(HashMap::new()), preparing: Mutex::new(0), ready: Condvar::new(), dirty: std::sync::atomic::AtomicBool::new(true) }
     }
