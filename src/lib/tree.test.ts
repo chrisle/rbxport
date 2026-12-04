@@ -298,6 +298,15 @@ describe("parentFor", () => {
     expect(parentFor(nodes, by("top"))).toBe(TREE_ROOT);
     expect(parentFor(nodes, { id: "gone", name: "Gone", kind: "playlist", depth: 1 })).toBe(TREE_ROOT);
   });
+
+  it("Create from the Collection root or the Playlists heading goes to the Playlists root", () => {
+    // rekordbox 7.2.19 macOS arm64 sends New Playlist, Intelligent Playlist
+    // and Folder from the Collection root to the Playlists root [OBS static,
+    // issue #513]; all three creations resolve their parent here.
+    const root: TreeNode[] = [{ id: "all", name: "Collection", kind: "allTracks", depth: 0 }, ...nodes];
+    expect(parentFor(root, root[0]!)).toBe(TREE_ROOT);
+    expect(parentFor(root, root[1]!)).toBe(TREE_ROOT);
+  });
 });
 
 /** A tree shaped like the real one: the headings, then folders and lists. */

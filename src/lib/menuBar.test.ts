@@ -167,6 +167,21 @@ describe("menuBarEnabled", () => {
     expect(enabled(LIST, { selected: 1, rows: [{}] }, "allTracks").filter((id) => id.startsWith("create"))).toEqual(create);
   });
 
+  it("offers the TXT and M3U8 export only on a single playlist, not a folder, the heading or a history", () => {
+    // Playlist-menu enablement from the 7.2.19 predicate [OBS static, issue
+    // #513]. [UNKNOWN] what rekordbox's writer emits for a folder or the
+    // Playlists heading; those stay greyed and nothing is written for them.
+    const txt = ["export-playlist-file", "export-playlist-m3u8", "export-playlist-txt"];
+    const sel = { source: "playlist" as const, selected: 1, rows: [{}] };
+    for (const kind of ["playlist", "smartPlaylist"] as const) {
+      expect(enabled(TREE, sel, kind)).toEqual(expect.arrayContaining(txt));
+    }
+    for (const kind of ["folder", "collection", "history", "allTracks"] as const) {
+      const on = enabled(TREE, sel, kind);
+      for (const id of txt) expect(on).not.toContain(id);
+    }
+  });
+
   it("answers the Playlist menu from the tree while its list has the focus", () => {
     // rekordbox-playlist-menu-playlist-list-focused.png
     expect(enabled(LIST, { source: "playlist", selected: 1, rows: [{}] }, "playlist")).toContain("delete-playlist");
