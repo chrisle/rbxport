@@ -89,8 +89,13 @@ describe("the commands built from the #412 audit", () => {
       expect(binding?.action, command).toBe(action);
       expect(binding?.chord.key, command).toBe("");
     }
-    for (const command of ["3157", "31ac", "31ad"]) {
-      expect(BINDINGS.find((b) => b.command === command)?.deck, command).toBe("b");
+    expect(BINDINGS.find((b) => b.command === "3157")?.deck).toBe("b");
+    // rekordbox's Deck 2 has no halve/double BPM command, so Player B's rows are app-owned.
+    for (const command of ["31ac", "31ad"]) expect(BINDINGS.some((b) => b.command === command), command).toBe(false);
+    for (const id of ["b.halveBpm", "b.doubleBpm"]) {
+      const row = BINDINGS.find((b) => b.id === id);
+      expect(row?.pane, id).toBe("Player B");
+      expect(row?.chord.key, id).toBe("");
     }
     // Player B has no list to continue, so no Next or Previous Track row.
     expect(BINDINGS.some((b) => b.command === "311a" || b.command === "311b")).toBe(false);

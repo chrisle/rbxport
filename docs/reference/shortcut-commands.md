@@ -225,8 +225,9 @@ underlying feature RBXport lacks, or an action it has not yet exposed;
 RBXport shows none of them as a working shortcut.
 
 This slice binds `301a`/`301b` to Player A's existing list skip controls,
-`3057`/`3157` to seek to the start, `30ac`/`30ad` and `31ac`/`31ad` to the
-editable GRID halve/double controls, and `3000`/`3001`/`3002` to the shared
+`3057`/`3157` to seek to the start, `30ac`/`30ad` to the editable GRID
+halve/double controls (rekordbox's Deck 2 group has no counterpart [OBS
+static, 7.2.19], so Player B's halve/double rows are app-owned and unbound), and `3000`/`3001`/`3002` to the shared
 waveform zoom controls. They retain the Performance preset keys and per-key
 overrides. Their Export defaults remain unbound except that `301a`/`301b`
 would use Command/Ctrl+cursor down/up, which already runs Cursor to Bottom/Top;

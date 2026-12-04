@@ -754,7 +754,11 @@ export const BINDINGS: readonly Binding[] = [
     chord: { key: "" },
     action,
     deck,
-    command: deck === "a" ? command : command.replace(/^30/, "31"),
+    pane: deck === "a" ? "Player A" : "Player B",
+    // The capture's Deck 2 group mirrors Deck 1's except for Halve/Double the
+    // BPM value [OBS static, rekordbox 7.2.19], so those two have no Deck 2
+    // command id; Player B's rows stay app-owned and unbound.
+    command: deck === "a" ? command : action === "returnToStart" ? "3157" : undefined,
   }))),
   // The zoom cluster's buttons as keys. Performance presets only: the Export
   // tree has no zoom command.
