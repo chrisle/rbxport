@@ -51,7 +51,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let location = fixture::build(dir.path(), Shape::default()).unwrap();
         fixture::set_analysis_path(&location, 1, "/waveform/ANLZ0000.DAT").unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, "/waveform/ANLZ0000.DAT");
+        let dat = rbl_anlz::resolve(&location.share_root, "/waveform/ANLZ0000.DAT").unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let mut file = rbl_anlz::write::AnlzBuilder::new();
         file.waveform_scroll(b"PWV6", 3, &vec![42; 4500]);

@@ -39,7 +39,7 @@ fn main() {
         let mut analysis = Vec::new();
         let anlz_path = library.analysis_path.get(i);
         if !anlz_path.is_empty() {
-            let dat = rbl_anlz::resolve(&share, anlz_path);
+            let dat = rbl_anlz::resolve(&share, anlz_path).unwrap();
             for ext in ["DAT", "EXT", "2EX"] {
                 let candidate = rbl_anlz::sibling(&dat, ext);
                 if let Ok(bytes) = std::fs::read(&candidate) {

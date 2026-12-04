@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let artwork = if overview_only { false } else { writer.import_artwork(&id)? };
         let bpm: u32 = writer.library().connection().query_row(
             "SELECT COALESCE(BPM, 0) FROM djmdContent WHERE ID = ?1", [&id], |r| r.get(0))?;
-        let dat = rbl_anlz::resolve(&share, &relative);
+        let dat = rbl_anlz::resolve(&share, &relative).unwrap();
         let audio_path: String = writer.library().connection().query_row(
             "SELECT FolderPath FROM djmdContent WHERE ID = ?1", [&id], |r| r.get(0))?;
         let audio = rbl_audio::decode_mono(std::path::Path::new(&audio_path), Some(1800.0))?;

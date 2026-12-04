@@ -168,7 +168,7 @@ fn cache() {
             continue;
         }
         let path = Path::new(library.folder_path.get(i));
-        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i));
+        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i)).unwrap();
         let Some(grid) = rbl_anlz::Anlz::read(&dat).ok().and_then(|d| d.beat_grid()) else {
             println!("  no grid for {}", library.title.get(i));
             skipped += 1;

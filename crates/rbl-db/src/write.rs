@@ -978,7 +978,7 @@ fn renamed_ppth(ppth: &str, name: &str) -> String {
 /// `.3EX` has no `PPTH` and is never touched.
 fn ppth_plan(share_root: &Path, analysis: Option<&str>, name: &str) -> Vec<PpthEdit> {
     let Some(analysis) = analysis.filter(|a| !a.is_empty()) else { return Vec::new() };
-    let dat = rbl_anlz::resolve(share_root, analysis);
+    let Ok(dat) = rbl_anlz::resolve(share_root, analysis) else { return Vec::new() };
     ["DAT", "EXT", "2EX"]
         .iter()
         .filter_map(|extension| {
@@ -5787,7 +5787,7 @@ impl Writer {
         let uuid = self.rng.uuid4();
         let bucket = uuid.get(..3).unwrap_or("000").to_owned();
         let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
-        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative);
+        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
         write_artwork_sizes(&target, &bytes)?;
         self.touch_content(content, "ImagePath", &Value::Text(relative))
     }
@@ -5879,7 +5879,7 @@ impl Writer {
         let uuid = self.rng.uuid4();
         let bucket = uuid.get(..3).unwrap_or("000").to_owned();
         let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{extension}");
-        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative);
+        let target = rbl_anlz::resolve(&self.library.location().share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
         write_artwork_sizes(&target, &bytes)?;
         self.touch_playlist(playlist, "ImagePath", &Value::Text(relative))
     }
@@ -6027,13 +6027,13 @@ impl Writer {
             "SELECT AnalysisDataPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [content], |r| r.get(0))?;
         let mut next_path = None;
         if let Some(relative) = relative.filter(|p| !p.is_empty()) {
-            let dat = rbl_anlz::resolve(&location.share_root, &relative);
+            let dat = rbl_anlz::resolve(&location.share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
             // An unreadable existing grid must not silently become a mismatched BPM.
             let anlz = rbl_anlz::Anlz::read(&dat).map_err(|e| DbError::WriteRefused(e.to_string()))?;
             if let Some(beats) = anlz.beat_grid().filter(|b| !b.is_empty()) {
                 let retimed = retime(&beats, bpm_x100);
                 let path = format!("/PIONEER/USBANLZ/{}/{uuid}/ANLZ0000.DAT", &uuid[..3]);
-                let target = rbl_anlz::resolve(&location.share_root, &path);
+                let target = rbl_anlz::resolve(&location.share_root, &path).map_err(|e| DbError::WriteRefused(e.to_string()))?;
                 let dir = target.parent().ok_or_else(|| DbError::WriteRefused("invalid analysis path".into()))?;
                 rbl_core::durable::create_dir_all(dir)?;
                 let primary = rbl_anlz::Anlz { header_extra: anlz.header_extra, sections: anlz.sections.into_iter().filter(|s| s.tag != rbl_core::FourCc::new(b"PQT2")).collect() };
@@ -7480,7 +7480,7 @@ impl EmbeddedCover {
         let uuid = rng.uuid4();
         let bucket = uuid.get(..3).unwrap_or("000");
         let relative = format!("/PIONEER/Artwork/{bucket}/{uuid}/artwork.{}", self.extension);
-        let target = rbl_anlz::resolve(share_root, &relative);
+        let target = rbl_anlz::resolve(share_root, &relative).map_err(|e| DbError::WriteRefused(e.to_string()))?;
         write_artwork_original(&target, &self.original)?;
         write_artwork_thumbnails(&target, &self.thumbnails)?;
         Ok(relative)
@@ -9132,7 +9132,7 @@ mod embedded_artwork_tests {
             let relative: String = writer.library().connection().query_row(
                 "SELECT ImagePath FROM djmdContent WHERE ID = ?1", [id], |row| row.get(0),
             ).unwrap();
-            let path = rbl_anlz::resolve(&share, &relative);
+            let path = rbl_anlz::resolve(&share, &relative).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), expected);
             assert!(!paths.contains(&path));
             let mut bytes = Vec::new();

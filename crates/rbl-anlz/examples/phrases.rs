@@ -24,7 +24,7 @@ fn main() {
         let i = row as usize;
         if library.analysis_path.get(i).is_empty() { continue }
         let title = library.title.get(i);
-        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i));
+        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i)).unwrap();
         if let Ok(a) = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "EXT")) {
             if let Some(st) = a.song_structure() {
                 with_pssi += 1;

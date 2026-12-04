@@ -60,7 +60,7 @@ fn serve() -> Served {
     fixture::point_at_audio(&location, 0, path.to_str().unwrap(), 290).unwrap();
     let analysis = "/PIONEER/USBANLZ/P001/0000ABCD/ANLZ0000.DAT";
     fixture::set_analysis_path(&location, 0, analysis).unwrap();
-    let dat = rbl_anlz::resolve(&location.share_root, analysis);
+    let dat = rbl_anlz::resolve(&location.share_root, analysis).unwrap();
     fs::create_dir_all(dat.parent().unwrap()).unwrap();
     fs::write(&dat, DAT).unwrap();
     fs::write(rbl_anlz::sibling(&dat, "EXT"), EXT).unwrap();
@@ -301,7 +301,7 @@ fn serve_playlist() -> PlaylistServed {
         let pwv2 = vec![2 + 2 * step; 100];
         let analysis = format!("/PIONEER/USBANLZ/P001/{index:08X}/ANLZ0000.DAT");
         fixture::set_analysis_path(&location, index, &analysis).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, &analysis);
+        let dat = rbl_anlz::resolve(&location.share_root, &analysis).unwrap();
         fs::create_dir_all(dat.parent().unwrap()).unwrap();
         fs::write(
             &dat,

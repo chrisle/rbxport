@@ -3151,7 +3151,7 @@ fn an_imported_file_analyses_into_a_waveform_and_a_grid() {
 
     run(commands::reload_library(s.handle(), s.state())).unwrap();
     assert_ne!(row(&s).analysed, 0, "the row says it is analysed, so the deck draws its waveform");
-    let dat = rbl_anlz::resolve(&s.state().share_root(), &result.analysis_path);
+    let dat = rbl_anlz::resolve(&s.state().share_root(), &result.analysis_path).unwrap();
     let anlz = rbl_anlz::Anlz::read(&dat).expect("the DAT is there");
     assert_eq!(anlz.waveform(b"PWAV").unwrap().1.len(), 400, "the preview waveform");
     assert_eq!(anlz.beat_grid().unwrap().len() as u32, result.beats, "the grid the GRID panel edits");
