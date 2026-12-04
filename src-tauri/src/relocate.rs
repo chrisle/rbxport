@@ -1068,6 +1068,18 @@ mod tests {
         std::fs::write(path, b"x").unwrap();
     }
 
+    /// #454: a looked-up path is in the form the index stores, so "already
+    /// in the collection" compares like with like; a path without a drive
+    /// letter is left alone on every host.
+    #[test]
+    fn a_looked_up_path_takes_the_stored_windows_form() {
+        let stored = |path: &str| stored_form(PathBuf::from(path));
+        assert_eq!(stored("d:\\Music\\Set\\a.wav"), PathBuf::from("D:/Music/Set/a.wav"));
+        assert_eq!(stored("C:/Users/dj/a.wav"), PathBuf::from("C:/Users/dj/a.wav"));
+        assert_eq!(stored("/Volumes/X/a.wav"), PathBuf::from("/Volumes/X/a.wav"));
+        assert_eq!(stored("rel\\a.wav"), PathBuf::from("rel\\a.wav"));
+    }
+
     fn wanted(id: &str, name: &str) -> Wanted {
         Wanted { id: id.to_owned(), path: format!("/gone/{name}"), name: name.to_owned(), file_id: 0 }
     }
