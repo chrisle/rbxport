@@ -9,34 +9,34 @@ import { useNativeMenu } from "./useNativeMenu";
 it("applies saved Performance state before readiness and serializes preset/language changes", async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const root = createRoot(document.createElement("div"));
-  const calls: { performance1: boolean; importLabel: string; finish: () => void }[] = [];
-  __setBackend({ ...createMockBackend(), setMenuLabels: (labels, performance1) => new Promise<void>(finish => {
-    calls.push({ performance1, importLabel: labels.Import!, finish });
+  const calls: { released: readonly string[]; importLabel: string; finish: () => void }[] = [];
+  __setBackend({ ...createMockBackend(), setMenuLabels: (labels, released) => new Promise<void>(finish => {
+    calls.push({ released, importLabel: labels.Import!, finish });
   }) });
   let ready = false;
   const english = (text: string) => text;
   const german = (text: string) => `de:${text}`;
-  function Shell({ performance1, translate = english }: { performance1: boolean; translate?: typeof english }) {
-    ready = useNativeMenu(translate, performance1); return null;
+  function Shell({ released, translate = english }: { released: string; translate?: typeof english }) {
+    ready = useNativeMenu(translate, released); return null;
   }
   try {
-    await act(async () => { root.render(<Shell performance1 />); await Promise.resolve(); });
+    await act(async () => { root.render(<Shell released="import,layout-one" />); await Promise.resolve(); });
     expect(ready).toBe(false);
-    expect(calls.map(call => call.performance1)).toEqual([true]);
+    expect(calls.map(call => call.released)).toEqual([["import", "layout-one"]]);
     // Old native update is still pending; newer choices cannot overtake it.
-    await act(async () => { root.render(<Shell performance1={false} />); await Promise.resolve(); });
-    await act(async () => { root.render(<Shell performance1 translate={german} />); await Promise.resolve(); });
+    await act(async () => { root.render(<Shell released="" />); await Promise.resolve(); });
+    await act(async () => { root.render(<Shell released="import,layout-one" translate={german} />); await Promise.resolve(); });
     expect(calls).toHaveLength(1);
     await act(async () => { calls[0]!.finish(); await Promise.resolve(); });
     expect(ready).toBe(false);
-    expect(calls.map(call => [call.performance1, call.importLabel])).toEqual([[true, "Import"], [true, "de:Import"]]);
+    expect(calls.map(call => [call.released, call.importLabel])).toEqual([[["import", "layout-one"], "Import"], [["import", "layout-one"], "de:Import"]]);
     await act(async () => { calls[1]!.finish(); await Promise.resolve(); });
     expect(ready).toBe(true);
-    await act(async () => { root.render(<Shell performance1={false} translate={german} />); await Promise.resolve(); });
+    await act(async () => { root.render(<Shell released="" translate={german} />); await Promise.resolve(); });
     expect(ready).toBe(false);
     await act(async () => { calls[2]!.finish(); await Promise.resolve(); });
     expect(ready).toBe(true);
-    expect(calls[2]!.performance1).toBe(false);
+    expect(calls[2]!.released).toEqual([]);
   } finally { act(() => root.unmount()); __setBackend(null); }
 });
 
@@ -46,12 +46,12 @@ it("does not acknowledge a failed update and a later preset change can retry", a
   let fail = true; let ready = false;
   const translate = (text: string) => text;
   __setBackend({ ...createMockBackend(), setMenuLabels: () => fail ? Promise.reject(new Error("unavailable")) : Promise.resolve() });
-  function Shell({ performance1 }: { performance1: boolean }) { ready = useNativeMenu(translate, performance1); return null; }
+  function Shell({ released }: { released: string }) { ready = useNativeMenu(translate, released); return null; }
   try {
-    await act(async () => { root.render(<Shell performance1 />); await Promise.resolve(); });
+    await act(async () => { root.render(<Shell released="import" />); await Promise.resolve(); });
     expect(ready).toBe(false);
     fail = false;
-    await act(async () => { root.render(<Shell performance1={false} />); await Promise.resolve(); });
+    await act(async () => { root.render(<Shell released="" />); await Promise.resolve(); });
     expect(ready).toBe(true);
   } finally { act(() => root.unmount()); __setBackend(null); }
 });

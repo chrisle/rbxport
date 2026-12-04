@@ -13,8 +13,8 @@
  * was; backspace takes it away. A chord another row already has moves to
  * the row that took it. One this app does not answer is greyed, the way
  * rekordbox greys what a selection cannot do, so the map reads the same
- * here as there. Performance 1 reclaims its five Deck B keys from the menu;
- * other menu accelerators remain the shell's.
+ * here as there. Menu accelerators yield to the active preset and saved
+ * action overrides; menu rows themselves remain clickable, not editable.
  * Reset puts the preset's keys back.
  */
 import { useEffect, useMemo, useState } from "react";
@@ -23,7 +23,7 @@ import { TwistyIcon } from "@/components/icons";
 import { useTranslation } from "@/i18n";
 import { PERFORMANCE_KEYMAP } from "@/lib/fixtures/performanceKeymap";
 import {
-  KEY_PRESETS, KEY_PRESET_NAMES, keyMap, performanceKeys, presetChord, type KeyPreset,
+  KEY_PRESETS, KEY_PRESET_NAMES, keyMap, performanceKeys, presetChord, releasedMenuIds, type KeyPreset,
 } from "@/lib/keyPresets";
 import { KEYMAP, KEYMAP_GROUPS, keyForPlatform, type KeymapGroup } from "@/lib/keymap";
 import {
@@ -68,6 +68,7 @@ export function rowsFor(
 ): Row[] {
   const platform = { mac };
   const keys = keyMap({ preset, overrides });
+  const releasedMenus = new Set(releasedMenuIds({ preset, overrides }));
   const chordOf = (id: string, fallback: KeyChord) => keys[id] ?? fallback;
   const byCommand = new Map(BINDINGS.filter((b) => b.command !== undefined).map((b) => [b.command, b]));
   const exportRows = group in KEYMAP ? KEYMAP[group as KeymapGroup] : [];
@@ -85,7 +86,7 @@ export function rowsFor(
     if (binding?.action === undefined) {
       // Show effective menu keys too; Performance 1 reclaims five for Deck B.
       // Other unavailable commands show their reference preset key.
-      const text = binding?.group === "Menu" && presetChord(binding, preset).chord.key === ""
+      const text = binding?.group === "Menu" && releasedMenus.has(binding.id.slice(5))
         ? null
         : preset === "export" || binding !== undefined
         ? row.key

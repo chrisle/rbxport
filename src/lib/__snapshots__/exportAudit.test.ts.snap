@@ -2,10 +2,9 @@
 
 exports[`the Export key map audit (#412) > names every Performance command this app does not build, per group 1`] = `
 {
-  "All Decks": 3,
   "Browse": 8,
-  "Deck 1": 24,
-  "Deck 2": 22,
+  "Deck 1": 19,
+  "Deck 2": 21,
   "File": 1,
   "General": 2,
   "Recordings": 1,
