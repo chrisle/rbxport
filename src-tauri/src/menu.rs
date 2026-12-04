@@ -16,7 +16,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{OnceLock, RwLock},
+    sync::{Mutex, OnceLock, RwLock},
 };
 
 use tauri::menu::{
@@ -56,6 +56,43 @@ fn target_id(menu: &str, target: &str) -> String {
 fn saved_labels() -> &'static RwLock<Labels> {
     static LABELS: OnceLock<RwLock<Labels>> = OnceLock::new();
     LABELS.get_or_init(|| RwLock::new(Labels::new()))
+}
+
+fn saved_released() -> &'static RwLock<Vec<String>> {
+    static RELEASED: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    RELEASED.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn keyboard_capture() -> &'static RwLock<bool> {
+    static CAPTURE: OnceLock<RwLock<bool>> = OnceLock::new();
+    CAPTURE.get_or_init(|| RwLock::new(false))
+}
+
+fn menu_update_lock() -> &'static Mutex<()> {
+    static UPDATE: OnceLock<Mutex<()>> = OnceLock::new();
+    UPDATE.get_or_init(|| Mutex::new(()))
+}
+
+const CAPTURE_MENU_IDS: &[&str] = &[
+    "settings",
+    "import",
+    "import-folder",
+    "info",
+    "sub",
+    "undo",
+    "redo",
+    "layout-one",
+    "layout-two",
+    "layout-simple",
+    "layout-browser",
+    "fullscreen",
+];
+
+fn released_for_menu(mut released: Vec<String>, capture: bool) -> Vec<String> {
+    if capture {
+        released.extend(CAPTURE_MENU_IDS.iter().map(|id| (*id).to_owned()));
+    }
+    released
 }
 
 /// Looks a label up, falling back to the English key.
@@ -197,11 +234,14 @@ fn menu_key(
     key: &'static str,
     released: &[String],
 ) -> MenuItemBuilder {
-    if released.iter().any(|item| item == id) {
-        builder
-    } else {
-        builder.accelerator(key)
+    match menu_key_accelerator(id, key, released) {
+        Some(accelerator) => builder.accelerator(accelerator),
+        None => builder,
     }
+}
+
+fn menu_key_accelerator<'a>(id: &str, key: &'a str, released: &[String]) -> Option<&'a str> {
+    (!released.iter().any(|item| item == id)).then_some(key)
 }
 
 fn build_with_labels<R: Runtime>(
@@ -677,9 +717,27 @@ pub fn set_menu_labels<R: Runtime>(
     labels: Labels,
     released: Vec<String>,
 ) -> Result<(), String> {
+    let _guard = menu_update_lock()
+        .lock()
+        .map_err(|error| error.to_string())?;
+    apply_menu_labels(app, labels, released)
+}
+
+fn apply_menu_labels<R: Runtime>(
+    app: AppHandle<R>,
+    labels: Labels,
+    released: Vec<String>,
+) -> Result<(), String> {
+    if let Ok(mut saved) = saved_released().write() {
+        *saved = released.clone();
+    }
+    let effective = released_for_menu(
+        released,
+        keyboard_capture().read().is_ok_and(|active| *active),
+    );
     // muda 0.19.3 leaves the native macOS key equivalent installed when
     // set_accelerator(None) is called. Construct fresh items on every update.
-    let menu = build_with_labels(&app, &labels, &released).map_err(|error| error.to_string())?;
+    let menu = build_with_labels(&app, &labels, &effective).map_err(|error| error.to_string())?;
     let enabled = saved_enabled()
         .read()
         .map(|saved| saved.clone())
@@ -690,6 +748,25 @@ pub fn set_menu_labels<R: Runtime>(
         *saved = labels;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_keyboard_capture<R: Runtime>(app: AppHandle<R>, active: bool) -> Result<(), String> {
+    let _guard = menu_update_lock()
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if let Ok(mut capture) = keyboard_capture().write() {
+        *capture = active;
+    }
+    let labels = saved_labels()
+        .read()
+        .map(|saved| saved.clone())
+        .unwrap_or_default();
+    let released = saved_released()
+        .read()
+        .map(|saved| saved.clone())
+        .unwrap_or_default();
+    apply_menu_labels(app, labels, released)
 }
 
 /// Handles a menu click.
@@ -710,6 +787,25 @@ pub fn on_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::{Row, PLAYLIST_MENU, TRACK_MENU};
+
+    #[test]
+    fn import_folder_menu_builder_releases_and_restores_its_accelerator() {
+        let released = vec!["import-folder".to_owned()];
+        assert_eq!(
+            super::menu_key_accelerator("import-folder", "CmdOrCtrl+Shift+O", &released),
+            None
+        );
+        assert_eq!(
+            super::menu_key_accelerator("import-folder", "CmdOrCtrl+Shift+O", &[]),
+            Some("CmdOrCtrl+Shift+O")
+        );
+        let during_capture = super::released_for_menu(Vec::new(), true);
+        assert!(during_capture.iter().any(|id| id == "import-folder"));
+        assert_eq!(
+            super::menu_key_accelerator("import-folder", "CmdOrCtrl+Shift+O", &during_capture),
+            None
+        );
+    }
 
     #[test]
     fn performance_menu_keys_preserve_items_and_restore_both_platform_modifiers() {

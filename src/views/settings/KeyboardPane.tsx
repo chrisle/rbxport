@@ -17,10 +17,11 @@
  * action overrides; menu rows themselves remain clickable, not editable.
  * Reset puts the preset's keys back.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { TwistyIcon } from "@/components/icons";
 import { useTranslation } from "@/i18n";
+import { getBackend } from "@/ipc/client";
 import { PERFORMANCE_KEYMAP } from "@/lib/fixtures/performanceKeymap";
 import {
   KEY_PRESETS, KEY_PRESET_NAMES, keyMap, performanceKeys, presetChord, releasedMenuIds, type KeyPreset,
@@ -168,6 +169,32 @@ export function KeyboardPane() {
   const [open, setOpen] = useState<Set<PaneGroup>>(() => new Set());
   /** The binding waiting for its new key. */
   const [listening, setListening] = useState<string | null>(null);
+  const [arming, setArming] = useState<string | null>(null);
+  const captureGeneration = useRef(0);
+  const restoreMenu = useCallback(() => {
+    if (!platform.mac) return;
+    void getBackend().then(backend => backend.setKeyboardCapture(false)).catch(() => undefined);
+  }, [platform.mac]);
+  const stopCapture = useCallback(() => {
+    captureGeneration.current += 1;
+    setArming(null);
+    setListening(null);
+    restoreMenu();
+  }, [restoreMenu]);
+  const startCapture = (id: string) => {
+    if (listening === id || arming === id) { stopCapture(); return; }
+    const generation = ++captureGeneration.current;
+    setListening(null);
+    setArming(id);
+    if (!platform.mac) { setArming(null); setListening(id); return; }
+    // AppKit consumes active menu equivalents before WebKit receives keydown.
+    // Release them first, including in the separate Preferences webview.
+    void getBackend().then(backend => backend.setKeyboardCapture(true))
+      .then(() => {
+        if (generation === captureGeneration.current) { setArming(null); setListening(id); }
+      }).catch(() => { if (generation === captureGeneration.current) setArming(null); });
+  };
+  useEffect(() => () => { captureGeneration.current += 1; restoreMenu(); }, [restoreMenu]);
 
   // The next chord goes to the row that asked, before any handler in the
   // window can act on it: the key the person is about to bind must not
@@ -178,7 +205,7 @@ export function KeyboardPane() {
       event.preventDefault();
       event.stopPropagation();
       if (event.key === "Escape") {
-        setListening(null);
+        stopCapture();
         return;
       }
       const chord = event.key === "Backspace" || event.key === "Delete"
@@ -186,11 +213,11 @@ export function KeyboardPane() {
         : chordFromEvent(event, platform);
       if (chord === null) return;
       update("keyboard", { overrides: assignChord(overrides, listening, chord, preset) });
-      setListening(null);
+      stopCapture();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [listening, overrides, platform, preset, update]);
+  }, [listening, overrides, platform, preset, stopCapture, update]);
 
   const changed = Object.keys(overrides).length > 0;
   return (
@@ -254,19 +281,19 @@ export function KeyboardPane() {
                     <button
                       type="button"
                       className={styles.keyBadge}
-                      data-listening={listening === row.bindingId ? "" : undefined}
+                      data-listening={listening === row.bindingId || arming === row.bindingId ? "" : undefined}
                       data-changed={row.changed ? "" : undefined}
                       data-shell={row.shell ? "" : undefined}
                       aria-label={`${t(row.label)} key`}
                       aria-description={row.defaultUncaptured ? t("Default not captured") : undefined}
-                      title={listening === row.bindingId
+                      title={listening === row.bindingId || arming === row.bindingId
                         ? t("Press the new key; Escape keeps this one, Backspace takes it away")
                         : row.shell
                           ? t("The menu uses this key here. Click to choose another.")
                           : t("Click to change the key")}
-                      onClick={() => setListening((current) => (current === row.bindingId ? null : row.bindingId))}
+                      onClick={() => { if (row.bindingId !== null) startCapture(row.bindingId); }}
                     >
-                      {listening === row.bindingId ? "…" : row.key ?? (row.defaultUncaptured ? t("Default not captured") : "+")}
+                      {listening === row.bindingId || arming === row.bindingId ? "…" : row.key ?? (row.defaultUncaptured ? t("Default not captured") : "+")}
                     </button>
                   ) : row.key !== null ? (
                     <span className={styles.keyBadge}>{row.key}</span>

@@ -506,6 +506,7 @@ async function realBackend(): Promise<Backend> {
     reloadLibrary: () => invoke<number>("reload_library"),
     onMenu: (listener) => subscribe<string>("menu", listener),
     setMenuLabels: (labels, released) => invoke<void>("set_menu_labels", { labels, released }),
+    setKeyboardCapture: (active) => invoke<void>("set_keyboard_capture", { active }),
     setMenuTargets: (targets) => invoke<void>("set_menu_targets", { targets }),
     setMenuEnabled: (items) => invoke<void>("set_menu_enabled", { items }),
     serveScripts: (handle) => {

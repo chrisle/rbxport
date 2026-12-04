@@ -2243,14 +2243,14 @@ export const Player = memo(function Player({
     loopDouble: live(() => resizeLoop(2)),
     // The skip buttons' commands, Player A's alone: deck 1 owns the list the
     // next track comes from, and the buttons do nothing without `onSkipTrack`.
-    nextTrack: () => {
+    nextTrack: ({ repeat }) => {
       if (deck !== "a" || !onSkipTrack || playback.idle) return false;
-      skipTrack("next");
+      if (!repeat) skipTrack("next");
       return true;
     },
-    previousTrack: () => {
+    previousTrack: ({ repeat }) => {
       if (deck !== "a" || !onSkipTrack || playback.idle) return false;
-      skipTrack("previous");
+      if (!repeat) skipTrack("previous");
       return true;
     },
     // The head back to 0 without touching a loop, the cue point or the
