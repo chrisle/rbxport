@@ -1761,6 +1761,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (!row) return notFound("That track is not in the library.");
       if (on) analysisLocks.add(track);
       else analysisLocks.delete(track);
+      // The real backend re-reads the row, so lists show the lock icon at once.
+      if (on) row.analysisLocked = true;
+      else delete row.analysisLocked;
+      void bump(false);
       const held = gridOf(track);
       if (held) {
         held.locked = on;

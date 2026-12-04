@@ -193,6 +193,7 @@ fn loose_row(position: usize, name: &str, id: &str, tags: Option<&rbl_index::fol
         duration_sec: tags.map_or(0, |t| t.duration_sec),
         rating: 0,
         analysed: 0,
+        analysis_locked: false,
         date_added: String::new(),
         release_date: String::new(),
         date_labels: std::collections::BTreeMap::new(),

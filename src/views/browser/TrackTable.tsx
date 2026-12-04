@@ -36,7 +36,7 @@ import {
 import { hasLooseId } from "@/lib/explorer";
 import { previewFromClick, WaveformPreview } from "./WaveformPreview";
 import styles from "./TrackTable.module.css";
-import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
+import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, GridLockIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
 import { Artwork } from "@/components/Artwork";
 import { RatingStar } from "@/components/RatingStar";
 import { RecordIcon } from "@/components/icons";
@@ -633,6 +633,15 @@ const TrackRow = memo(function TrackRow({
             <div key={col.key} className={styles.attr} data-col={col.key} role="gridcell">
               {row.analysed ? (
                 <span className={styles.analysed} title={tooltips ? "Analyzed" : undefined} />
+              ) : null}
+              {row.analysisLocked === true ? (
+                // rekordbox shows a lock in the status column for a track set
+                // to Analysis Lock [Manual 7.2.18, p.94, p.158]; its artwork
+                // and exact column are [UNKNOWN].
+                <span className={styles.analysisLock} role="img" aria-label={t("Analysis Lock")}
+                  title={tooltips ? t("Analysis Lock") : undefined}>
+                  <GridLockIcon />
+                </span>
               ) : null}
               {row.missing === true ? (
                 // rekordbox's orange [!], where CUE would be: no missing row

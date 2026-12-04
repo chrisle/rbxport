@@ -20,6 +20,8 @@ declare global {
 let host: HTMLDivElement;
 let root: Root;
 let backend: Backend;
+// What App.tsx passes down: the backend's counter, moved by `library:changed`.
+let generation = 0;
 
 const COLLECTION: ViewSpec = { source: { kind: "collection" }, sort: "trackNo", descending: false, query: "" };
 // The Attribute column, where the [!] is drawn, beside the defaults.
@@ -49,7 +51,7 @@ function render(subBrowser = false) {
           onColumnToggle={noop}
           onColumnAutoSize={noop}
           onColumnAutoSizeAll={noop}
-          libraryGeneration={0}
+          libraryGeneration={generation}
           onAnalysisLock={(ids,on) => { for (const id of ids) void backend.edits.gridLock(id,on); }}
         />
       </PreferencesProvider>,
@@ -70,6 +72,7 @@ beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 600 });
   Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 1200 });
   HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElement.prototype.getContext;
+  generation = 0;
   backend = createMockBackend({ trackCount: 20, latencyMs: 0 });
   __setBackend(backend);
   host = document.createElement("div");
@@ -93,4 +96,29 @@ it.each(["main", "sub"] as const)("%s normal selection and shared lock commands 
   await settle(); await settle(); expect(off(side)).toBe(true);
   act(() => { expect(runCommand("analysisLockOff", { scope: side })).toBe(true); });
   await settle(); await settle(); expect(off(side)).toBe(false);
+});
+
+const lockIcons = () => host.querySelectorAll('[data-col="attr"] [aria-label="Analysis Lock"]');
+const analysedMarks = () => host.querySelectorAll('[data-col="attr"] [class*="analysed"]');
+
+it("shows a lock in the status column for a locked track only, and follows the lock without a reload", async () => {
+  const stop = backend.onLibraryChanged((next) => { generation = next; act(() => render()); });
+  render(); await settle(); await settle();
+  expect(rows().length).toBeGreaterThan(2);
+  expect(lockIcons().length).toBe(0);
+  const marks = analysedMarks().length;
+
+  press(rows()[1]); await settle(); await settle();
+  act(() => { expect(runCommand("analysisLockOn", { scope: "main" })).toBe(true); });
+  await settle(); await settle();
+  expect(lockIcons().length).toBe(1);
+  expect(rows()[1]?.querySelector('[aria-label="Analysis Lock"]')).not.toBeNull();
+  expect(rows()[0]?.querySelector('[aria-label="Analysis Lock"]')).toBeNull();
+  expect(analysedMarks().length, "the analysed marker is unchanged").toBe(marks);
+
+  act(() => { expect(runCommand("analysisLockOff", { scope: "main" })).toBe(true); });
+  await settle(); await settle();
+  expect(lockIcons().length).toBe(0);
+  expect(analysedMarks().length).toBe(marks);
+  stop();
 });
