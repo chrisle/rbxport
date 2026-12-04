@@ -1255,7 +1255,7 @@ export const TrackTable = memo(function TrackTable({
       rows.push(row);
     }
     onFirstRows(rows, view.count);
-  }, [onFirstRows, view]);
+  }, [onFirstRows, subBrowser, view]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<SelectionState>(emptySelection);
