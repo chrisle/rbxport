@@ -8022,9 +8022,17 @@ fn link_of(conn: &Connection, content: &str) -> Result<Option<[Value; 3]>> {
     .map_err(Into::into)
 }
 
+/// Writes a track's link as rekordbox's `modifyContentFilePath` does
+/// (7.2.19 arm64, `rb_data_status = case when usn != 0 then 257 else 0 end`,
+/// #454): a track the cloud has synced (`usn` set) is marked changed (257),
+/// one never synced stays 0. Undo and Redo write the link the same way, since
+/// each changes the row after its last sync too. `ContentLink` bit `0x80`,
+/// cloud share state and `FileNameL` policy are decided elsewhere.
 fn write_link(conn: &Connection, content: &str, link: &[Value; 3], usn: i64, stamp: &str) -> Result<usize> {
     conn.execute(
-        "UPDATE djmdContent SET FolderPath = ?1, FileNameL = ?2, rb_file_id = ?3, rb_local_usn = ?4, updated_at = ?5
+        "UPDATE djmdContent SET FolderPath = ?1, FileNameL = ?2, rb_file_id = ?3,
+         rb_data_status = CASE WHEN COALESCE(usn, 0) != 0 THEN 257 ELSE 0 END,
+         rb_local_usn = ?4, updated_at = ?5
          WHERE ID = ?6 AND rb_local_deleted = 0",
         params![link[0], link[1], link[2], usn, stamp, content],
     )
