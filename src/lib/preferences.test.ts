@@ -5,6 +5,7 @@ import {
   bpmRangeLimits,
   browseListVars,
   browseScale,
+  browseRowScale,
   BROWSE_SCALE_DEFAULT,
   DEFAULT_PREFERENCES,
   formatKey,
@@ -317,4 +318,17 @@ it("persists the global R1 preference and defaults old settings to off", () => {
     vi.unstubAllGlobals();
   }
 
+});
+
+describe("browseRowScale (#575 rig capture of rekordbox 7.2.14)", () => {
+  it("is 1 at both default stops and matches the captured pixel ratios within 0.02", () => {
+    expect(browseRowScale(BROWSE_SCALE_DEFAULT, BROWSE_SCALE_DEFAULT)).toBe(1);
+    // Font Size 4 vs default at smallest Line Space: 43px / 23px.
+    expect(browseRowScale(4, BROWSE_SCALE_DEFAULT)).toBeCloseTo(43 / 23, 1);
+    expect(Math.abs(browseRowScale(4, 2) - 43 / 23)).toBeLessThan(0.02);
+    expect(Math.abs(browseRowScale(0, 2) - 15 / 23)).toBeLessThan(0.02);
+    // Line Space 4 vs 0: 22px / 15px.
+    expect(Math.abs(browseRowScale(2, 4) / browseRowScale(2, 0) - 22 / 15)).toBeLessThan(0.02);
+    expect(browseRowScale(99, 99)).toBe(1);
+  });
 });

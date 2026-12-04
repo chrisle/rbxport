@@ -44,7 +44,7 @@ import { EXTRA_COLUMNS, FIXED_WIDTH, reorderTarget, type ColumnKey, type ColumnS
 import { colorDot, colorNameOf, STOCK_COLOR_NAMES, useColorNames } from "@/store/useColorNames";
 import { COLOR_CHOICES } from "@/views/info/fields";
 import { useTranslation } from "@/i18n";
-import { browseListVars, browseScale, formatKey } from "@/lib/preferences";
+import { browseListVars, browseRowScale, formatKey } from "@/lib/preferences";
 import { trafficLightLit, type TrafficLightReach } from "@/lib/camelot";
 import { TickIcon } from "@/components/icons";
 import type { ArtworkMode, TrafficLightSource } from "@/lib/session";
@@ -1167,11 +1167,7 @@ export const TrackTable = memo(function TrackTable({
   const preferences = usePreferences();
   const translate = useTranslation();
   const rowH = rowHeightForArtworkMode(
-    Math.round(
-      ROW_H
-        * browseScale(preferences.view.browseLineSpace)
-        * browseScale(preferences.view.browseFontSize),
-    ),
+    Math.round(ROW_H * browseRowScale(preferences.view.browseFontSize, preferences.view.browseLineSpace)),
     artworkMode,
   );
   const columns = useMemo(
