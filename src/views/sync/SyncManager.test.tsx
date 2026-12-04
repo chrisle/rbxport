@@ -1596,6 +1596,18 @@ describe("whole-command estimate failures", () => {
     expect(host.textContent).not.toContain(loading.message);
   });
 
+  it("logs only the kind of an unknown whole-command rejection", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    estimateSync.mockRejectedValueOnce({ kind: "internal", message: "/private/estimate-sentinel", detail: "/private/estimate-sentinel" });
+    click(box("Closing")); click(box("USB B")); await settle();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(warn).toHaveBeenCalledWith("sync estimate rejected", "internal");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("estimate-sentinel");
+    expect(host.textContent).toContain("Could not calculate space. Refresh the device and try again.");
+    warn.mockRestore();
+  });
+
   it("replaces loading guidance when the normal library-change retry succeeds", async () => {
     vi.useFakeTimers();
     estimateSync.mockRejectedValueOnce(loading);

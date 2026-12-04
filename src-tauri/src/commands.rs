@@ -1701,6 +1701,11 @@ pub async fn estimate_sync(
                     Err(error) => (rbl_export::estimate::Estimate::default(), 0, 0, 0, 0, true, 0, true, Some(error.to_string())),
                 };
                 let free = available.get(&path).copied();
+                if free.is_none() {
+                    // The drive is not in the capacity list (no reported size), so
+                    // no free-space figure or space verdict can be given (#774).
+                    tracing::warn!("sync estimate has no free-space reading for a stick");
+                }
                 tracing::debug!(
                     %path, selected, copy_bytes = found.copy_bytes, reuse_bytes = found.reuse_bytes,
                     free_bytes = found.free_bytes, new = found.tracks_new, changed = found.tracks_changed,
