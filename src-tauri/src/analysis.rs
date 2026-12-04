@@ -345,11 +345,13 @@ fn analyse_and_save_notated(
     // full path this wrote before is not what rekordbox derives for the
     // track (issue #323).
     // Every saved waveform uses the completed blue, RGB and 3-band pass.
-    let files = rbl_anlz::author_with_rekordbox_waves(
+    let pvbr = rbl_anlz::pvbr::from_path(std::path::Path::new(path));
+    let files = rbl_anlz::encode::author_with_rekordbox_waves_and_pvbr(
         &rbl_anlz::share_tree_ppth(path),
         &beats,
         &waves,
         rbl_anlz::Existing { dat: existing[0].as_ref(), ext: existing[1].as_ref(), two_ex: existing[2].as_ref() },
+        pvbr.as_ref(),
     );
     // Clamp before narrowing so the conversion cannot truncate.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped into 0..=u32::MAX on the line above")]
@@ -530,7 +532,8 @@ pub(crate) fn usb_source(path: &std::path::Path, notation: crate::key_tag::KeyNo
             time_ms: beat.time_ms,
         })
         .collect();
-    let files = rbl_anlz::author_with_rekordbox_waves(
+    let pvbr = rbl_anlz::pvbr::from_path(path);
+    let files = rbl_anlz::encode::author_with_rekordbox_waves_and_pvbr(
         "/pending",
         &beats,
         &waves,
@@ -539,6 +542,7 @@ pub(crate) fn usb_source(path: &std::path::Path, notation: crate::key_tag::KeyNo
             ext: None,
             two_ex: None,
         },
+        pvbr.as_ref(),
     );
     #[allow(
         clippy::cast_possible_truncation,

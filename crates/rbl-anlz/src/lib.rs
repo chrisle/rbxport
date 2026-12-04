@@ -18,6 +18,7 @@ pub mod cues;
 pub mod encode;
 pub mod grid;
 pub mod phrase;
+pub mod pvbr;
 pub mod vocal;
 pub mod write;
 
