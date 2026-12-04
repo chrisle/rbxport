@@ -28,6 +28,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 flate2 = "1"
+mp3lame-encoder = "0.2.5"
 tracing-subscriber = "0.3"
 tempfile = "3"
 rbl-anlz = { path = "../rbl-anlz" }

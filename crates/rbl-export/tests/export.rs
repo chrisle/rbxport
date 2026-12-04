@@ -1040,6 +1040,93 @@ fn compatibility_does_not_reencode_already_compatible_audio() {
     assert_eq!(std::fs::read(dest.path().join(manifest.tracks[0].audio.trim_start_matches('/'))).unwrap(), original);
 }
 
+/// Disposable one-second 1 kHz tone as an MP3 at the given rate and bitrate.
+fn tone_mp3(path: &std::path::Path, rate: u32, brate: mp3lame_encoder::Bitrate) {
+    use mp3lame_encoder::{Builder, FlushNoGap, MonoPcm, Quality, VbrMode};
+    let mut b = Builder::new().unwrap();
+    b.set_num_channels(1).unwrap();
+    b.set_sample_rate(rate).unwrap();
+    b.set_brate(brate).unwrap();
+    b.set_vbr_mode(VbrMode::Off).unwrap();
+    b.set_quality(Quality::Good).unwrap();
+    let mut enc = b.build().unwrap();
+    let tone: Vec<f32> = (0..rate).map(|n| (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5).collect();
+    let mut out = Vec::new();
+    out.reserve(mp3lame_encoder::max_required_buffer_size(tone.len()));
+    enc.encode_to_vec(MonoPcm(&tone), &mut out).unwrap();
+    enc.flush_to_vec::<FlushNoGap>(&mut out).unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
+/// Disposable one-second 16-bit mono PCM WAV at the given rate.
+fn tone_wav(path: &std::path::Path, rate: u32) {
+    let pcm: Vec<u8> = (0..rate)
+        .flat_map(|n| (((std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5 * 32767.0) as i16).to_le_bytes())
+        .collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 1] { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    for v in [2u16, 16] { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(&pcm);
+    std::fs::write(path, out).unwrap();
+}
+
+/// Issue #217: Maximum CDJ Compatibility copies MP3 and WAV inputs byte for
+/// byte whatever their sample rate or bitrate (on and off alike), and still
+/// converts other formats.
+#[test]
+fn compatibility_copies_mp3_and_wav_bytes_unchanged_at_any_rate_or_bitrate() {
+    use mp3lame_encoder::Bitrate;
+    use rbl_export::CompatibilityFormat;
+    let flac = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac");
+    for compatibility in [None, Some(CompatibilityFormat::Mp3), Some(CompatibilityFormat::Wav)] {
+        let src = tempfile::tempdir().unwrap();
+        let dest = common::stick();
+        let mut tracks = Vec::new();
+        let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+        for (name, rate, brate) in [
+            ("mp3-32k-16khz", 16_000_u32, Bitrate::Kbps32),
+            ("mp3-64k-24khz", 24_000, Bitrate::Kbps64),
+            ("mp3-64k-44khz", 44_100, Bitrate::Kbps64),
+        ] {
+            let path = src.path().join(format!("{name}.mp3"));
+            tone_mp3(&path, rate, brate);
+            inputs.push((name.into(), path));
+        }
+        for rate in [8_000_u32, 16_000, 24_000, 44_100] {
+            let path = src.path().join(format!("wav-{rate}.wav"));
+            tone_wav(&path, rate);
+            inputs.push((format!("wav-{rate}"), path));
+        }
+        for (id, (name, path)) in inputs.iter().enumerate() {
+            tracks.push(SourceTrack { id: id as u64 + 1, source_path: path.clone(), title: name.clone(), ..Default::default() });
+        }
+        let flac_id = tracks.len() as u64 + 1;
+        tracks.push(SourceTrack { id: flac_id, source_path: flac.clone(), title: "flac".into(), ..Default::default() });
+        rbl_export::export_with_options(dest.path(), &tracks, &[], &[],
+            &rbl_export::ExportOptions { compatibility, ..Default::default() }, &mut |_| {}).unwrap();
+        let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+        assert_eq!(manifest.tracks.len(), tracks.len());
+        for (id, (name, path)) in inputs.iter().enumerate() {
+            let entry = manifest.tracks.iter().find(|t| t.library_id == id as u64 + 1).unwrap();
+            assert!(entry.conversion.is_empty(), "{name} ({compatibility:?}) must not be converted");
+            assert_eq!(entry.audio.rsplit('.').next(), path.extension().and_then(|e| e.to_str()), "{name} keeps its container");
+            let exported = std::fs::read(dest.path().join(entry.audio.trim_start_matches('/'))).unwrap();
+            assert_eq!(exported, std::fs::read(path).unwrap(), "{name} ({compatibility:?}) exported bytes differ from source");
+        }
+        let flac_entry = manifest.tracks.iter().find(|t| t.library_id == flac_id).unwrap();
+        assert_eq!(!flac_entry.conversion.is_empty(), compatibility.is_some(), "FLAC converts only when compatibility is on");
+        let check = verify(dest.path()).unwrap();
+        assert!(check.is_ok(), "{:?}", check.errors);
+    }
+}
+
 #[test]
 fn exports_cues_metadata_and_all_companions_and_repairs_a_missing_ext() {
     use rbl_anlz::cues::ExportCue;

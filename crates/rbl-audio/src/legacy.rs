@@ -215,7 +215,9 @@ pub fn inspect(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Option<Info>
     };
     let (format, offset, emphasis, bitrate) = match ext.as_str() {
         "wav" | "aif" | "aiff" => {
-            if !properties.compatible {
+            // The Cbm format code only distinguishes 44.1 and 48 kHz, so this
+            // keeps its own rate gate: USB export copies a WAV at any rate.
+            if !properties.compatible || !matches!(rate, 44_100 | 48_000) {
                 return Ok(None);
             }
             let depth = properties.bit_depth.unwrap_or(0);
