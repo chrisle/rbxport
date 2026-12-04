@@ -74,7 +74,7 @@ import { onPreviewError, stopPreview } from "@/store/usePreview";
 import { useUpdater } from "@/store/useUpdater";
 import { UpdateReadyNotice } from "@/views/update/UpdateReadyNotice";
 import { MasterOutputProvider, MasterOutputConnection, useMasterControls, useMasterDisplay } from "@/store/MasterOutput";
-import { asLayout, deckCount, isFullDeck, type PlayerLayout } from "@/lib/layout";
+import { asLayout, deckCount, hidesSecondDeck, isFullDeck, type PlayerLayout } from "@/lib/layout";
 import { errorMessage } from "@/lib/errorMessage";
 import { FIELD_LABEL } from "@/views/info/fieldLabel";
 import { SubBrowser } from "@/views/subbrowser/SubBrowser";
@@ -733,7 +733,7 @@ function AppBody() {
   const report = useCallback((text: string) => setNote({ text, failed: false }), []);
   const refuse = useCallback((text: string) => setNote({ text, failed: true }), []);
   const changeLayout = useCallback((next: PlayerLayout) => {
-    if (layout === "two" && deckCount(next) < 2) {
+    if (hidesSecondDeck(layout, next)) {
       // Pausing in the engine retains deck B's track and position while its
       // view is hidden. See docs/reference/layout-hidden-decks.md.
       void getBackend().then(backend => backend.deckPause("b")).catch(error => refuse(errorMessage(error)));

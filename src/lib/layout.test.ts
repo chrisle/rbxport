@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { asLayout, deckCount, isFullDeck, LAYOUTS, layoutLabel } from "./layout";
+import { asLayout, deckCount, hidesSecondDeck, isFullDeck, LAYOUTS, layoutLabel } from "./layout";
 
 describe("deckCount", () => {
   it("counts the decks each layout draws", () => {
@@ -35,6 +35,24 @@ describe("asLayout", () => {
     // window; it opens on the one deck everything else assumes.
     for (const bad of [null, undefined, "", "three", 2, {}]) {
       expect(asLayout(bad)).toBe("one");
+    }
+  });
+});
+
+describe("hidesSecondDeck", () => {
+  it("is true when leaving 2 PLAYER for a layout without deck B", () => {
+    expect(hidesSecondDeck("two", "one")).toBe(true);
+    expect(hidesSecondDeck("two", "simple")).toBe(true);
+    expect(hidesSecondDeck("two", "browser")).toBe(true);
+  });
+
+  it("is false when 2 PLAYER is selected again", () => {
+    expect(hidesSecondDeck("two", "two")).toBe(false);
+  });
+
+  it("is false when deck B was not on screen", () => {
+    for (const from of ["one", "simple", "browser"] as const) {
+      for (const to of LAYOUTS.map((entry) => entry.id)) expect(hidesSecondDeck(from, to)).toBe(false);
     }
   });
 });
