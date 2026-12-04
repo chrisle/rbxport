@@ -537,7 +537,11 @@ pub(crate) fn waveform_bytes(
         return Ok(Vec::new());
     }
 
-    Ok(waveform_of(&rbl_anlz::resolve(share, &analysis_path), kind, from, len))
+    // A path that escapes the share root has no waveform to show.
+    let Ok(dat) = rbl_anlz::resolve(share, &analysis_path) else {
+        return Ok(Vec::new());
+    };
+    Ok(waveform_of(&dat, kind, from, len))
 }
 
 /// Which file beside the `.DAT` holds a kind of waveform, under which tag,
@@ -6191,7 +6195,7 @@ mod tests {
             "SELECT ImagePath FROM djmdContent WHERE ID = ?1",
             [&report.tracks[0].id], |row| row.get(0),
         )?)).unwrap();
-        assert!(rbl_anlz::resolve(&location.share_root, &path).is_file());
+        assert!(rbl_anlz::resolve(&location.share_root, &path).unwrap().is_file());
     }
 
     /// The volume a job reserves for `stick` before it touches it.

@@ -1233,7 +1233,8 @@ fn write_stick_analysis(
     let relative = writer
         .analysis_data_path_for(&item.content)
         .map_err(crate::commands::write_error)?;
-    let target = rbl_anlz::resolve(&location.share_root, &relative);
+    let target = rbl_anlz::resolve(&location.share_root, &relative)
+        .map_err(|e| crate::analysis::unsafe_analysis_path(&e))?;
     let files: Vec<_> = std::mem::take(&mut item.files)
         .into_iter()
         .map(|(extension, bytes)| {
@@ -3499,7 +3500,7 @@ mod tests {
             let (content, copy) = &first.added[0];
             assert_eq!(copies.files(), std::slice::from_ref(copy));
             let relative = rig.writer().analysis_data_path_for(content).unwrap();
-            let dat = rbl_anlz::resolve(&rig.location.share_root, &relative);
+            let dat = rbl_anlz::resolve(&rig.location.share_root, &relative).unwrap();
             std::fs::create_dir_all(&dat).unwrap();
             assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &first.added, &first.reused, &carried, Some(&plan.owner)), (0, 1), "{format:?}: valid source could not publish to the local DAT leaf");
             assert!(import_retry::Receipt::load(state.backup_dir(), &rig.location.master_db, content).unwrap().is_some());
@@ -3754,7 +3755,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!((bpm, key.as_str(), analysed), (12_800, "12", rbl_db::write::ANALYSED_FULL), "{format:?}");
-        let dat_path = rbl_anlz::resolve(&rig.location.share_root, &path);
+        let dat_path = rbl_anlz::resolve(&rig.location.share_root, &path).unwrap();
         let dat = rbl_anlz::Anlz::read(&dat_path).unwrap();
         let ext = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat_path, "EXT")).unwrap();
         let named = rbl_anlz::share_tree_ppth(&copy.to_string_lossy());

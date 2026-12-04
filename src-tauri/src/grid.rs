@@ -379,7 +379,7 @@ fn files_of(library: &Library, share: &Path, track: &str, registered: Option<&st
     if relative.is_empty() {
         return Err(AppError::new(ErrorKind::NotFound, "That track has not been analysed, so it has no grid to edit."));
     }
-    let dat = rbl_anlz::resolve(share, relative);
+    let dat = rbl_anlz::resolve(share, relative).map_err(|e| crate::analysis::unsafe_analysis_path(&e))?;
     let ext = rbl_anlz::sibling(&dat, "EXT");
     Ok(Files { relative: relative.to_owned(), dat, ext })
 }
@@ -694,7 +694,8 @@ fn set_tempo_inner(state: &AppState, editor: &GridEditor, track: &str, value: &s
         // No analysis, so no grid and nothing for the grid history.
         return set_bpm(u32::from(bpm_x100), false, row_tempo(&location, track)?);
     }
-    let (_, beats) = read_dat(&rbl_anlz::resolve(&location.share_root, &relative))?;
+    let dat = rbl_anlz::resolve(&location.share_root, &relative).map_err(|e| crate::analysis::unsafe_analysis_path(&e))?;
+    let (_, beats) = read_dat(&dat)?;
     if bpm_x100 != 0 && rbl_anlz::grid::is_dynamic_from(&beats, None) { return Err(AppError::new(ErrorKind::Malformed, "Use the grid BPM field to confirm replacing tempo changes.")); }
     let options = GridOptions {
         registered: state.registered_analysis(track),
@@ -1158,7 +1159,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let location = fixture::build(dir.path(), Shape::default()).expect("build the fixture");
         fixture::set_analysis_path(&location, 1, RELATIVE).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&location.share_root, RELATIVE).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let mut file = AnlzBuilder::new();
         file.path("/x.mp3").beat_grid(&grid()).vbr_table_zero().cue_lists(false);
@@ -1197,11 +1198,11 @@ mod tests {
         }
 
         fn dat(&self) -> rbl_anlz::Anlz {
-            rbl_anlz::Anlz::read(&rbl_anlz::resolve(&self.location.share_root, RELATIVE)).unwrap()
+            rbl_anlz::Anlz::read(&rbl_anlz::resolve(&self.location.share_root, RELATIVE).unwrap()).unwrap()
         }
 
         fn ext(&self) -> rbl_anlz::Anlz {
-            rbl_anlz::Anlz::read(&rbl_anlz::resolve(&self.location.share_root, RELATIVE).with_extension("EXT")).unwrap()
+            rbl_anlz::Anlz::read(&rbl_anlz::resolve(&self.location.share_root, RELATIVE).unwrap().with_extension("EXT")).unwrap()
         }
 
         fn times(&self) -> Vec<u32> {
@@ -1261,7 +1262,7 @@ mod tests {
     fn a_refused_typed_bpm_restores_dat_and_ext() {
         let f = open();
         let state = app_state(&f);
-        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
         let before_dat = std::fs::read(&dat).unwrap();
         let before_ext = std::fs::read(dat.with_extension("EXT")).unwrap();
         let db = Db::open(f.location.clone(), OpenMode::ReadWrite).unwrap();
@@ -1315,7 +1316,7 @@ mod tests {
         let f = open();
         fixture::set_tempo(&f.location, 1, 60_000).unwrap();
         let state = app_state(&f);
-        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
         let before_dat = std::fs::read(&dat).unwrap();
         let before_ext = std::fs::read(dat.with_extension("EXT")).unwrap();
         let old_bpm = row_bpm(&state);
@@ -1353,7 +1354,7 @@ mod tests {
         let f = open();
         let state = app_state(&f);
         set_tempo(&state, &f.editor, &Fixture::track(), "0").unwrap();
-        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
         let before = std::fs::read(&dat).unwrap();
         set_tempo(&state, &f.editor, &Fixture::track(), "120").unwrap();
         assert_eq!(row_bpm(&state), 12_000);
@@ -1401,7 +1402,7 @@ mod tests {
         let mut dynamic = grid();
         dynamic[4].tempo_x100 = 13_000;
         written_elsewhere(&f, &dynamic);
-        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
         let bytes = std::fs::read(&dat).unwrap();
         set_tempo(&state, &f.editor, &Fixture::track(), "0").unwrap();
         assert_eq!(std::fs::read(&dat).unwrap(), bytes);
@@ -1412,7 +1413,7 @@ mod tests {
     fn zero_bpm_refuses_stale_analysis_and_failed_writes_without_history_or_file_changes() {
         let f = open();
         let state = app_state(&f);
-        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
         let bytes = std::fs::read(&dat).unwrap();
         let before = row_bpm(&state);
         fixture::set_analysis_path(&f.location, 1, "/PIONEER/USBANLZ/other/ANLZ0000.DAT").unwrap();
@@ -1435,10 +1436,10 @@ mod tests {
         let mut f = open();
         let state = app_state(&f);
         set_tempo(&state, &f.editor, &Fixture::track(), "0").unwrap();
-        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
         let bytes = std::fs::read(&dat).unwrap();
         let relative = "/PIONEER/USBANLZ/replaced/ANLZ0000.DAT";
-        let replacement = rbl_anlz::resolve(&f.location.share_root, relative);
+        let replacement = rbl_anlz::resolve(&f.location.share_root, relative).unwrap();
         std::fs::create_dir_all(replacement.parent().unwrap()).unwrap();
         std::fs::write(&replacement, &bytes).unwrap();
         fixture::set_analysis_path(&f.location, 1, relative).unwrap();
@@ -1456,7 +1457,7 @@ mod tests {
     fn a_refused_grid_write_cannot_claim_an_external_matching_bpm_as_its_commit() {
         for elsewhere in [RELATIVE, "/PIONEER/USBANLZ/elsewhere/ANLZ0000.DAT"] {
             let f = open();
-            let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+            let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
             let ext = dat.with_extension("EXT");
             let old_dat = std::fs::read(&dat).unwrap();
             let old_ext = std::fs::read(&ext).unwrap();
@@ -1567,7 +1568,7 @@ mod tests {
     /// Writes `beats` into the fixture's analysis file the way another
     /// program would: outside this editor and its history.
     fn written_elsewhere(f: &Fixture, beats: &[Beat]) {
-        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE);
+        let dat = rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap();
         std::fs::write(&dat, f.dat().with_beat_grid(beats)).unwrap();
     }
 
@@ -1640,7 +1641,7 @@ mod tests {
         beats.extend((0..10_u16).map(|i| Beat { beat_number: ((10 + i) % 4) + 1, tempo_x100: 10_000, time_ms: 3100 + u32::from(i) * 600 }));
         let mut file = AnlzBuilder::new();
         file.path("/x.mp3").beat_grid(&beats).vbr_table_zero().cue_lists(false);
-        std::fs::write(rbl_anlz::resolve(&f.location.share_root, RELATIVE), file.finish()).unwrap();
+        std::fs::write(rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap(), file.finish()).unwrap();
     }
 
     fn confirmed(f: &Fixture, edit: GridEdit, from_ms: Option<u32>, allow_dynamic: bool) -> AppResult<GridOutcome> {
@@ -1756,11 +1757,11 @@ mod tests {
     fn an_edit_that_changes_nothing_writes_nothing() {
         let mut f = open();
         f.edit(GridEdit::Nudge { ms: 0 });
-        let stamp = std::fs::metadata(rbl_anlz::resolve(&f.location.share_root, RELATIVE)).unwrap().modified().unwrap();
+        let stamp = std::fs::metadata(rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap()).unwrap().modified().unwrap();
         let outcome = f.edit(GridEdit::Nudge { ms: 0 });
         assert!(!outcome.written);
         assert!(outcome.state.can_undo);
-        let after = std::fs::metadata(rbl_anlz::resolve(&f.location.share_root, RELATIVE)).unwrap().modified().unwrap();
+        let after = std::fs::metadata(rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap()).unwrap().modified().unwrap();
         assert_eq!(stamp, after);
     }
 
@@ -1776,11 +1777,11 @@ mod tests {
         let mut f = open();
         f.edit(GridEdit::Double);
         let before_dat = f.dat().beat_grid().unwrap();
-        let before_ext = std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE).with_extension("EXT")).unwrap();
+        let before_ext = std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap().with_extension("EXT")).unwrap();
         let mut refuse = |_bpm: u32| Err(AppError::new(ErrorKind::ReadOnly, "no"));
         assert!(apply(&f.editor, &f.library, &f.location, &Fixture::track(), GridAction::Undo, &mut refuse).is_err());
         assert_eq!(f.dat().beat_grid().unwrap(), before_dat);
-        assert_eq!(std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE).with_extension("EXT")).unwrap(), before_ext);
+        assert_eq!(std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE).unwrap().with_extension("EXT")).unwrap(), before_ext);
         assert!(f.editor.state_for(&Fixture::track(), &before_dat).can_undo);
         assert!(!f.editor.state_for(&Fixture::track(), &before_dat).can_redo);
         f.run(GridAction::Undo).unwrap();

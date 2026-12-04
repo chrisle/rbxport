@@ -21,7 +21,7 @@ fn main() {
     let i = row as usize;
     println!("{}  —  {}", library.title.get(i), library.artist_name(row));
 
-    let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i));
+    let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i)).unwrap();
     for extension in ["EXT", "2EX"] {
         let path = rbl_anlz::sibling(&dat, extension);
         let Ok(anlz) = rbl_anlz::Anlz::read(&path) else { continue };
