@@ -953,7 +953,7 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
     .map_err(sql)?;
     let Some(version) = version else {
         return Err(ExportError::Conflict(
-            "The device's OneLibrary catalog is incomplete: its property table has no row. The device was left unchanged.".into(),
+            "The device's OneLibrary catalog is incomplete: the property table in PIONEER/rekordbox/exportLibrary.db has no row, so its schema version cannot be read. The device was left unchanged. A read-only copy of that file (with any exportLibrary.db-wal beside it) shows whether the catalog was cut short.".into(),
         ));
     };
     let version = version.unwrap_or_default();
@@ -966,7 +966,7 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
     if !known || !differences.is_empty() {
         let detail = if known { format!(" and the layout differs ({})", differences.join("; ")) } else { String::new() };
         return Err(ExportError::Conflict(format!(
-            "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged.",
+            "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged. RBXport only rewrites a catalog whose version and every table and column it knows. A read-only copy of PIONEER/rekordbox/exportLibrary.db (and export.pdb) shows which rekordbox version wrote it.",
             rbl_onelibrary::build::DB_VERSION,
         )));
     }
