@@ -22,6 +22,22 @@ static REVEALS: Reveals = Reveals::new();
 
 pub fn begin() { let _ = START.set(Instant::now()); }
 
+/// Milliseconds since process entry, for lining the backend's milestones up
+/// with the page's (#486: a log with `first-rows-painted` at 130 s could not
+/// say whether the library was late or the page was).
+#[must_use]
+pub fn elapsed_ms() -> Option<u128> { START.get().map(|start| start.elapsed().as_millis()) }
+
+/// The gates the first-rows milestone waits on, as the page names them when it
+/// reports a stall. A fixed list: nothing the page sends is logged verbatim.
+const STALL_GATES: [&str; 5] = ["table-not-mounted", "no-handler", "loading", "empty", "stale"];
+
+/// The gate a page reported as the one holding its first rows back, if known.
+#[must_use]
+pub fn stall_gate(detail: Option<&str>) -> &'static str {
+    detail.and_then(|d| STALL_GATES.iter().copied().find(|gate| *gate == d)).unwrap_or("unknown")
+}
+
 /// Which windows' pages have asked to be shown since the window was built.
 ///
 /// Keyed by label, and forgotten when a window of that label is built again:
@@ -134,11 +150,22 @@ pub fn show_window(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, reason = "a Tauri command's injected window and deserialized argument are owned")]
-pub fn startup_milestone(window: tauri::WebviewWindow, phase: String) {
+pub fn startup_milestone(window: tauri::WebviewWindow, phase: String, detail: Option<String>) {
     if window.label() != "main" { return; }
     let flag = match phase.as_str() {
         "shell-painted" => 1,
         "first-rows-painted" => 2,
+        "first-rows-stalled" => {
+            // Only worth saying while the first rows are still missing.
+            if REPORTED.load(Ordering::Relaxed) & 2 == 0 {
+                tracing::warn!(
+                    gate = stall_gate(detail.as_deref()),
+                    elapsed_ms = elapsed_ms().unwrap_or(0),
+                    "the first rows have not painted: the page is waiting on this gate"
+                );
+            }
+            return;
+        }
         _ => return,
     };
     if REPORTED.fetch_or(flag, Ordering::Relaxed) & flag != 0 { return; }
@@ -172,6 +199,15 @@ mod tests {
     #[test]
     fn the_headless_test_mode_keeps_every_window_hidden() {
         assert!(!needs_rescue(false, Some(false), true));
+    }
+
+    #[test]
+    fn a_stall_gate_is_only_ever_one_of_the_known_names() {
+        for gate in STALL_GATES {
+            assert_eq!(stall_gate(Some(gate)), gate);
+        }
+        assert_eq!(stall_gate(Some("C:\\Users\\someone\\track.mp3")), "unknown");
+        assert_eq!(stall_gate(None), "unknown");
     }
 
     #[test]
