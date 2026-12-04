@@ -353,6 +353,7 @@ pub(super) fn align(
     }
     pairs.retain(|old, new| *old != *new);
     if pairs.is_empty() {
+        adopt_legacy_owners(snapshot, root, &claimed);
         return Ok(());
     }
 
@@ -384,23 +385,49 @@ pub(super) fn align(
         .into_iter()
         .map(|(old, owner)| (id(old), owner))
         .collect();
-    for (id, owner) in &snapshot.legacy_identity {
-        snapshot
-            .identity
-            .entry(*id)
-            .and_modify(|one| {
-                if claimed.contains(id)
-                    && owner.0 != 0
-                    && owner.1 != 0
-                    && (one.0 == 0 || one.1 == 0)
-                {
-                    *one = *owner;
-                }
-            })
-            .or_insert(*owner);
-    }
+    adopt_legacy_owners(snapshot, root, &claimed);
     snapshot.legacy_track_ids = pairs;
     Ok(())
+}
+
+/// Records the Device Library's owner on the `OneLibrary` row of the same ID
+/// when that row's own owner is blank or partial (#720). The selection ties a
+/// stick row to a library track by the owner `identity` holds, which is
+/// `OneLibrary`'s; an owner only `export.pdb` recorded was ignored, so a
+/// selected track the stick already holds was imported as a second copy, or
+/// refused as a first-sync disagreement although it was in the sync. A row
+/// paired by master IDs (`claimed`) takes it as before. A same-ID row that was
+/// never renumbered takes it only when the owner is compatible with the
+/// row's own, is held by no other row, and both rows verifiably name one
+/// recording: the same path (as the volume spells it) or the same file. Any
+/// other pair stays as it was.
+fn adopt_legacy_owners(snapshot: &mut Snapshot, root: &Path, claimed: &BTreeSet<u32>) {
+    let owners: Vec<(u32, Owner)> = snapshot.legacy_identity.iter().map(|(id, owner)| (*id, *owner)).collect();
+    for (id, owner) in owners {
+        let complete = owner.0 != 0 && owner.1 != 0;
+        let Some(one) = snapshot.identity.get(&id).copied() else {
+            snapshot.identity.insert(id, owner);
+            continue;
+        };
+        if !complete || (one.0 != 0 && one.1 != 0) || conflicting_owners(owner, one) {
+            continue;
+        }
+        let same_recording = claimed.contains(&id) || {
+            let legacy = snapshot.legacy.iter().flat_map(|l| &l.tracks).find(|t| t.id == id);
+            let plus = snapshot.one.iter().flat_map(|l| &l.tracks).find(|t| t.id == id);
+            legacy.zip(plus).is_some_and(|(legacy, plus)| {
+                let (a, b) = (alias_key(&legacy.path), alias_key(&plus.path));
+                (!a.is_empty() && a == b)
+                    || crate::existing_audio_file(root, &legacy.path)
+                        .zip(crate::existing_audio_file(root, &plus.path))
+                        .is_some_and(|(a, b)| rbl_core::durable::same_root(&a, &b).unwrap_or(false))
+            })
+        };
+        let held = snapshot.identity.values().any(|other| *other == owner);
+        if same_recording && !held {
+            snapshot.identity.insert(id, owner);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -856,6 +883,25 @@ mod tests {
         let mut unknown = incomplete_pair((0, 0), (0, 0), |_, b| b.title = "Other".into());
         align(&mut unknown, empty.path(), 0, &mut [], &[]).unwrap();
         assert_eq!(unknown.legacy_track_id(1), 1);
+    }
+
+    /// A Device Library owner is adopted only for rows that name one recording.
+    #[test]
+    fn legacy_owner_is_adopted_only_for_one_recording() {
+        let empty = tempfile::tempdir().unwrap();
+        let adopt = |edit: fn(&mut Track, &mut Track), legacy: Owner, plus: Owner| {
+            let mut snapshot = incomplete_pair(legacy, plus, edit);
+            align(&mut snapshot, empty.path(), 42, &mut [], &[]).unwrap();
+            snapshot.identity[&1]
+        };
+        // Same path, even respelled: adopted, whether blank or half known.
+        assert_eq!(adopt(|a, b| b.path = a.path.to_uppercase(), (42, 101), (0, 0)), (42, 101));
+        assert_eq!(adopt(|a, b| b.path = a.path.clone(), (42, 101), (42, 0)), (42, 101));
+        assert_eq!(adopt(|a, b| b.path = a.path.clone(), (42, 101), (0, 101)), (42, 101));
+        // Other paths, files unreadable: nothing says one recording.
+        assert_eq!(adopt(|_, _| {}, (42, 101), (0, 0)), (0, 0));
+        // A conflicting half stays a conflict.
+        assert_eq!(adopt(|a, b| b.path = a.path.clone(), (42, 101), (42, 102)), (42, 102));
     }
 
     #[test]
