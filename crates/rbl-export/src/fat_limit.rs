@@ -444,13 +444,14 @@ mod tests {
         header.extend_from_slice(&data.saturating_add(36).to_le_bytes());
         header.extend_from_slice(b"WAVEfmt ");
         header.extend_from_slice(&16_u32.to_le_bytes());
-        // PCM, one channel, 22,050 frames a second, 44,100 bytes a second.
+        // 32-bit PCM (a WAV that still converts: 16/24-bit WAV is copied at
+        // any rate), one channel, 11,025 frames a second, 44,100 bytes a second.
         header.extend_from_slice(&1_u16.to_le_bytes());
         header.extend_from_slice(&1_u16.to_le_bytes());
-        header.extend_from_slice(&22_050_u32.to_le_bytes());
+        header.extend_from_slice(&11_025_u32.to_le_bytes());
         header.extend_from_slice(&44_100_u32.to_le_bytes());
-        header.extend_from_slice(&2_u16.to_le_bytes());
-        header.extend_from_slice(&16_u16.to_le_bytes());
+        header.extend_from_slice(&4_u16.to_le_bytes());
+        header.extend_from_slice(&32_u16.to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&data.to_le_bytes());
         std::fs::write(path, &header).unwrap();
@@ -646,7 +647,7 @@ mod tests {
         let stick = tempfile::tempdir().unwrap();
         let out = |data: u32| u64::from(data) * 4 + 44;
         // The two sides of the limit, each from a source of a quarter the size.
-        let (just_under, just_over) = (1_073_741_812_u32, 1_073_741_814_u32);
+        let (just_under, just_over) = (1_073_741_812_u32, 1_073_741_816_u32);
         assert!(out(just_under) <= FAT && out(just_over) > FAT);
         let under = source.path().join("under.wav");
         let over = source.path().join("over.wav");
@@ -1252,7 +1253,9 @@ mod tests {
     /// the stick, whichever way the sync makes them.
     #[test]
     fn a_container_that_understates_its_length_is_measured_before_the_stick_is_touched() {
-        for name in ["understated-xing-22k.mp3", "understated-duration-22k.m4a"] {
+        // The MP3 twin of this fixture is now copied unchanged at any rate (#217),
+        // so only the M4A still reaches the converter.
+        for name in ["understated-duration-22k.m4a"] {
             let path = fixture(name);
             let probe = rbl_audio::compatibility::inspect(&path).unwrap();
             assert!(

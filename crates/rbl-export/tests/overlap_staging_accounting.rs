@@ -159,23 +159,23 @@ fn converted_relocations_reserve_the_device_image_not_the_source_size() {
         let source = temporary.path().join("sources");
         let root = temporary.path().join("device");
         fs::create_dir(&source).unwrap();
-        // A valid low-rate mono source expands when converted to CD-rate
-        // stereo AIFF; every filesystem name is safe on Windows as well.
+        // A valid low-rate mono 32-bit source (16/24-bit WAV is copied as is
+        // at any rate, #217) expands when converted to CD-rate stereo AIFF; every filesystem name is safe on Windows as well.
         let compressed = source.join("song.wav");
         let mut wav = Vec::new();
         wav.extend(b"RIFF");
-        wav.extend(16036_u32.to_le_bytes());
+        wav.extend(32036_u32.to_le_bytes());
         wav.extend(b"WAVEfmt ");
         wav.extend(16_u32.to_le_bytes());
         wav.extend(1_u16.to_le_bytes());
         wav.extend(1_u16.to_le_bytes());
         wav.extend(8000_u32.to_le_bytes());
-        wav.extend(16000_u32.to_le_bytes());
-        wav.extend(2_u16.to_le_bytes());
-        wav.extend(16_u16.to_le_bytes());
+        wav.extend(32000_u32.to_le_bytes());
+        wav.extend(4_u16.to_le_bytes());
+        wav.extend(32_u16.to_le_bytes());
         wav.extend(b"data");
-        wav.extend(16000_u32.to_le_bytes());
-        wav.resize(16044, 0);
+        wav.extend(32000_u32.to_le_bytes());
+        wav.resize(32044, 0);
         fs::write(&compressed, wav).unwrap();
         let mut original = SourceTrack {
             id: 1,

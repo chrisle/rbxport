@@ -186,8 +186,9 @@ fn probe(source: Box<dyn MediaSource>, path: &Path, aifc: crate::aifc::Aifc) -> 
     Ok(ProbedFormat { reader: format, raw_error })
 }
 
-/// Conservative common denominator for USB-capable CDJs: MPEG-1 MP3 or
-/// integer PCM WAV/AIFF, mono/stereo at 44.1/48 kHz. Probe the codec, not only
+/// Conservative common denominator for USB-capable CDJs: MP3 or integer PCM
+/// WAV at any sample rate (always copied unchanged), or integer PCM AIFF,
+/// mono/stereo at 44.1/48 kHz. Probe the codec, not only
 /// its extension (a WAV can contain float PCM or ADPCM).
 pub fn needs_conversion(path: &Path) -> Result<bool> {
     inspect(path).map(|p| !p.compatible)
@@ -260,8 +261,11 @@ pub fn inspect(path: &Path) -> Result<AudioProperties> {
     });
     let mp3_gapless = (p.codec == CODEC_TYPE_MP3)
         .then_some(p.n_frames.is_some() && p.delay.is_some() && p.padding.is_some());
+    // MP3 and PCM WAV are copied byte for byte whatever their sample rate or
+    // bitrate (maintainer decision on #217); only AIFF keeps the rate gate.
+    let rate_ok = matches!(ext.as_str(), "mp3" | "wav") || matches!(p.sample_rate, Some(44_100 | 48_000));
     Ok(AudioProperties { mp4_file_type, compatible: codec_ok
-        && matches!(p.sample_rate, Some(44_100 | 48_000))
+        && rate_ok
         && p.channels.is_some_and(|c| matches!(c.count(), 1 | 2)),
         sample_rate: p.sample_rate, bit_depth: p.bits_per_sample,
         channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames, mp3_gapless, conversion_frames: conversion_frames(p) })
@@ -818,46 +822,54 @@ mod tests {
         std::fs::write(path, out).unwrap();
     }
 
-    /// Issue #217: a CDJ that plays 16/24 kHz MP3 at the player's output rate
-    /// without resampling runs fast. Maximum CDJ compatibility must therefore
-    /// convert them to 44.1 kHz without changing duration or pitch, while a
-    /// 44.1 kHz control stays an untouched copy.
+    /// Disposable PCM WAV (16-bit mono, 1 kHz tone, one second) at any rate.
+    fn tone_wav(path: &Path, rate: u32) {
+        let pcm: Vec<u8> = (0..rate)
+            .flat_map(|n| {
+                let v = (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5;
+                ((v * 32767.0) as i16).to_le_bytes()
+            })
+            .collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        for v in [1u16, 1] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        for v in [2u16, 16] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pcm);
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Issue #217 (maintainer acceptance 2026-12-03): MP3 and WAV inputs are
+    /// copied unchanged whatever their sample rate or bitrate, including the
+    /// 16/24 kHz low-bitrate MP3s; other formats are still converted.
     #[test]
-    fn low_rate_mp3_converts_to_cd_rate_keeping_duration_and_pitch() {
+    fn mp3_and_wav_never_need_conversion_whatever_the_rate_or_bitrate() {
         use mp3lame_encoder::Bitrate;
         let dir = tempfile::tempdir().unwrap();
-        for (name, rate, brate, kbps) in [
-            ("32k-16khz", 16_000_u32, Bitrate::Kbps32, 32),
-            ("64k-24khz", 24_000, Bitrate::Kbps64, 64),
+        for (name, rate, brate) in [
+            ("32k-16khz", 16_000_u32, Bitrate::Kbps32),
+            ("64k-24khz", 24_000, Bitrate::Kbps64),
+            ("64k-44khz", 44_100, Bitrate::Kbps64),
         ] {
             let src = dir.path().join(format!("{name}.mp3"));
             low_rate_mp3(&src, rate, brate);
             let props = inspect(&src).unwrap();
-            assert_eq!(props.sample_rate, Some(rate), "{name} ({kbps} kbps) source rate");
-            assert!(!props.compatible && needs_conversion(&src).unwrap(), "{name} must be converted");
-            let before = std::fs::read(&src).unwrap();
-
-            let wav = dir.path().join(format!("{name}.wav"));
-            convert(&src, &wav, Format::Wav).unwrap();
-            assert_eq!(std::fs::read(&src).unwrap(), before, "source is never modified");
-            let out = inspect(&wav).unwrap();
-            assert_eq!(out.sample_rate, Some(RATE));
-            assert!(out.compatible);
-            let audio = crate::decode_mono(&wav, None).unwrap();
-            assert_eq!(audio.sample_rate, RATE);
-            // The source holds one second; allow only the MP3 encoder padding.
-            let secs = audio.duration_secs();
-            assert!((0.95..1.1).contains(&secs), "{name}: duration {secs}s");
-            // Pitch: rising zero crossings per second of the converted audio.
-            let crossings = audio.samples.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-            let hz = crossings as f64 / secs;
-            assert!((900.0..1100.0_f64).contains(&hz), "{name}: tone {hz} Hz, expected about 1000");
+            assert_eq!(props.sample_rate, Some(rate), "{name} source rate");
+            assert!(props.compatible && !needs_conversion(&src).unwrap(), "{name} stays a plain copy");
         }
-
-        let control = dir.path().join("64k-44khz.mp3");
-        low_rate_mp3(&control, 44_100, Bitrate::Kbps64);
-        assert_eq!(inspect(&control).unwrap().sample_rate, Some(44_100));
-        assert!(!needs_conversion(&control).unwrap(), "44.1 kHz control stays a plain copy");
+        for rate in [8_000_u32, 22_050, 44_100, 48_000, 96_000] {
+            let src = dir.path().join(format!("tone-{rate}.wav"));
+            tone_wav(&src, rate);
+            assert_eq!(inspect(&src).unwrap().sample_rate, Some(rate));
+            assert!(!needs_conversion(&src).unwrap(), "{rate} Hz WAV stays a plain copy");
+        }
+        assert!(needs_conversion(&fixture()).unwrap(), "FLAC is still converted");
     }
 
     #[test]
