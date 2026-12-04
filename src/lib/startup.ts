@@ -16,12 +16,16 @@ let gate: FirstRowsGate = "table-not-mounted";
 export function setFirstRowsGate(next: FirstRowsGate): void { gate = next; }
 export function firstRowsGate(): FirstRowsGate { return gate; }
 
-function send(phase: string, detail?: string): void {
+type Sender = (phase: string, detail?: string) => void;
+const tauriSender: Sender = (phase, detail) => {
   if (!("__TAURI_INTERNALS__" in window)) return;
   void import("@tauri-apps/api/core")
     .then(({ invoke }) => invoke("startup_milestone", { phase, detail }))
     .catch(() => { /* Diagnostics must never affect startup. */ });
-}
+};
+let send: Sender = tauriSender;
+/** Replaces how milestones leave the page; for tests. */
+export function setStartupSender(next: Sender): void { send = next; }
 
 /** Once the shell is up, names the gate still holding the first rows back if
  * they have not painted within [`FIRST_ROWS_STALL_MS`]. */
