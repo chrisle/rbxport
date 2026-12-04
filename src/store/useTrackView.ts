@@ -138,7 +138,7 @@ export function useTrackView(
   useEffect(() => {
     let cancelled = false;
     let opened = false;
-    let stopReady: (() => void) | undefined;
+    let stopReady: ((() => void) & { ready?: Promise<void> }) | undefined;
     if (cachedSource.current !== sourceKey) {
       cache.current.clear();
       cachedSource.current = sourceKey;
@@ -189,7 +189,19 @@ export function useTrackView(
       stopReady = backend.onLibraryReady(() => {
         void attempt(backend);
       });
-      await attempt(backend);
+      const first = attempt(backend);
+      // Tauri's `listen()` registers asynchronously. A `library:ready` that
+      // fires after the first open failed but before registration completes is
+      // delivered to nobody, which left the view at zero rows (a blank list)
+      // until the spec changed. Once registered, try again: `attempt` is a
+      // no-op for a view that already opened, so nothing is refetched.
+      const registered = stopReady.ready;
+      if (registered) {
+        await Promise.allSettled([registered, first]);
+        if (!cancelled) await attempt(backend);
+      } else {
+        await first;
+      }
     })();
 
     return () => {

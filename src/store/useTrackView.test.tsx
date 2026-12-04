@@ -34,6 +34,9 @@ let ready: boolean;
 let readyListeners: Set<() => void>;
 let opens: number;
 let tagListListeners: Set<() => void>;
+/** When set, `onLibraryReady` registers like Tauri's async `listen()`: only once this resolves. */
+let finishRegistration: (() => void) | undefined;
+let lateRegistration: boolean;
 /** What the rows say past their number, so a fetched-again row can be told from the one before. */
 let stamp: string;
 /** Ratings the library holds, as a reload would carry them. */
@@ -101,8 +104,21 @@ function makeBackend(): Backend {
       });
     },
     onLibraryReady: (listener: () => void) => {
-      readyListeners.add(listener);
-      return () => readyListeners.delete(listener);
+      if (!lateRegistration) {
+        readyListeners.add(listener);
+        return () => readyListeners.delete(listener);
+      }
+      let live = true;
+      const registered = new Promise<void>((resolve) => {
+        finishRegistration = () => {
+          if (live) readyListeners.add(listener);
+          resolve();
+        };
+      });
+      return Object.assign(() => {
+        live = false;
+        readyListeners.delete(listener);
+      }, { ready: registered });
     },
     // The hook also listens for cue edits, to patch a cached row's letters
     // in place. Nothing here edits a cue, so the subscription is inert.
@@ -155,6 +171,8 @@ beforeEach(async () => {
   vi.resetModules();
   ready = false;
   readyListeners = new Set();
+  lateRegistration = false;
+  finishRegistration = undefined;
   opens = 0;
   tagListListeners = new Set();
   spec = SPEC;
@@ -258,6 +276,40 @@ describe("useTrackView, against a library that is not up yet", () => {
     await settle();
 
     expect(latest.rowAt(400)?.title).toBe("Track 400");
+  });
+
+  it("opens the view when library:ready fires before the listener is registered", async () => {
+    lateRegistration = true;
+    act(() => {
+      root.render(<Probe />);
+    });
+    await settle();
+    expect(latest.count).toBe(0);
+    expect(opens).toBe(1);
+
+    // The library becomes ready while Tauri's async listen() is still
+    // registering, so the event reaches nobody. Registration lands afterwards.
+    ready = true;
+    for (const listener of readyListeners) listener();
+    finishRegistration?.();
+    await settle();
+
+    expect(latest.count).toBe(500);
+    expect(latest.error).toBeNull();
+  });
+
+  it("does not reopen an already-opened view after a late registration lands", async () => {
+    lateRegistration = true;
+    ready = true;
+    act(() => {
+      root.render(<Probe />);
+    });
+    await settle();
+    expect(latest.count).toBe(500);
+    const before = opens;
+    finishRegistration?.();
+    await settle();
+    expect(opens).toBe(before);
   });
 
   it("does not reopen a view that opened perfectly well", async () => {
