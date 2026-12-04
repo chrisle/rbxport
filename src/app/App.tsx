@@ -44,7 +44,7 @@ import { StatusBar } from "@/views/statusbar/StatusBar";
 import { LinkDeckStrip } from "@/views/statusbar/LinkDeckStrip";
 import styles from "./App.module.css";
 import { locateLoadedTrack } from "@/lib/locateLoaded";
-import { keyMap } from "@/lib/keyPresets";
+import { keyMap, releasedMenuIds } from "@/lib/keyPresets";
 import { detectPlatform, dispatch, isTyping, menuAccelerator, type Action } from "@/lib/shortcuts";
 import { hasCommand, runCommand } from "@/lib/commands";
 import { useMissingFilesManager } from "@/views/library/useMissingFilesManager";
@@ -118,6 +118,7 @@ interface PlaylistTree {
 /** The commands the shell itself registers, and so the keys it runs. */
 const SHELL_COMMANDS: ReadonlySet<Action> = new Set<Action>([
   "volumeUp", "volumeDown", "mute", "focusSearch", "clearSearch",
+  "zoomIn", "zoomOut", "zoomReset",
 ]);
 
 /**
@@ -184,8 +185,9 @@ export function App() {
 function AppBody() {
   const t = useTranslation();
   const prefs = usePreferencesStore();
-  const performance1 = prefs.preferences.keyboard.preset === "performance1";
-  const menuReady = useNativeMenu(t, performance1);
+  const releasedMenus = releasedMenuIds(prefs.preferences.keyboard);
+  const releasedMenusKey = releasedMenus.join(",");
+  const menuReady = useNativeMenu(t, releasedMenusKey);
   useShowWindowWhenReady(menuReady);
   useEffect(() => { reportStartupPaint("shell-painted"); }, []);
   useEffect(() => {
@@ -2762,6 +2764,11 @@ function AppBody() {
       if (changed) master.setLevel(next.gain);
       return true;
     },
+    // The zoom cluster's buttons, for every deck on screen: none when the
+    // layout is the full browser, which has no waveform to zoom.
+    zoomIn: () => { if (deckCount(layout) === 0) return false; zoomBoth(-1); return true; },
+    zoomOut: () => { if (deckCount(layout) === 0) return false; zoomBoth(1); return true; },
+    zoomReset: () => { if (deckCount(layout) === 0) return false; resetZoom(); return true; },
     focusSearch: () => {
       searchRef.current?.focus();
       searchRef.current?.select();
@@ -2779,7 +2786,7 @@ function AppBody() {
     const onKeyDown = (event: KeyboardEvent) => {
       // The native menu's accelerators, on the platforms where a keystroke
       // in the webview never reaches them (see `menuAccelerator`).
-      const item = menuAccelerator(event, platform, performance1);
+      const item = menuAccelerator(event, platform, releasedMenus);
       if (item !== null) {
         // Let the webview keep its own text history for keyboard commands.
         if ((item === "undo" || item === "redo") && isTyping(event.target as HTMLElement | null)) return;
@@ -2810,7 +2817,7 @@ function AppBody() {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [platform, runMenu, keyOverrides, performance1]);
+  }, [platform, runMenu, keyOverrides, releasedMenusKey]);
 
   // The Preferences window asking for what only this window holds.
   useEffect(() => {

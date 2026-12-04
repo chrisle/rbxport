@@ -2241,6 +2241,25 @@ export const Player = memo(function Player({
     reloop: once(reloopOrExit),
     loopHalf: live(() => resizeLoop(0.5)),
     loopDouble: live(() => resizeLoop(2)),
+    // The skip buttons' commands, Player A's alone: deck 1 owns the list the
+    // next track comes from, and the buttons do nothing without `onSkipTrack`.
+    nextTrack: () => {
+      if (deck !== "a" || !onSkipTrack || playback.idle) return false;
+      skipTrack("next");
+      return true;
+    },
+    previousTrack: () => {
+      if (deck !== "a" || !onSkipTrack || playback.idle) return false;
+      skipTrack("previous");
+      return true;
+    },
+    // The head back to 0 without touching a loop, the cue point or the
+    // play state: the plain seek, not the track-skip restart.
+    returnToStart: once(() => playback.seek(0)),
+    // The GRID panel's Halve and Double, which write the grid, so a grid
+    // that cannot be edited (read-only, locked, none) is left to the key.
+    halveBpm: input => gridEditor.canEdit && once(gridEditor.halve)(input),
+    doubleBpm: input => gridEditor.canEdit && once(gridEditor.double)(input),
     sync: once(beatSync),
     masterTempo: once(() => playback.setMasterTempo(!playback.masterTempo)),
     tempoReset: live(resetTempo),

@@ -377,3 +377,19 @@ export function keyMap(keyboard: KeyboardChoice): KeyOverrides {
   maps.set(keyboard, map);
   return map;
 }
+
+/** Native menu items whose default key belongs to an active deck/action key. */
+export function releasedMenuIds(keyboard: KeyboardChoice): string[] {
+  const keys = keyMap(keyboard);
+  const menus = [
+    ...BINDINGS.filter((menu) => menu.group === "Menu" && menu.id.startsWith("menu.")).map((menu) => ({ id: menu.id.slice(5), chord: menu.chord })),
+    { id: "import-folder", chord: { key: "o", metaKey: true, shiftKey: true } },
+  ];
+  return menus.filter((menu) => {
+    return BINDINGS.some((binding) => {
+      if (binding.action === undefined) return false;
+      const chord = keys[binding.id] ?? binding.chord;
+      return chord.key !== "" && sameChord(chord, menu.chord);
+    });
+  }).map((menu) => menu.id);
+}
