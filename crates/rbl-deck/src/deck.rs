@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rtrb::Producer;
 
-use crate::block::{Block, BLOCK_FRAMES, RING_BLOCKS};
+use crate::block::{Block, BLOCK_FRAMES, RING_BLOCKS, RING_SLOTS, SEEK_HEADROOM_BLOCKS};
 use crate::clock::DeckClock;
 use crate::decode::Streamer;
 use crate::scrub::{PcmWindow, Scrubber, WINDOW_REACH};
@@ -186,6 +186,11 @@ struct Worker {
     /// stretcher hears the loop as one continuous signal. The head goes round
     /// when the output reaches the same point, and this is what tells it to.
     wraps: VecDeque<(u64, u64)>,
+    /// Blocks queued since the last seek, up to `SEEK_HEADROOM_BLOCKS`. Until
+    /// they are, the ring may hold that many beyond its usual fill, so that
+    /// the audio after a seek can wait behind what the callback has yet to
+    /// discard.
+    since_seek: usize,
 }
 
 impl Worker {
@@ -219,6 +224,7 @@ impl Worker {
             loop_audio_range: None,
             from_loop_audio: None,
             wraps: VecDeque::with_capacity(64),
+            since_seek: SEEK_HEADROOM_BLOCKS,
         }
     }
 
@@ -552,6 +558,7 @@ impl Worker {
 
     fn seek(&mut self, frame: u64) {
         self.forget_input();
+        self.since_seek = 0;
         let Some(streamer) = self.streamer.as_mut() else { return };
         match streamer.seek(frame) {
             Ok(landed) => {
@@ -727,7 +734,7 @@ impl Worker {
         // has to play out before the drag's next move is heard, and 186 ms of
         // that is a drag that answers the pointer a fifth of a second late and
         // keeps sounding that long after it stops.
-        if RING_BLOCKS - self.producer.slots() >= SCRUB_BLOCKS {
+        if RING_SLOTS - self.producer.slots() >= SCRUB_BLOCKS {
             return false;
         }
         let generation = self.generation;
@@ -757,7 +764,7 @@ impl Worker {
         if self.scrubber.is_some() {
             return self.produce_scrub();
         }
-        if self.producer.is_full() {
+        if !self.has_room() {
             return false;
         }
         let generation = self.generation;
@@ -807,7 +814,22 @@ impl Worker {
         block.position = start;
         self.head = (start + frames as u64) as f64;
         block.frames = u16::try_from(frames.min(BLOCK_FRAMES)).unwrap_or(0);
-        self.producer.push(block).is_ok()
+        self.queue(block)
+    }
+
+    /// Whether there is a slot for another block: the usual `RING_BLOCKS`, or
+    /// the headroom while the first blocks after a seek are still going in.
+    fn has_room(&self) -> bool {
+        let queued = RING_SLOTS - self.producer.slots();
+        queued < RING_BLOCKS || (self.since_seek < SEEK_HEADROOM_BLOCKS && queued < RING_SLOTS)
+    }
+
+    fn queue(&mut self, block: Block) -> bool {
+        let pushed = self.producer.push(block).is_ok();
+        if pushed {
+            self.since_seek = (self.since_seek + 1).min(SEEK_HEADROOM_BLOCKS);
+        }
+        pushed
     }
 
     /// Whether the audio goes through a stretcher rather than straight: the
@@ -852,7 +874,7 @@ impl Worker {
         }
         self.head += frames as f64 * tempo;
         block.frames = u16::try_from(frames.min(BLOCK_FRAMES)).unwrap_or(0);
-        let pushed = self.producer.push(block).is_ok();
+        let pushed = self.queue(block);
         self.wrap_head();
         pushed
     }
@@ -1044,7 +1066,7 @@ mod tests {
             let path = dir.path().join("staircase.wav");
             staircase(&path, total);
             let clock = Arc::new(DeckClock::default());
-            let (producer, ring) = rtrb::RingBuffer::<Block>::new(RING_BLOCKS);
+            let (producer, ring) = rtrb::RingBuffer::<Block>::new(RING_SLOTS);
             let events: EventSink = Arc::new(|event| {
                 assert!(!matches!(event, DeckEvent::Error { .. }), "the deck reported {event:?}");
             });
@@ -1082,6 +1104,26 @@ mod tests {
             }
             out
         }
+    }
+
+    #[test]
+    fn the_first_blocks_after_a_seek_are_queued_behind_a_full_ring_of_older_audio() {
+        let mut rig = Rig::new(1.0, false);
+        // Playing: the callback has not drained anything, so the ring is full.
+        while rig.worker.produce() {}
+        assert_eq!(rig.ring.slots(), RING_BLOCKS, "the ring fills to its usual depth");
+        let old = rig.clock.generation();
+        rig.clock.bump_generation();
+        rig.worker.handle(Command::Seek(8_192));
+        while rig.worker.produce() {}
+        let mut fresh = 0;
+        while let Ok(block) = rig.ring.pop() {
+            if block.generation > old {
+                fresh += 1;
+                assert!(block.position >= 8_192, "{}", block.position);
+            }
+        }
+        assert!(fresh >= 1, "no block of the seek was ready behind the old ones");
     }
 
     /// Output frames between successive returns to the in point.

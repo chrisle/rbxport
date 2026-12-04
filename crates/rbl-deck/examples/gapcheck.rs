@@ -95,6 +95,10 @@ fn main() {
         let at = 10_000.0 + (i as f64 * 1_700.0) % 90_000.0;
         pull_for(Duration::from_millis(150));
         engine.seek_ms(deck, at);
+        // A device's next callback lands anywhere in its period after the
+        // seek, not at the instant of it. Spread that over the seeks so the
+        // decode thread has had between 0 and one period to answer.
+        std::thread::sleep(period.mul_f64((i % 10) as f64 / 10.0));
         pull_for(Duration::from_millis(400));
     }
     let end = engine.deck_gaps(deck);

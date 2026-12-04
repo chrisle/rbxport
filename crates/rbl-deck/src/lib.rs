@@ -58,7 +58,7 @@ pub use sink::{
     default_output_device, output_devices, AudioDevice, CpalSink, NullSink, Render, Sink, StreamWish,
 };
 
-use block::{Block, RING_BLOCKS};
+use block::{Block, RING_SLOTS};
 use fade::Ramp;
 use smooth::Smoothed;
 
@@ -331,7 +331,7 @@ impl Engine {
         let mut producers = Vec::with_capacity(2);
         let mut readers = Vec::with_capacity(2);
         for clock in &clocks {
-            let (producer, consumer) = rtrb::RingBuffer::<Block>::new(RING_BLOCKS);
+            let (producer, consumer) = rtrb::RingBuffer::<Block>::new(RING_SLOTS);
             producers.push(producer);
             readers.push(DeckReader {
                 consumer,
@@ -1328,7 +1328,7 @@ mod gap_tests {
 
     fn reader() -> (DeckReader, rtrb::Producer<Block>, Arc<DeckClock>) {
         let clock = Arc::new(DeckClock::default());
-        let (producer, consumer) = rtrb::RingBuffer::<Block>::new(RING_BLOCKS);
+        let (producer, consumer) = rtrb::RingBuffer::<Block>::new(RING_SLOTS);
         let reader = DeckReader {
             consumer,
             clock: Arc::clone(&clock),
