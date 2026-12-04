@@ -171,9 +171,14 @@ export function KeyboardPane() {
   const [listening, setListening] = useState<string | null>(null);
   const [arming, setArming] = useState<string | null>(null);
   const captureGeneration = useRef(0);
+  // AppKit calls must finish in request order: a pending release must never
+  // complete after cancellation has already restored the menu.
+  const captureQueue = useRef<Promise<void>>(Promise.resolve());
   const restoreMenu = useCallback(() => {
     if (!platform.mac) return;
-    void getBackend().then(backend => backend.setKeyboardCapture(false)).catch(() => undefined);
+    captureQueue.current = captureQueue.current.catch(() => undefined)
+      .then(async () => { const backend = await getBackend(); await backend.setKeyboardCapture(false); })
+      .catch(() => undefined);
   }, [platform.mac]);
   const stopCapture = useCallback(() => {
     captureGeneration.current += 1;
@@ -189,7 +194,13 @@ export function KeyboardPane() {
     if (!platform.mac) { setArming(null); setListening(id); return; }
     // AppKit consumes active menu equivalents before WebKit receives keydown.
     // Release them first, including in the separate Preferences webview.
-    void getBackend().then(backend => backend.setKeyboardCapture(true))
+    captureQueue.current = captureQueue.current.catch(() => undefined)
+      .then(async () => {
+        if (generation !== captureGeneration.current) return;
+        const backend = await getBackend();
+        if (generation !== captureGeneration.current) return;
+        await backend.setKeyboardCapture(true);
+      })
       .then(() => {
         if (generation === captureGeneration.current) { setArming(null); setListening(id); }
       }).catch(() => { if (generation === captureGeneration.current) setArming(null); });
@@ -228,7 +239,7 @@ export function KeyboardPane() {
           aria-label={t("Keyboard preset")}
           value={preset}
           onChange={(event) => {
-            setListening(null);
+            stopCapture();
             update("keyboard", { preset: event.target.value as KeyPreset });
           }}
         >
