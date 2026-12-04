@@ -128,6 +128,8 @@ pub(crate) enum LibraryEdit {
     },
     /// The categories, or one category's tags, put in a new order (#584).
     MyTagOrder(rbl_db::write::MyTagOrder),
+    /// One My Tag dragged within its category or into another.
+    MyTagMove(rbl_db::write::MyTagMove),
     /// One cue or loop command on one track (#504): an add, move, slot,
     /// colour, comment, Active Loop or delete, or a whole Convert Memory
     /// Cues to Hot Cues.
@@ -162,6 +164,7 @@ impl LibraryEdit {
                     && comments.iter().all(rbl_db::write::TrackEdit::is_empty)
             }
             Self::MyTagOrder(edit) => edit.is_empty(),
+            Self::MyTagMove(edit) => edit.is_empty(),
             Self::RenamePlaylist(_) | Self::MovePlaylist(_) | Self::ReplacePlaylist(_) | Self::CreatePlaylist(_) => false,
             Self::SortPlaylists(edit) => edit.is_empty(),
             Self::Cues(edit) => edit.is_empty(),

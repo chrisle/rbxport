@@ -719,6 +719,7 @@ async function realBackend(): Promise<Backend> {
         invoke<EditHistoryState>("put_my_tag", { tracks, tag, on, comments: comments ?? false }),
       writeMyTagComments: (on) => invoke<EditHistoryState>("write_my_tag_comments", { on }),
       createMyTag: (category) => invoke<{ id: string; name: string }>("create_my_tag", { category }),
+      moveMyTag: (tag, category, index) => invoke<EditHistoryState>("move_my_tag", { tag, category, index }),
       renameMyTag: (id, name, comments) => invoke<number>("rename_my_tag", { id, name, comments: comments ?? null }),
       deleteMyTag: (id, comments) => invoke<number>("delete_my_tag", { id, comments: comments ?? null }),
       clearArtwork: (tracks) => invoke<EditHistoryState>("clear_artwork", { tracks }),

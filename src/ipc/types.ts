@@ -2123,6 +2123,14 @@ export interface Edits {
    */
   createMyTag(category: string): Promise<{ id: string; name: string }>;
   /**
+   * Drags a My Tag to `index` (from 0, among the destination's other tags;
+   * past the end is the end) of `category`, its own or another. Both
+   * categories are renumbered, memberships stay on the tag, and the move is
+   * one step of history. Refused for a category, a full category or one
+   * already holding a tag of that name.
+   */
+  moveMyTag(tag: string, category: string, index: number): Promise<EditHistoryState>;
+  /**
    * Renames a My Tag or a category. Refused with "An item with the same
    * name already exists!" when another under the same parent has it.
    */
