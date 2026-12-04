@@ -26,6 +26,23 @@ pub trait Sink: Send + Sync {
     fn start(&self) -> Result<()>;
     /// Stops pulling, so an idle app costs nothing.
     fn stop(&self) -> Result<()>;
+    /// Whether the output has gone away under the stream: a device change,
+    /// an unplugged or re-routed device. A stream in that state is bound to
+    /// something that is no longer there and will not recover by itself, so
+    /// the owner should drop it and open a new one. An underrun is not a
+    /// loss. Sinks with no device behind them never are.
+    fn lost(&self) -> bool { false }
+}
+
+/// Whether a stream error means the stream is dead, rather than glitched.
+///
+/// A Bluetooth route or rate change surfaces as one of these; an xrun is a
+/// late buffer and the stream carries on.
+pub fn is_loss(kind: &cpal::ErrorKind) -> bool {
+    matches!(
+        kind,
+        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+    )
 }
 
 /// How long the stream runs on after the last deck has stopped.
@@ -59,6 +76,8 @@ pub struct CpalSink {
     ask: Sender<Ask>,
     sample_rate: u32,
     running: AtomicBool,
+    /// Set by the stream's error callback when the device is lost.
+    lost: Arc<AtomicBool>,
 }
 
 impl CpalSink {
@@ -90,10 +109,12 @@ impl CpalSink {
 
         let health = Arc::new(HealthMeter::default());
         let callback_health = Arc::clone(&health);
+        let lost = Arc::new(AtomicBool::new(false));
+        let callback_lost = Arc::clone(&lost);
         std::thread::Builder::new()
             .name("rbl-deck-device".to_owned())
             .spawn(move || {
-                device_thread(render, wanted.as_deref(), wish, &ask_rx, &ready_tx, callback_health);
+                device_thread(render, wanted.as_deref(), wish, &ask_rx, &ready_tx, callback_health, callback_lost);
             })
             .map_err(DeckError::Io)?;
 
@@ -103,7 +124,7 @@ impl CpalSink {
             .recv()
             .map_err(|_| DeckError::Device("the audio thread stopped while starting".to_owned()))??;
 
-        Ok(Self { health, ask: ask_tx, sample_rate, running: AtomicBool::new(false) })
+        Ok(Self { health, ask: ask_tx, sample_rate, running: AtomicBool::new(false), lost })
     }
 }
 
@@ -112,6 +133,8 @@ impl Sink for CpalSink {
     fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
+
+    fn lost(&self) -> bool { self.lost.load(Ordering::Relaxed) }
 
     fn start(&self) -> Result<()> {
         if self.running.swap(true, Ordering::SeqCst) {
@@ -146,9 +169,10 @@ fn device_thread(
     ask: &Receiver<Ask>,
     ready: &Sender<Result<u32>>,
     health: Arc<HealthMeter>,
+    lost: Arc<AtomicBool>,
 ) {
     let probe = Arc::new(SignalProbe::default());
-    let stream = match build_stream(render, wanted, wish, health, Arc::clone(&probe)) {
+    let stream = match build_stream(render, wanted, wish, health, Arc::clone(&probe), lost) {
         Ok((stream, rate)) => {
             if ready.send(Ok(rate)).is_err() {
                 return;
@@ -300,6 +324,7 @@ fn build_stream(
     wish: StreamWish,
     health: Arc<HealthMeter>,
     probe: Arc<SignalProbe>,
+    lost: Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, u32)> {
     let host = cpal::default_host();
     // The named one if it is there, and the default if it is not: a device
@@ -333,16 +358,23 @@ fn build_stream(
         "audio output negotiated"
     );
 
-    let error = |e: cpal::Error| match e.kind() {
-        cpal::ErrorKind::Xrun => tracing::warn!(error = %e, "audio buffer underrun or overrun"),
-        cpal::ErrorKind::DeviceChanged => tracing::info!(error = %e, "audio output changed"),
-        _ => tracing::error!(error = %e, "audio device error"),
+    let error = move |e: cpal::Error| {
+        match e.kind() {
+            cpal::ErrorKind::Xrun => tracing::warn!(error = %e, "audio buffer underrun or overrun"),
+            cpal::ErrorKind::DeviceChanged => tracing::info!(error = %e, "audio output changed"),
+            _ => tracing::error!(error = %e, "audio device error"),
+        }
+        // Remembered, so the owner can open a fresh stream: this one is bound
+        // to a route that is gone and nothing else will notice.
+        if is_loss(&e.kind()) {
+            lost.store(true, Ordering::Relaxed);
+        }
     };
     let stream = match format {
-        cpal::SampleFormat::F32 => build::<f32>(&device, config, channels, render, error, health, probe),
-        cpal::SampleFormat::I16 => build::<i16>(&device, config, channels, render, error, health, probe),
-        cpal::SampleFormat::U16 => build::<u16>(&device, config, channels, render, error, health, probe),
-        cpal::SampleFormat::I32 => build::<i32>(&device, config, channels, render, error, health, probe),
+        cpal::SampleFormat::F32 => build::<f32, _>(&device, config, channels, render, error, health, probe),
+        cpal::SampleFormat::I16 => build::<i16, _>(&device, config, channels, render, error, health, probe),
+        cpal::SampleFormat::U16 => build::<u16, _>(&device, config, channels, render, error, health, probe),
+        cpal::SampleFormat::I32 => build::<i32, _>(&device, config, channels, render, error, health, probe),
         other => Err(DeckError::Device(format!("this device wants {other} samples, which we do not write"))),
     }?;
     Ok((stream, rate))
@@ -352,17 +384,18 @@ fn build_stream(
 /// for more is served in several passes rather than by allocating.
 const SCRATCH_FRAMES: usize = 4096;
 
-fn build<T>(
+fn build<T, E>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: u16,
     mut render: Render,
-    error: fn(cpal::Error),
+    error: E,
     health: Arc<HealthMeter>,
     probe: Arc<SignalProbe>,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
+    E: FnMut(cpal::Error) + Send + 'static,
 {
     // Allocated here, on the control thread, and only written to inside the
     // callback: the callback itself never allocates.
@@ -425,6 +458,8 @@ pub struct NullSink {
     /// Frames still to be pulled after a stop, so a fade has somewhere to
     /// happen. The device does the same thing: see `LINGER`.
     linger: AtomicUsize,
+    /// Whether the pretend device has been lost; a test sets it.
+    lost: AtomicBool,
 }
 
 impl NullSink {
@@ -434,7 +469,13 @@ impl NullSink {
             sample_rate,
             running: AtomicBool::new(false),
             linger: AtomicUsize::new(0),
+            lost: AtomicBool::new(false),
         }
+    }
+
+    /// Pretends the device went away, as a route or rate change would.
+    pub fn lose(&self) {
+        self.lost.store(true, Ordering::SeqCst);
     }
 
     /// Pulls `frames` stereo frames, as a device callback would.
@@ -465,6 +506,10 @@ impl NullSink {
 impl Sink for NullSink {
     fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     fn start(&self) -> Result<()> {
@@ -508,6 +553,23 @@ mod tests {
         let mut multichannel = [99.0; 8];
         write_output_channels(&frames, &mut multichannel, 4);
         assert_eq!(multichannel, [0.25, -0.5, 0.0, 0.0, -0.75, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn device_loss_is_not_an_xrun() {
+        assert!(is_loss(&cpal::ErrorKind::DeviceChanged));
+        assert!(is_loss(&cpal::ErrorKind::DeviceNotAvailable));
+        assert!(is_loss(&cpal::ErrorKind::StreamInvalidated));
+        assert!(!is_loss(&cpal::ErrorKind::Xrun));
+        assert!(!is_loss(&cpal::ErrorKind::DeviceBusy));
+    }
+
+    #[test]
+    fn a_null_sink_reports_loss_only_when_told() {
+        let sink = NullSink::new(44_100, Box::new(|_| {}));
+        assert!(!sink.lost());
+        sink.lose();
+        assert!(sink.lost());
     }
 
     #[test]
