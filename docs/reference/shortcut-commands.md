@@ -205,3 +205,56 @@ database ID, so another same-name creation cannot receive the selection.
 Later navigation, input, library replacement or closing the secondary browser
 retires that pending selection. Creation does not force keyboard focus or
 start renaming. Existing generation-only creation callers remain supported.
+
+## Keyboard audit (#412)
+
+[OBS static] rekordbox 7.2.19 (macOS arm64) Export (Preset) and the two
+Performance presets, against `BINDINGS` in `src/lib/shortcuts.ts`.
+`src/lib/exportAudit.test.ts` recomputes the Export numbers and checks that
+every command below is listed. [UNKNOWN] Windows native key capture and stock
+rekordbox's own pane: no Windows binary or rekordbox install was read, and
+Windows keys are the macOS keys with `command` as ctrl and `option` as alt
+[ASSUME]. Physical key events on Windows stay a native acceptance gate.
+
+**Export tree** (rekordbox's 10 groups, 206 rows): 110 are built on
+rekordbox's own default chord; 68 are built and unbound, as rekordbox binds
+no key to them by default; none is built on a different chord. 28 rows are
+not built, listed here as the follow-up set. Each is a command whose
+underlying feature RBXport lacks, or an action it has not yet exposed;
+RBXport shows none of them as a working shortcut.
+
+| Group | Not built (rekordbox command id) |
+| --- | --- |
+| Browse | `7000` Search for tracks in Collections, `7005` Search playlists/folders, `7001` Preview Play/Stop, `7002` Preview Skip |
+| Player A / B | `301d`/`311d` Time Mode, `303c` Loop/Cue, `3046` Expand and `3047` Shrink beat intervals, the 1/64 to 1/2 and 64 beat loops (`u1/64`, `u1/32`, `u1/16`, `u1/8`, `u1/4`, `u1/2`, `u64`: rows with no key and no rekordbox id in the capture) |
+| Player A | `301a` Next Track, `301b` Previous Track |
+| General | `1001` Quit rekordbox (the app's own Quit item takes the key) |
+| Track | `b137` Undo track load (Command+Z is the History menu's Undo), `b138` Display in bold |
+
+**Performance presets** (191 rows): the commands below have no binding here,
+so the Performance panes list them without a working key. They are the
+follow-up set for tickets that need a feature RBXport lacks (stems and
+sampler, sequencer, recording, tempo-range and slicer modes, Split Screen,
+Tag List switch, deck zoom) or an action not yet exposed on an existing
+control. Tickets for them are to be filed by the maintainer with `[OBS]`
+evidence; this change files none.
+
+| Group | Not built (rekordbox command id) |
+| --- | --- |
+| Deck 1 | `3057` Return to the beginning of the track, `304c` Beat Sync Master, `305a` `305b` `305d` `305e` tempo steps, `3060` Reverse, `3061` Slip Reverse, `301a` Next Track, `301b` Previous Track, `30a5` Auto Beat Loop, `300f` `3010` `3011` 1/8, 1/4, 1/2 beat loops, `30a7` Metronome Volume, `3046` `3047` beat intervals, `30ac` `30ad` halve and double BPM, `30af` Show GRID Panel, `30b2` `30b3` `30b4` `30b5` tempo range modes |
+| Deck 2 | the same commands at `31xx` (`3157` `314c` `315a` `315b` `315d` `315e` `3160` `3161` `311a` `311b` `31a5` `310f` `3110` `3111` `31a7` `3146` `3147` `31af` `31b2` `31b3` `31b4` `31b5`) |
+| All Decks | `3000` Zoom In, `3001` Zoom Out, `3002` Reset Zoom |
+| General | `7000`, `7005` |
+| View | `b04d` Toggle the layout, `b05a` Hide Title, Artist, and Artwork on Decks |
+| Browse | `b12f` `b130` `b133` `b134` Instant Doubles, `b137`, `b11b` Switch to Tag List, `b04c` Show Split Screen, `b138` |
+| Sampler | Playback slots `f000` `f001` `f002` `f003` `f004` `f005` `f008` `f009` `f00a` `f00b`; Pause slots `f010` `f011` `f012` `f013` `f014` `f015` `f018` `f019` `f01a` `f01b`; `f03d` Playback Sequence, `f03f` Previous Sequence, `f040` Next Sequence |
+| Recordings | `d0f0` Start/Pause REC |
+| File | `1001` Exit |
+
+**Menu shortcuts and presets.** Performance 1 hands Import and the four
+layout items' keys (Command+O, 7, 8, 9, 0) to Deck 2's commands, so the
+native menu drops those five accelerators there and the items still click
+(#952). Performance 2 and None keep the menu's own keys: no Performance 2
+command takes one of them (`keyPresets.test.ts`). [UNKNOWN] whether stock
+rekordbox's None preset also clears its own menu accelerators; RBXport keeps
+the menu's, so the app's menus stay reachable by key.
