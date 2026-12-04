@@ -383,11 +383,15 @@ impl Walks {
 
     /// The first file called `name` under `folder`, in the iterator's order.
     pub fn find(&mut self, folder: &Path, name: &str) -> Option<PathBuf> {
+        self.find_with_entry(folder, name, || {})
+    }
+
+    fn find_with_entry(&mut self, folder: &Path, name: &str, on_entry: impl FnMut()) -> Option<PathBuf> {
         if self.cancelled() {
             return None;
         }
         if !self.walked.contains_key(folder) {
-            let found = walk(folder, &mut self.budget, &self.cancel);
+            let found = walk(folder, &mut self.budget, &self.cancel, on_entry);
             // A walk cut short by Cancel is not a complete answer.
             if self.cancelled() {
                 return None;
@@ -407,7 +411,7 @@ impl Default for Walks {
 /// Every file under `folder`, by name, the first met in a depth-first walk
 /// winning. A link to a folder is followed once: a link back up the tree
 /// would otherwise be walked forever.
-fn walk(folder: &Path, budget: &mut usize, cancel: &AtomicBool) -> HashMap<String, PathBuf> {
+fn walk(folder: &Path, budget: &mut usize, cancel: &AtomicBool, mut on_entry: impl FnMut()) -> HashMap<String, PathBuf> {
     use std::collections::HashSet;
     let mut found: HashMap<String, PathBuf> = HashMap::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
@@ -419,6 +423,7 @@ fn walk(folder: &Path, budget: &mut usize, cancel: &AtomicBool) -> HashMap<Strin
             continue;
         };
         let Ok(entry) = entry else { continue };
+        on_entry();
         if *budget == 0 || cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -851,9 +856,11 @@ fn begin_search() -> Arc<AtomicBool> {
     cancel
 }
 
-fn end_search() {
+fn end_search(cancel: &Arc<AtomicBool>) {
     if let Ok(mut running) = SEARCH.lock() {
-        *running = None;
+        if running.as_ref().is_some_and(|current| Arc::ptr_eq(current, cancel)) {
+            *running = None;
+        }
     }
 }
 
@@ -888,6 +895,7 @@ pub async fn auto_relocate<R: tauri::Runtime>(
     let state_for_reload = Arc::clone(&state);
     let writing = Arc::clone(&state);
     let cancel = begin_search();
+    let active = Arc::clone(&cancel);
     // `blocking` is `spawn_blocking` with a name: the walk and the writes
     // happen off the async thread.
     let report = blocking("auto_relocate", move || {
@@ -938,7 +946,7 @@ pub async fn auto_relocate<R: tauri::Runtime>(
         Ok(RelocateReportDto { relocated, unresolved, in_collection, in_collection_total })
     })
     .await;
-    end_search();
+    end_search(&active);
     let report = report?;
 
     // Only reload if anything moved; a search that found nothing has not
@@ -1129,6 +1137,8 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    static SEARCH_TEST: Mutex<()> = Mutex::new(());
 
     fn touch(path: &Path) {
         // perf-ok: a test's fixture, not a command.
@@ -1376,12 +1386,42 @@ mod tests {
 
     #[test]
     fn cancel_does_nothing_when_no_search_runs() {
+        let _search = SEARCH_TEST.lock().unwrap();
         cancel_auto_relocate();
         let flag = begin_search();
         assert!(!flag.load(Ordering::Relaxed));
         cancel_auto_relocate();
         assert!(flag.load(Ordering::Relaxed));
-        end_search();
+        end_search(&flag);
+    }
+
+    #[test]
+    fn an_earlier_search_cannot_clear_a_later_searchs_cancel_flag() {
+        let _search = SEARCH_TEST.lock().unwrap();
+        let first = begin_search();
+        let second = begin_search();
+        end_search(&first);
+        cancel_auto_relocate();
+        assert!(second.load(Ordering::Relaxed));
+        end_search(&second);
+    }
+
+    #[test]
+    fn cancel_during_a_walk_does_not_cache_an_incomplete_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("late.mp3"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut walks = Walks::new().with_cancel(Arc::clone(&cancel));
+        let mut entries = 0;
+        let found = walks.find_with_entry(dir.path(), "late.mp3", || {
+            entries += 1;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(entries, 1);
+        assert_eq!(found, None);
+        assert!(!walks.walked.contains_key(dir.path()));
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(walks.find(dir.path(), "late.mp3"), Some(dir.path().join("late.mp3")));
     }
 
     #[cfg(target_os = "macos")]
@@ -1754,6 +1794,7 @@ mod tests {
     /// that found nothing records nothing.
     #[test]
     fn an_auto_relocate_run_is_one_undo() {
+        let _search = SEARCH_TEST.lock().unwrap();
         let (dir, app) = app_over_fixture();
         let state = || app.state::<Arc<AppState>>();
         let search = dir.path().join("search");
