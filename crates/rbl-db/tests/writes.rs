@@ -1347,8 +1347,9 @@ fn link(f: &Fixture, id: &str) -> (Option<String>, Option<String>, Option<String
 fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
     // [OBS static] rekordbox 7.2.19 modifyContentFilePath never writes FileNameL.
     // These cases start with ContentLink's drive bit and rb_data_status already
-    // consistent with the chosen drive and usn. Their transition rules are a
-    // separate #454 parity gap; this test guards the scoped filename repair.
+    // consistent with the chosen drive and usn, so neither moves. The
+    // rb_data_status transition has its own test; ContentLink's 0x80
+    // transition is still a #454 gap. This test guards the filename repair.
     for same_name in [true, false] {
         for source_usn in [0_i64, 57] {
             for mapped_drive in [false, true] {
@@ -1390,6 +1391,38 @@ fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
                 f.writer.redo_relocation(&edit).unwrap();
                 assert_eq!(link(&f, &track_id(0)), after);
             }
+        }
+    }
+}
+
+#[test]
+fn relocating_marks_a_synced_track_changed_and_leaves_an_unsynced_one_at_zero() {
+    // [OBS static] rekordbox 7.2.19 modifyContentFilePath:
+    // rb_data_status = case when usn != 0 then 257 else 0 end (#454).
+    for (usn, before, expected) in [(Some(57_i64), 0_i64, 257_i64), (Some(57), 258, 257), (None, 257, 0), (Some(0), 257, 0)] {
+        for auto in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let chosen = dir.path().join("track000.mp3");
+            std::fs::write(&chosen, b"audio").unwrap();
+            let mut f = fixture();
+            f.conn().execute(
+                "UPDATE djmdContent SET usn = ?1, rb_data_status = ?2 WHERE ID = ?3",
+                params![usn, before, track_id(0)],
+            ).unwrap();
+            let moves = [(track_id(0), chosen.clone())];
+            let (_, edit) = if auto {
+                f.writer.relocate_with_undo(&moves).unwrap()
+            } else {
+                f.writer.relocate_manual_with_undo(&moves).unwrap()
+            };
+            let status = |f: &Fixture| -> i64 {
+                f.conn().query_row("SELECT rb_data_status FROM djmdContent WHERE ID = ?1", [track_id(0)], |r| r.get(0)).unwrap()
+            };
+            assert_eq!(status(&f), expected, "usn={usn:?}, before={before}, auto={auto}");
+            f.writer.undo_relocation(&edit).unwrap();
+            assert_eq!(status(&f), expected, "Undo rewrites the row too");
+            f.writer.redo_relocation(&edit).unwrap();
+            assert_eq!(status(&f), expected);
         }
     }
 }
