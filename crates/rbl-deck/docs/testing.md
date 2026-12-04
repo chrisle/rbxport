@@ -42,6 +42,9 @@ It reports, separately, frames the callback left silent in steady playback
 (`DeckGaps::seek_gap_*`), plus request-to-audio time. The same counters are in
 the report attachment. This exercises the decoder, ring and callback only: it
 says nothing about a physical device or driver and nothing is audible.
+Each seek is followed by a 0–1 period delay before the sink is pulled, as a
+device's next callback would be. Measured on a dev build: 9.6 ms per seek
+before the ring kept headroom for post-seek blocks, 1.2 ms after.
 
 The [fixture guide](../tests/fixtures/README.md) describes optional FFmpeg
 regeneration. Ordinary tests consume the committed fixture and do not need

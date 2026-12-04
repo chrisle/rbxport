@@ -16,6 +16,20 @@ pub const BLOCK_FRAMES: usize = 512;
 /// without the callback running dry.
 pub const RING_BLOCKS: usize = 16;
 
+/// Slots the ring keeps free beyond `RING_BLOCKS`, for the audio a seek decodes.
+///
+/// A deck that is playing keeps its ring full, and what is in it when a seek
+/// lands is audio from before the seek. Only the callback can remove that, and
+/// it does so after the fade-out, in the same callback that then needs the new
+/// audio. With no free slot the decode thread had nowhere to put the new
+/// audio until that moment, so the rest of that callback played silence (#760:
+/// about 9.6 ms per seek, measured with a generated-audio sink). These slots
+/// let the first blocks after a seek be queued behind the old ones, ready.
+pub const SEEK_HEADROOM_BLOCKS: usize = 4;
+
+/// Slots the ring is created with.
+pub const RING_SLOTS: usize = RING_BLOCKS + SEEK_HEADROOM_BLOCKS;
+
 #[derive(Clone, Copy)]
 pub struct Block {
     /// The generation this was decoded under.
