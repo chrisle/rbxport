@@ -147,3 +147,25 @@
 .addPlus {
   fill: var(--c-mytag-heading);
 }
+
+/* A tag being dragged, and the place it would land: a line above or below
+   the row under the pointer, or the heading lit for a drop at its top. */
+.tag[data-dragging] {
+  opacity: 0.5;
+}
+.tag[data-drop="before"]::before,
+.tag[data-drop="after"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--c-mytag-text);
+  pointer-events: none;
+}
+.tag[data-drop="before"]::before { top: 0; }
+.tag[data-drop="after"]::after { bottom: 0; }
+.heading[data-drop="into"] {
+  outline: 1px solid var(--c-mytag-text);
+  outline-offset: -1px;
+}

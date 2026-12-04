@@ -68,7 +68,7 @@ fn shell_prepared(shape: Shape, prepare: impl FnOnce(&Path, &rbl_db::LibraryLoca
     let state = AppState::with_backups(dir.path().join("backups"));
     let db = Db::open(location.clone(), OpenMode::ReadOnly).expect("open the fixture");
     let (library, _) = rbl_index::load(&db).expect("index the fixture");
-    state.set_library(library, false, db.schema().db_version, 0, location.clone());
+    state.set_library_from_db(library, false, 0, &db).unwrap();
 
     let sink: Arc<Mutex<Option<Arc<NullSink>>>> = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&sink);
@@ -3897,6 +3897,35 @@ fn a_my_tag_panel_tick_tags_the_whole_selection_as_one_step() {
     assert!(run(commands::undo_edit(s.handle(), s.state())).is_err());
 }
 
+/// #1053: dragging a My Tag is one recorded step the lookups follow, Undo
+/// and Redo put back, and a refused drop writes nothing.
+#[test]
+fn dragging_a_my_tag_is_one_undoable_step_and_a_bad_drop_is_refused() {
+    use rbl_db::fixture::{MY_TAG_CATEGORY, MY_TAG_PEAK, MY_TAG_WARM_UP};
+    let s = shell();
+    let order = |s: &Shell| -> Vec<String> {
+        let lookups = run(details::track_lookups(s.state())).unwrap();
+        lookups.my_tag_categories.iter().find(|c| c.id == MY_TAG_CATEGORY).unwrap().tags.iter().map(|t| t.id.clone()).collect()
+    };
+    let before = order(&s);
+    assert_eq!(before, vec![MY_TAG_PEAK.to_owned(), MY_TAG_WARM_UP.to_owned()]);
+    run(details::set_my_tags(s.handle(), s.state(), track_id(1), vec![MY_TAG_PEAK.to_owned()], None)).unwrap();
+
+    let moved = run(details::move_my_tag(s.handle(), s.state(), MY_TAG_PEAK.to_owned(), MY_TAG_CATEGORY.to_owned(), 1)).unwrap();
+    assert!(moved.can_undo);
+    assert_eq!(order(&s), vec![MY_TAG_WARM_UP.to_owned(), MY_TAG_PEAK.to_owned()]);
+    // The tick follows the tag, not its place.
+    assert_eq!(run(details::selection_my_tags(s.state(), vec![track_id(1)])).unwrap(), vec![MY_TAG_PEAK.to_owned()]);
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(order(&s), before);
+    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(order(&s), vec![MY_TAG_WARM_UP.to_owned(), MY_TAG_PEAK.to_owned()]);
+
+    // Into a place that is not a category: refused, order unchanged.
+    assert!(run(details::move_my_tag(s.handle(), s.state(), MY_TAG_PEAK.to_owned(), MY_TAG_WARM_UP.to_owned(), 0)).is_err());
+    assert_eq!(order(&s), vec![MY_TAG_WARM_UP.to_owned(), MY_TAG_PEAK.to_owned()]);
+}
+
 /// Add "My Tag" to the "Comments" on (#605): a tick rewrites each selected
 /// track's comment in the same Undo step, a rename or a delete rewrites the
 /// selected tracks' only, and turning the setting on or off is one step.
@@ -4544,7 +4573,7 @@ fn loaded_row_matching_uses_confirmed_source_receipts_through_pause_and_relocati
     let db = Db::open(s.location.clone(), OpenMode::ReadWrite).unwrap();
     db.connection().execute("UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2", [s._dir.path().join("b.wav").display().to_string(), track_id(0)]).unwrap();
     let (reloaded, _) = rbl_index::load(&db).unwrap();
-    s.state().set_library(reloaded, false, db.schema().db_version, 0, s.location.clone());
+    s.state().set_library_from_db(reloaded, false, 0, &db).unwrap();
     let relocated = std::fs::read(&s.location.master_db).unwrap();
     assert_eq!(matches(vec![track_id(0)]), [track_id(1), same_file.clone()], "do not reinterpret the installed owner through new metadata");
     assert_eq!(std::fs::read(&s.location.master_db).unwrap(), relocated);

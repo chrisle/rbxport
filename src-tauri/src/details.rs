@@ -521,6 +521,26 @@ pub async fn delete_my_tag<R: tauri::Runtime>(
     .await
 }
 
+/// Drags a My Tag to `index` of `category` (its own or another): the
+/// order and the category change in one recorded step, so Undo puts the tag
+/// back where it was. rekordbox's `BrowseMyTagView::itemDroppedMyTag` ->
+/// `moveMyTag(id, parent, seq)`. Memberships follow the tag's id and the
+/// comments Add "My Tag" to the "Comments" writes name tags, not categories,
+/// so neither is rewritten.
+#[tauri::command]
+pub async fn move_my_tag<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    tag: String,
+    category: String,
+    index: u32,
+) -> AppResult<crate::dto::EditHistoryDto> {
+    recorded_edit(app, state, "move_my_tag", Touched::Tracks, "Move My Tag", move |w| {
+        let (_, edit) = w.move_my_tag_with_undo(&tag, &category, index as usize)?;
+        Ok(LibraryEdit::MyTagMove(edit))
+    }).await
+}
+
 /// The comment rewrite after a rename or a delete, which no history entry
 /// holds: each track still in the collection, written as it comes.
 fn rewrite_comments(w: &mut rbl_db::write::Writer, tracks: &[String]) -> Result<(), rbl_db::DbError> {

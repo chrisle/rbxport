@@ -26,6 +26,14 @@
  *   (`deleteItem`, no confirmation). A category heading has no menu: its
  *   categories cannot be deleted.
  *
+ * - A tag drags up or down its category, or into another (#1053):
+ *   `BrowseMyTagView::itemDroppedMyTag` hands `moveMyTag(id, parent, seq)`
+ *   the drop [static, 7.2.19 arm64]. A drop on a row's upper half puts the
+ *   tag before it, on the lower half after it; on a category's heading it
+ *   goes to the top of the category. Which half, and the heading's top,
+ *   are this app's choices: rekordbox's hit-test is [UNKNOWN]. Categories
+ *   do not drag. Read-only libraries and a name being edited do not drag.
+ *
  * - With Preferences > Advanced > Browse > Add "My Tag" to the "Comments"
  *   on, a tick, a rename and a delete also rewrite each selected track's
  *   comment with its tags in a slash-star block (#605,
@@ -43,7 +51,7 @@ import { ContextMenu } from "@/components/ContextMenu";
 import { getBackend } from "@/ipc/client";
 import type { Backend, TrackLookups } from "@/ipc/types";
 import { isLooseId } from "@/lib/explorer";
-import { MY_TAG_LIMIT } from "@/lib/myTags";
+import { MY_TAG_LIMIT, myTagDropIndex, type MyTagDrop } from "@/lib/myTags";
 import { usePreferences, useTooltip } from "@/store/usePreferences";
 import styles from "./MyTagPanel.module.css";
 
@@ -75,6 +83,8 @@ export function MyTagPanel({ className, selection, readOnly, libraryReady, libra
   /** The id whose name is open for editing. */
   const [editing, setEditing] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; tag: string } | null>(null);
+  /** The tag being dragged, and the drop it would make where the pointer is. */
+  const [drag, setDrag] = useState<{ tag: string; drop: (MyTagDrop & { index: number }) | null } | null>(null);
 
   useEffect(() => {
     if (!libraryReady) return;
@@ -157,6 +167,40 @@ export function MyTagPanel({ className, selection, readOnly, libraryReady, libra
     [onEdit, myTagComments, tracks],
   );
 
+  const dropAt = useCallback(
+    (event: React.DragEvent<HTMLElement>, category: string, over: string | null): void => {
+      if (!drag || readOnly) return;
+      const box = event.currentTarget.getBoundingClientRect();
+      const drop: MyTagDrop = over === null
+        ? { category, over }
+        : { category, over, after: event.clientY > box.top + box.height / 2 };
+      const index = myTagDropIndex(categories, drag.tag, drop);
+      if (index === null) {
+        if (drag.drop) setDrag({ tag: drag.tag, drop: null });
+        return;
+      }
+      // Dropping is allowed here: tell the browser, and mark the place.
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      const same = drag.drop && drag.drop.category === drop.category && drag.drop.over === drop.over
+        && ("after" in drag.drop ? "after" in drop && drag.drop.after === drop.after : !("after" in drop));
+      if (!same) setDrag({ tag: drag.tag, drop: { ...drop, index } });
+    },
+    [drag, readOnly, categories],
+  );
+
+  const drop = useCallback(
+    (event: React.DragEvent<HTMLElement>) => {
+      const target = drag?.drop;
+      const tag = drag?.tag;
+      setDrag(null);
+      if (!target || !tag || readOnly) return;
+      event.preventDefault();
+      void onEdit("My Tag moved.", (b) => b.edits.moveMyTag(tag, target.category, target.index));
+    },
+    [drag, readOnly, onEdit],
+  );
+
   const addButton = (category: Categories[number]) => {
     const full = category.tags.length >= MY_TAG_LIMIT;
     return (
@@ -185,6 +229,9 @@ export function MyTagPanel({ className, selection, readOnly, libraryReady, libra
             <div
               className={styles.heading}
               role="listitem"
+              data-drop={drag?.drop?.category === category.id && drag.drop.over === null ? "into" : undefined}
+              onDragOver={(event) => dropAt(event, category.id, null)}
+              onDrop={drop}
               onClick={() => { if (!readOnly) setEditing(category.id); }}
             >
               <Name
@@ -202,6 +249,18 @@ export function MyTagPanel({ className, selection, readOnly, libraryReady, libra
                   key={tag.id}
                   className={styles.tag}
                   role="listitem"
+                  draggable={!readOnly && editing !== tag.id}
+                  data-dragging={drag?.tag === tag.id || undefined}
+                  data-drop={drag?.drop && drag.drop.over === tag.id ? (drag.drop.after ? "after" : "before") : undefined}
+                  onDragStart={(event) => {
+                    if (readOnly || editing === tag.id) { event.preventDefault(); return; }
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", tag.name);
+                    setDrag({ tag: tag.id, drop: null });
+                  }}
+                  onDragEnd={() => setDrag(null)}
+                  onDragOver={(event) => dropAt(event, category.id, tag.id)}
+                  onDrop={drop}
                   onClick={() => { if (!readOnly) setEditing(tag.id); }}
                   onContextMenu={(event) => {
                     event.preventDefault();

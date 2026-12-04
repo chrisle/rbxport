@@ -3555,6 +3555,138 @@ fn a_my_tag_reorder_undoes_and_redoes_exactly_and_refuses_a_changed_run() {
     assert_eq!(names, vec!["Situation", "Genre", "Mood"]);
 }
 
+fn my_tag_members(f: &Fixture) -> Vec<(String, String, i64)> {
+    let mut s = f.conn().prepare(
+        "SELECT ContentID, MyTagID, rb_local_deleted FROM djmdSongMyTag ORDER BY ContentID, MyTagID",
+    ).unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// #1053: a tag dragged within its category renumbers that run 1..N.
+#[test]
+fn dragging_a_my_tag_within_its_category_renumbers_the_run_and_undoes() {
+    let mut f = fixture();
+    my_tag_taxonomy(&f);
+    let rows_before = my_tag_rows(&f);
+    // Genre holds House 1, Techno 2, Disco 5. Disco to the top.
+    let (changed, edit) = f.writer.move_my_tag_with_undo("800004", "800001", 0).unwrap();
+    assert_eq!(edit.categories(), ("800001", "800001"));
+    assert_eq!(edit.tag(), "800004");
+    assert_eq!(changed.rows, 3);
+    assert_eq!(my_tag_run(&f, "800001"), vec![
+        ("800004".to_owned(), 1), ("800002".to_owned(), 2), ("800003".to_owned(), 3),
+    ]);
+    // Down again: past the end is the end.
+    f.writer.move_my_tag_with_undo("800004", "800001", 99).unwrap();
+    assert_eq!(my_tag_run(&f, "800001"), vec![
+        ("800002".to_owned(), 1), ("800003".to_owned(), 2), ("800004".to_owned(), 3),
+    ]);
+    // Exact undo of the first move is refused while the second stands.
+    assert!(matches!(f.writer.undo_my_tag_move(&edit), Err(DbError::Conflict(_))));
+    // A drop where the tag already is (and the run is dense) writes nothing.
+    let rows = my_tag_rows(&f);
+    let (changed, same) = f.writer.move_my_tag_with_undo("800004", "800001", 2).unwrap();
+    assert_eq!(changed.rows, 0);
+    assert!(same.is_empty());
+    assert_eq!(rows, my_tag_rows(&f));
+    assert_ne!(rows_before, rows);
+}
+
+/// #1053: a tag dragged into another category renumbers both runs, keeps
+/// every membership and exports under its new category in order.
+#[test]
+fn dragging_a_my_tag_into_another_category_renumbers_both_and_keeps_memberships() {
+    use rbl_db::fixture::{MY_TAG_CATEGORY, MY_TAG_PEAK};
+    let mut f = fixture();
+    my_tag_taxonomy(&f);
+    f.writer.set_my_tags(&track_id(1), &ids(&["800003", MY_TAG_PEAK])).unwrap();
+    let members_before = my_tag_members(&f);
+    let situation_before = my_tag_run(&f, MY_TAG_CATEGORY);
+    let counter: i64 = f.one("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]);
+    // Techno (a member of track 1) into the situation category, second place.
+    let (changed, edit) = f.writer.move_my_tag_with_undo("800003", MY_TAG_CATEGORY, 1).unwrap();
+    assert_eq!(edit.categories(), ("800001", MY_TAG_CATEGORY));
+    assert!(changed.rows >= 3);
+    assert_eq!(my_tag_run(&f, "800001"), vec![("800002".to_owned(), 1), ("800004".to_owned(), 2)]);
+    let moved = my_tag_run(&f, MY_TAG_CATEGORY);
+    assert_eq!(moved.len(), situation_before.len() + 1);
+    assert_eq!(moved.iter().map(|(_, seq)| *seq).collect::<Vec<_>>(), (1..=moved.len() as i64).collect::<Vec<_>>());
+    assert_eq!(moved[1].0, "800003");
+    assert_eq!(f.one::<String>("SELECT ParentID FROM djmdMyTag WHERE ID = '800003'", &[]), MY_TAG_CATEGORY);
+    // Each renumbered row has its own update number, counted on from the counter.
+    assert_eq!(changed.usn, counter + changed.rows as i64);
+    assert_eq!(changed.usn, f.one::<i64>("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]));
+    // Memberships name the tag's id: untouched.
+    assert_eq!(members_before, my_tag_members(&f));
+    // The catalog (USB/OneLibrary export source) lists it under its new category.
+    let under: Vec<String> = rbl_db::export_info::my_tags(f.conn()).unwrap().into_iter()
+        .filter(|row| row.parent == MY_TAG_CATEGORY).map(|row| row.name).collect();
+    assert_eq!(under.len(), moved.len());
+    assert_eq!(under[1], "Techno");
+
+    // Undo puts back parents and the numbers there, the gap (5) included.
+    f.writer.undo_my_tag_move(&edit).unwrap();
+    assert_eq!(my_tag_run(&f, "800001"), vec![
+        ("800002".to_owned(), 1), ("800003".to_owned(), 2), ("800004".to_owned(), 5),
+    ]);
+    assert_eq!(my_tag_run(&f, MY_TAG_CATEGORY), situation_before);
+    assert_eq!(members_before, my_tag_members(&f));
+    assert!(matches!(f.writer.undo_my_tag_move(&edit), Err(DbError::Conflict(_))));
+    f.writer.redo_my_tag_move(&edit).unwrap();
+    assert_eq!(my_tag_run(&f, MY_TAG_CATEGORY), moved);
+
+    // Another change to either run since refuses Undo and writes nothing.
+    f.writer.create_my_tag("800001").unwrap();
+    let rows = my_tag_rows(&f);
+    assert!(matches!(f.writer.undo_my_tag_move(&edit), Err(DbError::Conflict(_))));
+    assert_eq!(rows, my_tag_rows(&f));
+}
+
+/// #1053: moves the library would not make are refused, writing nothing.
+#[test]
+fn an_invalid_my_tag_drag_is_refused_and_writes_nothing() {
+    let mut f = fixture();
+    my_tag_taxonomy(&f);
+    // A same-named tag already in the destination.
+    f.conn().execute(
+        "INSERT INTO djmdMyTag (ID, Seq, Name, Attribute, ParentID, UUID, rb_data_status, rb_local_data_status,
+             rb_local_deleted, rb_local_synced, usn, rb_local_usn, created_at, updated_at)
+         VALUES ('800010', 1, 'House', 0, '800005', 'uuid-800010', 0, 0, 0, 0, NULL, 1, '2026-01-01', '2026-01-01')",
+        [],
+    ).unwrap();
+    let rows = my_tag_rows(&f);
+    let counter: i64 = f.one("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]);
+    for (tag, category) in [
+        // A category cannot be dragged into a category.
+        ("800001", "800005"),
+        // Unknown, deleted, and a tag as the destination.
+        ("no-such-tag", "800001"),
+        ("800006", "800001"),
+        ("800002", "no-such-category"),
+        ("800002", "800003"),
+        // The same name under the destination.
+        ("800002", "800005"),
+    ] {
+        let result = f.writer.move_my_tag_with_undo(tag, category, 0);
+        assert!(matches!(result, Err(DbError::WriteRefused(_))), "{tag} -> {category}: {result:?}");
+        assert_eq!(rows, my_tag_rows(&f), "{tag} -> {category} must write nothing");
+    }
+    // A category already at the limit takes no more.
+    for n in 0..rbl_db::write::MY_TAG_LIMIT {
+        f.conn().execute(
+            "INSERT INTO djmdMyTag (ID, Seq, Name, Attribute, ParentID, UUID, rb_data_status, rb_local_data_status,
+                 rb_local_deleted, rb_local_synced, usn, rb_local_usn, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, '800005', ?1, 0, 0, 0, 0, NULL, 1, '2026-01-01', '2026-01-01')",
+            params![format!("9{n:05}"), n as i64 + 2, format!("Full {n}")],
+        ).unwrap();
+    }
+    let rows = my_tag_rows(&f);
+    let result = f.writer.move_my_tag_with_undo("800003", "800005", 0);
+    assert!(matches!(result, Err(DbError::WriteRefused(_))), "{result:?}");
+    assert_eq!(rows, my_tag_rows(&f));
+    assert_eq!(counter, f.one::<i64>("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'", &[]));
+}
+
 #[test]
 fn the_tag_list_takes_tracks_on_the_end_and_closes_up_when_one_comes_off() {
     let mut f = fixture();

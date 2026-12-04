@@ -794,6 +794,7 @@ pub fn run() {
             details::selection_my_tags,
             details::put_my_tag,
             details::create_my_tag,
+            details::move_my_tag,
             details::rename_my_tag,
             details::delete_my_tag,
             details::color_names,

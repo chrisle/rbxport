@@ -825,6 +825,43 @@ impl MyTagOrder {
     }
 }
 
+/// A run of My Tag siblings, `(parent, [(id, Seq)])`, as read.
+type MyTagRuns = Vec<(String, Vec<(String, Option<i64>)>)>;
+
+/// One My Tag dragged to a place in its own category or in another: the
+/// source and destination runs (one run when they are the same) with every
+/// sibling's exact `Seq` before and after, so Undo puts back the parents and
+/// the numbers that were there, gaps and all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MyTagMove {
+    tag: String,
+    /// The run the tag left, and the run it entered (equal for a reorder).
+    from: String,
+    to: String,
+    before: MyTagRuns,
+    after: MyTagRuns,
+}
+
+impl MyTagMove {
+    /// The move left every row's parent and `Seq` as it was.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.before == self.after
+    }
+
+    /// The tag that moved.
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// The category the tag was in, and the one it is in now.
+    #[must_use]
+    pub fn categories(&self) -> (&str, &str) {
+        (&self.from, &self.to)
+    }
+}
+
 /// The My Tag set before and after one information-panel edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackTagEdit {
@@ -4871,6 +4908,101 @@ impl Writer {
         Ok(changed)
     }
 
+    /// Drags one tag to `index` (counted from 0 among the destination's
+    /// other tags; past the end is the end) of `category`, which may be the
+    /// tag's own category or another.
+    ///
+    /// rekordbox's drop is `BrowseMyTagView::itemDroppedMyTag` @0x10066f618
+    /// calling `DatabaseIF::moveMyTag(id, parent, seq)` (7.2.19 arm64,
+    /// static analysis), which is both a reorder and a change of category.
+    /// The moved row takes the destination as `ParentID`; the destination
+    /// and, when it differs, the source are left numbered `Seq` 1..N with
+    /// only the rows whose parent or number changed written, each with an
+    /// update number of its own, as [`Self::reorder_my_tags_with_undo`] does.
+    /// [UNKNOWN] whether rekordbox renumbers the source run or leaves its
+    /// gap: closing it up is what `Move` does within one run, so it is
+    /// done across two. Memberships (`djmdSongMyTag`) name the tag's id and
+    /// are not touched.
+    ///
+    /// Refused, writing nothing: a category or a missing, deleted tag; a
+    /// destination that is not a live category; a destination already
+    /// holding [`MY_TAG_LIMIT`] tags or a tag of the same name (the rename
+    /// rule, as two siblings may not share a name).
+    pub fn move_my_tag_with_undo(&mut self, tag: &str, category: &str, index: usize) -> Result<(Changed, MyTagMove)> {
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let from = my_tag_run_of(&tx, tag)?;
+        if from == ROOT {
+            return Err(DbError::WriteRefused(format!("My Tag {tag} is a category: only a tag moves between categories")));
+        }
+        if my_tag_run_of(&tx, category).ok().as_deref() != Some(ROOT) {
+            return Err(DbError::WriteRefused(format!("no My Tag category {category}")));
+        }
+        let source = my_tag_run(&tx, &from)?;
+        let destination = if from == category { source.clone() } else { my_tag_run(&tx, category)? };
+        let mut others: Vec<String> = destination.iter().filter(|(id, _)| id != tag).map(|(id, _)| id.clone()).collect();
+        if from != category {
+            if others.len() >= MY_TAG_LIMIT {
+                return Err(DbError::WriteRefused(format!("a My Tag category holds at most {MY_TAG_LIMIT} tags")));
+            }
+            let taken: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM djmdMyTag
+                 WHERE ParentID = ?1 AND rb_local_deleted = 0 AND Attribute = 0
+                   AND COALESCE(Name, '') = (SELECT COALESCE(Name, '') FROM djmdMyTag WHERE ID = ?2)",
+                params![category, tag],
+                |r| r.get(0),
+            )?;
+            if taken > 0 {
+                return Err(DbError::WriteRefused(MY_TAG_NAME_TAKEN.to_owned()));
+            }
+        }
+        others.insert(index.min(others.len()), tag.to_owned());
+        let numbered = |ids: Vec<String>| -> Vec<(String, Option<i64>)> { ids.into_iter().zip((1_i64..).map(Some)).collect() };
+        let (before, after) = if from == category {
+            (vec![(from.clone(), source)], vec![(from.clone(), numbered(others))])
+        } else {
+            let rest: Vec<String> = source.iter().filter(|(id, _)| id != tag).map(|(id, _)| id.clone()).collect();
+            (
+                vec![(from.clone(), source), (category.to_owned(), destination)],
+                vec![(from.clone(), numbered(rest)), (category.to_owned(), numbered(others))],
+            )
+        };
+        let edit = MyTagMove { tag: tag.to_owned(), from, to: category.to_owned(), before, after };
+        let changed = write_my_tag_move(&tx, &edit.before, &edit.after, &stamp)?;
+        tx.commit()?;
+        Ok((changed, edit))
+    }
+
+    /// Puts a dragged tag back where it was, refused as a
+    /// [`DbError::Conflict`] unless both runs are still exactly as the move
+    /// left them.
+    pub fn undo_my_tag_move(&mut self, edit: &MyTagMove) -> Result<Changed> {
+        self.step_my_tag_move(edit, true)
+    }
+
+    /// Drags the tag again, as [`Self::undo_my_tag_move`] does the other way.
+    pub fn redo_my_tag_move(&mut self, edit: &MyTagMove) -> Result<Changed> {
+        self.step_my_tag_move(edit, false)
+    }
+
+    fn step_my_tag_move(&mut self, edit: &MyTagMove, undo: bool) -> Result<Changed> {
+        self.prepare()?;
+        let (expected, target) = if undo { (&edit.after, &edit.before) } else { (&edit.before, &edit.after) };
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (parent, run) in expected {
+            if my_tag_run(&tx, parent)? != *run {
+                return Err(DbError::Conflict("the order of those My Tags has changed since".to_owned()));
+            }
+        }
+        let changed = write_my_tag_move(&tx, expected, target, &stamp)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// A My Tag id rekordbox could have chosen and the table does not hold,
     /// deleted rows included since they keep their key.
     fn unused_my_tag_id(&mut self) -> Result<String> {
@@ -7480,6 +7612,45 @@ fn write_my_tag_seqs(
         )?;
         usn = this;
         next = Some(this.checked_add(1).ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?);
+    }
+    if rows > 0 {
+        set_counter(conn, usn)?;
+    }
+    Ok(Changed { rows, usn })
+}
+
+/// Writes `target`'s parents and `Seq` over the rows of `current` (the same
+/// ids, in runs keyed by parent) whose parent or number differs, each with
+/// the next update number.
+fn write_my_tag_move(
+    conn: &Connection,
+    current: &MyTagRuns,
+    target: &MyTagRuns,
+    stamp: &str,
+) -> Result<Changed> {
+    let mut rows = 0;
+    let mut usn = 0;
+    let mut next = None;
+    for (parent, run) in target {
+        for (id, seq) in run {
+            let unchanged = current.iter().any(|(was_parent, was_run)| {
+                was_parent == parent && was_run.iter().any(|(was, old)| was == id && old == seq)
+            });
+            if unchanged {
+                continue;
+            }
+            let this = match next {
+                Some(n) => n,
+                None => next_usn(conn)?,
+            };
+            rows += conn.execute(
+                "UPDATE djmdMyTag SET ParentID = ?1, Seq = ?2, rb_local_usn = ?3, updated_at = ?4
+                 WHERE ID = ?5 AND rb_local_deleted = 0",
+                params![parent, seq, this, stamp, id],
+            )?;
+            usn = this;
+            next = Some(this.checked_add(1).ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?);
+        }
     }
     if rows > 0 {
         set_counter(conn, usn)?;
