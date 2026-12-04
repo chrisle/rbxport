@@ -951,8 +951,14 @@ mod tests {
         ((power / samples.len() as f64).sqrt(), peak)
     }
 
+    /// #485 characterization. It fails if reanalysis rewrites the stored
+    /// mixer gain/peak row, the audio file, or the browser preview in a way
+    /// that no longer matches the fresh analysis. It passes on dev because the
+    /// native deck never applies the stored Rekordbox mixer gain, so mixed
+    /// playback is independent of reanalysis by construction; it does not
+    /// reproduce or rule out the reporter's track, format or playback route.
     #[test]
-    fn reanalysis_can_shrink_the_browser_waveform_without_changing_mixed_playback() {
+    fn reanalysis_replaces_preview_but_keeps_mixer_row_audio_and_mixed_level() {
         let dir = tempfile::tempdir().unwrap();
         let (state, location) = unanalysed_click_track(dir.path());
         let editor = crate::grid::GridEditor::at(&dir.path().join("editor"));
