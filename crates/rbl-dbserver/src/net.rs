@@ -182,7 +182,7 @@ pub fn serve_session(
 /// the track's information, artwork, waveforms, grid, VBR and analysis tags,
 /// cues, and the delivery notice. A load that stalls on `NOW LOADING...`
 /// (#677) stops after one of these.
-const LOAD_REQUESTS: [u16; 14] = [
+const LOAD_REQUESTS: [u16; 15] = [
     kind::METADATA,
     kind::TRACK_INFO,
     kind::ARTWORK,
@@ -193,6 +193,7 @@ const LOAD_REQUESTS: [u16; 14] = [
     kind::VBR,
     kind::ANLZ_TAG,
     kind::ANLZ_TAG_2EX,
+    kind::LEGACY_CUES,
     kind::EXTENDED_CUES,
     kind::HOT_CUE_BANK,
     kind::HOT_CUE_BANK_CUES,
@@ -475,6 +476,13 @@ mod tests {
         assert_eq!(stage.second_argument, Some(7));
         let silent = LoadStage::of(&request, &[]).unwrap_or_default();
         assert_eq!((silent.reply.as_str(), silent.second_argument), ("none", None));
+    }
+
+    #[test]
+    fn a_legacy_cue_read_is_a_load_request_with_its_track_captured() {
+        let request = Message::new(3, kind::LEGACY_CUES, vec![Argument::Number(1), Argument::Number(77)]);
+        let stage = LoadStage::of(&request, &[]).expect("legacy cue read is a load request");
+        assert_eq!(stage.track, Some(77));
     }
 
     #[test]
