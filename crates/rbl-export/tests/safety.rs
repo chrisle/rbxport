@@ -777,6 +777,23 @@ fn unknown_db_version_names_expected_and_found() {
     edit(usb.path(), "UPDATE property SET dbVersion='9999'");
     let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
     assert!(err.contains("\"9999\"") && err.contains("expected \"10000\""), "{err}");
+    assert!(err.contains("left unchanged") && err.contains("exportLibrary.db") && err.contains("read-only copy"), "{err}");
+}
+
+#[test]
+fn matching_layout_at_the_current_version_is_read_and_a_layout_mismatch_names_the_difference() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let t = track(src.path(), 1);
+    sync(usb.path(), std::slice::from_ref(&t), &[]).unwrap();
+    let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
+    let snapshot = rbl_export::snapshot::Snapshot::read(usb.path()).unwrap();
+    assert_eq!(snapshot.one.as_ref().map(|l| l.tracks.len()), Some(1));
+    edit(usb.path(), "ALTER TABLE content ADD COLUMN futureField integer");
+    let bytes = std::fs::read(&path).unwrap();
+    let err = rbl_export::snapshot::Snapshot::read(usb.path()).unwrap_err().to_string();
+    assert!(err.contains("layout differs") && err.contains("futureField") && err.contains("read-only copy"), "{err}");
+    assert_eq!(bytes, std::fs::read(path).unwrap());
 }
 
 #[test]

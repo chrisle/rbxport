@@ -1286,7 +1286,7 @@ pub fn add_in_place_to_playlist_with_options(
     )
     .map_err(|error| ExportError::OneLibraryRead(error.to_string()))?
     .ok_or_else(|| ExportError::Conflict(
-        "The device's OneLibrary catalog is incomplete: its property table has no row. The device was left unchanged.".into(),
+        "The device's OneLibrary catalog is incomplete: the property table in PIONEER/rekordbox/exportLibrary.db has no row, so its schema version cannot be read. The device was left unchanged. A read-only copy of that file (with any exportLibrary.db-wal beside it) shows whether the catalog was cut short.".into(),
     ))?;
     drop(one_db);
     let (mut tracks, mut playlists) = reconcile::all(root, &before, manifest.as_ref())?;
