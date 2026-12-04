@@ -61,7 +61,9 @@ use crate::{Cue, Cues, Library, Playlists, Row, TagCategory};
 /// browser's row preview draws (issue #533).
 /// 17 stores each My Tag's id beside its name, which the track filter's tag
 /// columns match tracks by (issue #779).
-pub const FORMAT: u32 = 17;
+/// 18 keeps the Analysis Lock bit (0x80) in the analysed column, which the
+/// browser's lock icon reads (issue #1192).
+pub const FORMAT: u32 = 18;
 
 const MAGIC: &[u8; 4] = b"RBLX";
 

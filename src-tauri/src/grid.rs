@@ -1081,7 +1081,14 @@ fn set_collection_analysis_lock(
     let registered = state.registered_analysis(track);
     let _gate = state.edit_gate.lock();
     let mut result = collection_grid_state(editor, &library, &location.share_root, track, registered.as_deref())?;
-    state.write(|writer| writer.set_analysis_lock(track, on)).map_err(write_error)?;
+    // The lock is a bit of the row's `Analysed`, which the browser's lock icon
+    // reads from the index, so the index is refreshed in the same write.
+    state
+        .write_then(
+            |writer| writer.set_analysis_lock(track, on),
+            |db, ()| state.refresh_metadata(db, &[track.to_owned()], false),
+        )
+        .map_err(write_error)?;
     editor.set_locked(track, false)?;
     result.locked = on;
     Ok(result)
@@ -1099,8 +1106,12 @@ pub async fn grid_lock<R: tauri::Runtime>(
     let editor = Arc::clone(&editor);
     let state = Arc::clone(&state);
     let changed = track.clone();
+    let generation_state = Arc::clone(&state);
     let result = blocking("grid_lock", move || set_collection_analysis_lock(&state, &editor, &track, on)).await?;
+    let state_generation = generation_state.summary().3;
     let _ = tauri::Emitter::emit(&app, "grid:changed", &changed);
+    // The row's lock icon is cached with the page it is on.
+    let _ = tauri::Emitter::emit(&app, "library:changed", state_generation);
     Ok(result)
 }
 
@@ -1233,6 +1244,11 @@ mod tests {
             assert!(result.lockable);
             assert!(!result.can_undo && !result.can_redo);
             assert_eq!(database_locked(&f.location, &track).unwrap(), on);
+            // The browser's lock icon reads the index, which the write refreshed.
+            let row = state.library().unwrap().row_of(&track).unwrap() as usize;
+            let dto = crate::state::rows_to_dto(&state.library().unwrap(), &[row as u32], 0);
+            assert_eq!(dto[0].analysis_locked, on);
+            assert_eq!(dto[0].analysed, state.library().unwrap().analysed_mark(row));
         }
         let error = set_collection_analysis_lock(&state, &f.editor, "missing", true).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound);

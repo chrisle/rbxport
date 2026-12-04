@@ -27,6 +27,12 @@ export interface RowDto {
   rating: number;
   /** 0 = not analysed, 1 = analysed. */
   analysed: number;
+  /**
+   * Analysis Lock (`djmdContent.Analysed` bit 0x80): rekordbox's lock icon in
+   * the status column. Left out when false, and for device and file rows,
+   * which have no collection lock.
+   */
+  analysisLocked?: boolean;
   /** Native labels from the requested page; never replace stored dates. */
   dateLabels?: Readonly<Record<string, string>>;
   dateAdded: string;

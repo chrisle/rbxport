@@ -22,6 +22,10 @@ pub struct RowDto {
     pub duration_sec: u32,
     pub rating: u8,
     pub analysed: u8,
+    /// Analysis Lock (`djmdContent.Analysed` bit 0x80): rekordbox's lock icon
+    /// in the status column. Left out when false, which is nearly every row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub analysis_locked: bool,
     pub date_added: String,
     pub release_date: String,
     /// Native OS short-date labels for requested columns; raw dates stay intact.

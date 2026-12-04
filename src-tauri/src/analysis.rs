@@ -291,7 +291,7 @@ fn analyse_and_save_notated(
         let mut result=if settings.key {
             save_key_only(state,library,row,track_id,analysis.key.as_ref(),analysis.peak,editor,started,notation)?
         } else {
-            AnalysisResultDto {analysis_artifacts:std::collections::BTreeMap::new(),completed_stages:Vec::new(),track_id:track_id.into(),analysed:library.analysed.get(row).copied().unwrap_or(0),bpm_x100:library.bpm_x100.get(row).copied().unwrap_or(0),key:library.keys.name(library.key.get(row).copied().unwrap_or(0)).into(),beats:0,peak:analysis.peak,duration_sec:library.length_sec.get(row).copied().unwrap_or(0),elapsed_ms:u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),analysis_path:state.analysis_path_of(library,row,track_id),added_first_beat_cue:false,detected_key:None}
+            AnalysisResultDto {analysis_artifacts:std::collections::BTreeMap::new(),completed_stages:Vec::new(),track_id:track_id.into(),analysed:library.analysed_mark(row),bpm_x100:library.bpm_x100.get(row).copied().unwrap_or(0),key:library.keys.name(library.key.get(row).copied().unwrap_or(0)).into(),beats:0,peak:analysis.peak,duration_sec:library.length_sec.get(row).copied().unwrap_or(0),elapsed_ms:u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),analysis_path:state.analysis_path_of(library,row,track_id),added_first_beat_cue:false,detected_key:None}
         };
         result.analysis_artifacts=analysis_artifacts;result.completed_stages=completed_stages;return Ok(result);
     }
@@ -707,7 +707,7 @@ fn save_key_only(state:&AppState,library:&rbl_index::Library,row:usize,track_id:
         analysis_artifacts: std::collections::BTreeMap::new(),
         completed_stages: Vec::new(),
         track_id: track_id.to_owned(),
-        analysed: library.analysed.get(row).copied().unwrap_or(0),
+        analysed: library.analysed_mark(row),
         bpm_x100: library.bpm_x100.get(row).copied().unwrap_or(0),
         key: key.unwrap_or_else(|| library.keys.name(library.key.get(row).copied().unwrap_or(0)).to_owned()),
         beats: 0,

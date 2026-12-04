@@ -369,6 +369,9 @@
   background: var(--c-icon-on);
   clip-path: polygon(50% 0%, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%);
 }
+/* The Analysis Lock's lock, beside the analysed star in the status column. */
+.analysisLock { flex: none; display: flex; width: 12px; height: 12px; color: var(--c-icon-on); }
+.analysisLock svg { width: 100%; height: 100%; }
 .cue { font-size: var(--f-size-xs); color: var(--c-text-dim); }
 /* rekordbox's [!] for a track whose file is missing, drawn rather than typed
    so it matches at any font. Measured from rekordbox 7.2.14 at 175% (Winrig

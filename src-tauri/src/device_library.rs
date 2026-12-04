@@ -2145,6 +2145,7 @@ fn row_dto(row: &DeviceRow) -> RowDto {
         duration_sec: row.duration_sec,
         rating: row.rating,
         analysed: u8::from(row.analysed),
+        analysis_locked: false,
         date_added: row.date_added.clone(),
         release_date: String::new(),
         date_labels: std::collections::BTreeMap::new(),

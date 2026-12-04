@@ -421,6 +421,7 @@ mod tests {
             duration_sec: 0,
             rating: 0,
             analysed: 0,
+            analysis_locked: false,
             date_added: "2025-03-04 23:59:00 -11:00".into(),
             release_date: "2025-03-04".into(),
             date_labels: BTreeMap::new(),
