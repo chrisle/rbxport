@@ -7,13 +7,13 @@ import { createMockBackend } from "@/ipc/backend-mock";
 import { defaultLayout, resolve } from "@/lib/columns";
 import { TrackTable, type TrackDrag } from "./TrackTable";
 
-const native = vi.hoisted(() => ({ finish: (): void => {}, fail: (_: Error): void => {} }));
+const native = vi.hoisted(() => ({ calls: [] as string[][], finish: (): void => {}, fail: (_: Error): void => {} }));
 vi.mock("@/ipc/client", async importOriginal => {
   const original = await importOriginal<typeof import("@/ipc/client")>();
   return {
     ...original,
     nativeTrackDragging: () => true,
-    dragTracksToDesktop: () => new Promise<void>((done, fail) => { native.finish = done; native.fail = fail; }),
+    dragTracksToDesktop: (ids: readonly string[]) => new Promise<void>((done, fail) => { native.calls.push([...ids]); native.finish = done; native.fail = fail; }),
   };
 });
 
@@ -23,6 +23,7 @@ const noop = () => {};
 const columns = resolve(defaultLayout());
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)); });
 beforeEach(() => {
+  native.calls.length = 0;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 600 });
   Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 1200 });
@@ -91,4 +92,16 @@ it("still retires after a dragend inside the grace when no drop ever comes", asy
   expect(payload()).not.toBeNull();
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 2300)); });
   expect(payload()).toBeNull();
+});
+
+it("hands the native drag exactly one id list, in the same task as the 5px threshold crossing", async () => {
+  const payload = await beginNativeDrag();
+  expect(native.calls).toHaveLength(1);
+  expect(native.calls[0]).toEqual(payload()?.ids);
+  expect(new Set(native.calls[0]).size).toBe(native.calls[0]?.length);
+  const row = host.querySelector('[role="row"][aria-selected]');
+  // More pointer travel in the same press must not start a second session.
+  act(() => { window.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 90, clientY: 90 })); });
+  expect(native.calls).toHaveLength(1);
+  expect(row).not.toBeNull();
 });
