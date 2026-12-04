@@ -55,7 +55,7 @@ use rtrb::Consumer;
 pub use clock::{DeckClock, DeckGaps, DeckSnapshot};
 pub use fade::FADE_FRAMES;
 pub use sink::{
-    default_output_device, output_devices, AudioDevice, CpalSink, NullSink, Render, Sink, StreamWish,
+    default_output_device, is_loss, output_devices, AudioDevice, CpalSink, NullSink, Render, Sink, StreamWish,
 };
 
 use block::{Block, RING_SLOTS};
@@ -485,6 +485,9 @@ impl Engine {
 
     /// Device callback deadlines, without opening or polling the device.
     pub fn audio_health(&self) -> AudioHealth { self.sink.health() }
+
+    /// Whether the output device went away under the stream.
+    pub fn sink_lost(&self) -> bool { self.sink.lost() }
 
     /// Silence a deck produced because decoded audio was not ready, since the
     /// engine opened: steady-playback underruns and seek-to-audio gaps apart.

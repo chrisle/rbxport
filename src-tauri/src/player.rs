@@ -13,7 +13,7 @@
 //! the interface would still have to interpolate to draw a smooth playhead.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rbl_deck::{Deck, DeckEvent, Engine, Render, Sink, StreamWish};
@@ -29,6 +29,11 @@ const METER_TICK: Duration = Duration::from_millis(33);
 
 /// Meter ticks to a deck tick, so both come off one thread.
 const TICKS_PER_DECK_TICK: u32 = 3;
+
+/// The shortest gap between two rebuilds after the output was lost. A device
+/// that keeps reporting itself lost the moment it is opened would otherwise
+/// be reopened on every command; inside this window the held engine is kept.
+const RECOVERY_BACKOFF: Duration = Duration::from_secs(2);
 
 /// One deck in a tick.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -187,6 +192,8 @@ pub struct Player {
     /// The browser's preview player is a second engine and keeps quiet: its
     /// deck A is not the player's deck A.
     emits_deck_events: bool,
+    /// When the engine was last rebuilt because its output was lost.
+    last_recovery: Mutex<Option<Instant>>,
 }
 
 impl Default for Player {
@@ -219,6 +226,7 @@ impl Player {
                 release_ms: rbl_deck::DEFAULT_RELEASE_MS,
             }),
             emits_deck_events: true,
+            last_recovery: Mutex::new(None),
         }
     }
 
@@ -247,10 +255,29 @@ impl Player {
     /// Opening it is what makes noise possible, so it happens when a deck is
     /// asked to do something and not before. The stream itself stays paused
     /// until something plays.
+    ///
+    /// An engine whose output was lost — the default device changed, a
+    /// Bluetooth route or rate was renegotiated — is bound to a stream that
+    /// will not come back, and selecting the same device again is a no-op. So
+    /// it is dropped and rebuilt here, with the same device and settings, and
+    /// the interface is told to reload its decks as it is for a device change.
+    /// An underrun is not a loss, and a rebuild is held off for
+    /// `RECOVERY_BACKOFF` after the last one so a device that is lost again at
+    /// once cannot make this a loop.
     pub fn engine<R: Runtime>(&self, app: &AppHandle<R>) -> AppResult<Arc<Engine>> {
         let mut held = self.engine.lock();
+        let mut recovered = false;
         if let Some(engine) = held.as_ref() {
-            return Ok(Arc::clone(engine));
+            if !engine.sink_lost() || !self.recovery_due() {
+                return Ok(Arc::clone(engine));
+            }
+            tracing::warn!("the audio output was lost; reopening it");
+            // Dropped, not stopped: whatever was playing was on the dead
+            // stream. A clone held by a command in flight keeps the old
+            // engine alive only until that command returns.
+            held.take();
+            *self.last_recovery.lock() = Some(Instant::now());
+            recovered = true;
         }
         let handle = app.clone();
         let emits = self.emits_deck_events;
@@ -273,7 +300,16 @@ impl Player {
         engine.metronome().set_volume(volume);
         let engine = Arc::new(engine);
         *held = Some(Arc::clone(&engine));
+        drop(held);
+        if recovered {
+            let _ = app.emit("deck:reset", ());
+        }
         Ok(engine)
+    }
+
+    /// Whether enough time has passed since the last loss rebuild.
+    fn recovery_due(&self) -> bool {
+        self.last_recovery.lock().is_none_or(|at| at.elapsed() >= RECOVERY_BACKOFF)
     }
 
     /// Retain the level when an output-device change rebuilds the engine.
