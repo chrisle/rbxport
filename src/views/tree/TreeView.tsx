@@ -412,7 +412,7 @@ export interface TreeViewProps {
   onImportFolderPlaylist?: (node: TreeNode) => void;
   /** Create, delete and rename, which the shell owns because they write. */
   onCreatePlaylist?: (parent: TreeNode, onCreated?: (created: TreeNode) => void) => void;
-  onCreateFolder?: (parent: TreeNode) => void;
+  onCreateFolder?: (parent: TreeNode, onCreated?: (created: TreeNode) => void) => void;
   onDeleteNode?: (node: TreeNode) => void;
   onRenameNode?: (node: TreeNode, name: string) => void;
   /**
@@ -532,13 +532,23 @@ export const TreeView = memo(function TreeView({
     };
   }, [creationOwner]);
   useLayoutEffect(() => { creationOwner.version++; }, [creationOwner, selectedId, query, scope]);
-  const createPlaylist = (node: TreeNode) => {
-    if (!onCreatePlaylist) return;
-    const version = ++creationOwner.version;
-    onCreatePlaylist(node, (made) => {
-      if (creationOwner.live && creationOwner.version === version) onSelect(made);
-    });
-  };
+  // A made playlist or folder is selected and its name opened for typing, as
+  // rekordbox's `treeMessageAddItem` does [OBS static, 7.2.19 arm64: selects
+  // the new item, then the inline name editor; live behavior not observed].
+  // The rename commits through the ordinary rename, and only if the name changed.
+  const beginRenameRef = useRef<(node: TreeNode) => void>(() => {});
+  const createdBy = (create: ((node: TreeNode, onCreated?: (created: TreeNode) => void) => void) | undefined) =>
+    (node: TreeNode) => {
+      if (!create) return;
+      const version = ++creationOwner.version;
+      create(node, (made) => {
+        if (!creationOwner.live || creationOwner.version !== version) return;
+        onSelect(made);
+        beginRenameRef.current(made);
+      });
+    };
+  const createPlaylist = createdBy(onCreatePlaylist);
+  const createFolder = createdBy(onCreateFolder);
   const onSelected = (run: ((node: TreeNode) => void) | undefined) => () => {
     if (!run || selectedNode === null) return false;
     run(selectedNode);
@@ -566,7 +576,7 @@ export const TreeView = memo(function TreeView({
     },
     createPlaylist: onSelected(onCreatePlaylist && createPlaylist),
     createIntelligentPlaylist: onSelected(onCreateSmartPlaylist),
-    createFolder: onSelected(onCreateFolder),
+    createFolder: onSelected(onCreateFolder && createFolder),
     deletePlaylist: onSelected(onDeleteNode),
     exportPlaylistTxt: onSelected(onExportFile && ((node) => onExportFile(node, "txt"))),
     exportPlaylistM3u8: onSelected(onExportFile && ((node) => onExportFile(node, "m3u8"))),
@@ -594,6 +604,7 @@ export const TreeView = memo(function TreeView({
       setRenamingId(node.id);
     }
   }, [readOnly, onRenameNode, deviceBusy, onDeviceRename]);
+  beginRenameRef.current = beginRename;
   const renameNode = useCallback((node: TreeNode, name: string) => {
     if (node.kind === "devicePlaylist" || node.kind === "deviceFolder") onDeviceRename?.(node, name);
     else onRenameNode?.(node, name);
@@ -898,7 +909,7 @@ export const TreeView = memo(function TreeView({
                 createPlaylist(menu.node);
                 break;
               case "createFolder":
-                onCreateFolder?.(menu.node);
+                createFolder(menu.node);
                 break;
               case "createSmartPlaylist":
                 onCreateSmartPlaylist?.(menu.node);

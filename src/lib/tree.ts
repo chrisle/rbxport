@@ -31,6 +31,21 @@ export function parentFor(nodes: readonly TreeNode[], node: TreeNode): string {
 }
 
 /**
+ * The one node of `kind` in `after` that `before` did not have: what a create
+ * just made, when the writer does not hand its identity back. Undefined when
+ * none or more than one is new, so a concurrent change is never guessed at.
+ */
+export function createdNode(
+  before: readonly TreeNode[],
+  after: readonly TreeNode[],
+  kind: TreeNode["kind"],
+): TreeNode | undefined {
+  const known = new Set(before.map((n) => n.id));
+  const fresh = after.filter((n) => n.kind === kind && !known.has(n.id));
+  return fresh.length === 1 ? fresh[0] : undefined;
+}
+
+/**
  * Where a new playlist, intelligent playlist or folder made from `node`'s
  * command goes: `parent` as `parentFor` has it, and `index` among that
  * parent's children, `undefined` meaning last.

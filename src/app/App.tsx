@@ -84,7 +84,7 @@ import { MyTagPanel } from "@/views/browser/MyTagPanel";
 import { columnContextFor, useColumns, type ColumnContext } from "@/store/useColumns";
 import { useExplorer } from "@/store/useExplorer";
 import { explorerPath, hasLooseId, importLoose, isLooseId } from "@/lib/explorer";
-import { childrenOf, containerOf, insertionFor, subtreeIds, withSources } from "@/lib/tree";
+import { childrenOf, containerOf, createdNode, insertionFor, subtreeIds, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
 import type { Deck as SyncDeck } from "@/lib/sync";
 import { LayoutDualIcon } from "@/components/icons";
@@ -1832,14 +1832,22 @@ function AppBody() {
   );
 
   const createFolderIn = useCallback(
-    (node: TreeNode) => {
+    (node: TreeNode, onCreated?: (created: TreeNode) => void) => {
+      const { context, epoch } = playlistTree;
       const { parent, index } = insertionFor(tree, node);
-      write(async (backend) => {
+      const before = tree;
+      void writeNow(async (backend) => {
         await backend.edits.createFolder("New folder", parent, index);
         return "Created New folder.";
+      }, (snapshot) => {
+        // Same stale-owner rule as a new playlist: a library or epoch change
+        // since the request leaves the selection where it is.
+        if (context === null || snapshot.context !== context || epoch !== libraryReadyEpoch.current) return;
+        const made = createdNode(before, snapshot.nodes, "folder");
+        if (made) onCreated?.(made);
       });
     },
-    [write, tree],
+    [writeNow, tree, playlistTree],
   );
 
   // The intelligent playlist editor: over a new rule under a node, or over
