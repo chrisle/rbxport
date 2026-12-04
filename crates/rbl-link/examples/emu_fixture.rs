@@ -139,7 +139,7 @@ fn main() {
         );
 
         let relative = format!("/PIONEER/USBANLZ/P{:03}/{:08X}/ANLZ0000.DAT", i, 10_000 + i);
-        let dat = rbl_anlz::resolve(&location.share_root, &relative);
+        let dat = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).expect("create the analysis folder");
         std::fs::write(&dat, &files.dat).expect("write the DAT");
         std::fs::write(rbl_anlz::sibling(&dat, "EXT"), &files.ext).expect("write the EXT");

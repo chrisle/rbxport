@@ -258,7 +258,7 @@ fn reset(writer: &mut Writer, filter: Option<&str>) -> Result<(), String> {
         writer.delete_track(&copy.id).map_err(|e| format!("delete {}: {e}", copy.title))?;
         registered.remove(&copy.id);
         if !copy.analysis_path.is_empty() {
-            let dat = rbl_anlz::resolve(&share, &copy.analysis_path);
+            let dat = rbl_anlz::resolve(&share, &copy.analysis_path).unwrap();
             if let Some(dir) = dat.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -330,7 +330,7 @@ fn analyse(writer: &mut Writer, filter: Option<&str>) -> Result<(), String> {
         let (dat, ext) = author(&copy.file_name, &analysis);
 
         let relative = writer.analysis_data_path_for(&copy.id).map_err(|e| e.to_string())?;
-        let dat_path = rbl_anlz::resolve(&share, &relative);
+        let dat_path = rbl_anlz::resolve(&share, &relative).unwrap();
         let ext_path = rbl_anlz::sibling(&dat_path, "EXT");
         std::fs::create_dir_all(dat_path.parent().unwrap()).map_err(|e| format!("{}: {e}", dat_path.display()))?;
         std::fs::write(&dat_path, &dat).map_err(|e| format!("{}: {e}", dat_path.display()))?;
@@ -404,7 +404,7 @@ fn grid_of(share: &Path, relative: &str) -> Vec<Beat> {
     if relative.is_empty() {
         return Vec::new();
     }
-    rbl_anlz::Anlz::read(&rbl_anlz::resolve(share, relative))
+    rbl_anlz::Anlz::read(&rbl_anlz::resolve(share, relative).unwrap())
         .ok()
         .and_then(|a| a.beat_grid())
         .map(|g| g.iter().map(|b| Beat { beat_number: b.beat_number, tempo_x100: b.tempo_x100, time_ms: b.time_ms }).collect())
@@ -478,7 +478,7 @@ fn check(filter: Option<&str>) -> Result<(), String> {
                 if row.analysed != Some(rbl_db::write::ANALYSED_FULL) {
                     notes.push(format!("Analysed now {:?}", row.analysed));
                 }
-                let dat = rbl_anlz::resolve(&share, &reg.path);
+                let dat = rbl_anlz::resolve(&share, &reg.path).unwrap();
                 match std::fs::read(&dat) {
                     Ok(bytes) if fnv(&bytes) == reg.dat_hash => {}
                     Ok(_) => notes.push("the .DAT was rewritten".to_owned()),

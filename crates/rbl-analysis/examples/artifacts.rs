@@ -164,7 +164,7 @@ fn strip(playlist: &str) -> Result<(), String> {
         writer.clear_analysis(&track.id).map_err(|e| format!("clear {}: {e}", track.title))?;
         let mut gone = Vec::new();
         if !track.analysis_path.is_empty() {
-            let dat = rbl_anlz::resolve(&share, &track.analysis_path);
+            let dat = rbl_anlz::resolve(&share, &track.analysis_path).unwrap();
             for ext in ["DAT", "EXT", "2EX", "3EX"] {
                 let file = rbl_anlz::sibling(&dat, ext);
                 if std::fs::remove_file(&file).is_ok() {
@@ -232,7 +232,7 @@ fn verify(playlist: &str) -> Result<(), String> {
 
     let mut failed = 0;
     for track in &tracks {
-        let dat_path = (!track.analysis_path.is_empty()).then(|| rbl_anlz::resolve(&share, &track.analysis_path));
+        let dat_path = (!track.analysis_path.is_empty()).then(|| rbl_anlz::resolve(&share, &track.analysis_path).unwrap());
         let dat = dat_path.as_ref().and_then(|p| rbl_anlz::Anlz::read(p).ok());
         let ext = dat_path.as_ref().and_then(|p| rbl_anlz::Anlz::read(&rbl_anlz::sibling(p, "EXT")).ok());
         let two_ex = dat_path.as_ref().and_then(|p| rbl_anlz::Anlz::read(&rbl_anlz::sibling(p, "2EX")).ok());
@@ -241,7 +241,7 @@ fn verify(playlist: &str) -> Result<(), String> {
         let ascending = grid.windows(2).all(|w| w[1].time_ms > w[0].time_ms);
         let numbered = grid.iter().all(|b| (1..=4).contains(&b.beat_number));
         let embedded = rbl_db::import::read_artwork(&track.path).map_err(|e| e.to_string())?.is_some();
-        let artwork = rbl_anlz::resolve(&share, &track.image_path);
+        let artwork = rbl_anlz::resolve(&share, &track.image_path).unwrap();
         let artwork_ok = if track.image_path.is_empty() {
             !embedded
         } else {

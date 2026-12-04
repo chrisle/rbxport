@@ -42,7 +42,7 @@ fn installed(count: usize) -> Result<Vec<(PathBuf, PathBuf)>, Box<dyn std::error
         query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.flatten().collect();
     Ok(rows
         .into_iter()
-        .map(|(audio, relative)| (PathBuf::from(audio), rbl_anlz::resolve(&share, &relative)))
+        .map(|(audio, relative)| (PathBuf::from(audio), rbl_anlz::resolve(&share, &relative).unwrap()))
         .filter(|(_, dat)| {
             rbl_anlz::Anlz::read(&rbl_anlz::sibling(dat, "2EX")).is_ok_and(|file| file.section(b"PWVC").is_some())
         })

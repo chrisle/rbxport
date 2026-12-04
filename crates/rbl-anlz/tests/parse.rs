@@ -211,7 +211,7 @@ fn reading_a_missing_file_is_an_io_error() {
 #[test]
 fn resolve_joins_a_share_relative_path() {
     let share = std::path::Path::new("/Users/dj/Library/Pioneer/rekordbox/share");
-    let p = rbl_anlz::resolve(share, "/PIONEER/USBANLZ/abc/def/ANLZ0000.DAT");
+    let p = rbl_anlz::resolve(share, "/PIONEER/USBANLZ/abc/def/ANLZ0000.DAT").unwrap();
     assert!(p.ends_with("PIONEER/USBANLZ/abc/def/ANLZ0000.DAT"));
     assert!(p.starts_with(share));
 }

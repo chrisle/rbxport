@@ -561,7 +561,9 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
             // effective change while keeping the raw value for the writer.
             let bpm_changed = bpm > 0 && bpm != previous_bpm;
             let relative = state.read_db(|db| rbl_db::write::analysis_data_path(db.connection(), id)).map_err(write_error)?;
-            let target = rbl_anlz::resolve(&location.share_root, &relative);
+            // A stored path that escapes the share root is skipped and reported,
+            // never read or written.
+            let Ok(target) = rbl_anlz::resolve(&location.share_root, &relative) else { report.skipped += 1; continue; };
             let target_ext = target.with_extension("EXT");
             // The collection already names its DAT. Changing its spelling
             // can select a different file on a case-sensitive filesystem.
@@ -1321,7 +1323,7 @@ mod tests {
             state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
                 bpm_x100: 12000, key: None, analysis_data_path: &relative,
             })).unwrap();
-            let target = rbl_anlz::resolve(&location.share_root, &relative);
+            let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             // Local DAT and EXT each carry a section the import keeps, so each
             // track stages about 2 * SECTION_BYTES.
@@ -1370,7 +1372,7 @@ mod tests {
                 state.write(|w| w.register_analysis(id, &rbl_db::write::AnalysisRegistration {
                     bpm_x100: 12000, key: None, analysis_data_path: &relative,
                 })).unwrap();
-                let target = rbl_anlz::resolve(&location.share_root, &relative);
+                let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 let mut dat = rbl_anlz::write::AnlzBuilder::new();
                 dat.path("/original.mp3").cue_lists(false);
@@ -1443,7 +1445,7 @@ mod tests {
                 state.write(|w| w.register_analysis(id, &rbl_db::write::AnalysisRegistration {
                     bpm_x100: 12000, key: None, analysis_data_path: &relative,
                 })).unwrap();
-                let target = rbl_anlz::resolve(&location.share_root, &relative);
+                let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 let mut dat = rbl_anlz::write::AnlzBuilder::new();
                 dat.path("/original.mp3").cue_lists(false);
@@ -1498,7 +1500,7 @@ mod tests {
                 state.write(|w| w.register_analysis(id, &rbl_db::write::AnalysisRegistration {
                     bpm_x100: 12000, key: None, analysis_data_path: &relative,
                 })).unwrap();
-                let target = rbl_anlz::resolve(&location.share_root, &relative);
+                let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 let mut dat = rbl_anlz::write::AnlzBuilder::new();
                 dat.path("/original.mp3").cue_lists(false);
@@ -1564,7 +1566,7 @@ mod tests {
             state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
                 bpm_x100: 12000, key: None, analysis_data_path: &relative,
             })).unwrap();
-            let target = rbl_anlz::resolve(&location.share_root, &relative);
+            let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             let mut dat = rbl_anlz::write::AnlzBuilder::new();
             dat.path("/original.mp3").waveform_preview(b"PWAV", &vec![0x55; 256 * 1024]).cue_lists(false);
@@ -1595,7 +1597,7 @@ mod tests {
         drop(db);
         let relative = state.write(|w| w.analysis_data_path_for(&id)).unwrap();
         state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration { bpm_x100: 12000, key: None, analysis_data_path: &relative })).unwrap();
-        let target = rbl_anlz::resolve(&location.share_root, &relative);
+        let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let mut original = rbl_anlz::write::AnlzBuilder::new();
         original.path("/original.mp3").waveform_preview(b"PWAV", &[1,2,3]).beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 0 }]).cue_lists(true);
@@ -1705,7 +1707,7 @@ mod tests {
         drop(db);
         let relative = state.write(|w| w.analysis_data_path_for(&id)).unwrap();
         state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration { bpm_x100: 12800, key: None, analysis_data_path: &relative })).unwrap();
-        let target = rbl_anlz::resolve(&location.share_root, &relative);
+        let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let mut dat = rbl_anlz::write::AnlzBuilder::new();
         dat.path("/original.mp3").waveform_preview(b"PWAV", &[1, 2, 3]).beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(false);
@@ -1847,7 +1849,7 @@ mod tests {
         let removed = rbl_db::fixture::track_id(1);
         let relative = state.write(|w| w.analysis_data_path_for(&live)).unwrap();
         state.write(|w| w.register_analysis(&live, &rbl_db::write::AnalysisRegistration { bpm_x100: 12800, key: None, analysis_data_path: &relative })).unwrap();
-        let target = rbl_anlz::resolve(&location.share_root, &relative);
+        let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let mut original = rbl_anlz::write::AnlzBuilder::new();
         original.path("/original.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(true);
@@ -1931,7 +1933,7 @@ mod tests {
             drop(db);
             let relative = state.write(|w| w.analysis_data_path_for(&id)).unwrap();
             state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration { bpm_x100: 12800, key: None, analysis_data_path: &relative })).unwrap();
-            let target = rbl_anlz::resolve(&location.share_root, &relative);
+            let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             let mut original = rbl_anlz::write::AnlzBuilder::new();
             original.path("/original.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(true);
@@ -3217,7 +3219,7 @@ mod tests {
         state.write(|writer| writer.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
             bpm_x100: 12000, key: None, analysis_data_path: relative,
         })).unwrap();
-        let target = rbl_anlz::resolve(&location.share_root, relative);
+        let target = rbl_anlz::resolve(&location.share_root, relative).unwrap();
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let mut dat = rbl_anlz::AnlzBuilder::new();
         dat.path("/local.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 100 }]).cue_lists(false);
@@ -3239,6 +3241,45 @@ mod tests {
         assert_eq!(updated.legacy_cue_entries().is_empty(), legacy);
         assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
         if distinct_spelling { assert_eq!(std::fs::read(&decoy).unwrap(), bad); }
+    }
+
+    /// A tampered library can store any `AnalysisDataPath`. The import must
+    /// skip and report that track instead of writing where the path points.
+    #[test]
+    fn import_skips_a_stored_analysis_path_that_escapes_the_share_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, usb, _) = library_and_stick(dir.path());
+        let outside = location.share_root.parent().unwrap().join("escaped");
+        let hostile = "/../escaped/ANLZ0000.DAT";
+        // A real ANLZ file waits where the hostile path points, so an
+        // unguarded import would find it and rewrite it.
+        std::fs::create_dir_all(&outside).unwrap();
+        let canary = outside.join("ANLZ0000.DAT");
+        let mut dat = rbl_anlz::AnlzBuilder::new();
+        dat.path("/local.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 100 }]).cue_lists(false);
+        std::fs::write(&canary, dat.finish()).unwrap();
+        let canary_before = std::fs::read(&canary).unwrap();
+        rbl_db::fixture::set_analysis_path(&location, 0, hostile).unwrap();
+        state.write(|writer| {
+            writer.register_analysis(&rbl_db::fixture::track_id(0), &rbl_db::write::AnalysisRegistration {
+                bpm_x100: 12000, key: None, analysis_data_path: hostile,
+            })
+        }).unwrap();
+        // Everything beside the share root except the app's own backup folder.
+        let beside_root = || {
+            let mut names: Vec<_> = std::fs::read_dir(location.share_root.parent().unwrap()).unwrap()
+                .map(|e| e.unwrap().file_name()).filter(|n| n != "backups").collect();
+            names.sort();
+            names
+        };
+        let beside_before = beside_root();
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!(report.tracks, 0);
+        assert!(report.skipped >= 1);
+        assert_eq!(std::fs::read(&canary).unwrap(), canary_before, "the file outside the share root was rewritten");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "files were created outside the share root");
+        assert_eq!(beside_root(), beside_before);
     }
 
     #[test]
@@ -3354,7 +3395,7 @@ mod tests {
             state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
                 bpm_x100: 12000, key: None, analysis_data_path: &relative,
             })).unwrap();
-            let target = rbl_anlz::resolve(&location.share_root, &relative);
+            let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             let mut original = rbl_anlz::write::AnlzBuilder::new();
             original.path("/original.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 0 }]).cue_lists(true);
@@ -3419,7 +3460,7 @@ mod tests {
             state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
                 bpm_x100: 12000, key: None, analysis_data_path: &relative,
             })).unwrap();
-            let target = rbl_anlz::resolve(&location.share_root, &relative);
+            let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             let mut original = rbl_anlz::write::AnlzBuilder::new();
             original.path("/original.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 0 }]).cue_lists(true);
@@ -3786,7 +3827,7 @@ mod tests {
         state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration {
             bpm_x100: 12800, key: None, analysis_data_path: &relative,
         })).unwrap();
-        let target = rbl_anlz::resolve(&location.share_root, &relative);
+        let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let mut dat = rbl_anlz::AnlzBuilder::new();
         dat.path("/local-fixture.mp3").waveform_preview(b"PWAV", &[1, 2, 3])

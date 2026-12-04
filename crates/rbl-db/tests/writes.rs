@@ -1432,7 +1432,7 @@ fn relocating_marks_a_synced_track_changed_and_leaves_an_unsynced_one_at_zero() 
 fn analysis_with_ppth(f: &Fixture, ppth: &str) -> Vec<std::path::PathBuf> {
     let location = f.writer.library().location().clone();
     let relative = "/PIONEER/USBANLZ/P001/00000001/ANLZ0000.DAT";
-    let dat = rbl_anlz::resolve(&location.share_root, relative);
+    let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
     std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
     let beats = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12_000, time_ms: 250 }];
     let mut paths = Vec::new();
@@ -2894,7 +2894,7 @@ fn a_bpm_typed_over_retimes_the_grid_and_sets_the_column() {
     let next: String = f.one("SELECT AnalysisDataPath FROM djmdContent WHERE ID = ?1", &[&track_id(0)]);
     assert_ne!(next, relative);
     assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().beat_grid().unwrap(), beats);
-    let rewritten = rbl_anlz::Anlz::read(&rbl_anlz::resolve(&location.share_root, &next)).unwrap();
+    let rewritten = rbl_anlz::Anlz::read(&rbl_anlz::resolve(&location.share_root, &next).unwrap()).unwrap();
     let grid = rewritten.beat_grid().unwrap();
     assert_eq!(grid.len(), 8);
     assert_eq!(grid[0].time_ms, 250, "the first beat stays where it was");
@@ -4383,7 +4383,7 @@ fn embedded_cover_is_registered_with_thumbnails_and_never_replaces_custom_art() 
     tag.save_to_path(&path, WriteOptions::default()).unwrap();
     let id = f.writer.import_file(&path).unwrap();
     let relative: String = f.one("SELECT ImagePath FROM djmdContent WHERE ID = ?1", &[&id]);
-    let filed = rbl_anlz::resolve(&f.writer.library().location().share_root, &relative);
+    let filed = rbl_anlz::resolve(&f.writer.library().location().share_root, &relative).unwrap();
     assert_eq!(std::fs::read(&filed).unwrap(), bytes);
     for (name, size) in [("artwork_s.jpg", 80), ("artwork_m.jpg", 240)] {
         let thumb = image::open(filed.with_file_name(name)).unwrap();
@@ -4483,7 +4483,7 @@ fn bpm_failure_keeps_the_old_grid_and_database_reference() {
     let mut f = fixture();
     let location = f.writer.library().location().clone();
     let relative = "/PIONEER/USBANLZ/test/ANLZ0000.DAT";
-    let dat = rbl_anlz::resolve(&location.share_root, relative);
+    let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
     std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
     let mut builder = rbl_anlz::AnlzBuilder::new();
     builder.beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12000, time_ms: 0 }]);
