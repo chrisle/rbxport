@@ -147,7 +147,12 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                         }
                         let load_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        tracing::debug!(tracks = library.len(), load_ms, "library from cache");
+                        tracing::debug!(
+                            tracks = library.len(),
+                            load_ms,
+                            elapsed_ms = startup::elapsed_ms().unwrap_or(0),
+                            "library from cache"
+                        );
                         let read_only = rbl_db::is_rekordbox_running();
                         if let Err(e) = app.state::<Arc<AppState>>()
                             .set_library_from_db(library, read_only, load_ms, &db)
@@ -174,6 +179,7 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                             playlists = stats.playlists,
                             heap_mb = stats.heap_bytes / 1_048_576,
                             load_ms,
+                            elapsed_ms = startup::elapsed_ms().unwrap_or(0),
                             "library loaded"
                         );
                         // Writes are gated on rekordbox not running, which we

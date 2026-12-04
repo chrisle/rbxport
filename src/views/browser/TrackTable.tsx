@@ -12,7 +12,7 @@ import { dragTracksToDesktop, getBackend, nativeTrackDragging } from "@/ipc/clie
 import { PlaylistPath } from "./PlaylistPath";
 import { reportPlaylistError } from "@/store/useTrackPlaylists";
 import { SearchField } from "@/components/SearchField";
-import { reportStartupPaint } from "@/lib/startup";
+import { reportStartupPaint, setFirstRowsGate } from "@/lib/startup";
 import { useEventCallback } from "@/store/useEventCallback";
 import { TRACK_SEARCH_OPTIONS, type TrackSearchField } from "@/lib/search";
 
@@ -1236,6 +1236,11 @@ export const TrackTable = memo(function TrackTable({
     // Fresh rows only: while an edit is being fetched back the top of the
     // list is the picture from before it, and the next start would open on
     // the rating as it was.
+    if (onFirstRows) {
+      setFirstRowsGate(view.loading ? "loading" : view.count === 0 ? "empty" : !view.fresh(0) ? "stale" : "ready");
+    } else if (!subBrowser) {
+      setFirstRowsGate("no-handler");
+    }
     if (!onFirstRows || view.loading || view.count === 0 || !view.fresh(0)) return;
     const first = view.rowAt(0);
     if (!first) return;
