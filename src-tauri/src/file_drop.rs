@@ -280,6 +280,17 @@ mod tests {
         assert_eq!(dropped_file_paths(vec!["a.mp3".into(), "b.mp3".into()]), Err(UNAVAILABLE.to_owned()));
     }
 
+    /// The page tags this refusal with its source and platform
+    /// (`dropUnavailable` in `src/ipc/client.ts`) by matching the text
+    /// exactly, and the message must never carry the dropped names.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn refusal_matches_the_page_text_and_omits_names() {
+        let error = dropped_file_paths(vec!["private-name.mp3".into()]).unwrap_err();
+        assert_eq!(error, "This platform did not provide the dropped files' locations.");
+        assert!(!error.contains("private-name"));
+    }
+
     #[test]
     fn answers_only_requests_for_dropped_files() {
         assert_eq!(request_id(r#"{"rbxportDroppedFiles":"7f"}"#), Some("7f".into()));
