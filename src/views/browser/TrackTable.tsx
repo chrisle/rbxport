@@ -115,6 +115,9 @@ function headingsOf(head: HTMLElement): Element[] {
 }
 
 /** A cell's text. `colorNames` are the library's, 1 to 8 (`useColorNames`). */
+/** How long a finished native drag still waits for its DOM drop. */
+const NATIVE_DROP_GRACE_MS = 2000;
+
 export function cellText(row: RowDto, key: Column["key"], colorNames: readonly string[] = STOCK_COLOR_NAMES): string {
   const extra = row.extra ?? {};
   const value = extra[key];
@@ -1878,11 +1881,24 @@ export const TrackTable = memo(function TrackTable({
       nativeDrag.current = true;
       void dragTracksToDesktop(carrying.current)
         .catch((error: unknown) => onDragError?.(error instanceof Error ? error.message : String(error)))
-        // AppKit can finish before WKWebView dispatches its DOM drop. Keep
-        // the track payload through that dispatch, including on cancellation.
-        .finally(() => { window.setTimeout(() => {
-          if (dragGeneration.current === generation) finishDraggingTracks();
-        }, 100); });
+        // AppKit can finish before WKWebView dispatches its DOM drop, by more
+        // than any fixed delay when the page is busy. Keep the payload until
+        // that drop is seen (the window listener above ends it), the next
+        // press or key shows the gesture is over, or a drop that never comes
+        // (Finder, cancellation) has had its grace.
+        .finally(() => {
+          if (dragGeneration.current !== generation) return;
+          nativeDrag.current = false;
+          const end = () => {
+            window.clearTimeout(timer);
+            window.removeEventListener("pointerdown", end, true);
+            window.removeEventListener("keydown", end, true);
+            if (dragGeneration.current === generation && !nativeDrag.current) finishDraggingTracks();
+          };
+          const timer = window.setTimeout(end, NATIVE_DROP_GRACE_MS);
+          window.addEventListener("pointerdown", end, true);
+          window.addEventListener("keydown", end, true);
+        });
       return true;
     },
   );
