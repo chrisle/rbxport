@@ -1784,6 +1784,19 @@ function AppBody() {
     const backend = await getBackend();
     return backend.confirm(message, { yes: t("OK"), no: t("Cancel") });
   }, [t]);
+  // rekordbox's undoable removals end their question with "Press Command +
+  // Delete to remove immediately" (`strAlertMessageRemoveImmediately`,
+  // #1054); the modifier held with Delete skips the question. The Windows
+  // modifier is Ctrl [ASSUME].
+  const confirmListRemoval = useCallback(
+    (message: string, immediate: boolean): Promise<boolean> =>
+      immediate
+        ? Promise.resolve(true)
+        : confirmRemoval(`${message}\n${platform.mac
+          ? t("Press Command + Delete to remove immediately")
+          : t("Press Ctrl + Delete to remove immediately")}`),
+    [confirmRemoval, platform.mac, t],
+  );
 
   const createPlaylistIn = useCallback(
     (node: TreeNode, onCreated?: (created: TreeNode) => void) => {
@@ -2082,20 +2095,20 @@ function AppBody() {
   // Asked first, as rekordbox asks (its history wording). One Undo entry
   // for the whole selection; play counts stay as they are (#508).
   const removeTracksFromHistory = useCallback(
-    async (history: string, ids: readonly string[]): Promise<boolean> => {
+    async (history: string, ids: readonly string[], immediate = false): Promise<boolean> => {
       if (ids.length === 0) return false;
-      if (!(await confirmRemoval(t("Are you sure you want to remove the selected tracks?")))) return false;
+      if (!(await confirmListRemoval(t("Are you sure you want to remove the selected tracks?"), immediate))) return false;
       return writeNow(async (backend) => {
         await backend.edits.removeFromHistory(history, [...ids]);
         return `Removed ${ids.length} play${ids.length === 1 ? "" : "s"} from the history.`;
       });
     },
-    [confirmRemoval, t, writeNow],
+    [confirmListRemoval, t, writeNow],
   );
   const removeFromHistory = useCallback(
-    (ids: readonly string[]): Promise<boolean> => {
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> => {
       if (spec.source.kind !== "history") return Promise.resolve(false);
-      return removeTracksFromHistory(spec.source.id, ids);
+      return removeTracksFromHistory(spec.source.id, ids, immediate);
     },
     [removeTracksFromHistory, spec.source],
   );
@@ -2310,18 +2323,18 @@ function AppBody() {
   // Asked first, as rekordbox asks. One Undo entry for the whole selection
   // (#508).
   const removeFromTagList = useCallback(
-    async (ids: readonly string[]): Promise<boolean> => {
+    async (ids: readonly string[], immediate = false): Promise<boolean> => {
       if (ids.length === 0) return false;
-      const sure = await confirmRemoval(t(
+      const sure = await confirmListRemoval(t(
         "Are you sure you want to remove the selected track(s) from the Tag List?\nTrack(s) will be removed from the Tag Lists of all synced devices.",
-      ));
+      ), immediate);
       if (!sure) return false;
       return writeNow(async (backend) => {
         await backend.edits.removeFromTagList([...ids]);
         return `Removed ${ids.length} track${ids.length === 1 ? "" : "s"} from the Tag List.`;
       });
     },
-    [confirmRemoval, t, writeNow],
+    [confirmListRemoval, t, writeNow],
   );
 
   // Export Track: onto a connected stick, in no playlist.
@@ -2397,23 +2410,23 @@ function AppBody() {
 
   // Asked first, as rekordbox asks, though Edit › Undo can bring them back.
   const removeTracksFromPlaylist = useCallback(
-    async (playlist: string, ids: readonly string[]): Promise<boolean> => {
+    async (playlist: string, ids: readonly string[], immediate = false): Promise<boolean> => {
       if (ids.length === 0) return false;
-      const sure = await confirmRemoval(t(
+      const sure = await confirmListRemoval(t(
         "Are you sure you want to remove the selected track(s) from the playlist?\nTrack(s) will be removed from the playlists of all synced devices.",
-      ));
+      ), immediate);
       if (!sure) return false;
       return writeNow(async (backend) => {
         await backend.edits.removeTracksFromPlaylist(playlist, [...ids]);
         return `Removed ${ids.length} track${ids.length === 1 ? "" : "s"}.`;
       });
     },
-    [confirmRemoval, t, writeNow],
+    [confirmListRemoval, t, writeNow],
   );
   const removeFromPlaylist = useCallback(
-    (ids: readonly string[]): Promise<boolean> => {
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> => {
       if (spec.source.kind !== "playlist") return Promise.resolve(false);
-      return removeTracksFromPlaylist(spec.source.id, ids);
+      return removeTracksFromPlaylist(spec.source.id, ids, immediate);
     },
     [removeTracksFromPlaylist, spec.source],
   );

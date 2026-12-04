@@ -62,8 +62,8 @@ export type SubListProps = Pick<
   | "onSelectedRow" | "onSelectedTracks" | "loadedTracks"
 > & {
   /** Resolves true once removed; false when declined or refused. */
-  onRemoveTracksFromPlaylist: (playlistId: string, ids: readonly string[]) => Promise<boolean>;
-  onRemoveTracksFromHistory: (historyId: string, ids: readonly string[]) => Promise<boolean>;
+  onRemoveTracksFromPlaylist: (playlistId: string, ids: readonly string[], immediate?: boolean) => Promise<boolean>;
+  onRemoveTracksFromHistory: (historyId: string, ids: readonly string[], immediate?: boolean) => Promise<boolean>;
   onReorderPlaylist: (playlistId: string, order: readonly string[]) => void;
   onDropFilesIntoPlaylist: (playlistId: string, files: File[]) => void;
   onAnalyseTracks: (tracks: readonly { id: string; title: string }[]) => void;
@@ -223,13 +223,13 @@ export const SubBrowser = memo(function SubBrowser({
   }, []);
   useEffect(() => { onSummarySortChange?.(sort?.summary ? sort : null); }, [sort, onSummarySortChange]);
   const removeFromPlaylist = useCallback(
-    (ids: readonly string[]): Promise<boolean> =>
-      spec.source.kind === "playlist" ? list.onRemoveTracksFromPlaylist(spec.source.id, ids) : Promise.resolve(false),
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> =>
+      spec.source.kind === "playlist" ? list.onRemoveTracksFromPlaylist(spec.source.id, ids, immediate) : Promise.resolve(false),
     [list, spec.source],
   );
   const removeFromHistory = useCallback(
-    (ids: readonly string[]): Promise<boolean> =>
-      spec.source.kind === "history" ? list.onRemoveTracksFromHistory(spec.source.id, ids) : Promise.resolve(false),
+    (ids: readonly string[], immediate?: boolean): Promise<boolean> =>
+      spec.source.kind === "history" ? list.onRemoveTracksFromHistory(spec.source.id, ids, immediate) : Promise.resolve(false),
     [list, spec.source],
   );
   const reorderPlaylist = useCallback(

@@ -965,6 +965,8 @@
   "Preparing backup…",
   "Preparing export",
   "Preparing for export…",
+  "Press Command + Delete to remove immediately",
+  "Press Ctrl + Delete to remove immediately",
   "Press the new key; Escape keeps this one, Backspace takes it away",
   "Preview",
   "Preview : Play/Stop",

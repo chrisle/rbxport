@@ -71,7 +71,8 @@ const LIST_COMMANDS: ReadonlySet<Action> = new Set<Action>([
  * A removal the list asks for: resolves true once the tracks are gone, false
  * when the person declined or the write was refused.
  */
-type RemoveTracks = (ids: readonly string[]) => Promise<boolean>;
+/** `immediate`: the shortcut's modifier was held, so the list removes without asking (#1054). */
+type RemoveTracks = (ids: readonly string[], immediate?: boolean) => Promise<boolean>;
 /** One frozen empty list, so a row without cues does not re-render for a new one. */
 const NO_CUES: RowDto["hotCues"] = [];
 /** macOS, where a Control-click is the context menu's press, not a toggle. */
@@ -2200,8 +2201,12 @@ export const TrackTable = memo(function TrackTable({
     }[action];
     if (remove === undefined) return;
     const ids = [...selection.ids];
+    // rekordbox's alert says "Press Command + Delete to remove immediately"
+    // (#1054). The Collection keeps asking: its removal is permanent. The
+    // Windows modifier is Ctrl [ASSUME].
+    const immediate = action !== "removeFromCollection" && (platform.mac ? event.metaKey : event.ctrlKey);
     removing.current = true;
-    void remove(ids)
+    void remove(ids, immediate)
       .then((removed) => {
         // The removed rows are gone; a second press must not name them again.
         if (!removed) return;
