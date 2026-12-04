@@ -691,9 +691,9 @@ async function realBackend(): Promise<Backend> {
     edits: {
       createPlaylist: (name, parent, index) => invoke<number>("create_playlist", { name, parent, index }),
       createPlaylistWithResult: (name, parent, index, context) => invoke<CreatedPlaylist>("create_playlist_with_result", { name, parent, index, context }),
-      createSmartPlaylist: (name, parent, rule) => invoke<number>("create_smart_playlist", { name, parent, rule }),
+      createSmartPlaylist: (name, parent, rule, index) => invoke<number>("create_smart_playlist", { name, parent, rule, index }),
       setSmartRule: (playlist, rule) => invoke<number>("set_smart_rule", { playlist, rule }),
-      createFolder: (name, parent) => invoke<number>("create_folder", { name, parent }),
+      createFolder: (name, parent, index) => invoke<number>("create_folder", { name, parent, index }),
       renamePlaylist: (id, name) => invoke<EditHistoryState>("rename_playlist", { id, name }),
       movePlaylist: (id, parent, index) => invoke<EditHistoryState>("move_playlist", { id, parent, index }),
       sortItems: (folder, language) => invoke<EditHistoryState>("sort_playlist_items", { folder, language }),

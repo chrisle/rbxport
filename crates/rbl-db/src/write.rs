@@ -1332,15 +1332,21 @@ impl Writer {
         self.creation(id, parent, before)
     }
 
-    /// [`Self::create_smart_playlist`], keeping what Undo needs (#500).
+    /// [`Self::create_smart_playlist`], at `index` among `parent`'s children
+    /// when one is given (appended otherwise), keeping what Undo needs
+    /// (#500, #513).
     pub fn create_smart_playlist_with_undo(
         &mut self,
         name: &str,
         parent: &str,
+        index: Option<usize>,
         smart_list: impl FnOnce(&str) -> String,
     ) -> Result<(String, PlaylistCreation)> {
         let before = children_with_seq(self.library.connection(), parent)?;
         let id = self.create_smart_playlist(name, parent, smart_list)?;
+        if index.is_some() {
+            self.move_to(&id, parent, index)?;
+        }
         self.creation(id, parent, before)
     }
 

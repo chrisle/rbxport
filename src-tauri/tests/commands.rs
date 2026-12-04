@@ -253,10 +253,10 @@ fn playlist_folder_spec(id: &str) -> ViewSpecDto {
 #[test]
 fn a_playlist_folder_lists_unique_tracks_from_nested_playlists() {
     let s = shell();
-    run(commands::create_folder(s.handle(), s.state(), "Shows".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Shows".into(), ROOT.into(), None)).unwrap();
     let shows = s.node("Shows");
     run(commands::create_playlist(s.handle(), s.state(), "Friday".into(), shows.id.clone(), None)).unwrap();
-    run(commands::create_folder(s.handle(), s.state(), "Weekend".into(), shows.id.clone())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Weekend".into(), shows.id.clone(), None)).unwrap();
     let weekend = s.node("Weekend");
     run(commands::create_playlist(s.handle(), s.state(), "Saturday".into(), weekend.id.clone(), None)).unwrap();
     run(commands::create_playlist(s.handle(), s.state(), "Outside".into(), ROOT.into(), None)).unwrap();
@@ -509,7 +509,7 @@ fn a_playlist_is_made_filled_reordered_renamed_moved_and_deleted() {
     let before = s.tree().len();
 
     // A folder at the root, and a playlist inside it.
-    run(commands::create_folder(s.handle(), s.state(), "Gigs".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Gigs".into(), ROOT.into(), None)).unwrap();
     let gigs = s.node("Gigs");
     assert_eq!(gigs.depth, 1);
     assert_eq!((gigs.kind, gigs.child_count), ("folder", Some(0)), "a folder before anything is in it");
@@ -585,7 +585,7 @@ fn a_playlist_is_made_filled_reordered_renamed_moved_and_deleted() {
 #[test]
 fn a_deleted_playlist_tree_can_be_undone_and_redone() {
     let s = shell();
-    run(commands::create_folder(s.handle(), s.state(), "Sets".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Sets".into(), ROOT.into(), None)).unwrap();
     let folder = s.node("Sets");
     run(commands::create_playlist(s.handle(), s.state(), "Friday".into(), folder.id.clone(), None)).unwrap();
     let playlist = s.node("Friday");
@@ -628,7 +628,7 @@ fn a_deleted_playlist_tree_can_be_undone_and_redone() {
 fn a_folder_drop_replacement_is_one_undo_and_one_redo() {
     let s = shell();
     let tree_ids = |s: &Shell| s.tree().into_iter().map(|n| (n.id, n.depth)).collect::<Vec<_>>();
-    run(commands::create_folder(s.handle(), s.state(), "Warm Up".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Warm Up".into(), ROOT.into(), None)).unwrap();
     let old = s.node("Warm Up");
     run(commands::create_playlist(s.handle(), s.state(), "Early".into(), old.id.clone(), None)).unwrap();
     let early = s.node("Early");
@@ -760,7 +760,7 @@ fn a_folder_drop_replacement_refuses_undo_after_its_playlist_changed() {
 #[test]
 fn library_history_names_and_reverses_each_supported_edit() {
     let s = shell();
-    run(commands::create_folder(s.handle(), s.state(), "Sets".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Sets".into(), ROOT.into(), None)).unwrap();
     let folder = s.node("Sets");
     run(commands::create_playlist(s.handle(), s.state(), "Friday".into(), ROOT.into(), None)).unwrap();
     let playlist = s.node("Friday");
@@ -854,6 +854,41 @@ fn smart_rule(property: &str, value: &str) -> rbxport_lib::dto::SmartRuleDto {
     }
 }
 
+/// #513: a folder and an intelligent playlist made "after" a playlist take
+/// that place among its siblings, and Undo/Redo give back the same place.
+#[test]
+fn folder_and_intelligent_playlist_creation_at_an_index_undo_and_redo_in_place() {
+    let s = shell();
+    let before = child_seqs(&s, ROOT);
+
+    run(commands::create_folder(s.handle(), s.state(), "Crates".into(), ROOT.into(), Some(1))).unwrap();
+    let folder = s.node("Crates");
+    let with_folder = child_seqs(&s, ROOT);
+    assert_eq!(with_folder[1].0, folder.id, "directly after the first playlist");
+
+    run(commands::create_smart_playlist(
+        s.handle(), s.state(), "Sevens".into(), ROOT.into(), smart_rule("name", "7"), Some(2),
+    ))
+    .unwrap();
+    let smart = s.node("Sevens");
+    let with_both = child_seqs(&s, ROOT);
+    assert_eq!(with_both[2].0, smart.id, "directly after the folder");
+
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(child_seqs(&s, ROOT), with_folder, "the run as it was before the smart playlist");
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(child_seqs(&s, ROOT), before, "every sibling's place as it was");
+    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(child_seqs(&s, ROOT), with_folder);
+    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(child_seqs(&s, ROOT), with_both, "the same rows in the same places");
+
+    // Appended when no index is given, as before.
+    run(commands::create_folder(s.handle(), s.state(), "Last".into(), ROOT.into(), None)).unwrap();
+    let last = s.node("Last");
+    assert_eq!(child_seqs(&s, ROOT).last().map(|(id, _)| id.clone()), Some(last.id));
+}
+
 /// #500: Create Playlist, Create Folder and Create Intelligent Playlist are
 /// one entry each. Undo takes the same row away and gives the siblings back
 /// their exact `Seq`; Redo brings the same row back in its place. The older
@@ -871,10 +906,10 @@ fn each_creation_is_one_undo_and_one_redo_that_restore_the_exact_tree() {
     let after_playlist = child_seqs(&s, ROOT);
     assert_eq!(after_playlist[0].0, made.id, "put first");
     assert_eq!(history(&s).undo_label.as_deref(), Some("Create Playlist"));
-    run(commands::create_folder(s.handle(), s.state(), "Crates".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Crates".into(), ROOT.into(), None)).unwrap();
     let folder = s.node("Crates");
     assert_eq!(history(&s).undo_label.as_deref(), Some("Create Folder"));
-    run(commands::create_smart_playlist(s.handle(), s.state(), "Sevens".into(), folder.id.clone(), smart_rule("name", "7")))
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Sevens".into(), folder.id.clone(), smart_rule("name", "7"), None))
         .unwrap();
     let smart = s.node("Sevens");
     let smart_list = playlist_column(&s, &smart.id, "SmartList");
@@ -916,7 +951,7 @@ fn each_creation_is_one_undo_and_one_redo_that_restore_the_exact_tree() {
 fn undo_of_a_creation_keeps_the_tracks_and_playlists_added_to_it_since() {
     let s = shell();
     run(commands::rename_playlist(s.handle(), s.state(), playlist_id(0), "Renamed 500".into())).unwrap();
-    run(commands::create_folder(s.handle(), s.state(), "Crates".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Crates".into(), ROOT.into(), None)).unwrap();
     let folder = s.node("Crates");
     run(commands::create_playlist(s.handle(), s.state(), "Friday".into(), ROOT.into(), None)).unwrap();
     let playlist = s.node("Friday");
@@ -962,7 +997,7 @@ fn undo_and_redo_of_a_creation_refuse_a_playlist_changed_since() {
     assert_eq!(error.message, "Can't undo Create Playlist: the playlist has been renamed since. The newer change was kept.");
     assert_eq!(child_seqs(&s, ROOT).iter().filter(|(id, _)| *id == playlist.id).count(), 1, "kept");
 
-    run(commands::create_folder(s.handle(), s.state(), "Crates".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Crates".into(), ROOT.into(), None)).unwrap();
     let folder = s.node("Crates");
     run(commands::create_playlist(s.handle(), s.state(), "Inside".into(), folder.id.clone(), None)).unwrap();
     let inside = s.node("Inside");
@@ -984,7 +1019,7 @@ fn undo_and_redo_of_a_creation_refuse_a_playlist_changed_since() {
 #[test]
 fn a_rule_edit_and_playlist_artwork_undo_to_the_exact_previous_values() {
     let s = shell();
-    run(commands::create_smart_playlist(s.handle(), s.state(), "Sevens".into(), ROOT.into(), smart_rule("name", "7"))).unwrap();
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Sevens".into(), ROOT.into(), smart_rule("name", "7"), None)).unwrap();
     let smart = s.node("Sevens");
     let first = playlist_column(&s, &smart.id, "SmartList");
     run(commands::set_smart_rule(s.handle(), s.state(), smart.id.clone(), smart_rule("name", "8"))).unwrap();
@@ -3713,18 +3748,18 @@ fn exporting_a_folder_writes_the_folder_with_its_playlists_inside() {
     let report = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
     let song = report.tracks[0].id.clone();
 
-    run(commands::create_folder(s.handle(), s.state(), "Set".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Set".into(), ROOT.into(), None)).unwrap();
     let set = s.node("Set");
     run(commands::create_playlist(s.handle(), s.state(), "Inside".into(), set.id.clone(), None)).unwrap();
     run(commands::add_tracks_to_playlist(s.handle(), s.state(), s.node("Inside").id, vec![song], None, None)).unwrap();
-    run(commands::create_folder(s.handle(), s.state(), "Later".into(), set.id.clone())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Later".into(), set.id.clone(), None)).unwrap();
     let rule = SmartRuleDto {
         logic: "all".to_owned(),
         conditions: vec![SmartConditionDto {
             property: "name".to_owned(), operator: "11".to_owned(), left: "Folder Song".to_owned(), right: String::new(), unit: String::new(),
         }],
     };
-    run(commands::create_smart_playlist(s.handle(), s.state(), "Songs".into(), set.id.clone(), rule)).unwrap();
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Songs".into(), set.id.clone(), rule, None)).unwrap();
 
     let stick = tempfile::tempdir().unwrap();
     let written = run(commands::export_playlist(
@@ -3765,7 +3800,7 @@ fn an_intelligent_playlist_is_made_from_a_rule_and_its_rule_is_edited() {
     };
     // Track titles are "Track 000" to "Track 039": the ones ending in 7.
     let rule = SmartRuleDto { logic: "all".to_owned(), conditions: vec![condition("name", "11", "7", "")] };
-    run(commands::create_smart_playlist(s.handle(), s.state(), "Sevens".to_owned(), ROOT.to_owned(), rule)).unwrap();
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Sevens".to_owned(), ROOT.to_owned(), rule, None)).unwrap();
     let node = s.node("Sevens");
     assert_eq!(node.kind, "smartPlaylist");
     assert_eq!(s.playlist_rows(&node.id).len(), 4, "007, 017, 027, 037");
@@ -3794,7 +3829,7 @@ fn an_intelligent_playlist_is_made_from_a_rule_and_its_rule_is_edited() {
         s.state(),
         "Nope".to_owned(),
         ROOT.to_owned(),
-        SmartRuleDto { logic: "all".to_owned(), conditions: vec![condition("hotCueCount", "1", "x", "")] }
+        SmartRuleDto { logic: "all".to_owned(), conditions: vec![condition("hotCueCount", "1", "x", "")] }, None
     ))
     .is_err());
 }
@@ -3817,7 +3852,7 @@ fn an_intelligent_playlist_is_written_in_rekordboxs_smartlist_format() {
             unit: String::new(),
         }],
     };
-    run(commands::create_smart_playlist(s.handle(), s.state(), "Tempo".to_owned(), ROOT.to_owned(), rule)).unwrap();
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Tempo".to_owned(), ROOT.to_owned(), rule, None)).unwrap();
     let node = s.node("Tempo");
     assert_eq!(s.playlist_rows(&node.id).len(), 6, "128.05 to 128.10 inclusive");
 
@@ -4025,7 +4060,7 @@ fn an_intelligent_playlist_on_a_my_tag_holds_the_tracks_carrying_it() {
             unit: String::new(),
         }],
     };
-    run(commands::create_smart_playlist(s.handle(), s.state(), "Peak".to_owned(), ROOT.to_owned(), rule)).unwrap();
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Peak".to_owned(), ROOT.to_owned(), rule, None)).unwrap();
     let node = s.node("Peak");
     assert_eq!(s.playlist_rows(&node.id).len(), 2);
     let read = run(commands::smart_rule(s.state(), node.id.clone())).unwrap();
@@ -4073,6 +4108,7 @@ fn export_selection_materializes_an_intelligent_playlist_from_its_rule() {
         "Rule Export".to_owned(),
         ROOT.to_owned(),
         rule,
+        None,
     ))
     .unwrap();
     let node = s.node("Rule Export");
@@ -4178,7 +4214,7 @@ fn a_folder_dropped_on_the_playlists_root_becomes_a_playlist() {
 #[test]
 fn the_information_panel_names_the_playlists_a_track_is_in() {
     let s = shell();
-    run(commands::create_folder(s.handle(), s.state(), "Shows".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Shows".into(), ROOT.into(), None)).unwrap();
     let shows = s.node("Shows");
     run(commands::create_playlist(s.handle(), s.state(), "Friday".into(), shows.id.clone(), None)).unwrap();
     run(commands::create_playlist(s.handle(), s.state(), "Bright".into(), ROOT.into(), None)).unwrap();
@@ -4210,7 +4246,7 @@ fn the_information_panel_names_the_playlists_a_track_is_in() {
 #[test]
 fn sort_items_orders_a_folder_as_one_undo_step() {
     let s = shell();
-    run(commands::create_folder(s.handle(), s.state(), "Crate".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Crate".into(), ROOT.into(), None)).unwrap();
     let folder = s.node("Crate");
     for name in ["delta", "Bravo", "alpha", "Écho", "echo"] {
         run(commands::create_playlist(s.handle(), s.state(), name.into(), folder.id.clone(), None)).unwrap();
@@ -4625,11 +4661,11 @@ fn missing_export_files_name_only_the_selected_containing_playlists() {
     let imported = run(commands::import_files(s.handle(), s.state(), vec![one.display().to_string(), two.display().to_string()])).unwrap();
     let x = imported.tracks[0].id.clone();
     let y = imported.tracks[1].id.clone();
-    run(commands::create_folder(s.handle(), s.state(), "Shows".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Shows".into(), ROOT.into(), None)).unwrap();
     let shows = s.node("Shows");
     run(commands::create_playlist(s.handle(), s.state(), "Play".into(), shows.id.clone(), None)).unwrap();
     let a = s.node("Play");
-    run(commands::create_folder(s.handle(), s.state(), "Archive".into(), ROOT.into())).unwrap();
+    run(commands::create_folder(s.handle(), s.state(), "Archive".into(), ROOT.into(), None)).unwrap();
     let archive = s.node("Archive");
     run(commands::create_playlist(s.handle(), s.state(), "Play".into(), archive.id, None)).unwrap();
     let b = s.tree().into_iter().find(|node| node.name == "Play" && node.id != a.id).unwrap();
@@ -4638,7 +4674,7 @@ fn missing_export_files_name_only_the_selected_containing_playlists() {
     for (id, tracks) in [(a.id.clone(), vec![x.clone(), x.clone()]), (b.id.clone(), vec![x.clone(), y.clone()]), (outside.id, vec![x.clone()])] {
         run(commands::add_tracks_to_playlist(s.handle(), s.state(), id, tracks, Some(true), None)).unwrap();
     }
-    run(commands::create_smart_playlist(s.handle(), s.state(), "Rule".into(), ROOT.into(), smart_rule("name", "ContextTrack One"))).unwrap();
+    run(commands::create_smart_playlist(s.handle(), s.state(), "Rule".into(), ROOT.into(), smart_rule("name", "ContextTrack One"), None)).unwrap();
     let smart = s.node("Rule");
     assert_eq!(ids(&s.playlist_rows(&smart.id)), [x.as_str()]);
     std::fs::remove_file(&one).unwrap();

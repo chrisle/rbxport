@@ -4341,10 +4341,11 @@ pub async fn create_smart_playlist<R: tauri::Runtime>(
     name: String,
     parent: String,
     rule: SmartRuleDto,
+    index: Option<usize>,
 ) -> AppResult<u32> {
     let rule = rule_from_dto(&rule)?;
     recorded_edit(app, state, "create_smart_playlist", Touched::Playlists, "Create Intelligent Playlist", move |w| {
-        w.create_smart_playlist_with_undo(&name, &parent, |id| rule.to_xml(id.parse().unwrap_or(0)))
+        w.create_smart_playlist_with_undo(&name, &parent, index, |id| rule.to_xml(id.parse().unwrap_or(0)))
             .map(|(_, made)| LibraryEdit::CreatePlaylist(made))
     })
     .await
@@ -4374,9 +4375,10 @@ pub async fn create_folder<R: tauri::Runtime>(
     state: State<'_, Arc<AppState>>,
     name: String,
     parent: String,
+    index: Option<usize>,
 ) -> AppResult<u32> {
     recorded_edit(app, state, "create_folder", Touched::Playlists, "Create Folder", move |w| {
-        w.create_with_undo(&name, &parent, rbl_db::write::ATTRIBUTE_FOLDER, None)
+        w.create_with_undo(&name, &parent, rbl_db::write::ATTRIBUTE_FOLDER, index)
             .map(|(_, made)| LibraryEdit::CreatePlaylist(made))
     })
     .await
