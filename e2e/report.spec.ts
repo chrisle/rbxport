@@ -233,3 +233,48 @@ test.describe("the reporter's email", () => {
     expect(reportDetails(sent[0]?.attachment).email).toBeNull();
   });
 });
+
+/** The report service rejects attachments of 2,000,000 bytes and more (observed 2026-12-04). */
+test("an oversized log is cut to its newest part, and the preview shows what is sent", async ({ page }) => {
+  const sent: Record<string, unknown>[] = [];
+  await page.route("https://report.rbxport.com/verify?**", async (route) => {
+    const origin = new URL(route.request().url()).searchParams.get("origin") ?? "";
+    await route.fulfill({
+      contentType: "text/html",
+      body: `<script>parent.postMessage({ source: "rbxport-verify", type: "token", token: "test-turnstile-token" }, ${JSON.stringify(origin)});</script>`,
+    });
+  });
+  await page.route("https://report.rbxport.com/", async (route) => {
+    if (route.request().method() === "POST") sent.push(route.request().postDataJSON() as Record<string, unknown>);
+    await route.fulfill({
+      contentType: "application/json",
+      headers: { "access-control-allow-origin": new URL(page.url()).origin },
+      body: JSON.stringify({ key: "#42", url: "https://github.com/chrisle/rbxport/issues/42", attachmentAdded: true }),
+    });
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("browser-title")).toContainText("Tracks)");
+  await page.evaluate(async () => {
+    const moduleUrl = "/src/ipc/client.ts";
+    const { getBackend } = await import(moduleUrl) as typeof import("../src/ipc/client");
+    const backend = await getBackend();
+    backend.reportAttachment = () => Promise.resolve(
+      `System information\nGenerated fixture\n\nApplication log (latest file)\n${"old line\n".repeat(400_000)}newest line\n`);
+    backend.openReportAttachment = text => {
+      Object.assign(window, { capturedFixturePreview: text });
+      return Promise.resolve();
+    };
+  });
+  await page.getByRole("contentinfo").getByRole("button", { name: "Report bug", exact: true }).click();
+  const report = page.getByRole("dialog", { name: "Report bug", exact: true });
+  await report.getByLabel("What happened?").fill("Analysis stopped at 40% on one track.");
+  await report.getByRole("button", { name: "Show log" }).click();
+  await report.getByRole("button", { name: "Send report" }).click();
+  await expect(report).toContainText("Thank you for your report.");
+  const preview = await page.evaluate(() => (window as unknown as { capturedFixturePreview: string }).capturedFixturePreview);
+  const attachment = String(sent[0]?.attachment);
+  expect(Buffer.byteLength(attachment)).toBeLessThan(2_000_000);
+  expect(attachment).toMatch(/\[\.\.\. [\d,]+ bytes of older log omitted to fit the report size limit \.\.\.\]/);
+  expect(attachment.endsWith("newest line\n")).toBe(true);
+  expect(attachment).toBe(preview);
+});
