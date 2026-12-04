@@ -2284,11 +2284,17 @@ fn export_cancellable_inner(
                 ^ manifest::hash(bytes);
         }
         let anlz_dir = under(destination, &place.anlz_dir);
-        let analysis_current = analysis_reused.is_some() || carried
+        let on_stick_equal = || analysis
+            .iter()
+            .all(|(extension, bytes)| std::fs::read(anlz_dir.join(format!("{}.{extension}", place.anlz_name))).is_ok_and(|b| b == *bytes));
+        // A track the manifest does not know yet, such as one the stick already
+        // held, keeps analysis files that already hold these bytes: replacing
+        // them with the same bytes would only change their revision and make
+        // the next sync read every one of them again (#823).
+        let analysis_current = analysis_reused.is_some() || (carried
             .is_some_and(|c| c.anlz_dir == place.anlz_dir && c.analysis == analysis_hash)
-            && analysis
-                .iter()
-                .all(|(extension, bytes)| std::fs::read(anlz_dir.join(format!("{}.{extension}", place.anlz_name))).is_ok_and(|b| b == *bytes));
+            || carried.is_none() && !analysis.is_empty())
+            && on_stick_equal();
         for extension in ["DAT", "EXT", "2EX"] {
             if !track.analysis.iter().any(|(e, _)| e == extension) && anlz_dir.join(format!("{}.{extension}", place.anlz_name)).exists() {
                 deletions.push(PathBuf::from(format!("{}/{}.{extension}", place.anlz_dir.trim_start_matches('/'), place.anlz_name)));
