@@ -1155,13 +1155,23 @@ export const TrackTable = memo(function TrackTable({
   players = 0, onLoadTrack, onSelectedRow, filterOpen = false, onToggleFilter, filterBar,
   trafficLight, onTrafficLight, trafficKey = null, artworkMode = "partial", onArtworkMode,
 }: TrackTableProps) {
-  // Browse › FontSize and Line Space scale the measured tokens; the
-  // virtualizer has to be told the same height the CSS draws. The whole
-  // artwork doubles it.
+  // Browse › FontSize and Line Space both scale the measured token: a
+  // Windows rig capture of rekordbox 7.2.14 (issue #575) moved each slider
+  // independently and found the row pitch grows with FontSize alone (not
+  // just Line Space) — e.g. 15px at both sliders' small stop vs 43px at
+  // FontSize's large stop with Line Space unchanged, a bigger swing than
+  // Line Space's own small-to-large range (15px to 22px). The whole-artwork
+  // row stayed exactly double the normal row at every stop tried, so only
+  // the base multiplier changes here; rowHeightForArtworkMode still doubles
+  // it. The virtualizer has to be told the same height the CSS draws.
   const preferences = usePreferences();
   const translate = useTranslation();
   const rowH = rowHeightForArtworkMode(
-    Math.round(ROW_H * browseScale(preferences.view.browseLineSpace)),
+    Math.round(
+      ROW_H
+        * browseScale(preferences.view.browseLineSpace)
+        * browseScale(preferences.view.browseFontSize),
+    ),
     artworkMode,
   );
   const columns = useMemo(
