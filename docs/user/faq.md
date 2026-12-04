@@ -47,3 +47,29 @@ Preferences → Advanced. Either one sets the location the other reads. See
 No. On first start with no library, RBXport offers to create an empty one, and
 you can import music, build playlists and export to a USB stick without
 rekordbox or a copied `master.db`. See [Using RBXport on Linux](linux.md).
+
+## On macOS, a track will not play and says "Operation not permitted"
+
+That message means macOS refused RBXport permission to read the audio file.
+RBXport is not sandboxed and only opens the file for reading, so the refusal
+comes from macOS file privacy, not from the file's format or from rekordbox.
+
+Try these in order, and stop at the first that works:
+
+1. Open **System Settings → Privacy & Security → Files & Folders**, find
+   RBXport, and turn on the folder or drive the track is in (for example
+   Desktop, Documents, Downloads, a removable drive or a network volume).
+   macOS asks the first time RBXport reads a protected location; if you
+   chose Don't Allow, change it here.
+2. If RBXport is not listed or the track is somewhere else (for example under
+   `~/Music`), open **Privacy & Security → Full Disk Access**, turn RBXport
+   on, and restart RBXport.
+3. Check that your account can read the file in Finder (Get Info → Sharing &
+   Permissions).
+
+What is verified: a user on macOS reported that local tracks under `~/Music`
+played with Full Disk Access on and failed with it off, and a read-only open
+that the system refuses reports exactly this error. Which specific privacy
+rule covers a given folder is decided by macOS and varies by version and
+location; RBXport's own testing did not identify the rule for `~/Music`.
+Full Disk Access is the broadest setting, so prefer step 1 where it works.
