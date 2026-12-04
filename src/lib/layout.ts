@@ -42,3 +42,13 @@ export function layoutLabel(layout: PlayerLayout): string {
 export function asLayout(value: unknown): PlayerLayout {
   return LAYOUTS.some((entry) => entry.id === value) ? (value as PlayerLayout) : "one";
 }
+
+/**
+ * Whether switching layouts hides deck B while it is on screen.
+ *
+ * Only a move away from 2 PLAYER does: choosing 2 PLAYER again, or switching
+ * between layouts that never drew deck B, leaves the transport alone.
+ */
+export function hidesSecondDeck(from: PlayerLayout, to: PlayerLayout): boolean {
+  return from === "two" && deckCount(to) < 2;
+}
