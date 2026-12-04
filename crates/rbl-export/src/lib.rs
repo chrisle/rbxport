@@ -67,6 +67,11 @@ pub enum ExportError {
     Io(#[from] std::io::Error),
     #[error("Could not prepare audio for export: {0}")]
     AudioSourceIo(#[source] std::io::Error),
+    /// [`Self::AudioSourceIo`] for a failure known to belong to one selected
+    /// track: the sync stops, and says which track and file and why (#774,
+    /// #834). Nothing on the stick was touched when the size check raises it.
+    #[error("Could not prepare audio for export: '{title}' ({path}): {source}")]
+    TrackSourceIo { title: String, path: String, source: std::io::Error },
     #[error(transparent)]
     AudioProbe(rbl_audio::AudioError),
     #[error("could not write exportLibrary.db: {0}")]
@@ -74,6 +79,12 @@ pub enum ExportError {
     /// Reading a device's `exportLibrary.db` failed. Nothing was written.
     #[error("could not read exportLibrary.db: {0}")]
     OneLibraryRead(String),
+}
+
+/// `text` with each control character (a NUL, a line break) replaced, so a
+/// file or track name cannot break the one-line message that names it.
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect()
 }
 
 fn audio_probe_error(error: rbl_audio::AudioError) -> ExportError {
@@ -114,6 +125,36 @@ impl From<rbl_onelibrary::Error> for ExportError {
 }
 
 impl ExportError {
+    /// A source file of `track` that could not be read, with the track and the
+    /// file named. The operating system's error alone never says which.
+    pub(crate) fn unreadable_source(track: &SourceTrack, error: std::io::Error) -> Self {
+        Self::TrackSourceIo { title: printable(&track.title), path: printable(&track.source_path.display().to_string()), source: error }
+    }
+
+    /// `'title' (path)`, as an error names a track: one line, whatever the
+    /// library holds in either.
+    pub(crate) fn track_label(track: &SourceTrack) -> String {
+        format!("'{}' ({})", printable(&track.title), printable(&track.source_path.display().to_string()))
+    }
+
+    /// `error` with `track` named when it is a source read failure that does
+    /// not yet say which track; any other error is unchanged.
+    pub(crate) fn naming_source(error: Self, track: &SourceTrack) -> Self {
+        match error {
+            Self::AudioSourceIo(io) => Self::unreadable_source(track, io),
+            error => error,
+        }
+    }
+
+    /// The operating system's error behind a failed read of a source file,
+    /// whether or not the track is named.
+    pub fn source_io(&self) -> Option<&std::io::Error> {
+        match self {
+            Self::AudioSourceIo(error) | Self::TrackSourceIo { source: error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
     /// Map a failure while reading a device's `exportLibrary.db`. Nothing was
     /// written, so the message must not say so; an I/O failure stays typed.
     pub(crate) fn one_library_read(error: rbl_onelibrary::Error) -> Self {
@@ -2035,7 +2076,7 @@ fn export_cancellable_inner(
                                 // destination stage instead.
                                 write_direct(progress)?
                             }
-                            Err(error @ ExportError::AudioSourceIo(_)) if carried.is_some() => return Err(error),
+                            Err(error @ ExportError::AudioSourceIo(_)) if carried.is_some() => return Err(ExportError::naming_source(error, track)),
                             Err(ExportError::Io(error) | ExportError::AudioSourceIo(error)) if error.kind() == std::io::ErrorKind::StorageFull => Err(error),
                             Err(e) => Err(std::io::Error::other(e.to_string())),
                         }
@@ -2060,7 +2101,7 @@ fn export_cancellable_inner(
                             return Err(prepared_audio::source_io_error(error, true));
                         }
                         Err(CopyIoError::Source(error)) if carried.is_some()
-                            || error.kind() == std::io::ErrorKind::StorageFull => return Err(ExportError::AudioSourceIo(error)),
+                            || error.kind() == std::io::ErrorKind::StorageFull => return Err(ExportError::unreadable_source(track, error)),
                         Err(error) => Err(error.into_io()),
                     }
                 }
@@ -3708,7 +3749,7 @@ fn stage_direct_conversion(track: &SourceTrack, destination: &Path, staged_audio
         Err(ConversionError::Source(rbl_audio::AudioError::Io(error)))
             if destination_audio_read_failed(destination, &track.source_path, &error) =>
             Err(prepared_audio::source_io_error(error, true)),
-        Err(ConversionError::Source(rbl_audio::AudioError::Io(error))) if carried => Err(ExportError::AudioSourceIo(error)),
+        Err(ConversionError::Source(rbl_audio::AudioError::Io(error))) if carried => Err(ExportError::unreadable_source(track, error)),
         Err(ConversionError::Source(error)) if carried => Err(ExportError::AudioSourceIo(
             std::io::Error::other(format!("{}: {error}", track.title)))),
         result => Ok(result.map_err(|error| std::io::Error::other(format!("{}: {error}", track.title)))),
@@ -4010,8 +4051,9 @@ mod tests {
         let result = export_with_options(root, &carried, &[cache_test_playlist(2)], &[], &options, &mut |event| {
             assert_ne!(event.stage, "publishing");
         }).unwrap_err();
-        assert!(matches!(result, ExportError::AudioSourceIo(ref error)
-            if error.raw_os_error() == Some(USB_MEDIA_FAILURE_CODES[0])), "{result:?}");
+        assert!(result.source_io().is_some_and(|error| error.raw_os_error() == Some(USB_MEDIA_FAILURE_CODES[0])), "{result:?}");
+        // It says which track's source failed, not only that one did.
+        assert!(matches!(&result, ExportError::TrackSourceIo { title, .. } if title == "Changed source"), "{result:?}");
         assert!(COPY_FAULT.with_borrow(Option::is_none));
         assert_eq!(previous_export_bytes(root), before);
         assert_eq!(staged_files(root, &[]).unwrap(), paths);
@@ -4245,7 +4287,8 @@ mod tests {
         let carried_before = previous_export_bytes(root);
         COPY_FAULT.with_borrow_mut(|fault| *fault = Some((cache_path, CopyFault::Read)));
         let failed = export_with_options(root, &tracks[2..], &[cache_test_playlist(1)], &[], &options, &mut |_| {}).unwrap_err();
-        assert!(matches!(failed, ExportError::AudioSourceIo(ref error) if error.raw_os_error() == Some(USB_MEDIA_FAILURE_CODES[0])), "{failed:?}");
+        assert!(failed.source_io().is_some_and(|error| error.raw_os_error() == Some(USB_MEDIA_FAILURE_CODES[0])), "{failed:?}");
+        assert!(matches!(&failed, ExportError::TrackSourceIo { title, .. } if *title == tracks[2].title), "{failed:?}");
         assert_eq!(previous_export_bytes(root), carried_before);
         assert!(verify(root).unwrap().is_ok());
         assert!(COPY_FAULT.with_borrow(Option::is_none));

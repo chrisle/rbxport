@@ -204,10 +204,11 @@ pub(super) fn source_io_error(error: std::io::Error, on_destination: bool) -> Ex
 
 fn failed_source_preparation<T>(
     destination: &Path,
-    source: &Path,
+    track: &SourceTrack,
     previously_exported: bool,
     error: ExportError,
 ) -> Result<AudioPreparation<T>> {
+    let source = track.source_path.as_path();
     match error {
         ExportError::Io(error) => {
             let media_failure = super::is_usb_media_io(&error) || is_device_gone(&error);
@@ -215,12 +216,12 @@ fn failed_source_preparation<T>(
             if previously_exported || (on_destination && media_failure)
                 || error.kind() == std::io::ErrorKind::StorageFull
             {
-                return Err(source_io_error(error, on_destination));
+                return Err(ExportError::naming_source(source_io_error(error, on_destination), track));
             }
             Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}")))
         }
         ExportError::AudioProbe(error) => Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}"))),
-        error if previously_exported || matches!(error, ExportError::Cancelled) => Err(error),
+        error if previously_exported || matches!(error, ExportError::Cancelled) => Err(ExportError::naming_source(error, track)),
         error => Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}"))),
     }
 }
@@ -309,7 +310,7 @@ pub(super) fn prepare(
         {
             return Ok(AudioPreparation::Missing);
         }
-        Err(error) => return Err(source_io_error(error, source_is_destination(destination, &track.source_path))),
+        Err(error) => return Err(ExportError::naming_source(source_io_error(error, source_is_destination(destination, &track.source_path)), track)),
     };
 
     // Reconciliation may carry unrelated device tracks alongside this
@@ -329,7 +330,7 @@ pub(super) fn prepare(
         Some(target) => match probe() {
             Ok(true) => Some(target),
             Ok(false) => None,
-            Err(error) => return failed_source_preparation(destination, &track.source_path, previous.is_some(), error),
+            Err(error) => return failed_source_preparation(destination, track, previous.is_some(), error),
         },
         None => None,
     };
@@ -580,7 +581,7 @@ pub(super) fn inspect(
             ) {
                 Ok(hash) => hash,
                 Err(_) if cancelled() => return Err(ExportError::Cancelled),
-                Err(error) => return failed_source_preparation(destination, &track.source_path, previous_entry.is_some(), error),
+                Err(error) => return failed_source_preparation(destination, track, previous_entry.is_some(), error),
             }
         } else {
             0
@@ -623,7 +624,7 @@ pub(super) fn inspect(
                         if cancelled() {
                             ExportError::Cancelled
                         } else {
-                            source_io_error(error, source_is_destination(destination, &track.source_path))
+                            ExportError::naming_source(source_io_error(error, source_is_destination(destination, &track.source_path)), track)
                         }
                     })?,
             )
@@ -1102,8 +1103,11 @@ mod tests {
             }
         });
         assert!(armed && SOURCE_FAULT.with_borrow(Option::is_none), "{point:?}");
-        assert!(matches!(result, Err(ExportError::AudioSourceIo(ref error))
-            if error.raw_os_error() == Some(super::super::USB_MEDIA_FAILURE_CODES[0])), "{point:?} {result:?}");
+        // Still the source's failure, now saying which track it was.
+        assert!(matches!(result, Err(ExportError::TrackSourceIo { ref title, ref path, ref source })
+            if source.raw_os_error() == Some(super::super::USB_MEDIA_FAILURE_CODES[0])
+                && *title == tracks[0].title
+                && *path == tracks[0].source_path.display().to_string()), "{point:?} {result:?}");
         for (path, bytes) in previous_bytes {
             assert_eq!(std::fs::read(path).unwrap(), bytes, "{point:?}");
         }
