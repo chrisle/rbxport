@@ -489,8 +489,17 @@ pub struct RekordboxWaves {
 pub fn author_with_rekordbox_waves(
     ppth: &str, beats: &[Beat], waves: &RekordboxWaves, existing: Existing<'_>,
 ) -> AnalysisFiles {
+    author_with_rekordbox_waves_and_pvbr(ppth, beats, waves, existing, None)
+}
+
+/// As [`author_with_rekordbox_waves`], with a seek table derived from the
+/// current audio. A vendor table from an unchanged analysis takes precedence.
+#[must_use]
+pub fn author_with_rekordbox_waves_and_pvbr(
+    ppth: &str, beats: &[Beat], waves: &RekordboxWaves, existing: Existing<'_>, pvbr: Option<&Section>,
+) -> AnalysisFiles {
     AnalysisFiles {
-        dat: dat_with_previews(ppth, beats, &waves.pwav, &waves.pwv2, existing.dat),
+        dat: dat_with_previews_and_pvbr(ppth, beats, &waves.pwav, &waves.pwv2, existing.dat, pvbr),
         ext: ext_of(ppth, &waves.pwv3, &waves.pwv5, &waves.pwv4, existing.ext),
         two_ex: two_ex_of(ppth, &waves.pwv7, &waves.pwv6, Some(waves.pwvc), existing.two_ex),
     }
@@ -501,6 +510,10 @@ fn dat_of(ppth: &str, beats: &[Beat], columns: &[BandColumn], existing: Option<&
 }
 
 fn dat_with_previews(ppth: &str, beats: &[Beat], pwav: &[u8], pwv2: &[u8], existing: Option<&Anlz>) -> Vec<u8> {
+    dat_with_previews_and_pvbr(ppth, beats, pwav, pwv2, existing, None)
+}
+
+fn dat_with_previews_and_pvbr(ppth: &str, beats: &[Beat], pwav: &[u8], pwv2: &[u8], existing: Option<&Anlz>, pvbr: Option<&Section>) -> Vec<u8> {
     let mut builder = AnlzBuilder::new();
     header_of(&mut builder, existing);
     builder.path(ppth);
@@ -508,9 +521,9 @@ fn dat_with_previews(ppth: &str, beats: &[Beat], pwav: &[u8], pwv2: &[u8], exist
     // (1,558 of 1,558 reference files [OBS]); rekordbox 6/7 reject a `.DAT`
     // that lacks it. A real VBR seek table cannot be re-derived from the
     // analysis here, so an existing one is carried through unchanged, and a
-    // file that has none gets the zero table rekordbox itself writes for a
-    // track with no VBR frames to index — see [`AnlzBuilder::vbr_table_zero`].
-    match existing.and_then(|file| file.section(b"PVBR")) {
+    // file that has none gets a validated table when supplied, otherwise the
+    // zero table rekordbox writes for tracks with no VBR frames to index.
+    match existing.and_then(|file| file.section(b"PVBR")).or(pvbr) {
         Some(pvbr) => { builder.copy_section(pvbr); }
         None => { builder.vbr_table_zero(); }
     }
