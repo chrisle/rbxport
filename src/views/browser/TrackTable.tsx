@@ -1969,11 +1969,19 @@ export const TrackTable = memo(function TrackTable({
   const handleSelect = useEventCallback(
     (index: number, id: string, e: React.MouseEvent) => {
       const modifier = pressModifier(e, MAC);
-      if (modifier === "range" && selection.anchorIndex !== null) {
-        const anchor = selection.anchorIndex;
-        void view.idsInRange(anchor, index).then((ids) => {
+      if (modifier === "range" && (cursorOf(selection) !== null || cursorNeedsList(selection))) {
+        // The range runs from the last-selected row (rekordbox's
+        // `lastRowSelected`), which needs the view's ids when it was ⌘-clicked off.
+        const state = selection;
+        void (async () => {
+          const from = cursorNeedsList(state) ? cursorIn(state, await listedIds()) : cursorOf(state);
+          if (from === null) {
+            setSelection((s) => applyClick(s, { id, index }, "none"));
+            return;
+          }
+          const ids = await view.idsInRange(from, index);
           setSelection((s) => applyClick(s, { id, index }, "range", ids));
-        });
+        })();
         return;
       }
       setSelection((s) => applyClick(s, { id, index }, modifier));

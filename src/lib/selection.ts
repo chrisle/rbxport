@@ -7,7 +7,7 @@
  */
 export interface SelectionState {
   ids: ReadonlySet<string>;
-  /** Row index the next shift-click extends from. */
+  /** Row index of the last plain or ⌘-click; the cursor (`cursorOf`) is what a shift-click runs from. */
   anchorIndex: number | null;
   /**
    * The row the cursor keys move and extend from: rekordbox's
@@ -122,7 +122,8 @@ export function clickSettles(e: Press, selected: boolean, mac = false): boolean 
 
 /**
  * Applies a click. `rangeIds` must be supplied by the caller for "range"
- * clicks — it is the ids between the anchor and the clicked index inclusive.
+ * clicks — it is the ids between the last-selected row (`cursorOf`, resolved
+ * with `cursorIn` when it was ⌘-clicked off) and the clicked index inclusive.
  */
 export function applyClick(
   state: SelectionState,
@@ -148,15 +149,17 @@ export function applyClick(
       return { ids: next, anchorIndex: clicked.index, cursorIndex: clicked.index };
     }
     case "range": {
-      if (state.anchorIndex === null || !rangeIds) {
+      if (!rangeIds) {
         return { ids: new Set([clicked.id]), anchorIndex: clicked.index, cursorIndex: clicked.index };
       }
-      // Anchor stays put so successive shift-clicks grow from the same origin.
-      // The cursor keys go on from the row clicked, as rekordbox's do
-      // (`selectRowsBasedOnModifierKeys` @0x100e7bd00 ends in
-      // `selectRowInternal(row)`, which sets `lastRowSelected`) [OBS static,
-      // rekordbox 7.2.19 macOS].
-      return { ids: new Set(rangeIds), anchorIndex: state.anchorIndex, cursorIndex: clicked.index };
+      // A shift-click adds the rows from the last-selected row to the one
+      // clicked and clears nothing, so ⌘-clicked rows outside the range
+      // survive and a later shift-click grows from the row clicked here, not
+      // from a fixed origin: `selectRowsBasedOnModifierKeys` @0x100e7bd00 runs
+      // `selectRangeOfRows(lastRowSelected, row)` (`SparseSet::addRange`) and
+      // ends in `selectRowInternal(row)`, which sets `lastRowSelected`
+      // [OBS static, rekordbox 7.2.19 macOS]. Live runtime behavior is UNKNOWN.
+      return { ids: new Set([...state.ids, ...rangeIds]), anchorIndex: clicked.index, cursorIndex: clicked.index };
     }
   }
 }
