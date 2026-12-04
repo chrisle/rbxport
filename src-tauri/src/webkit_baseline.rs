@@ -1,14 +1,17 @@
 //! WebKitGTK 2.52 exit-time crash (#566).
 //!
 //! Upstream WebKit bugs 305909 and 315577 describe an EGL/GBM heap corruption
-//! race at process exit. It is fixed on WebKit main and backported to the 2.54
-//! series; 2.52.6 is affected. The crash is at exit, after the user's work is
+//! race at process exit. Both were fixed on WebKit main on 2026-09-24, after
+//! 2.54.0 (2026-09-16); the first tag the fix commits are listed under is
+//! 2.55.1, and no 2.54.x release note names them, so whether any 2.54 release
+//! carries the fix is UNKNOWN. 2.52.6 is affected. The crash is at exit, after the user's work is
 //! saved, so the app keeps starting: it only records the version in the log
 //! that bug reports carry. Keep `MINIMUM` in step with
 //! `scripts/webkitgtk-baseline.mjs`, which warns when a build host's
 //! WebKitGTK (bundled into the `AppImage`) is older.
 
-/// The first WebKitGTK series with the fix.
+/// The series this check treats as the baseline. It is not known to contain
+/// the fix; see the module comment.
 pub const MINIMUM: (u32, u32) = (2, 54);
 
 /// The affected series. Other old series are not claimed to be affected.

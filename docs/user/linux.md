@@ -51,13 +51,17 @@ any error output. The cause of the desktop freeze in
 ## WebKitGTK 2.52 can crash when the app quits
 
 [OBS] Upstream WebKit bugs 305909 and 315577 describe an EGL/GBM heap
-corruption race at process exit. It is fixed on WebKit main and backported to
-the 2.54 series; 2.52.6 is affected. It happens as the window closes, not while
+corruption race at process exit. Both were fixed on WebKit main on
+2026-09-24, after 2.54.0 was released; the first tag listed as containing the
+fix commits is 2.55.1, and the 2.54.1 to 2.54.4 release notes do not name
+them, so whether any 2.54 release has the fix is [UNKNOWN]. 2.52.6 is
+affected. It happens as the window closes, not while
 you work. RBXport's log shows the version on every start (`webview version=`)
 and warns when it is a 2.52 release.
 
 - **deb**: uses your distribution's WebKitGTK. Update `libwebkit2gtk-4.1-0` to
-  2.54 or newer when your distribution ships it.
+  2.54 or newer when your distribution ships it; this is the baseline RBXport
+  checks, not a confirmed fix.
 - **AppImage**: bundles the WebKitGTK of the machine that built it, so updating
   your system's copy changes nothing; a build made against 2.54 or newer is
   needed. Use the deb if your host has 2.54+.
