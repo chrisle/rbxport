@@ -66,20 +66,31 @@ describe("selection", () => {
     expect([...s.ids]).toEqual(["b"]);
   });
 
-  it("range uses the ids the backend resolved and keeps the anchor put", () => {
-    let s = applyClick(emptySelection, { id: "a", index: 2 }, "none");
-    s = applyClick(s, { id: "e", index: 6 }, "range", ["a", "b", "c", "d", "e"]);
+  it("range adds the rows from the last-selected row and moves the anchor to the clicked row", () => {
+    let s = applyClick(emptySelection, { id: "r2", index: 2 }, "none");
+    s = applyClick(s, { id: "r6", index: 6 }, "range", ["r2", "r3", "r4", "r5", "r6"]);
     expect(s.ids.size).toBe(5);
-    expect(s.anchorIndex).toBe(2);
-    // A second shift-click grows from the same origin, not from the last click.
-    s = applyClick(s, { id: "c", index: 4 }, "range", ["a", "b", "c"]);
-    expect(s.anchorIndex).toBe(2);
-    expect(s.ids.size).toBe(3);
+    expect(s.anchorIndex).toBe(6);
+    expect(cursorOf(s)).toBe(6);
+    // Rekordbox adds 6..4 and clears nothing, so rows 2-6 stay selected.
+    s = applyClick(s, { id: "r4", index: 4 }, "range", ["r4", "r5", "r6"]);
+    expect([...s.ids].sort()).toEqual(["r2", "r3", "r4", "r5", "r6"]);
+    expect(s.anchorIndex).toBe(4);
+    expect(cursorOf(s)).toBe(4);
+  });
+
+  it("range keeps rows ⌘-clicked outside the new range", () => {
+    let s = applyClick(emptySelection, { id: "r1", index: 1 }, "none");
+    s = applyClick(s, { id: "r8", index: 8 }, "toggle");
+    s = applyClick(s, { id: "r5", index: 5 }, "range", ["r5", "r6", "r7", "r8"]);
+    expect([...s.ids].sort()).toEqual(["r1", "r5", "r6", "r7", "r8"]);
+    expect(cursorOf(s)).toBe(5);
   });
 
   it("range without an anchor degrades to a plain click", () => {
     const s = applyClick(emptySelection, { id: "z", index: 9 }, "range", undefined);
     expect([...s.ids]).toEqual(["z"]);
+    expect(cursorOf(s)).toBe(9);
   });
 
   it("select all takes every id the backend resolved", () => {
@@ -247,7 +258,7 @@ describe("extendSelection", () => {
 
   it("goes on from the row shift-clicked, and from the last row after Select All", () => {
     const shifted = applyClick(click(2), { id: "r5", index: 5 }, "range", ["r2", "r3", "r4", "r5"]);
-    expect(shifted.anchorIndex).toBe(2);
+    expect(shifted.anchorIndex).toBe(5);
     expect(rows(press(shifted, "extendDown"))).toEqual([2, 3, 4, 5, 6]);
     expect(rows(press(shifted, "extendUp"))).toEqual([2, 3, 4]);
     const all = selectAll(click(4), listed);
