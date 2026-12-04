@@ -30,13 +30,43 @@ export interface BugReportReceipt {
 /** Only an issue on the app's own repository is shown to the reporter or opened. */
 const ISSUE_URL = /^https:\/\/github\.com\/chrisle\/rbxport\/issues\/[1-9]\d*$/;
 
-/** Add the reporter-provided identity and current, sanitised app settings. */
+/**
+ * The report service rejected attachments of 2,000,000 bytes and more, and
+ * accepted 1,999,872 bytes, when probed on 2026-12-04. That limit is observed,
+ * not documented; the service source is not in this repository. The app stays
+ * well under it.
+ */
+export const MAX_ATTACHMENT_BYTES = 1_900_000;
+
+const LOG_HEADING = "Application log (latest file)\n";
+
+/** Keep the newest `maxBytes` of `text` (UTF-8), starting on a whole line when one is near. */
+function newestBytes(text: string, maxBytes: number): { kept: string; omittedBytes: number } {
+  const bytes = new TextEncoder().encode(text);
+  let start = Math.max(0, bytes.length - Math.max(0, maxBytes));
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
+  const newline = bytes.indexOf(0x0a, start);
+  if (start > 0 && newline !== -1 && newline - start < 1024) start = newline + 1;
+  return { kept: new TextDecoder().decode(bytes.subarray(start)), omittedBytes: start };
+}
+
+/** Add the reporter-provided identity and current, sanitised app settings. A log too large for the report service is cut to its newest part, with a marker. */
 export function formatBugReportAttachment(base: string, email: string, preferences: object): string {
   const details = JSON.stringify({
     email: email.trim() || null,
     preferences,
   }, null, 2);
-  return `Report details\n${details}\n\n${base}`;
+  const prefix = `Report details\n${details}\n\n`;
+  const byteLength = (text: string) => new TextEncoder().encode(text).length;
+  if (byteLength(prefix) + byteLength(base) <= MAX_ATTACHMENT_BYTES) return prefix + base;
+
+  const headingEnd = base.indexOf(LOG_HEADING);
+  const head = headingEnd === -1 ? "" : base.slice(0, headingEnd + LOG_HEADING.length);
+  const log = base.slice(head.length);
+  const marker = (omitted: number) => `[... ${omitted.toLocaleString("en-US")} bytes of older log omitted to fit the report size limit ...]\n`;
+  const room = MAX_ATTACHMENT_BYTES - byteLength(prefix) - byteLength(head) - byteLength(marker(byteLength(log)));
+  const { kept, omittedBytes } = newestBytes(log, room);
+  return prefix + head + marker(omittedBytes) + kept;
 }
 
 function isReceipt(value: unknown): value is BugReportReceipt {
