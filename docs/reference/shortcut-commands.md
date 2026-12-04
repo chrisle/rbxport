@@ -148,6 +148,15 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
 
 - Delete and backspace in a track list run the same removal the list's
   context menu runs (`deleteKeyAction` in `src/lib/contextMenus.ts`).
+  With the primary modifier held (Command on macOS) the playlist, history
+  and Tag List removals skip their confirmation, as rekordbox's alert
+  promises: "Press Command + Delete to remove immediately" (#1054). The
+  confirmation's second line says so. Remove from Collection still asks,
+  because it is permanent. A key bound to something else in the Keyboard
+  pane wins first. [OBS] static analysis of the missing-file list's
+  `deleteKeyPressed` (`alphatheta-docs/platform/rekordbox-auto-relocate.md`).
+  [UNKNOWN] whether the main list's handler skips the prompt on Command,
+  and the Windows/Linux modifier ([ASSUME] Ctrl).
 - Releasing Cue's key, or the window losing focus, lets go of a held CUE
   (`dropCue`), as releasing the CUE button does.
 - The menu accelerator rows (`menu.*` in `BINDINGS`) are the native menu's
