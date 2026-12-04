@@ -253,15 +253,17 @@ fn pcm_and_flac_land_on_the_beat() {
 }
 
 #[test]
-fn mp3_keeps_the_encoder_delay_the_way_rekordbox_does() {
+fn mp3_pins_current_lame_decode_timeline() {
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("c.wav");
     write_wav(&wav, 44_100, &burst_samples(44_100));
     let mp3 = dir.path().join("c.mp3");
     rbl_audio::compatibility::convert(&wav, &mp3, rbl_audio::compatibility::Format::Mp3).unwrap();
-    // rekordbox/LAME convention: the 1105-frame LAME delay plus the 1152-frame
-    // decoder delay (2257) stay in the timeline, so beat 1 is ~+2259. The
-    // window absorbs encoder-version variance of a few frames.
+    // Pins RBXport's current behavior only: the 1105-frame LAME delay plus the
+    // 1152-frame decoder delay (2257) stay in the timeline, so beat 1 is ~+2259.
+    // This is not evidence of stock rekordbox MP3 behavior ([UNKNOWN]: no stock
+    // rekordbox analysis yet). The window absorbs encoder-version variance of a
+    // few frames.
     let off = report(
         "mp3",
         44_100,
@@ -282,7 +284,8 @@ fn aac_and_alac_follow_their_own_declared_timing() {
         ("clicks-22k-alac.m4a", 1, 2),
         // A leading empty edit is real media-timeline silence, so beats move later by its length.
         ("clicks-22k-aac-empty-edit.m4a", 5501, 8),
-        // No edit list and no iTunSMPB: the 1024-frame priming is left undeclared, not guessed.
+        // Fixture has no edit-list/iTunSMPB metadata; this pins current RBXport behavior,
+        // not an intended stock convention.
         ("clicks-22k-aac-no-edit-list.m4a", 1025, 8),
     ];
     for (name, expected, tol) in cases {
