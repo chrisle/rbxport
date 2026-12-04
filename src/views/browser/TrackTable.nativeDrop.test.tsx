@@ -67,3 +67,28 @@ it("still retires a native drag that was cancelled and never produced a drop", a
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 2300)); });
   expect(payload()).toBeNull();
 });
+
+it("keeps the payload when the source row's dragend lands inside the grace, before the delayed drop", async () => {
+  const payload = await beginNativeDrag();
+  const row = host.querySelector('[role="row"][aria-selected]');
+  if (!row) throw new Error("fixture row missing");
+  act(() => { native.finish(); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+  act(() => { row.dispatchEvent(new Event("dragend", { bubbles: true })); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)); });
+  expect(payload()).not.toBeNull();
+  act(() => { window.dispatchEvent(new Event("drop", { bubbles: true })); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+  expect(payload()).toBeNull();
+});
+
+it("still retires after a dragend inside the grace when no drop ever comes", async () => {
+  const payload = await beginNativeDrag();
+  const row = host.querySelector('[role="row"][aria-selected]');
+  if (!row) throw new Error("fixture row missing");
+  act(() => { native.finish(); });
+  act(() => { row.dispatchEvent(new Event("dragend", { bubbles: true })); });
+  expect(payload()).not.toBeNull();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 2300)); });
+  expect(payload()).toBeNull();
+});

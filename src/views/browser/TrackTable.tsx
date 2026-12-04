@@ -114,10 +114,10 @@ function headingsOf(head: HTMLElement): Element[] {
   return [...head.children].filter((cell) => cell.getAttribute("role") === "columnheader");
 }
 
-/** A cell's text. `colorNames` are the library's, 1 to 8 (`useColorNames`). */
 /** How long a finished native drag still waits for its DOM drop. */
 const NATIVE_DROP_GRACE_MS = 2000;
 
+/** A cell's text. `colorNames` are the library's, 1 to 8 (`useColorNames`). */
 export function cellText(row: RowDto, key: Column["key"], colorNames: readonly string[] = STOCK_COLOR_NAMES): string {
   const extra = row.extra ?? {};
   const value = extra[key];
@@ -1834,8 +1834,20 @@ export const TrackTable = memo(function TrackTable({
 
   const nativeDrag = useRef(false);
   const dragGeneration = useRef(0);
+  // The generation whose native drag AppKit has finished and which is waiting
+  // out its grace for the DOM drop; `dragend` on the source row must not end it.
+  const graceGeneration = useRef<number | null>(null);
+  const dropGrace = useRef<(() => void) | null>(null);
+  const clearGrace = useEventCallback(() => {
+    graceGeneration.current = null;
+    const stop = dropGrace.current;
+    dropGrace.current = null;
+    stop?.();
+  });
+  useEffect(() => clearGrace, [clearGrace]);
   const finishDraggingTracks = useEventCallback(() => {
     autoscroll.stop();
+    clearGrace();
     carrying.current = null;
     nativeDrag.current = false;
     setDropAt(null);
@@ -1889,12 +1901,19 @@ export const TrackTable = memo(function TrackTable({
         .finally(() => {
           if (dragGeneration.current !== generation) return;
           nativeDrag.current = false;
-          const end = () => {
+          clearGrace();
+          graceGeneration.current = generation;
+          const stop = () => {
             window.clearTimeout(timer);
             window.removeEventListener("pointerdown", end, true);
             window.removeEventListener("keydown", end, true);
+          };
+          const end = () => {
+            if (dropGrace.current === stop) { dropGrace.current = null; graceGeneration.current = null; }
+            stop();
             if (dragGeneration.current === generation && !nativeDrag.current) finishDraggingTracks();
           };
+          dropGrace.current = stop;
           const timer = window.setTimeout(end, NATIVE_DROP_GRACE_MS);
           window.addEventListener("pointerdown", end, true);
           window.addEventListener("keydown", end, true);
@@ -1904,7 +1923,8 @@ export const TrackTable = memo(function TrackTable({
   );
 
   const endDraggingTracks = useEventCallback(() => {
-    if (!nativeDrag.current) finishDraggingTracks();
+    if (nativeDrag.current || graceGeneration.current === dragGeneration.current) return;
+    finishDraggingTracks();
   });
 
   const isBelowTracks = (target: EventTarget, y: number) =>
