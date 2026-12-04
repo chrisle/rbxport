@@ -613,6 +613,22 @@ export const TreeView = memo(function TreeView({
     setMoveTo(null);
   }, []);
 
+  // The row that started a node drag can go away mid-drag, and then its
+  // `dragend` never arrives: the stale move would take the next drop, so a
+  // track drag that begins (or any drag that ends) puts the node down.
+  useEffect(() => {
+    if (dragging) endMove();
+  }, [dragging, endMove]);
+  useEffect(() => {
+    if (!moving) return;
+    window.addEventListener("dragend", endMove);
+    window.addEventListener("drop", endMove);
+    return () => {
+      window.removeEventListener("dragend", endMove);
+      window.removeEventListener("drop", endMove);
+    };
+  }, [moving, endMove]);
+
   /** Everything the node in hand would take with it, which it cannot land in. */
   const carriedIds = useMemo(
     () => (moving ? subtreeIds(nodes, moving) : null),
