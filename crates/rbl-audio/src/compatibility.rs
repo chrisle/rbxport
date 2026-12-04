@@ -797,6 +797,69 @@ mod tests {
         );
     }
 
+    /// Disposable MPEG-2 low-rate MP3 (LAME's default for 32 kbps is 16 kHz and
+    /// for 64 kbps is 24 kHz): one second of a 1 kHz tone.
+    fn low_rate_mp3(path: &Path, rate: u32, brate: mp3lame_encoder::Bitrate) {
+        use mp3lame_encoder::{Builder, FlushNoGap, MonoPcm, Quality, VbrMode};
+        let mut b = Builder::new().unwrap();
+        b.set_num_channels(1).unwrap();
+        b.set_sample_rate(rate).unwrap();
+        b.set_brate(brate).unwrap();
+        b.set_vbr_mode(VbrMode::Off).unwrap();
+        b.set_quality(Quality::Good).unwrap();
+        let mut enc = b.build().unwrap();
+        let tone: Vec<f32> = (0..rate)
+            .map(|n| (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5)
+            .collect();
+        let mut out = Vec::new();
+        out.reserve(mp3lame_encoder::max_required_buffer_size(tone.len()));
+        enc.encode_to_vec(MonoPcm(&tone), &mut out).unwrap();
+        enc.flush_to_vec::<FlushNoGap>(&mut out).unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Issue #217: a CDJ that plays 16/24 kHz MP3 at the player's output rate
+    /// without resampling runs fast. Maximum CDJ compatibility must therefore
+    /// convert them to 44.1 kHz without changing duration or pitch, while a
+    /// 44.1 kHz control stays an untouched copy.
+    #[test]
+    fn low_rate_mp3_converts_to_cd_rate_keeping_duration_and_pitch() {
+        use mp3lame_encoder::Bitrate;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, rate, brate, kbps) in [
+            ("32k-16khz", 16_000_u32, Bitrate::Kbps32, 32),
+            ("64k-24khz", 24_000, Bitrate::Kbps64, 64),
+        ] {
+            let src = dir.path().join(format!("{name}.mp3"));
+            low_rate_mp3(&src, rate, brate);
+            let props = inspect(&src).unwrap();
+            assert_eq!(props.sample_rate, Some(rate), "{name} ({kbps} kbps) source rate");
+            assert!(!props.compatible && needs_conversion(&src).unwrap(), "{name} must be converted");
+            let before = std::fs::read(&src).unwrap();
+
+            let wav = dir.path().join(format!("{name}.wav"));
+            convert(&src, &wav, Format::Wav).unwrap();
+            assert_eq!(std::fs::read(&src).unwrap(), before, "source is never modified");
+            let out = inspect(&wav).unwrap();
+            assert_eq!(out.sample_rate, Some(RATE));
+            assert!(out.compatible);
+            let audio = crate::decode_mono(&wav, None).unwrap();
+            assert_eq!(audio.sample_rate, RATE);
+            // The source holds one second; allow only the MP3 encoder padding.
+            let secs = audio.duration_secs();
+            assert!((0.95..1.1).contains(&secs), "{name}: duration {secs}s");
+            // Pitch: rising zero crossings per second of the converted audio.
+            let crossings = audio.samples.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+            let hz = crossings as f64 / secs;
+            assert!((900.0..1100.0_f64).contains(&hz), "{name}: tone {hz} Hz, expected about 1000");
+        }
+
+        let control = dir.path().join("64k-44khz.mp3");
+        low_rate_mp3(&control, 44_100, Bitrate::Kbps64);
+        assert_eq!(inspect(&control).unwrap().sample_rate, Some(44_100));
+        assert!(!needs_conversion(&control).unwrap(), "44.1 kHz control stays a plain copy");
+    }
+
     #[test]
     fn flac_to_aiff_is_big_endian_pcm_at_cd_rate() {
         let dir = tempfile::tempdir().unwrap();
