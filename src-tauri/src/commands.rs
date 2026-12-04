@@ -881,7 +881,7 @@ fn touched_by(edit: &LibraryEdit) -> Touched {
         // undo is uncommon and guarantees every view and sort follows it.
         // The index's My Tag list (filters, panel) is read in a full load.
         LibraryEdit::Track(_) | LibraryEdit::KeyEdit { .. } | LibraryEdit::TrackTags { .. } | LibraryEdit::Relocate(_)
-        | LibraryEdit::MyTagOrder(_) => Touched::Tracks,
+        | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_) => Touched::Tracks,
         LibraryEdit::Cues(revision) => Touched::Cues(revision.content().to_owned()),
         LibraryEdit::ListRemoval(removal) => match removal.list() {
             rbl_db::write::RemovalList::TagList => Touched::TagList,
@@ -913,7 +913,7 @@ fn check_history(writer: &rbl_db::write::Writer, edit: &LibraryEdit, undo: bool)
         // Checked in the one transaction that writes it (#508).
         | LibraryEdit::ListRemoval(_)
         // Checked in the transaction that writes it.
-        | LibraryEdit::MyTagOrder(_)
+        | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_)
         // Every playlist of a replacement is checked in the one transaction
         // that writes them.
         | LibraryEdit::ReplacePlaylistContents(_) => Ok(()),
@@ -985,6 +985,7 @@ fn apply_history(writer: &mut rbl_db::write::Writer, edit: &LibraryEdit, undo: b
         }
         LibraryEdit::TrackTags { tags, comments } => step_track_tags(writer, tags, comments, undo),
         LibraryEdit::MyTagOrder(value) => if undo { writer.undo_my_tag_order(value) } else { writer.redo_my_tag_order(value) }.map(|_| ()),
+        LibraryEdit::MyTagMove(value) => if undo { writer.undo_my_tag_move(value) } else { writer.redo_my_tag_move(value) }.map(|_| ()),
         LibraryEdit::Cues(value) => if undo { writer.undo_cue_revision(value) } else { writer.redo_cue_revision(value) }.map(|_| ()),
         LibraryEdit::CreatePlaylist(value) => if undo { writer.undo_creation(value) } else { writer.redo_creation(value) }.map(|_| ()),
         LibraryEdit::PlaylistEdit(value) => if undo { writer.undo_playlist_edit(value) } else { writer.redo_playlist_edit(value) }.map(|_| ()),
@@ -1701,6 +1702,11 @@ pub async fn estimate_sync(
                     Err(error) => (rbl_export::estimate::Estimate::default(), 0, 0, 0, 0, true, 0, true, Some(error.to_string())),
                 };
                 let free = available.get(&path).copied();
+                if free.is_none() {
+                    // The drive is not in the capacity list (no reported size), so
+                    // no free-space figure or space verdict can be given (#774).
+                    tracing::warn!("sync estimate has no free-space reading for a stick");
+                }
                 tracing::debug!(
                     %path, selected, copy_bytes = found.copy_bytes, reuse_bytes = found.reuse_bytes,
                     free_bytes = found.free_bytes, new = found.tracks_new, changed = found.tracks_changed,

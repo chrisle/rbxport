@@ -16,7 +16,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{OnceLock, RwLock},
+    sync::{Mutex, OnceLock, RwLock},
 };
 
 use tauri::menu::{
@@ -42,15 +42,57 @@ fn saved_targets() -> &'static RwLock<Targets> {
 }
 
 fn target_rows(id: &str) -> Vec<MenuTarget> {
-    saved_targets().read().ok().and_then(|targets| targets.get(id).cloned()).unwrap_or_default()
+    saved_targets()
+        .read()
+        .ok()
+        .and_then(|targets| targets.get(id).cloned())
+        .unwrap_or_default()
 }
 
-fn target_id(menu: &str, target: &str) -> String { format!("{menu}:{target}") }
-
+fn target_id(menu: &str, target: &str) -> String {
+    format!("{menu}:{target}")
+}
 
 fn saved_labels() -> &'static RwLock<Labels> {
     static LABELS: OnceLock<RwLock<Labels>> = OnceLock::new();
     LABELS.get_or_init(|| RwLock::new(Labels::new()))
+}
+
+fn saved_released() -> &'static RwLock<Vec<String>> {
+    static RELEASED: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    RELEASED.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn keyboard_capture() -> &'static RwLock<bool> {
+    static CAPTURE: OnceLock<RwLock<bool>> = OnceLock::new();
+    CAPTURE.get_or_init(|| RwLock::new(false))
+}
+
+fn menu_update_lock() -> &'static Mutex<()> {
+    static UPDATE: OnceLock<Mutex<()>> = OnceLock::new();
+    UPDATE.get_or_init(|| Mutex::new(()))
+}
+
+const CAPTURE_MENU_IDS: &[&str] = &[
+    "settings",
+    "import",
+    "import-folder",
+    "info",
+    "sub",
+    "undo",
+    "redo",
+    "layout-one",
+    "layout-two",
+    "layout-simple",
+    "layout-browser",
+    "fullscreen",
+];
+
+fn released_for_menu(mut released: Vec<String>, capture: bool) -> Vec<String> {
+    if capture {
+        released.extend(CAPTURE_MENU_IDS.iter().map(|id| (*id).to_owned()));
+    }
+    released
 }
 
 /// Looks a label up, falling back to the English key.
@@ -69,7 +111,10 @@ fn saved_history() -> &'static RwLock<[Option<String>; 2]> {
 
 fn history_label(labels: &Labels, key: &str, index: usize) -> String {
     let title = label(labels, key);
-    saved_history().read().ok().and_then(|history| history[index].clone())
+    saved_history()
+        .read()
+        .ok()
+        .and_then(|history| history[index].clone())
         .map_or_else(|| title.clone(), |action| format!("{title} {action}"))
 }
 
@@ -155,10 +200,10 @@ pub fn about_metadata_for_platform<R: Runtime>(
 }
 
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
-    build_with_labels(app, &Labels::new(), false)
+    build_with_labels(app, &Labels::new(), &[])
 }
 
-/// Menu clicks remain available while Performance 1 owns these five keys.
+/// Rebuild menu items without keys claimed by the active keyboard map.
 const DECK_MENU_KEYS: [(&str, &str); 5] = [
     ("import", "CmdOrCtrl+O"),
     ("layout-one", "CmdOrCtrl+7"),
@@ -167,34 +212,70 @@ const DECK_MENU_KEYS: [(&str, &str); 5] = [
     ("layout-browser", "CmdOrCtrl+0"),
 ];
 
-fn deck_menu_accelerator(id: &str, performance1: bool) -> Option<&'static str> {
-    if performance1 { return None; }
-    DECK_MENU_KEYS.iter().find_map(|&(item, key)| (item == id).then_some(key))
+fn deck_menu_accelerator(id: &str, released: &[String]) -> Option<&'static str> {
+    if released.iter().any(|item| item == id) {
+        return None;
+    }
+    DECK_MENU_KEYS
+        .iter()
+        .find_map(|&(item, key)| (item == id).then_some(key))
 }
 
-fn deck_menu_item(builder: MenuItemBuilder, id: &str, performance1: bool) -> MenuItemBuilder {
-    match deck_menu_accelerator(id, performance1) {
+fn deck_menu_item(builder: MenuItemBuilder, id: &str, released: &[String]) -> MenuItemBuilder {
+    match deck_menu_accelerator(id, released) {
         Some(key) => builder.accelerator(key),
         None => builder,
     }
 }
 
-fn build_with_labels<R: Runtime>(app: &AppHandle<R>, labels: &Labels, performance1: bool) -> tauri::Result<Menu<R>> {
-    let settings = MenuItemBuilder::with_id("settings", label(labels, "Settings…"))
-        .accelerator("CmdOrCtrl+,")
-        .build(app)?;
-    let import = deck_menu_item(MenuItemBuilder::with_id("import", label(labels, "Import")), "import", performance1)
-        .build(app)?;
+fn menu_key(
+    builder: MenuItemBuilder,
+    id: &str,
+    key: &'static str,
+    released: &[String],
+) -> MenuItemBuilder {
+    match menu_key_accelerator(id, key, released) {
+        Some(accelerator) => builder.accelerator(accelerator),
+        None => builder,
+    }
+}
+
+fn menu_key_accelerator<'a>(id: &str, key: &'a str, released: &[String]) -> Option<&'a str> {
+    (!released.iter().any(|item| item == id)).then_some(key)
+}
+
+fn build_with_labels<R: Runtime>(
+    app: &AppHandle<R>,
+    labels: &Labels,
+    released: &[String],
+) -> tauri::Result<Menu<R>> {
+    let settings = menu_key(
+        MenuItemBuilder::with_id("settings", label(labels, "Settings…")),
+        "settings",
+        "CmdOrCtrl+,",
+        released,
+    )
+    .build(app)?;
+    let import = deck_menu_item(
+        MenuItemBuilder::with_id("import", label(labels, "Import")),
+        "import",
+        released,
+    )
+    .build(app)?;
     // The folder counterpart of Import: one dialog picks a folder and every
     // audio file under it, recursively, is added. ⇧⌘O sits beside ⌘O.
-    let import_folder = MenuItemBuilder::with_id("import-folder", label(labels, "Import Folder…"))
-        .accelerator("CmdOrCtrl+Shift+O")
-        .build(app)?;
+    let import_folder = menu_key(
+        MenuItemBuilder::with_id("import-folder", label(labels, "Import Folder…")),
+        "import-folder",
+        "CmdOrCtrl+Shift+O",
+        released,
+    )
+    .build(app)?;
     // rekordbox's own wording and place: File › Display All Missing Files,
     // between Import and the library items, opens the Missing File Manager
     // [OBS rekordbox 7.2.14, issue #201].
-    let missing =
-        MenuItemBuilder::with_id("missing", label(labels, "Display All Missing Files")).build(app)?;
+    let missing = MenuItemBuilder::with_id("missing", label(labels, "Display All Missing Files"))
+        .build(app)?;
     // rekordbox's own two, worded as its File menu words them.
     let import_xml = MenuItemBuilder::with_id("import-xml", label(labels, "Import rekordbox xml…"))
         .build(app)?;
@@ -274,39 +355,66 @@ fn build_with_labels<R: Runtime>(app: &AppHandle<R>, labels: &Labels, performanc
     let view = SubmenuBuilder::new(app, label(labels, "View"))
         .item(&layout)
         .item(
-            &MenuItemBuilder::with_id("info", label(labels, "Information Window"))
-                .accelerator("CmdOrCtrl+I")
-                .build(app)?,
+            &menu_key(
+                MenuItemBuilder::with_id("info", label(labels, "Information Window")),
+                "info",
+                "CmdOrCtrl+I",
+                released,
+            )
+            .build(app)?,
         )
         .item(
-            &MenuItemBuilder::with_id("sub", label(labels, "Sub-Browser Window"))
-                .accelerator("CmdOrCtrl+B")
-                .build(app)?,
+            &menu_key(
+                MenuItemBuilder::with_id("sub", label(labels, "Sub-Browser Window")),
+                "sub",
+                "CmdOrCtrl+B",
+                released,
+            )
+            .build(app)?,
         )
         .separator()
         .item(
-            &MenuItemBuilder::with_id("fullscreen", label(labels, "Full screen"))
-                // rekordbox's own, from its Export key map.
-                .accelerator("Shift+CmdOrCtrl+F")
-                .build(app)?,
+            &menu_key(
+                MenuItemBuilder::with_id("fullscreen", label(labels, "Full screen")),
+                "fullscreen",
+                "Shift+CmdOrCtrl+F",
+                released,
+            )
+            .build(app)?,
         )
         .separator()
         // The layout switch, on the keys rekordbox's Export preset gives it.
         .item(
-            &deck_menu_item(MenuItemBuilder::with_id("layout-one", label(labels, "1 Player")), "layout-one", performance1)
-                .build(app)?,
+            &deck_menu_item(
+                MenuItemBuilder::with_id("layout-one", label(labels, "1 Player")),
+                "layout-one",
+                released,
+            )
+            .build(app)?,
         )
         .item(
-            &deck_menu_item(MenuItemBuilder::with_id("layout-two", label(labels, "2 Players")), "layout-two", performance1)
-                .build(app)?,
+            &deck_menu_item(
+                MenuItemBuilder::with_id("layout-two", label(labels, "2 Players")),
+                "layout-two",
+                released,
+            )
+            .build(app)?,
         )
         .item(
-            &deck_menu_item(MenuItemBuilder::with_id("layout-simple", label(labels, "Simple Player")), "layout-simple", performance1)
-                .build(app)?,
+            &deck_menu_item(
+                MenuItemBuilder::with_id("layout-simple", label(labels, "Simple Player")),
+                "layout-simple",
+                released,
+            )
+            .build(app)?,
         )
         .item(
-            &deck_menu_item(MenuItemBuilder::with_id("layout-browser", label(labels, "Full Browser")), "layout-browser", performance1)
-                .build(app)?,
+            &deck_menu_item(
+                MenuItemBuilder::with_id("layout-browser", label(labels, "Full Browser")),
+                "layout-browser",
+                released,
+            )
+            .build(app)?,
         )
         .build()?;
 
@@ -465,9 +573,13 @@ fn add_rows<'a, R: Runtime>(
                     .build(app)?,
             ),
             Row::Dynamic(id, key) => {
-                let mut sub = SubmenuBuilder::with_id(app, id, label(labels, key)).enabled(is_enabled(id));
+                let mut sub =
+                    SubmenuBuilder::with_id(app, id, label(labels, key)).enabled(is_enabled(id));
                 for target in target_rows(id) {
-                    sub = sub.item(&MenuItemBuilder::with_id(target_id(id, &target.id), target.name).build(app)?);
+                    sub = sub.item(
+                        &MenuItemBuilder::with_id(target_id(id, &target.id), target.name)
+                            .build(app)?,
+                    );
                 }
                 menu.item(&sub.build()?)
             }
@@ -553,24 +665,38 @@ fn apply_enabled<R: Runtime>(kinds: Vec<MenuItemKind<R>>, items: &Enabled) -> Re
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, reason = "Tauri extractors are owned")]
 pub fn set_menu_targets<R: Runtime>(app: AppHandle<R>, targets: Targets) -> Result<(), String> {
-    if targets.keys().any(|id| !DYNAMIC_MENUS.contains(&id.as_str())) {
+    if targets
+        .keys()
+        .any(|id| !DYNAMIC_MENUS.contains(&id.as_str()))
+    {
         return Err("Unknown destination menu".to_owned());
     }
-    if let Ok(mut saved) = saved_targets().write() { *saved = targets; }
+    if let Ok(mut saved) = saved_targets().write() {
+        *saved = targets;
+    }
     if let Some(menu) = app.menu() {
         apply_targets(&app, menu.items().map_err(|e| e.to_string())?)?;
     }
     Ok(())
 }
 
-fn apply_targets<R: Runtime>(app: &AppHandle<R>, items: Vec<MenuItemKind<R>>) -> Result<(), String> {
+fn apply_targets<R: Runtime>(
+    app: &AppHandle<R>,
+    items: Vec<MenuItemKind<R>>,
+) -> Result<(), String> {
     for item in items {
-        let MenuItemKind::Submenu(sub) = item else { continue };
+        let MenuItemKind::Submenu(sub) = item else {
+            continue;
+        };
         let id = sub.id().0.as_str();
         if DYNAMIC_MENUS.contains(&id) {
-            for old in sub.items().map_err(|e| e.to_string())? { sub.remove(&old).map_err(|e| e.to_string())?; }
+            for old in sub.items().map_err(|e| e.to_string())? {
+                sub.remove(&old).map_err(|e| e.to_string())?;
+            }
             for target in target_rows(id) {
-                let item = MenuItemBuilder::with_id(target_id(id, &target.id), target.name).build(app).map_err(|e| e.to_string())?;
+                let item = MenuItemBuilder::with_id(target_id(id, &target.id), target.name)
+                    .build(app)
+                    .map_err(|e| e.to_string())?;
                 sub.append(&item).map_err(|e| e.to_string())?;
             }
         } else {
@@ -586,17 +712,61 @@ fn apply_targets<R: Runtime>(app: &AppHandle<R>, items: Vec<MenuItemKind<R>>) ->
     clippy::needless_pass_by_value,
     reason = "Tauri's AppHandle extractor is injected by value"
 )]
-pub fn set_menu_labels<R: Runtime>(app: AppHandle<R>, labels: Labels, performance1: bool) -> Result<(), String> {
+pub fn set_menu_labels<R: Runtime>(
+    app: AppHandle<R>,
+    labels: Labels,
+    released: Vec<String>,
+) -> Result<(), String> {
+    let _guard = menu_update_lock()
+        .lock()
+        .map_err(|error| error.to_string())?;
+    apply_menu_labels(app, labels, released)
+}
+
+fn apply_menu_labels<R: Runtime>(
+    app: AppHandle<R>,
+    labels: Labels,
+    released: Vec<String>,
+) -> Result<(), String> {
+    if let Ok(mut saved) = saved_released().write() {
+        *saved = released.clone();
+    }
+    let effective = released_for_menu(
+        released,
+        keyboard_capture().read().is_ok_and(|active| *active),
+    );
     // muda 0.19.3 leaves the native macOS key equivalent installed when
     // set_accelerator(None) is called. Construct fresh items on every update.
-    let menu = build_with_labels(&app, &labels, performance1).map_err(|error| error.to_string())?;
-    let enabled = saved_enabled().read().map(|saved| saved.clone()).unwrap_or_default();
+    let menu = build_with_labels(&app, &labels, &effective).map_err(|error| error.to_string())?;
+    let enabled = saved_enabled()
+        .read()
+        .map(|saved| saved.clone())
+        .unwrap_or_default();
     apply_enabled(menu.items().map_err(|error| error.to_string())?, &enabled)?;
     app.set_menu(menu).map_err(|error| error.to_string())?;
     if let Ok(mut saved) = saved_labels().write() {
         *saved = labels;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_keyboard_capture<R: Runtime>(app: AppHandle<R>, active: bool) -> Result<(), String> {
+    let _guard = menu_update_lock()
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if let Ok(mut capture) = keyboard_capture().write() {
+        *capture = active;
+    }
+    let labels = saved_labels()
+        .read()
+        .map(|saved| saved.clone())
+        .unwrap_or_default();
+    let released = saved_released()
+        .read()
+        .map(|saved| saved.clone())
+        .unwrap_or_default();
+    apply_menu_labels(app, labels, released)
 }
 
 /// Handles a menu click.
@@ -619,17 +789,46 @@ mod tests {
     use super::{Row, PLAYLIST_MENU, TRACK_MENU};
 
     #[test]
+    fn import_folder_menu_builder_releases_and_restores_its_accelerator() {
+        let released = vec!["import-folder".to_owned()];
+        assert_eq!(
+            super::menu_key_accelerator("import-folder", "CmdOrCtrl+Shift+O", &released),
+            None
+        );
+        assert_eq!(
+            super::menu_key_accelerator("import-folder", "CmdOrCtrl+Shift+O", &[]),
+            Some("CmdOrCtrl+Shift+O")
+        );
+        let during_capture = super::released_for_menu(Vec::new(), true);
+        assert!(during_capture.iter().any(|id| id == "import-folder"));
+        assert_eq!(
+            super::menu_key_accelerator("import-folder", "CmdOrCtrl+Shift+O", &during_capture),
+            None
+        );
+    }
+
+    #[test]
     fn performance_menu_keys_preserve_items_and_restore_both_platform_modifiers() {
         for (id, key) in [
-            ("import", "CmdOrCtrl+O"), ("layout-one", "CmdOrCtrl+7"),
-            ("layout-two", "CmdOrCtrl+8"), ("layout-simple", "CmdOrCtrl+9"),
+            ("import", "CmdOrCtrl+O"),
+            ("layout-one", "CmdOrCtrl+7"),
+            ("layout-two", "CmdOrCtrl+8"),
+            ("layout-simple", "CmdOrCtrl+9"),
             ("layout-browser", "CmdOrCtrl+0"),
         ] {
-            assert_eq!(super::deck_menu_accelerator(id, true), None);
-            assert_eq!(super::deck_menu_accelerator(id, false), Some(key));
+            assert_eq!(super::deck_menu_accelerator(id, &[id.to_owned()]), None);
+            assert_eq!(super::deck_menu_accelerator(id, &[]), Some(key));
         }
         assert_eq!(super::DECK_MENU_KEYS.len(), 5);
-        assert!(!super::DECK_MENU_KEYS.iter().any(|&(id, _)| ["settings", "info", "sub", "undo", "redo", "import-folder"].contains(&id)));
+        assert!(!super::DECK_MENU_KEYS.iter().any(|&(id, _)| [
+            "settings",
+            "info",
+            "sub",
+            "undo",
+            "redo",
+            "import-folder"
+        ]
+        .contains(&id)));
     }
 
     fn ids(rows: &[Row]) -> Vec<&'static str> {

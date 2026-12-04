@@ -1470,6 +1470,26 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       await bump();
       return { ...made };
     },
+    moveMyTag: (tag, category, index) => {
+      const from = myTagCategories.find((c) => c.tags.some((t) => t.id === tag));
+      const to = myTagCategories.find((c) => c.id === category);
+      const item = from?.tags.find((t) => t.id === tag);
+      if (!from || !item) return Promise.reject(new Error(`no My Tag ${tag}`));
+      if (!to) return Promise.reject(new Error(`no My Tag category ${category}`));
+      if (from !== to) {
+        if (to.tags.length >= MY_TAG_LIMIT) return Promise.reject(new Error(`a My Tag category holds at most ${MY_TAG_LIMIT} tags`));
+        if (to.tags.some((t) => t.name === item.name)) return Promise.reject(new Error("An item with the same name already exists!"));
+      }
+      const snapshot = () => myTagCategories.map((c) => [...c.tags]);
+      const restore = (value: { id: string; name: string }[][]) => myTagCategories.forEach((c, i) => { c.tags = [...(value[i] ?? [])]; });
+      const before = snapshot();
+      from.tags = from.tags.filter((t) => t.id !== tag);
+      const rest = from === to ? from.tags : to.tags;
+      rest.splice(Math.min(index, rest.length), 0, item);
+      to.tags = rest;
+      const after = snapshot();
+      return recordEdit({ label: "Move My Tag", undo: () => restore(before), redo: () => restore(after) });
+    },
     renameMyTag: (id, name) => {
       if (name === "") return Promise.reject(new Error("a My Tag needs a name"));
       const category = myTagCategories.find((c) => c.id === id);
@@ -1741,6 +1761,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (!row) return notFound("That track is not in the library.");
       if (on) analysisLocks.add(track);
       else analysisLocks.delete(track);
+      // The real backend re-reads the row, so lists show the lock icon at once.
+      if (on) row.analysisLocked = true;
+      else delete row.analysisLocked;
+      void bump(false);
       const held = gridOf(track);
       if (held) {
         held.locked = on;
@@ -3184,6 +3208,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       };
     },
     setMenuLabels: () => wait(undefined),
+    setKeyboardCapture: () => wait(undefined),
     setMenuTargets: (targets) => {
       Object.assign(window, { __menuTargets: targets });
       return wait(undefined);

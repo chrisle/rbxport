@@ -41,7 +41,32 @@ export async function droppedFilePaths(files: File[]): Promise<string[]> {
   const webview2 = (window as { chrome?: { webview?: WebView2Bridge } }).chrome?.webview;
   if (webview2?.postMessageWithAdditionalObjects) return webview2FilePaths(webview2, files);
   const invoke = await tauriInvoke();
-  return invoke<string[]>("dropped_file_paths", { names: files.map((file) => file.name) });
+  try {
+    return await invoke<string[]>("dropped_file_paths", { names: files.map((file) => file.name) });
+  } catch (error) {
+    if (error instanceof Error && error.message === DROP_UNAVAILABLE) throw dropUnavailable("native drop command");
+    throw error;
+  }
+}
+
+/** The host's own wording; the catalogs translate it, so the page matches it exactly. */
+const DROP_UNAVAILABLE = "This platform did not provide the dropped files' locations.";
+
+/** Names the operating system for a drop report, never a path or file name. */
+function dropPlatform(): string {
+  const { mac, linux } = detectPlatform();
+  if (mac) return "macOS";
+  if (linux) return "Linux";
+  return typeof navigator !== "undefined" && /Win/.test(navigator.platform ?? "") ? "Windows" : "unknown OS";
+}
+
+/**
+ * The refusal tagged with which path produced it and on which OS, so a
+ * report of this message says whether the WebView2 host, its silence, or the
+ * native command refused. `source` must not contain file names or paths.
+ */
+function dropUnavailable(source: string): Error {
+  return new Error(`${DROP_UNAVAILABLE} (${source}; ${dropPlatform()})`);
 }
 
 /** The part of WebView2's `window.chrome.webview` used for dropped files. */
@@ -62,7 +87,6 @@ const WEBVIEW2_DROP_TIMEOUT_MS = 10_000;
  */
 function webview2FilePaths(webview: WebView2Bridge, files: File[]): Promise<string[]> {
   const id = crypto.randomUUID();
-  const unavailable = "This platform did not provide the dropped files' locations.";
   return new Promise<string[]>((resolve, reject) => {
     const finish = () => {
       clearTimeout(timer);
@@ -79,20 +103,24 @@ function webview2FilePaths(webview: WebView2Bridge, files: File[]): Promise<stri
         && paths.every((path) => typeof path === "string" && path.length > 0)
       ) {
         resolve(paths as string[]);
+      } else if (typeof reply.error === "string" && reply.error !== DROP_UNAVAILABLE) {
+        reject(new Error(reply.error));
+      } else if (Array.isArray(paths)) {
+        reject(dropUnavailable(`WebView2 returned ${paths.length} paths for ${files.length} files`));
       } else {
-        reject(new Error(typeof reply.error === "string" ? reply.error : unavailable));
+        reject(dropUnavailable("WebView2 host reported no paths"));
       }
     };
     const timer = setTimeout(() => {
       finish();
-      reject(new Error(unavailable));
+      reject(dropUnavailable("WebView2 host did not answer"));
     }, WEBVIEW2_DROP_TIMEOUT_MS);
     webview.addEventListener("message", onMessage);
     try {
       webview.postMessageWithAdditionalObjects?.({ [WEBVIEW2_DROP_KEY]: id }, files);
     } catch {
       finish();
-      reject(new Error(unavailable));
+      reject(dropUnavailable("WebView2 refused the drop request"));
     }
   });
 }
@@ -477,7 +505,8 @@ async function realBackend(): Promise<Backend> {
     onAnalysisProgress: (listener) => subscribe<string>("analysis:progress", listener),
     reloadLibrary: () => invoke<number>("reload_library"),
     onMenu: (listener) => subscribe<string>("menu", listener),
-    setMenuLabels: (labels, performance1) => invoke<void>("set_menu_labels", { labels, performance1 }),
+    setMenuLabels: (labels, released) => invoke<void>("set_menu_labels", { labels, released }),
+    setKeyboardCapture: (active) => invoke<void>("set_keyboard_capture", { active }),
     setMenuTargets: (targets) => invoke<void>("set_menu_targets", { targets }),
     setMenuEnabled: (items) => invoke<void>("set_menu_enabled", { items }),
     serveScripts: (handle) => {
@@ -719,6 +748,7 @@ async function realBackend(): Promise<Backend> {
         invoke<EditHistoryState>("put_my_tag", { tracks, tag, on, comments: comments ?? false }),
       writeMyTagComments: (on) => invoke<EditHistoryState>("write_my_tag_comments", { on }),
       createMyTag: (category) => invoke<{ id: string; name: string }>("create_my_tag", { category }),
+      moveMyTag: (tag, category, index) => invoke<EditHistoryState>("move_my_tag", { tag, category, index }),
       renameMyTag: (id, name, comments) => invoke<number>("rename_my_tag", { id, name, comments: comments ?? null }),
       deleteMyTag: (id, comments) => invoke<number>("delete_my_tag", { id, comments: comments ?? null }),
       clearArtwork: (tracks) => invoke<EditHistoryState>("clear_artwork", { tracks }),

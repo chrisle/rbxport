@@ -356,6 +356,13 @@ impl Snapshot {
             if previous.db_id != db_id
                 && (!previous.tracks.is_empty() || !previous.playlists.is_empty())
             {
+                // The refusal text is a translation key, so which owner the
+                // stick names goes to the log (#842).
+                tracing::warn!(
+                    check = "manifest_owner_differs_from_selected_master",
+                    detail = %ownership_detail(previous, db_id),
+                    "USB refused: its RBXport manifest belongs to another master library"
+                );
                 return Err(ExportError::Conflict("This USB belongs to a different or older unverified master library. Import its contents in rekordbox before changing its ownership.".into()));
             }
         }
@@ -946,7 +953,7 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
     .map_err(sql)?;
     let Some(version) = version else {
         return Err(ExportError::Conflict(
-            "The device's OneLibrary catalog is incomplete: its property table has no row. The device was left unchanged.".into(),
+            "The device's OneLibrary catalog is incomplete: the property table in PIONEER/rekordbox/exportLibrary.db has no row, so its schema version cannot be read. The device was left unchanged. A read-only copy of that file (with any exportLibrary.db-wal beside it) shows whether the catalog was cut short.".into(),
         ));
     };
     let version = version.unwrap_or_default();
@@ -959,7 +966,7 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
     if !known || !differences.is_empty() {
         let detail = if known { format!(" and the layout differs ({})", differences.join("; ")) } else { String::new() };
         return Err(ExportError::Conflict(format!(
-            "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged.",
+            "Unsupported OneLibrary schema: dbVersion is {version:?} (expected {:?}){detail}; the device was left unchanged. RBXport only rewrites a catalog whose version and every table and column it knows. A read-only copy of PIONEER/rekordbox/exportLibrary.db (and export.pdb) shows which rekordbox version wrote it.",
             rbl_onelibrary::build::DB_VERSION,
         )));
     }
@@ -1215,6 +1222,22 @@ pub fn analysis_stamp(root: &Path, snapshot: &Snapshot) -> Result<BTreeMap<Strin
         }
     }
     Ok(files)
+}
+
+/// The last four hex digits of a master library ID: enough to tell two
+/// libraries apart in a log without recording the ID itself. 0 reads as
+/// "none", the value of a manifest that records no owner.
+fn short_id(id: u64) -> String {
+    if id == 0 { "none".to_owned() } else { format!("..{:04x}", id & 0xffff) }
+}
+
+/// Describes why a stick's manifest does not belong to the selected master
+/// library, for the log only (#842).
+fn ownership_detail(previous: &Manifest, db_id: u64) -> String {
+    format!(
+        "manifest owner {}, selected library {}, manifest lists {} tracks and {} playlists; the stick was last synced by another RBXport library, or by rekordbox from a master RBXport has not seen",
+        short_id(previous.db_id), short_id(db_id), previous.tracks.len(), previous.playlists.len()
+    )
 }
 
 #[cfg(test)]
@@ -1530,5 +1553,53 @@ mod first_sync_rewrite_tests {
             before.check_baseline(None, DB),
             Err(ExportError::Conflict(detail)) if detail.contains("differ on") && detail.contains("file path")
         ));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod ownership_diagnostic_tests {
+    use super::*;
+
+    fn manifest(db_id: u64, tracks: usize) -> Manifest {
+        let track = serde_json::json!({
+            "export_id": 1, "library_id": 42, "source": "/a.mp3", "audio": "/Contents/a.mp3",
+            "anlz_dir": "", "analysis": 0, "size": 1, "modified": 0, "copy_stamp": null,
+        });
+        serde_json::from_value(serde_json::json!({
+            "version": 2, "written": "", "db_id": db_id,
+            "tracks": vec![track; tracks],
+            "playlists": [{"export_id": 1, "library_id": 10, "name": "Set"}],
+        })).unwrap()
+    }
+
+    #[test]
+    fn ids_are_truncated_in_the_log() {
+        assert_eq!(short_id(0), "none");
+        assert_eq!(short_id(0x1234_5678_9abc_def0), "..def0");
+    }
+
+    #[test]
+    fn the_detail_names_both_owners_and_the_manifest_contents() {
+        let detail = ownership_detail(&manifest(0x1111_2222, 2), 0xabcd_ef01);
+        assert!(detail.contains("manifest owner ..2222"), "{detail}");
+        assert!(detail.contains("selected library ..ef01"), "{detail}");
+        assert!(detail.contains("2 tracks and 1 playlists"), "{detail}");
+        assert!(!detail.contains("11112222") && !detail.contains("abcdef01"), "{detail}");
+        assert!(ownership_detail(&manifest(0, 0), 7).contains("manifest owner none"));
+    }
+
+    #[test]
+    fn the_ownership_guard_still_refuses_another_masters_manifest_and_only_that() {
+        let snapshot = Snapshot::default();
+        let refused = snapshot.check_baseline(Some(&manifest(1, 1)), 2);
+        assert!(matches!(refused, Err(ExportError::Conflict(ref m))
+            if m.starts_with("This USB belongs to a different or older unverified master library.")), "{refused:?}");
+        // A stick with no manifest, the same owner, or a manifest listing nothing is accepted.
+        snapshot.check_baseline(None, 2).unwrap();
+        snapshot.check_baseline(Some(&manifest(2, 1)), 2).unwrap();
+        let mut empty = manifest(1, 0);
+        empty.playlists.clear();
+        snapshot.check_baseline(Some(&empty), 2).unwrap();
     }
 }

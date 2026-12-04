@@ -17,7 +17,7 @@ import type { ViewSpec } from "@/ipc/types";
 import { __setBackend } from "@/ipc/client";
 import { createMockBackend } from "@/ipc/backend-mock";
 import { PreferencesProvider } from "@/store/usePreferences";
-import { DEFAULT_PREFERENCES } from "@/lib/preferences";
+import { BROWSE_SCALE_STEPS, DEFAULT_PREFERENCES } from "@/lib/preferences";
 import { defaultLayout, fullArtworkLayout, resolve, toggleColumn, type ColumnSpec } from "@/lib/columns";
 import type { ArtworkMode } from "@/lib/session";
 import {
@@ -48,12 +48,22 @@ function render(props: {
   onArtworkMode?: (mode: ArtworkMode) => void;
   columns?: readonly ColumnSpec[];
   keyDisplay?: typeof DEFAULT_PREFERENCES.view.keyDisplay;
+  browseFontSize?: number;
+  browseLineSpace?: number;
 }) {
   act(() => {
     root.render(
       <PreferencesProvider value={{
-        preferences: props.keyDisplay
-          ? { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, keyDisplay: props.keyDisplay } }
+        preferences: (props.keyDisplay || props.browseFontSize !== undefined || props.browseLineSpace !== undefined)
+          ? {
+            ...DEFAULT_PREFERENCES,
+            view: {
+              ...DEFAULT_PREFERENCES.view,
+              ...(props.keyDisplay ? { keyDisplay: props.keyDisplay } : {}),
+              ...(props.browseFontSize !== undefined ? { browseFontSize: props.browseFontSize } : {}),
+              ...(props.browseLineSpace !== undefined ? { browseLineSpace: props.browseLineSpace } : {}),
+            },
+          }
           : DEFAULT_PREFERENCES,
         update: noop,
         reset: noop,
@@ -160,6 +170,50 @@ describe("artwork display pattern", () => {
     // Its width follows the row, so its edge cannot be dragged.
     expect(host.querySelector('[aria-label="Resize Artwork"]')).toBeNull();
     expect(host.querySelector('[aria-label="Resize Track Title"]')).not.toBeNull();
+  });
+
+  it("scales the row with Browse Font Size too, not just Line Space (#575)", async () => {
+    // A Windows rig capture of rekordbox 7.2.14's Preferences > View > Browse
+    // sliders (issue #575) found FontSize alone changes the browse row's
+    // pitch — moving it from its smallest to largest stop grew the row more
+    // than Line Space's own smallest-to-largest range did. rekordbox's
+    // whole-artwork row stayed exactly double the normal row at every stop
+    // tried, so the fix scales the shared base by both sliders and leaves
+    // the doubling alone.
+    render({});
+    await settle();
+    const atDefault = Number.parseInt(rowHeight(), 10);
+
+    // Expectation comes from the rig capture, not from the app's own tables:
+    // Font Size stop 4 / default stop 2 at Line Space stop 0 was 43px / 23px.
+    // Tolerance: rows are whole pixels (rounding at a ~25px base moves the
+    // ratio by ~0.02) and the capture itself is +-1px on 23px (~0.08), so 0.1.
+    const MEASURED_RATIO = 43 / 23;
+    const TOLERANCE = 0.1;
+    const largeStep = BROWSE_SCALE_STEPS - 1;
+    render({ browseFontSize: largeStep });
+    await settle();
+    const atLargeFont = Number.parseInt(rowHeight(), 10);
+    expect(Math.abs(atLargeFont / atDefault - MEASURED_RATIO)).toBeLessThanOrEqual(TOLERANCE);
+
+    // Smallest Font Size stop: 15px / 23px measured.
+    render({ browseFontSize: 0 });
+    await settle();
+    const atSmallFont = Number.parseInt(rowHeight(), 10);
+    expect(Math.abs(atSmallFont / atDefault - 15 / 23)).toBeLessThanOrEqual(TOLERANCE);
+
+    // Line Space alone is a much smaller lever: stop 4 / stop 0 was 22px / 15px.
+    render({ browseLineSpace: 0 });
+    await settle();
+    const lineSmall = Number.parseInt(rowHeight(), 10);
+    render({ browseLineSpace: largeStep });
+    await settle();
+    const lineLarge = Number.parseInt(rowHeight(), 10);
+    expect(Math.abs(lineLarge / lineSmall - 22 / 15)).toBeLessThanOrEqual(TOLERANCE);
+
+    render({ browseFontSize: largeStep, artworkMode: "full", onArtworkMode: noop });
+    await settle();
+    expect(rowHeight()).toBe(`${atLargeFont * 2}px`);
   });
 
   it("brings the first selected row to the top of the list once the rows change height", async () => {

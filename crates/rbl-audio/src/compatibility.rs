@@ -186,8 +186,9 @@ fn probe(source: Box<dyn MediaSource>, path: &Path, aifc: crate::aifc::Aifc) -> 
     Ok(ProbedFormat { reader: format, raw_error })
 }
 
-/// Conservative common denominator for USB-capable CDJs: MPEG-1 MP3 or
-/// integer PCM WAV/AIFF, mono/stereo at 44.1/48 kHz. Probe the codec, not only
+/// Conservative common denominator for USB-capable CDJs: MP3 or integer PCM
+/// WAV at any sample rate (always copied unchanged), or integer PCM AIFF,
+/// mono/stereo at 44.1/48 kHz. Probe the codec, not only
 /// its extension (a WAV can contain float PCM or ADPCM).
 pub fn needs_conversion(path: &Path) -> Result<bool> {
     inspect(path).map(|p| !p.compatible)
@@ -260,8 +261,11 @@ pub fn inspect(path: &Path) -> Result<AudioProperties> {
     });
     let mp3_gapless = (p.codec == CODEC_TYPE_MP3)
         .then_some(p.n_frames.is_some() && p.delay.is_some() && p.padding.is_some());
+    // MP3 and PCM WAV are copied byte for byte whatever their sample rate or
+    // bitrate (maintainer decision on #217); only AIFF keeps the rate gate.
+    let rate_ok = matches!(ext.as_str(), "mp3" | "wav") || matches!(p.sample_rate, Some(44_100 | 48_000));
     Ok(AudioProperties { mp4_file_type, compatible: codec_ok
-        && matches!(p.sample_rate, Some(44_100 | 48_000))
+        && rate_ok
         && p.channels.is_some_and(|c| matches!(c.count(), 1 | 2)),
         sample_rate: p.sample_rate, bit_depth: p.bits_per_sample,
         channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames, mp3_gapless, conversion_frames: conversion_frames(p) })
@@ -795,6 +799,77 @@ mod tests {
             44 + 11025 * 4,
             "LAME delay and padding must be recoverable"
         );
+    }
+
+    /// Disposable MPEG-2 low-rate MP3 (LAME's default for 32 kbps is 16 kHz and
+    /// for 64 kbps is 24 kHz): one second of a 1 kHz tone.
+    fn low_rate_mp3(path: &Path, rate: u32, brate: mp3lame_encoder::Bitrate) {
+        use mp3lame_encoder::{Builder, FlushNoGap, MonoPcm, Quality, VbrMode};
+        let mut b = Builder::new().unwrap();
+        b.set_num_channels(1).unwrap();
+        b.set_sample_rate(rate).unwrap();
+        b.set_brate(brate).unwrap();
+        b.set_vbr_mode(VbrMode::Off).unwrap();
+        b.set_quality(Quality::Good).unwrap();
+        let mut enc = b.build().unwrap();
+        let tone: Vec<f32> = (0..rate)
+            .map(|n| (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5)
+            .collect();
+        let mut out = Vec::new();
+        out.reserve(mp3lame_encoder::max_required_buffer_size(tone.len()));
+        enc.encode_to_vec(MonoPcm(&tone), &mut out).unwrap();
+        enc.flush_to_vec::<FlushNoGap>(&mut out).unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Disposable PCM WAV (16-bit mono, 1 kHz tone, one second) at any rate.
+    fn tone_wav(path: &Path, rate: u32) {
+        let pcm: Vec<u8> = (0..rate)
+            .flat_map(|n| {
+                let v = (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5;
+                ((v * 32767.0) as i16).to_le_bytes()
+            })
+            .collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        for v in [1u16, 1] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        for v in [2u16, 16] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pcm);
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Issue #217 (maintainer acceptance 2026-12-03): MP3 and WAV inputs are
+    /// copied unchanged whatever their sample rate or bitrate, including the
+    /// 16/24 kHz low-bitrate MP3s; other formats are still converted.
+    #[test]
+    fn mp3_and_wav_never_need_conversion_whatever_the_rate_or_bitrate() {
+        use mp3lame_encoder::Bitrate;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, rate, brate) in [
+            ("32k-16khz", 16_000_u32, Bitrate::Kbps32),
+            ("64k-24khz", 24_000, Bitrate::Kbps64),
+            ("64k-44khz", 44_100, Bitrate::Kbps64),
+        ] {
+            let src = dir.path().join(format!("{name}.mp3"));
+            low_rate_mp3(&src, rate, brate);
+            let props = inspect(&src).unwrap();
+            assert_eq!(props.sample_rate, Some(rate), "{name} source rate");
+            assert!(props.compatible && !needs_conversion(&src).unwrap(), "{name} stays a plain copy");
+        }
+        for rate in [8_000_u32, 22_050, 44_100, 48_000, 96_000] {
+            let src = dir.path().join(format!("tone-{rate}.wav"));
+            tone_wav(&src, rate);
+            assert_eq!(inspect(&src).unwrap().sample_rate, Some(rate));
+            assert!(!needs_conversion(&src).unwrap(), "{rate} Hz WAV stays a plain copy");
+        }
+        assert!(needs_conversion(&fixture()).unwrap(), "FLAC is still converted");
     }
 
     #[test]

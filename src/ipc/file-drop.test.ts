@@ -89,6 +89,109 @@ it("gives up on a WebView2 host that never answers", async () => {
   }
 });
 
+const BASE = "This platform did not provide the dropped files' locations.";
+
+function windowsHost() {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) WebView2");
+}
+
+it.each([
+  ["no paths", { paths: [] }, "WebView2 returned 0 paths for 1 files"],
+  ["an empty path", { paths: [""] }, "WebView2 returned 1 paths for 1 files"],
+  ["a host refusal that repeats the generic text", { error: BASE }, "WebView2 host reported no paths"],
+])("names the WebView2 host and platform when it replies with %s", async (_, answer, source) => {
+  windowsHost();
+  fakeWebView2((request) => ({ ...request, ...answer }));
+  const { droppedFilePaths } = await import("./client");
+  const error = await droppedFilePaths([new File([], "private-name.mp3")]).catch((e: Error) => e);
+  expect(error).toBeInstanceOf(Error);
+  const message = (error as Error).message;
+  expect(message.startsWith(BASE)).toBe(true);
+  expect(message).toContain(`(${source}; Windows)`);
+  expect(message).not.toContain("private-name");
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it("keeps a specific WebView2 host error unchanged", async () => {
+  windowsHost();
+  fakeWebView2((request) => ({ ...request, error: "WebView2 Runtime is too old" }));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(/^WebView2 Runtime is too old$/);
+});
+
+it("ignores replies for another request and still resolves its own", async () => {
+  const { webview } = fakeWebView2((request, files) => ({ ...request, paths: files.map((f) => `C:\\Music\\${f.name}`) }));
+  const { droppedFilePaths } = await import("./client");
+  const first = droppedFilePaths([new File([], "a.mp3")]);
+  const second = droppedFilePaths([new File([], "b.mp3")]);
+  expect(await first).toEqual(["C:\\Music\\a.mp3"]);
+  expect(await second).toEqual(["C:\\Music\\b.mp3"]);
+  expect(webview.removeEventListener).toHaveBeenCalledTimes(2);
+});
+
+it("names the refused request when WebView2 throws while posting", async () => {
+  windowsHost();
+  const { webview, listeners } = fakeWebView2(() => undefined);
+  webview.postMessageWithAdditionalObjects.mockImplementation(() => { throw new Error("C:\\Users\\private\\a.mp3"); });
+  const { droppedFilePaths } = await import("./client");
+  const error = await droppedFilePaths([new File([], "a.mp3")]).catch((e: Error) => e);
+  expect((error as Error).message).toBe(`${BASE} (WebView2 refused the drop request; Windows)`);
+  expect(listeners.size).toBe(0);
+});
+
+it("names the silent WebView2 host in the timeout error", async () => {
+  vi.useFakeTimers();
+  try {
+    windowsHost();
+    fakeWebView2(() => undefined);
+    const { droppedFilePaths } = await import("./client");
+    const settled = expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(
+      `${BASE} (WebView2 host did not answer; Windows)`,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settled;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("falls back to the native command when WebView2 cannot post files", async () => {
+  windowsHost();
+  Object.defineProperty(window, "chrome", {
+    value: { webview: { addEventListener: vi.fn(), removeEventListener: vi.fn() } },
+    configurable: true,
+  });
+  invoke.mockRejectedValue(new Error(BASE));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(
+    `${BASE} (native drop command; Windows)`,
+  );
+  expect(invoke).toHaveBeenCalledWith("dropped_file_paths", { names: ["a.mp3"] });
+});
+
+it("tags the native command refusal with the Linux platform", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
+  invoke.mockRejectedValue(new Error(BASE));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(`(native drop command; Linux)`);
+});
+
+it("passes a macOS pasteboard refusal through unchanged", async () => {
+  const text = "The dropped files' locations could not be resolved. Please drag them from Finder again.";
+  invoke.mockRejectedValue(new Error(text));
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(new RegExp(`^${text.replace(/[.']/g, "\\$&")}$`));
+});
+
+it("refuses outside the desktop host without asking it", async () => {
+  delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  const { droppedFilePaths } = await import("./client");
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow("Drop files in the desktop app");
+  expect(invoke).not.toHaveBeenCalled();
+});
+
 it.each([1, 2, 3])("keeps Linux GTK-local drop coordinates at scale %s", async (scale) => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");

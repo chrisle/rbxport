@@ -455,16 +455,36 @@ fn first_visit(_meta: &std::fs::Metadata, _seen: &mut std::collections::HashSet<
 /// `apfs` or `hfs`; then resolves `/.vol/<NSFileSystemNumber>/<id>`.
 /// `$_0` @0x1012a9bac..0x1012a9c78 then refuses an answer still under
 /// `/.vol/` or containing `/.Trash/`, or without a playable extension
-/// (`hasFileExtension`). [UNKNOWN] what rekordbox for Windows does with the
-/// id; rbx looks it up on macOS only.
+/// (`hasFileExtension`).
+///
+/// [OBS rekordbox 7.2.14 Windows, static, issue #201] The step exists there
+/// too, with the NTFS file index in place of the inode: the function at
+/// 0x141d1e720 opens the drive of the old path, calls `OpenFileById`
+/// (`FileIdType`) and reads `GetFileInformationByHandleEx(FileNameInfo)`; its
+/// caller at 0x1419385a0 refuses `/$Recycle.Bin/` where macOS refuses
+/// `/.Trash/`. See [`refused_by_id`] and `volfs::path_of`. Whether a file
+/// moved and renamed on a real NTFS volume is found this way is not observed
+/// here (native Windows acceptance outstanding).
 fn by_file_id(old: &str, file_id: u64, playable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let found = volfs::path_of(Path::new(old), file_id)?;
-    let text = found.to_string_lossy();
-    if text.starts_with("/.vol/") || text.contains("/.Trash/") {
+    if refused_by_id(&found.to_string_lossy()) {
         return None;
     }
     // perf-ok: one `stat`, under `blocking`.
     (playable(&found) && found.is_file()).then_some(found)
+}
+
+/// Whether an id lookup's answer is one rekordbox throws away: still under
+/// volfs' `/.vol/`, or in the macOS trash or the Windows recycle bin
+/// (`/.Trash/`, `/$Recycle.Bin/`).
+///
+/// [ASSUME] the Windows check is case-insensitive and sees `\` as `/`, as
+/// NTFS does; the bin's folder is always spelled `$Recycle.Bin`.
+fn refused_by_id(found: &str) -> bool {
+    if found.starts_with("/.vol/") || found.contains("/.Trash/") {
+        return true;
+    }
+    found.replace('\\', "/").to_lowercase().contains("/$recycle.bin/")
 }
 
 /// Whether a file found by its id may be taken: its extension is one
@@ -547,7 +567,109 @@ mod volfs {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// The path a Windows `FILE_NAME_INFO` buffer names on `drive`.
+///
+/// `GetFileInformationByHandleEx(FileNameInfo)` fills a `u32` byte length and
+/// then that many bytes of UTF-16 holding the name from the volume root, with
+/// a leading `\\` and no drive letter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_name_info_path(drive: char, buf: &[u8]) -> Option<PathBuf> {
+    let len = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    let bytes = buf.get(4..4usize.checked_add(len)?)?;
+    if len == 0 || len % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_ne_bytes([b[0], b[1]])).collect();
+    let name = String::from_utf16(&units).ok()?;
+    name.starts_with('\\').then(|| PathBuf::from(format!("{drive}:{name}")))
+}
+
+/// The drive letter of a stored path, as rekordbox takes it: the text before
+/// the first `:` (`0x141938624`), which must be one ASCII letter.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_drive_of(old: &str) -> Option<char> {
+    let (drive, _) = old.split_once(':')?;
+    let mut chars = drive.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    chars.next().is_none().then(|| letter.to_ascii_uppercase())
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "OpenFileById and GetFileInformationByHandleEx are only reachable through windows-sys; the handles are owned by Files and the buffer is sized for the call"
+)]
+mod volfs {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdType, FileNameInfo, GetFileInformationByHandleEx, OpenFileById, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ID_DESCRIPTOR, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    /// `FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA | SYNCHRONIZE | READ_CONTROL`,
+    /// the access 0x120089 rekordbox asks for.
+    const ACCESS: u32 = 0x0012_0089;
+
+    /// [OBS rekordbox 7.2.14 Windows, static] nothing for id 0; opens the
+    /// drive of the old path (`CreateFileW`, `OPEN_EXISTING`,
+    /// `FILE_FLAG_BACKUP_SEMANTICS`), `OpenFileById` with the id as a
+    /// `FileIdType` descriptor, then `FileNameInfo` into a 1024-byte buffer.
+    /// [ASSUME] the drive is opened as `\\.\X:`, the form a volume handle
+    /// needs; rekordbox's own string is built as the letter and `:`.
+    pub(super) fn path_of(old: &Path, file_id: u64) -> Option<PathBuf> {
+        if file_id == 0 {
+            return None;
+        }
+        let drive = super::windows_drive_of(&old.to_string_lossy())?;
+        // perf-ok: one volume open and one open by id per missing track, under `blocking`.
+        let volume = std::fs::OpenOptions::new()
+            .access_mode(ACCESS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(format!(r"\\.\{drive}:"))
+            .ok()?;
+        // SAFETY: an all-zero descriptor is valid; the fields set below are
+        // the ones `FileIdType` reads.
+        let mut descriptor: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        descriptor.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
+        descriptor.Type = FileIdType;
+        descriptor.Anonymous.FileId = i64::from_ne_bytes(file_id.to_ne_bytes());
+        // SAFETY: `volume` owns a valid handle and `descriptor` is a
+        // properly filled structure, both alive for the call.
+        let handle = unsafe {
+            OpenFileById(
+                volume.as_raw_handle(),
+                &raw const descriptor,
+                ACCESS,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        // SAFETY: `OpenFileById` returned a handle nothing else owns.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        // u64 keeps the buffer 8-byte aligned for FILE_NAME_INFO.
+        let mut buf = [0_u64; 128];
+        // SAFETY: `file` owns a valid handle and `buf` is 1024 writable bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileNameInfo, buf.as_mut_ptr().cast(), 1024)
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `buf` is initialised and 1024 bytes long.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 1024) };
+        super::windows_name_info_path(drive, bytes)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod volfs {
     use std::path::{Path, PathBuf};
 
@@ -1032,6 +1154,66 @@ mod tests {
         // Taken alone, B is found in the earlier folder.
         let alone = super::plan(&tracks[1..], &[mine.clone(), music], &mut Walks::new(), no_id, untaken);
         assert_eq!(alone.moves, [("2".to_owned(), mine.join("B.mp3"))]);
+    }
+
+    /// A `FILE_NAME_INFO` as `GetFileInformationByHandleEx` fills it.
+    fn name_info(name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut buf = ((units.len() * 2) as u32).to_ne_bytes().to_vec();
+        for unit in units {
+            buf.extend_from_slice(&unit.to_ne_bytes());
+        }
+        // The call's buffer is larger than the name.
+        buf.resize(1024, 0);
+        buf
+    }
+
+    #[test]
+    fn a_windows_file_name_info_becomes_a_path_on_the_stored_drive() {
+        let buf = name_info(r"\Music\New\Renamed.mp3");
+        assert_eq!(windows_name_info_path('D', &buf), Some(PathBuf::from(r"D:\Music\New\Renamed.mp3")));
+        let buf = name_info("\\Müsik\\Ünï ✓.flac");
+        assert_eq!(windows_name_info_path('c', &buf), Some(PathBuf::from("c:\\Müsik\\Ünï ✓.flac")));
+    }
+
+    #[test]
+    fn a_windows_file_name_info_that_cannot_be_read_gives_nothing() {
+        assert_eq!(windows_name_info_path('D', &[]), None);
+        assert_eq!(windows_name_info_path('D', &[1, 0]), None);
+        // Zero length, odd length, a length past the buffer, no leading `\`.
+        assert_eq!(windows_name_info_path('D', &0_u32.to_ne_bytes()), None);
+        let mut odd = 3_u32.to_ne_bytes().to_vec();
+        odd.extend_from_slice(&[b'\\', 0, b'a']);
+        assert_eq!(windows_name_info_path('D', &odd), None);
+        let mut long = name_info(r"\a.mp3");
+        long.truncate(8);
+        assert_eq!(windows_name_info_path('D', &long), None);
+        assert_eq!(windows_name_info_path('D', &name_info("a.mp3")), None);
+        // An unpaired surrogate is not a name.
+        let mut bad = 2_u32.to_ne_bytes().to_vec();
+        bad.extend_from_slice(&0xD800_u16.to_ne_bytes());
+        assert_eq!(windows_name_info_path('D', &bad), None);
+    }
+
+    #[test]
+    fn the_volume_is_the_letter_before_the_first_colon() {
+        assert_eq!(windows_drive_of("D:/Music/a.mp3"), Some('D'));
+        assert_eq!(windows_drive_of(r"c:\Music\a:b.mp3"), Some('C'));
+        assert_eq!(windows_drive_of("/Users/me/a.mp3"), None);
+        assert_eq!(windows_drive_of("Music/a.mp3"), None);
+        assert_eq!(windows_drive_of("DD:/a.mp3"), None);
+        assert_eq!(windows_drive_of(":/a.mp3"), None);
+        assert_eq!(windows_drive_of("1:/a.mp3"), None);
+    }
+
+    #[test]
+    fn an_id_answer_in_a_trash_or_recycle_bin_is_refused() {
+        assert!(refused_by_id("/.vol/16777234/42"));
+        assert!(refused_by_id("/Users/me/.Trash/a.mp3"));
+        assert!(refused_by_id(r"D:\$Recycle.Bin\S-1-5-21\$R1A2B3.mp3"));
+        assert!(refused_by_id("D:/$RECYCLE.BIN/S-1-5-21/a.mp3"));
+        assert!(!refused_by_id(r"D:\Music\Recycle Bin mixes\a.mp3"));
+        assert!(!refused_by_id("/Users/me/Music/a.mp3"));
     }
 
     #[test]

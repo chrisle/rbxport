@@ -118,15 +118,15 @@ describe("a Performance preset's keys on this app's decks (#412)", () => {
       }
     }
     expect(answered.performance1?.sort()).toEqual([
-      "3006", "3007", "3008", "3009", "300a", "300b", "300c", "3012", "3013", "3014", "3015", "3018", "3019",
+      "3000", "3001", "3002", "3006", "3007", "3008", "3009", "300a", "300b", "300c", "3012", "3013", "3014", "3015", "3018", "3019", "301a", "301b",
       "301e", "301f", "3020", "3021", "3022", "3023", "3024", "3039", "303a", "303b", "3043", "3044", "3045",
-      "304b", "304d", "304f", "3050", "3054", "3055", "3106", "3107", "3108", "3109", "310a", "310b", "310c", "3112", "3113", "3114", "3115", "3118", "3119", "311e",
+      "304b", "304d", "304f", "3050", "3054", "3055", "3057", "3106", "3107", "3108", "3109", "310a", "310b", "310c", "3112", "3113", "3114", "3115", "3118", "3119", "311e",
       "311f", "3120", "3121", "3122", "3123", "3124", "3139", "313a", "313b", "3143", "3144", "3145", "314b",
-      "314d", "314f", "3150", "3154", "3155", "500a", "7003", "b129", "b12a", "b139",
+      "314d", "314f", "3150", "3154", "3155", "3157", "500a", "7003", "b129", "b12a", "b139",
     ]);
     expect(answered.performance2?.sort()).toEqual([
-      "3006", "3007", "300a", "300b", "300c", "3012", "3013", "301e", "301f", "3020", "3021", "3022", "3023",
-      "304d", "304f", "3050", "3054", "3055", "307f", "308b", "3106", "3107", "310a", "310b", "310c", "3112", "3113", "311e",
+      "3000", "3001", "3006", "3007", "300a", "300b", "300c", "3012", "3013", "301a", "301b", "301e", "301f", "3020", "3021", "3022", "3023",
+      "304d", "304f", "3050", "3054", "3055", "307f", "308b", "30ac", "30ad", "3106", "3107", "310a", "310b", "310c", "3112", "3113", "311e",
       "311f", "3120", "3121", "3122", "3123", "314d", "314f", "3150", "3154", "3155", "317f", "318b", "400d", "7003", "b12d", "b12e", "b139",
     ]);
     // Performance 1 reclaims command + O, 7, 8, 9 and 0 for Deck 2.
@@ -258,10 +258,10 @@ describe("the Keyboard pane under a preset (#412)", () => {
     expect(row("performance1")).toMatchObject({
       label: "Return to the beginning of the track",
       key: "shift + A",
-      built: false,
-      bindingId: null,
+      built: true,
+      bindingId: "returnToStart",
     });
-    expect(row("performance2")).toMatchObject({ key: null, built: false });
+    expect(row("performance2")).toMatchObject({ key: null, built: true });
     expect(row("export")).toBeUndefined();
     expect(row("none")).toBeUndefined();
     expect(rowsFor("Player A", false, {}, "performance1").find(({ id }) => id === "30a7"))
@@ -363,7 +363,7 @@ describe("the Keyboard pane under a preset (#412)", () => {
     expect(rows("Player A", "performance1").find((r) => r.label === "Time Mode")).toMatchObject({ key: null, built: false });
     expect(rows("Player A", "export").find((r) => r.label === "Time Mode")).toMatchObject({ key: "T", built: false });
     // Next Track is not built here either, but shows Performance 1's key.
-    expect(rows("Player A", "performance1").find((r) => r.label === "Next Track")).toMatchObject({ key: "option + A", built: false });
+    expect(rows("Player A", "performance1").find((r) => r.label === "Next Track")).toMatchObject({ key: "option + A", built: true });
     // Set Hot Cue D is rekordbox's row, in its place after C.
     const labels = rows("Player A", "performance1").map((r) => r.label);
     expect(labels.indexOf("Set Hot Cue D")).toBe(labels.indexOf("Set Hot Cue C") + 1);

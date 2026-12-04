@@ -148,6 +148,15 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
 
 - Delete and backspace in a track list run the same removal the list's
   context menu runs (`deleteKeyAction` in `src/lib/contextMenus.ts`).
+  With the primary modifier held (Command on macOS) the playlist, history
+  and Tag List removals skip their confirmation, as rekordbox's alert
+  promises: "Press Command + Delete to remove immediately" (#1054). The
+  confirmation's second line says so. Remove from Collection still asks,
+  because it is permanent. A key bound to something else in the Keyboard
+  pane wins first. [OBS] static analysis of the missing-file list's
+  `deleteKeyPressed` (`alphatheta-docs/platform/rekordbox-auto-relocate.md`).
+  [UNKNOWN] whether the main list's handler skips the prompt on Command,
+  and the Windows/Linux modifier ([ASSUME] Ctrl).
 - Releasing Cue's key, or the window losing focus, lets go of a held CUE
   (`dropCue`), as releasing the CUE button does.
 - The menu accelerator rows (`menu.*` in `BINDINGS`) are the native menu's
@@ -196,3 +205,81 @@ database ID, so another same-name creation cannot receive the selection.
 Later navigation, input, library replacement or closing the secondary browser
 retires that pending selection. Creation does not force keyboard focus or
 start renaming. Existing generation-only creation callers remain supported.
+
+## Keyboard audit (#412)
+
+[OBS static] rekordbox 7.2.19 (macOS arm64) Export (Preset) and the two
+Performance presets, against `BINDINGS` in `src/lib/shortcuts.ts`.
+`src/lib/exportAudit.test.ts` recomputes the Export numbers and checks that
+every command below is listed. [UNKNOWN] Windows native key capture and stock
+rekordbox's own pane: no Windows binary or rekordbox install was read, and
+Windows keys are the macOS keys with `command` as ctrl and `option` as alt
+[ASSUME]. Physical key events on Windows stay a native acceptance gate.
+
+**Export tree** (rekordbox's 10 groups, 206 rows): 110 are built on
+rekordbox's own default chord; 68 are built and unbound, as rekordbox binds
+no key to them by default; two are built unbound here on a different chord
+because Command/Ctrl+cursor down/up already navigate the browser; 26 rows are
+not built, listed here as the follow-up set. Each is a command whose
+underlying feature RBXport lacks, or an action it has not yet exposed;
+RBXport shows none of them as a working shortcut.
+
+This slice binds `301a`/`301b` to Player A's existing list skip controls,
+`3057`/`3157` to seek to the start, `30ac`/`30ad` and `31ac`/`31ad` to the
+editable GRID halve/double controls, and `3000`/`3001`/`3002` to the shared
+waveform zoom controls. They retain the Performance preset keys and per-key
+overrides. Their Export defaults remain unbound except that `301a`/`301b`
+would use Command/Ctrl+cursor down/up, which already runs Cursor to Bottom/Top;
+the conflict is recorded as two different-chord rows. Player B has no list
+continuation callback, so `311a`/`311b` remain unavailable.
+
+| Group | Not built (rekordbox command id) |
+| --- | --- |
+| Browse | `7000` Search for tracks in Collections, `7005` Search playlists/folders, `7001` Preview Play/Stop, `7002` Preview Skip |
+| Player A / B | `301d`/`311d` Time Mode, `303c` Loop/Cue, `3046` Expand and `3047` Shrink beat intervals, the 1/64 to 1/2 and 64 beat loops (`u1/64`, `u1/32`, `u1/16`, `u1/8`, `u1/4`, `u1/2`, `u64`: rows with no key and no rekordbox id in the capture) |
+| General | `1001` Quit rekordbox (the app's own Quit item takes the key) |
+| Track | `b137` Undo track load (Command+Z is the History menu's Undo), `b138` Display in bold |
+
+**Performance presets** (191 rows): the commands below have no binding here,
+so the Performance panes list them without a working key. They are the
+follow-up set for tickets that need a feature RBXport lacks (stems and
+sampler, sequencer, recording, tempo-range and slicer modes, Split Screen,
+Tag List switch, deck zoom) or an action not yet exposed on an existing
+control. Tickets for them are to be filed by the maintainer with `[OBS]`
+evidence; this change files none.
+
+| Group | Not built (rekordbox command id) |
+| --- | --- |
+| Deck 1 | `304c` Beat Sync Master, `305a` `305b` `305d` `305e` tempo steps, `3060` Reverse, `3061` Slip Reverse, `30a5` Auto Beat Loop, `300f` `3010` `3011` 1/8, 1/4, 1/2 beat loops, `30a7` Metronome Volume, `3046` `3047` beat intervals, `30af` Show GRID Panel, `30b2` `30b3` `30b4` `30b5` tempo range modes |
+| Deck 2 | the same commands at `31xx` (`314c` `315a` `315b` `315d` `315e` `3160` `3161` `311a` `311b` `31a5` `310f` `3110` `3111` `31a7` `3146` `3147` `31af` `31b2` `31b3` `31b4` `31b5`) |
+| General | `7000`, `7005` |
+| View | `b04d` Toggle the layout, `b05a` Hide Title, Artist, and Artwork on Decks |
+| Browse | `b12f` `b130` `b133` `b134` Instant Doubles, `b137`, `b11b` Switch to Tag List, `b04c` Show Split Screen, `b138` |
+| Sampler | Playback slots `f000` `f001` `f002` `f003` `f004` `f005` `f008` `f009` `f00a` `f00b`; Pause slots `f010` `f011` `f012` `f013` `f014` `f015` `f018` `f019` `f01a` `f01b`; `f03d` Playback Sequence, `f03f` Previous Sequence, `f040` Next Sequence |
+| Recordings | `d0f0` Start/Pause REC |
+| File | `1001` Exit |
+
+**Menu shortcuts and presets.** The native menu releases an accelerator when
+the selected preset or a saved action override uses its chord, and restores it
+when that action moves away. This includes Performance 1's Import and four
+layout keys (Command/Ctrl+O, 7, 8, 9, 0) from #952; Import Folder's
+Command/Ctrl+Shift+O also yields to an explicit action override. Menu clicks
+remain available. Edit-history and OS text shortcuts stay with the native menu.
+Performance 2 and None keep the menu keys unless an override claims one.
+[UNKNOWN] whether stock
+rekordbox's None preset also clears its own menu accelerators; RBXport keeps
+the menu's, so the app's menus stay reachable by key.
+
+## Follow-up ticket drafts (#412)
+
+These are drafts for the maintainer; no ticket was filed. Each needs its own
+feature scope and observed default before a working shortcut can be claimed.
+Windows native key capture remains [UNKNOWN].
+
+| Draft | Commands and required feature |
+| --- | --- |
+| Library search and preview | `7000` collection search, `7005` playlist search, `7001`/`7002` preview transport; define matching UI and focus behavior. |
+| Deck transport and loops | `300f`/`3010`/`3011` and `310f`/`3110`/`3111` fractional beat loops, `30a5`/`31a5` auto beat loop, `304c`/`314c` Beat Sync Master, `3060`/`3160` Reverse and `3061`/`3161` Slip Reverse; implement the underlying controls first. |
+| Deck views | `303c` Loop/Cue, `3046`/`3047` and `3146`/`3147` beat intervals, `b04c` Split Screen, `b11b` Tag List, and `311a`/`311b` Player B list continuation; establish the actual view or list behavior first. |
+| Mixer and recording | `30a7`/`31a7` metronome volume, `f000` sampler playback family, `f010` sampler pause family, `d0f0` recording transport; add the absent feature before mapping keys. |
+| Remaining preset-only actions | `b04d`, `b05a`, `b12f`, `b130`, `b133`, `b134`, `b137`, `b138`, `30b2`–`30b5`, `31b2`–`31b5`, `f03d`, `f03f`, `f040`, and `1001`; investigate each feature and platform behavior before implementation. |

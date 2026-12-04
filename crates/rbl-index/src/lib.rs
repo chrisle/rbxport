@@ -483,6 +483,17 @@ pub const ATTRIBUTE_FOLDER: u8 = 1;
 /// `Attribute` of an intelligent playlist.
 pub const ATTRIBUTE_SMART: u8 = 4;
 
+/// `djmdContent.Analysed` bit 0x80: rekordbox's Analysis Lock.
+pub const ANALYSIS_LOCK: u8 = 0x80;
+
+/// What `Library::analysed` stores for a raw `djmdContent.Analysed`: 1 when
+/// it is non-zero (the lock alone counts as analysed, as it always has), plus
+/// the lock bit. The other bits, which are not all understood, are dropped.
+#[must_use]
+pub fn analysed_byte(raw: i64) -> u8 {
+    u8::from(raw != 0) | if raw & i64::from(ANALYSIS_LOCK) != 0 { ANALYSIS_LOCK } else { 0 }
+}
+
 impl Library {
     /// Rewrites every audio path in place.
     ///
@@ -813,6 +824,19 @@ impl Library {
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// The Analysis Lock: bit 0x80 of `djmdContent.Analysed`, which
+    /// `analysed` keeps beside the 0/1 analysed mark (see [`analysed_byte`]).
+    #[must_use]
+    pub fn analysis_locked(&self, index: usize) -> bool {
+        self.analysed.get(index).is_some_and(|&byte| byte & ANALYSIS_LOCK != 0)
+    }
+
+    /// The row's analysed mark alone, 0 or 1, without the lock bit.
+    #[must_use]
+    pub fn analysed_mark(&self, index: usize) -> u8 {
+        self.analysed.get(index).copied().unwrap_or(0) & 1
     }
 
     /// Collection rows rekordbox has not analysed, in library order from row

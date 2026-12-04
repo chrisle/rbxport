@@ -36,7 +36,7 @@ import {
 import { hasLooseId } from "@/lib/explorer";
 import { previewFromClick, WaveformPreview } from "./WaveformPreview";
 import styles from "./TrackTable.module.css";
-import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
+import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, GridLockIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
 import { Artwork } from "@/components/Artwork";
 import { RatingStar } from "@/components/RatingStar";
 import { RecordIcon } from "@/components/icons";
@@ -44,7 +44,7 @@ import { EXTRA_COLUMNS, FIXED_WIDTH, reorderTarget, type ColumnKey, type ColumnS
 import { colorDot, colorNameOf, STOCK_COLOR_NAMES, useColorNames } from "@/store/useColorNames";
 import { COLOR_CHOICES } from "@/views/info/fields";
 import { useTranslation } from "@/i18n";
-import { browseListVars, browseScale, formatKey } from "@/lib/preferences";
+import { browseListVars, browseRowScale, formatKey } from "@/lib/preferences";
 import { trafficLightLit, type TrafficLightReach } from "@/lib/camelot";
 import { TickIcon } from "@/components/icons";
 import type { ArtworkMode, TrafficLightSource } from "@/lib/session";
@@ -71,7 +71,8 @@ const LIST_COMMANDS: ReadonlySet<Action> = new Set<Action>([
  * A removal the list asks for: resolves true once the tracks are gone, false
  * when the person declined or the write was refused.
  */
-type RemoveTracks = (ids: readonly string[]) => Promise<boolean>;
+/** `immediate`: the shortcut's modifier was held, so the list removes without asking (#1054). */
+type RemoveTracks = (ids: readonly string[], immediate?: boolean) => Promise<boolean>;
 /** One frozen empty list, so a row without cues does not re-render for a new one. */
 const NO_CUES: RowDto["hotCues"] = [];
 /** macOS, where a Control-click is the context menu's press, not a toggle. */
@@ -112,6 +113,9 @@ function totalWidthOf(columns: readonly ColumnSpec[]): number {
 function headingsOf(head: HTMLElement): Element[] {
   return [...head.children].filter((cell) => cell.getAttribute("role") === "columnheader");
 }
+
+/** How long a finished native drag still waits for its DOM drop. */
+const NATIVE_DROP_GRACE_MS = 2000;
 
 /** A cell's text. `colorNames` are the library's, 1 to 8 (`useColorNames`). */
 export function cellText(row: RowDto, key: Column["key"], colorNames: readonly string[] = STOCK_COLOR_NAMES): string {
@@ -632,6 +636,15 @@ const TrackRow = memo(function TrackRow({
             <div key={col.key} className={styles.attr} data-col={col.key} role="gridcell">
               {row.analysed ? (
                 <span className={styles.analysed} title={tooltips ? "Analyzed" : undefined} />
+              ) : null}
+              {row.analysisLocked === true ? (
+                // rekordbox shows a lock in the status column for a track set
+                // to Analysis Lock [Manual 7.2.18, p.94, p.158]; its artwork
+                // and exact column are [UNKNOWN].
+                <span className={styles.analysisLock} role="img" aria-label={t("Analysis Lock")}
+                  title={tooltips ? t("Analysis Lock") : undefined}>
+                  <GridLockIcon />
+                </span>
               ) : null}
               {row.missing === true ? (
                 // rekordbox's orange [!], where CUE would be: no missing row
@@ -1155,13 +1168,19 @@ export const TrackTable = memo(function TrackTable({
   players = 0, onLoadTrack, onSelectedRow, filterOpen = false, onToggleFilter, filterBar,
   trafficLight, onTrafficLight, trafficKey = null, artworkMode = "partial", onArtworkMode,
 }: TrackTableProps) {
-  // Browse › FontSize and Line Space scale the measured tokens; the
-  // virtualizer has to be told the same height the CSS draws. The whole
-  // artwork doubles it.
+  // Browse › FontSize and Line Space both scale the measured token: a
+  // Windows rig capture of rekordbox 7.2.14 (issue #575) moved each slider
+  // independently and found the row pitch grows with FontSize alone (not
+  // just Line Space) — e.g. 15px at both sliders' small stop vs 43px at
+  // FontSize's large stop with Line Space unchanged, a bigger swing than
+  // Line Space's own small-to-large range (15px to 22px). The whole-artwork
+  // row stayed exactly double the normal row at every stop tried, so only
+  // the base multiplier changes here; rowHeightForArtworkMode still doubles
+  // it. The virtualizer has to be told the same height the CSS draws.
   const preferences = usePreferences();
   const translate = useTranslation();
   const rowH = rowHeightForArtworkMode(
-    Math.round(ROW_H * browseScale(preferences.view.browseLineSpace)),
+    Math.round(ROW_H * browseRowScale(preferences.view.browseFontSize, preferences.view.browseLineSpace)),
     artworkMode,
   );
   const columns = useMemo(
@@ -1815,8 +1834,20 @@ export const TrackTable = memo(function TrackTable({
 
   const nativeDrag = useRef(false);
   const dragGeneration = useRef(0);
+  // The generation whose native drag AppKit has finished and which is waiting
+  // out its grace for the DOM drop; `dragend` on the source row must not end it.
+  const graceGeneration = useRef<number | null>(null);
+  const dropGrace = useRef<(() => void) | null>(null);
+  const clearGrace = useEventCallback(() => {
+    graceGeneration.current = null;
+    const stop = dropGrace.current;
+    dropGrace.current = null;
+    stop?.();
+  });
+  useEffect(() => clearGrace, [clearGrace]);
   const finishDraggingTracks = useEventCallback(() => {
     autoscroll.stop();
+    clearGrace();
     carrying.current = null;
     nativeDrag.current = false;
     setDropAt(null);
@@ -1862,17 +1893,38 @@ export const TrackTable = memo(function TrackTable({
       nativeDrag.current = true;
       void dragTracksToDesktop(carrying.current)
         .catch((error: unknown) => onDragError?.(error instanceof Error ? error.message : String(error)))
-        // AppKit can finish before WKWebView dispatches its DOM drop. Keep
-        // the track payload through that dispatch, including on cancellation.
-        .finally(() => { window.setTimeout(() => {
-          if (dragGeneration.current === generation) finishDraggingTracks();
-        }, 100); });
+        // AppKit can finish before WKWebView dispatches its DOM drop, by more
+        // than any fixed delay when the page is busy. Keep the payload until
+        // that drop is seen (the window listener above ends it), the next
+        // press or key shows the gesture is over, or a drop that never comes
+        // (Finder, cancellation) has had its grace.
+        .finally(() => {
+          if (dragGeneration.current !== generation) return;
+          nativeDrag.current = false;
+          clearGrace();
+          graceGeneration.current = generation;
+          const stop = () => {
+            window.clearTimeout(timer);
+            window.removeEventListener("pointerdown", end, true);
+            window.removeEventListener("keydown", end, true);
+          };
+          const end = () => {
+            if (dropGrace.current === stop) { dropGrace.current = null; graceGeneration.current = null; }
+            stop();
+            if (dragGeneration.current === generation && !nativeDrag.current) finishDraggingTracks();
+          };
+          dropGrace.current = stop;
+          const timer = window.setTimeout(end, NATIVE_DROP_GRACE_MS);
+          window.addEventListener("pointerdown", end, true);
+          window.addEventListener("keydown", end, true);
+        });
       return true;
     },
   );
 
   const endDraggingTracks = useEventCallback(() => {
-    if (!nativeDrag.current) finishDraggingTracks();
+    if (nativeDrag.current || graceGeneration.current === dragGeneration.current) return;
+    finishDraggingTracks();
   });
 
   const isBelowTracks = (target: EventTarget, y: number) =>
@@ -2194,8 +2246,12 @@ export const TrackTable = memo(function TrackTable({
     }[action];
     if (remove === undefined) return;
     const ids = [...selection.ids];
+    // rekordbox's alert says "Press Command + Delete to remove immediately"
+    // (#1054). The Collection keeps asking: its removal is permanent. The
+    // Windows modifier is Ctrl [ASSUME].
+    const immediate = action !== "removeFromCollection" && (platform.mac ? event.metaKey : event.ctrlKey);
     removing.current = true;
-    void remove(ids)
+    void remove(ids, immediate)
       .then((removed) => {
         // The removed rows are gone; a second press must not name them again.
         if (!removed) return;

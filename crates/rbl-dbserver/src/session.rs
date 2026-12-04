@@ -461,7 +461,19 @@ impl LinkSession {
         reply: u16,
         tail: Option<u32>,
     ) -> Vec<Message> {
-        Self::blob(message, reply, self.catalog.analysis(track, what), tail)
+        let blob = self.catalog.analysis(track, what);
+        // A refusal is answered with `0x32` and looks like success in the
+        // log; name it so a player that restarts its load (#747) can be
+        // matched to the analysis it was denied.
+        if blob.as_ref().is_none_or(Vec::is_empty) {
+            tracing::debug!(
+                kind = format_args!("{:#06x}", message.kind),
+                track,
+                ?what,
+                "analysis unavailable; refused with 0x32"
+            );
+        }
+        Self::blob(message, reply, blob, tail)
     }
 
     /// A track's extended cue list (`4e02`), echoing the request kind: the

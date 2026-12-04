@@ -317,8 +317,9 @@ pub fn load_with_cue_reader(
         lib.release_date.push(&text_or_default(r, 16)?);
         lib.comment.push(&text_or_default(r, 17)?);
         // `Analysed` is a bitfield whose values are not yet all understood
-        // (105/104/16/17/1 observed); non-zero means rekordbox analysed it.
-        lib.analysed.push(u8::from(num(r, 18)? != 0));
+        // (105/104/16/17/1 observed); non-zero means rekordbox analysed it,
+        // and bit 0x80 is the Analysis Lock.
+        lib.analysed.push(crate::analysed_byte(num(r, 18)?));
         lib.bitrate.push(clamp_u32(num(r, 20)?));
         lib.sample_rate.push(clamp_u32(num(r, 21)?));
         lib.file_size.push(u64::try_from(num(r, 22)?).unwrap_or(0));
@@ -592,7 +593,7 @@ pub fn reload_histories(db: &Db, library: &Library) -> rusqlite::Result<Playlist
 /// paths, and all unaffected sort/search indexes stay in place.
 pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqlite::Result<()> {
     let mut statement = db.connection().prepare_cached(
-        "SELECT Rating, ColorID, DJPlayCount, Commnt FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+        "SELECT Rating, ColorID, DJPlayCount, Commnt, Analysed FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
     )?;
     let mut updates = Vec::with_capacity(ids.len());
     for id in ids {
@@ -605,6 +606,7 @@ pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqli
                 clamp_u8(num(r, 1)?, u8::MAX),
                 clamp_u16(num(r, 2)?),
                 text_or_default(r, 3)?,
+                crate::analysed_byte(num(r, 4)?),
             ))
         })?;
         updates.push((row, fields));
@@ -613,7 +615,8 @@ pub fn reload_metadata(db: &Db, library: &mut Library, ids: &[String]) -> rusqli
     let mut color_changed = false;
     let mut play_count_changed = false;
     let mut comments = HashMap::new();
-    for (row, (rating, color, plays, comment)) in updates {
+    for (row, (rating, color, plays, comment, analysed)) in updates {
+        library.analysed[row] = analysed;
         rating_changed |= library.rating[row] != rating;
         color_changed |= library.color[row] != color;
         play_count_changed |= library.play_count[row] != plays;

@@ -319,7 +319,7 @@ fn a_history_failure_after_the_ratings_were_written_puts_them_back() {
     fixture.device_edits();
     let before = fixture.ratings();
     let editor = GridEditor::at(fixture.state.backup_dir());
-    let result = crate::usb_import::import_with_volume_probe(&fixture.state, &editor, &fixture.usb, false, true, false, true, crate::usb_import::MAX_IMPORT_STAGE_BYTES, flickering);
+    let result = crate::usb_import::import_with_volume_probe(&fixture.state, &editor, &fixture.usb, false, true, false, true, flickering);
     assert!(result.is_err());
     assert!(CALLS.load(Ordering::SeqCst) > 0, "the failure came from the history step");
     // Putting the stars back is itself a write, so only the stars match.
@@ -347,7 +347,7 @@ impl Fixture {
     fn fail_after_writing(&self, settings: bool) -> crate::AppError {
         PROBES.with(|probes| probes.set(0));
         let editor = GridEditor::at(self.state.backup_dir());
-        let result = crate::usb_import::import_with_volume_probe(&self.state, &editor, &self.usb, false, true, settings, true, crate::usb_import::MAX_IMPORT_STAGE_BYTES, flickering);
+        let result = crate::usb_import::import_with_volume_probe(&self.state, &editor, &self.usb, false, true, settings, true, flickering);
         assert!(PROBES.with(std::cell::Cell::get) > 0, "the failure came from the history step");
         result.unwrap_err()
     }

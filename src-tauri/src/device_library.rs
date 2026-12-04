@@ -2145,6 +2145,7 @@ fn row_dto(row: &DeviceRow) -> RowDto {
         duration_sec: row.duration_sec,
         rating: row.rating,
         analysed: u8::from(row.analysed),
+        analysis_locked: false,
         date_added: row.date_added.clone(),
         release_date: String::new(),
         date_labels: std::collections::BTreeMap::new(),
@@ -4799,15 +4800,22 @@ mod tests {
             let mut track = rbl_export::SourceTrack { id, source_path: path, title: format!("Track {id}"), ..Default::default() };
             analysed_on_the_stick(0, &mut track);
             track.cues.as_mut().unwrap()[1].color_id = 3;
-            let (_, bytes) = track.analysis.iter_mut().find(|(extension, _)| extension == "EXT").unwrap();
-            let mut rich = rbl_anlz::parse(bytes).unwrap();
-            rich.sections.push(rbl_anlz::Section::new(b"JUNK", Vec::new(), vec![0; 4 * 1024 * 1024]));
-            *bytes = rich.to_bytes();
             track
         }).collect();
         let playlists = [rbl_export::SourcePlaylist { id: 10, name: "Unique then repeat".into(),
             track_indices: [(0..17).collect::<Vec<_>>(), vec![0]].concat(), ..Default::default() }];
         rbl_export::export(stick.path(), &tracks, &playlists).unwrap();
+        // Only cue sections count against the view budget, so give every
+        // companion a 4 MiB legacy cue list (ignored beside PCO2) after export.
+        let mut padded = 0;
+        for relative in files_under(stick.path()).into_iter().filter(|file| file.ends_with(".EXT")) {
+            let path = stick.path().join(relative);
+            let mut rich = rbl_anlz::parse(&std::fs::read(&path).unwrap()).unwrap();
+            rich.sections.push(rbl_anlz::Section::new(b"PCOB", Vec::new(), vec![0; 4 * 1024 * 1024]));
+            std::fs::write(&path, rich.to_bytes()).unwrap();
+            padded += 1;
+        }
+        assert_eq!(padded, 17);
         let app = tauri::test::mock_app();
         app.manage(Arc::new(AppState::with_backups(source.path().join("backups"))));
         let state = app.state::<Arc<AppState>>();

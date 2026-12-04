@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { formatBugReportAttachment, readReceipt, submitBugReport } from "./bugReport";
+import { MAX_ATTACHMENT_BYTES, formatBugReportAttachment, readReceipt, submitBugReport } from "./bugReport";
 
 describe("formatBugReportAttachment", () => {
   it("includes the current email and every supplied preference before the diagnostic log", () => {
@@ -19,6 +19,24 @@ describe("formatBugReportAttachment", () => {
     expect(details).toBeDefined();
     expect(JSON.parse(details ?? "{}")).toEqual({ email: "dj@example.com", preferences });
     expect(attachment).toMatch(/Report details[\s\S]+System information[\s\S]+Application log/);
+  });
+
+  it("keeps a log that fits verbatim", () => {
+    const base = `System information\nrbxport 1.0.0\n\nApplication log (latest file)\n${"line\n".repeat(1000)}`;
+    expect(formatBugReportAttachment(base, "", {})).toContain(base);
+  });
+
+  it("keeps the newest log and marks the omission when the attachment would exceed the limit", () => {
+    const header = "System information\nrbxport 1.0.0\n\nApplication log (latest file)\n";
+    const log = `${"old line\n".repeat(400_000)}${"é日🎧\n".repeat(50)}newest line\n`;
+    const attachment = formatBugReportAttachment(header + log, "dj@example.com", { a: "b" });
+
+    expect(new TextEncoder().encode(attachment).length).toBeLessThanOrEqual(MAX_ATTACHMENT_BYTES);
+    expect(attachment).toMatch(/^Report details\n[\s\S]+\n\nSystem information/);
+    expect(attachment).toContain("dj@example.com");
+    expect(attachment).toMatch(/\[\.\.\. [\d,]+ bytes of older log omitted/);
+    expect(attachment.endsWith("newest line\n")).toBe(true);
+    expect(attachment).not.toContain("\uFFFD");
   });
 
   it("records that an optional email was not supplied", () => {

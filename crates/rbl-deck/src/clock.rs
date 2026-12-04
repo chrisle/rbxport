@@ -70,6 +70,32 @@ pub struct DeckClock {
     active_enabled: AtomicBool,
     active_fired: AtomicBool,
     auto_looping: AtomicBool,
+    /// Output frames the callback had to leave silent (or fade down) in
+    /// mid-playback because the decoder had not delivered; see `DeckGaps`.
+    starved_frames: AtomicU64,
+    /// Callbacks that contained at least one such frame.
+    starved_callbacks: AtomicU64,
+    /// The same, for the stretch between a seek landing and its first audio.
+    seek_gap_frames: AtomicU64,
+    seek_gap_callbacks: AtomicU64,
+}
+
+/// Silence the callback produced because audio was not ready, counted apart
+/// for steady playback and for the moments after a seek. Diagnostic only: it
+/// is written by the audio callback with relaxed atomics and changes nothing
+/// it renders.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeckGaps {
+    /// Frames left silent while playing steadily and not seeking: a decode or
+    /// I/O stall, or a ring the decoder failed to keep full.
+    pub starved_frames: u64,
+    /// Callbacks that contained such a gap.
+    pub starved_callbacks: u64,
+    /// Frames left silent between a seek's new generation being adopted and
+    /// its first audio arriving, i.e. the decoder's seek-to-audio latency.
+    pub seek_gap_frames: u64,
+    /// Callbacks that contained such a gap.
+    pub seek_gap_callbacks: u64,
 }
 
 /// A deck's state at one instant, for the tick the interface extrapolates from.
@@ -104,6 +130,27 @@ pub struct DeckSnapshot {
 }
 
 impl DeckClock {
+    /// Adds one callback's gap frames. Callback side; relaxed and lock-free.
+    pub fn add_gaps(&self, starved: u64, seek_gap: u64) {
+        if starved > 0 {
+            self.starved_frames.fetch_add(starved, Ordering::Relaxed);
+            self.starved_callbacks.fetch_add(1, Ordering::Relaxed);
+        }
+        if seek_gap > 0 {
+            self.seek_gap_frames.fetch_add(seek_gap, Ordering::Relaxed);
+            self.seek_gap_callbacks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn gaps(&self) -> DeckGaps {
+        DeckGaps {
+            starved_frames: self.starved_frames.load(Ordering::Relaxed),
+            starved_callbacks: self.starved_callbacks.load(Ordering::Relaxed),
+            seek_gap_frames: self.seek_gap_frames.load(Ordering::Relaxed),
+            seek_gap_callbacks: self.seek_gap_callbacks.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn snapshot(&self) -> DeckSnapshot {
         DeckSnapshot {
             position_frames: self.position.load(Ordering::Relaxed),

@@ -156,9 +156,9 @@ fn classify(bytes: u64, limit: u64) -> Measured {
 /// sync to report, track by track; a read that failed for want of the source
 /// (a storage error, a permission) proves nothing about the track, and the
 /// sync stops here, before it touches the stick.
-fn unreadable(error: AudioError) -> Result<Measured> {
+fn unreadable(track: &SourceTrack, error: AudioError) -> Result<Measured> {
     match error {
-        AudioError::Io(error) => Err(ExportError::AudioSourceIo(error)),
+        AudioError::Io(error) => Err(ExportError::unreadable_source(track, error)),
         AudioError::Unsupported(_) | AudioError::NoTrack => Ok(Measured::Unreadable),
     }
 }
@@ -209,7 +209,7 @@ fn measure(
     match converted {
         Ok(bytes) => Ok(classify(bytes, limit)),
         Err(ConversionError::Cancelled) => Err(ExportError::Cancelled),
-        Err(ConversionError::Source(error)) => unreadable(error),
+        Err(ConversionError::Source(error)) => unreadable(track, error),
         Err(ConversionError::Destination(error)) => {
             let written = std::fs::metadata(&measured).map_or(0, |meta| meta.len());
             if error.kind() == std::io::ErrorKind::StorageFull
@@ -278,8 +278,9 @@ pub(crate) fn refuse_oversize(
             // Windows refuses a Spotify track URI as a file name (os error
             // 123, #623). It has no audio to size; the sync reports it.
             Err(error) if crate::incremental::unavailable_spotify_audio(&track.source_path, &error) => continue,
-            // Any other failure says nothing about the track.
-            Err(error) => return Err(ExportError::AudioSourceIo(error)),
+            // Any other failure says nothing about the track, and the sync
+            // stops; the refusal names the track and the cause (#774, #834).
+            Err(error) => return Err(ExportError::unreadable_source(track, error)),
         };
         if !metadata.is_file() {
             continue;
@@ -305,7 +306,14 @@ pub(crate) fn refuse_oversize(
             // Not audio: the sync reports it, and writes nothing for it.
             Err(ExportError::AudioProbe(_)) => continue,
             // Anything else (a read that failed, a source that changed) is not
-            // an answer; a track that cannot be proved to fit stops the sync.
+            // an answer; a track that cannot be proved to fit stops the sync,
+            // and says which track and why.
+            Err(ExportError::Io(error) | ExportError::AudioSourceIo(error)) => {
+                return Err(ExportError::unreadable_source(track, error));
+            }
+            Err(ExportError::Conflict(why)) => {
+                return Err(ExportError::Conflict(format!("{}: {why}", ExportError::track_label(track))));
+            }
             Err(error) => return Err(error),
         };
         if properties.compatible {
@@ -436,13 +444,14 @@ mod tests {
         header.extend_from_slice(&data.saturating_add(36).to_le_bytes());
         header.extend_from_slice(b"WAVEfmt ");
         header.extend_from_slice(&16_u32.to_le_bytes());
-        // PCM, one channel, 22,050 frames a second, 44,100 bytes a second.
+        // 32-bit PCM (a WAV that still converts: 16/24-bit WAV is copied at
+        // any rate), one channel, 11,025 frames a second, 44,100 bytes a second.
         header.extend_from_slice(&1_u16.to_le_bytes());
         header.extend_from_slice(&1_u16.to_le_bytes());
-        header.extend_from_slice(&22_050_u32.to_le_bytes());
+        header.extend_from_slice(&11_025_u32.to_le_bytes());
         header.extend_from_slice(&44_100_u32.to_le_bytes());
-        header.extend_from_slice(&2_u16.to_le_bytes());
-        header.extend_from_slice(&16_u16.to_le_bytes());
+        header.extend_from_slice(&4_u16.to_le_bytes());
+        header.extend_from_slice(&32_u16.to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&data.to_le_bytes());
         std::fs::write(path, &header).unwrap();
@@ -638,7 +647,7 @@ mod tests {
         let stick = tempfile::tempdir().unwrap();
         let out = |data: u32| u64::from(data) * 4 + 44;
         // The two sides of the limit, each from a source of a quarter the size.
-        let (just_under, just_over) = (1_073_741_812_u32, 1_073_741_814_u32);
+        let (just_under, just_over) = (1_073_741_812_u32, 1_073_741_816_u32);
         assert!(out(just_under) <= FAT && out(just_over) > FAT);
         let under = source.path().join("under.wav");
         let over = source.path().join("over.wav");
@@ -1244,7 +1253,9 @@ mod tests {
     /// the stick, whichever way the sync makes them.
     #[test]
     fn a_container_that_understates_its_length_is_measured_before_the_stick_is_touched() {
-        for name in ["understated-xing-22k.mp3", "understated-duration-22k.m4a"] {
+        // The MP3 twin of this fixture is now copied unchanged at any rate (#217),
+        // so only the M4A still reaches the converter.
+        for name in ["understated-duration-22k.m4a"] {
             let path = fixture(name);
             let probe = rbl_audio::compatibility::inspect(&path).unwrap();
             assert!(
@@ -1414,18 +1425,23 @@ mod tests {
                     &|| false,
                 );
                 assert!(
-                    matches!(&result, Err(ExportError::Io(e) | ExportError::AudioSourceIo(e))
-                        if e.kind() == std::io::ErrorKind::PermissionDenied),
+                    matches!(&result, Err(ExportError::TrackSourceIo { title, path, source })
+                        if source.kind() == std::io::ErrorKind::PermissionDenied
+                            && title == "Long Mix" && path.ends_with("locked.m4a")),
                     "{result:?}"
                 );
                 assert!(stages.borrow().is_empty());
                 assert_eq!(tree(stick.path()), before);
                 let preview =
                     crate::plan::preview(stick.path(), &[track(path.clone())], &[], &[], &options);
-                assert!(matches!(
-                    preview,
-                    Err(ExportError::Io(_) | ExportError::AudioSourceIo(_))
-                ));
+                // The estimate and the sync stop for the same track, and say so.
+                let message = preview.as_ref().unwrap_err().to_string();
+                assert!(
+                    matches!(&preview, Err(ExportError::TrackSourceIo { title, .. }) if title == "Long Mix"),
+                    "{preview:?}"
+                );
+                assert!(message.contains("'Long Mix'") && message.contains("locked.m4a"), "{message}");
+                assert_eq!(message, result.as_ref().unwrap_err().to_string());
             }
         });
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1435,18 +1451,21 @@ mod tests {
     /// not.
     #[test]
     fn only_audio_that_is_not_audio_is_left_for_the_sync() {
+        let named = track(PathBuf::from("/music/Mix.flac"));
         assert!(matches!(
-            unreadable(AudioError::Unsupported("x".into())),
+            unreadable(&named, AudioError::Unsupported("x".into())),
             Ok(Measured::Unreadable)
         ));
         assert!(matches!(
-            unreadable(AudioError::NoTrack),
+            unreadable(&named, AudioError::NoTrack),
             Ok(Measured::Unreadable)
         ));
         let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert!(matches!(
-            unreadable(AudioError::Io(io)),
-            Err(ExportError::AudioSourceIo(_))
+            unreadable(&named, AudioError::Io(io)),
+            Err(ExportError::TrackSourceIo { ref title, ref path, ref source })
+                if title == "Long Mix" && path.contains("Mix.flac")
+                    && source.kind() == std::io::ErrorKind::PermissionDenied
         ));
     }
 
@@ -1516,10 +1535,95 @@ mod tests {
             refuse_oversize(stick.path(), &[spotify.clone()], None, None, &|| false).unwrap();
             assert!(matches!(
                 refuse_oversize(stick.path(), &[other.clone()], None, None, &|| false),
-                Err(ExportError::AudioSourceIo(error)) if error.raw_os_error() == Some(123)
+                Err(ExportError::TrackSourceIo { source: error, .. }) if error.raw_os_error() == Some(123)
             ));
             assert!(refused(&refuse_oversize(stick.path(), &[spotify, local], None, None, &|| false).unwrap_err()));
         });
+    }
+
+    /// A source the OS will not stat (neither missing nor a Spotify URI) stops a
+    /// FAT sync, and the refusal names that track, its file and the OS's
+    /// reason, not the bare error. A stick that takes any file size never
+    /// stats the source here (#774, #834).
+    #[test]
+    fn a_source_that_cannot_be_statted_is_refused_naming_the_track_and_the_cause() {
+        let source = tempfile::tempdir().unwrap();
+        let stick = tempfile::tempdir().unwrap();
+        let before = tree(stick.path());
+        let good = mix(source.path(), 1000);
+        let mut bad = track(PathBuf::from("bad\0name.mp3"));
+        bad.id = 2;
+        bad.title = "Broken Name".into();
+        on(FileSystem::Fat, || {
+            let error = refuse_oversize(stick.path(), &[good.clone(), bad.clone()], None, None, &|| false).unwrap_err();
+            assert!(
+                matches!(&error, ExportError::TrackSourceIo { title, path, source }
+                    if title == "Broken Name" && path.starts_with("bad")
+                        && source.kind() == std::io::ErrorKind::InvalidInput),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("'Broken Name'") && message.contains("bad"), "{message}");
+            assert!(message.starts_with("Could not prepare audio for export:"), "{message}");
+            // The NUL in the name is shown as a replacement, never raw.
+            assert!(!message.chars().any(char::is_control), "{message:?}");
+            // Judged ahead of recovery: the sync reports the same refusal.
+            let (result, stages, _) = sync(stick.path(), &[good.clone(), bad.clone()]);
+            assert_eq!(result.unwrap_err().to_string(), message);
+            assert!(stages.is_empty());
+        });
+        assert_eq!(tree(stick.path()), before);
+        on(FileSystem::Other("exfat".into()), || {
+            refuse_oversize(stick.path(), &[good.clone(), bad.clone()], None, None, &|| false).unwrap();
+        });
+    }
+
+    /// The same, for the failure a user can actually meet: a music folder the
+    /// account may not search.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_in_a_folder_that_denies_access_is_refused_with_its_title_path_and_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("locked");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("song.mp3");
+        sparse(&path, 1000);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = std::fs::metadata(&path).is_err();
+        let stick = tempfile::tempdir().unwrap();
+        let mut locked = track(path.clone());
+        locked.title = "Locked Song".into();
+        if denied {
+            on(FileSystem::Fat, || {
+                let error = refuse_oversize(stick.path(), &[locked.clone()], None, None, &|| false).unwrap_err();
+                assert!(
+                    matches!(&error, ExportError::TrackSourceIo { title, path: shown, source }
+                        if title == "Locked Song" && shown.ends_with("locked/song.mp3")
+                            && source.kind() == std::io::ErrorKind::PermissionDenied),
+                    "{error:?}"
+                );
+                assert!(error.to_string().contains("Permission denied"), "{error}");
+            });
+        }
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Naming a track changes the message, not what the error is: it still
+    /// reads as a source failure, never as the stick's.
+    #[test]
+    fn a_named_source_failure_keeps_its_cause_and_is_not_the_sticks_failure() {
+        let named = ExportError::unreadable_source(
+            &track(PathBuf::from("/music/a.mp3")),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(named.source_io().is_some());
+        assert!(ExportError::naming_source(ExportError::AudioSourceIo(std::io::Error::other("x")), &track(PathBuf::from("/m/b.mp3")))
+            .to_string().contains("'Long Mix' (/m/b.mp3)"));
+        assert!(matches!(
+            ExportError::naming_source(ExportError::Cancelled, &track(PathBuf::from("/m/b.mp3"))),
+            ExportError::Cancelled
+        ));
     }
 
     #[test]

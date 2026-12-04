@@ -128,6 +128,8 @@ pub(crate) enum LibraryEdit {
     },
     /// The categories, or one category's tags, put in a new order (#584).
     MyTagOrder(rbl_db::write::MyTagOrder),
+    /// One My Tag dragged within its category or into another.
+    MyTagMove(rbl_db::write::MyTagMove),
     /// One cue or loop command on one track (#504): an add, move, slot,
     /// colour, comment, Active Loop or delete, or a whole Convert Memory
     /// Cues to Hot Cues.
@@ -162,6 +164,7 @@ impl LibraryEdit {
                     && comments.iter().all(rbl_db::write::TrackEdit::is_empty)
             }
             Self::MyTagOrder(edit) => edit.is_empty(),
+            Self::MyTagMove(edit) => edit.is_empty(),
             Self::RenamePlaylist(_) | Self::MovePlaylist(_) | Self::ReplacePlaylist(_) | Self::CreatePlaylist(_) => false,
             Self::SortPlaylists(edit) => edit.is_empty(),
             Self::Cues(edit) => edit.is_empty(),
@@ -1323,7 +1326,8 @@ pub fn rows_to_dto(library: &Library, rows: &[rbl_index::Row], first_position: u
                 key: library.key_name(row).to_owned(),
                 duration_sec: library.length_sec.get(index).copied().unwrap_or(0),
                 rating: library.rating.get(index).copied().unwrap_or(0),
-                analysed: library.analysed.get(index).copied().unwrap_or(0),
+                analysed: library.analysed_mark(index),
+                analysis_locked: library.analysis_locked(index),
                 date_added: library.date_added.get(index).to_owned(),
                 release_date: library.release_date.get(index).to_owned(),
                 date_labels: std::collections::BTreeMap::new(),

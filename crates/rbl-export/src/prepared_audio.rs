@@ -204,10 +204,11 @@ pub(super) fn source_io_error(error: std::io::Error, on_destination: bool) -> Ex
 
 fn failed_source_preparation<T>(
     destination: &Path,
-    source: &Path,
+    track: &SourceTrack,
     previously_exported: bool,
     error: ExportError,
 ) -> Result<AudioPreparation<T>> {
+    let source = track.source_path.as_path();
     match error {
         ExportError::Io(error) => {
             let media_failure = super::is_usb_media_io(&error) || is_device_gone(&error);
@@ -215,12 +216,12 @@ fn failed_source_preparation<T>(
             if previously_exported || (on_destination && media_failure)
                 || error.kind() == std::io::ErrorKind::StorageFull
             {
-                return Err(source_io_error(error, on_destination));
+                return Err(ExportError::naming_source(source_io_error(error, on_destination), track));
             }
             Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}")))
         }
         ExportError::AudioProbe(error) => Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}"))),
-        error if previously_exported || matches!(error, ExportError::Cancelled) => Err(error),
+        error if previously_exported || matches!(error, ExportError::Cancelled) => Err(ExportError::naming_source(error, track)),
         error => Ok(AudioPreparation::Failed(format!("Could not read the audio: {error}"))),
     }
 }
@@ -309,7 +310,7 @@ pub(super) fn prepare(
         {
             return Ok(AudioPreparation::Missing);
         }
-        Err(error) => return Err(source_io_error(error, source_is_destination(destination, &track.source_path))),
+        Err(error) => return Err(ExportError::naming_source(source_io_error(error, source_is_destination(destination, &track.source_path)), track)),
     };
 
     // Reconciliation may carry unrelated device tracks alongside this
@@ -329,7 +330,7 @@ pub(super) fn prepare(
         Some(target) => match probe() {
             Ok(true) => Some(target),
             Ok(false) => None,
-            Err(error) => return failed_source_preparation(destination, &track.source_path, previous.is_some(), error),
+            Err(error) => return failed_source_preparation(destination, track, previous.is_some(), error),
         },
         None => None,
     };
@@ -580,7 +581,7 @@ pub(super) fn inspect(
             ) {
                 Ok(hash) => hash,
                 Err(_) if cancelled() => return Err(ExportError::Cancelled),
-                Err(error) => return failed_source_preparation(destination, &track.source_path, previous_entry.is_some(), error),
+                Err(error) => return failed_source_preparation(destination, track, previous_entry.is_some(), error),
             }
         } else {
             0
@@ -623,7 +624,7 @@ pub(super) fn inspect(
                         if cancelled() {
                             ExportError::Cancelled
                         } else {
-                            source_io_error(error, source_is_destination(destination, &track.source_path))
+                            ExportError::naming_source(source_io_error(error, source_is_destination(destination, &track.source_path)), track)
                         }
                     })?,
             )
@@ -1102,8 +1103,11 @@ mod tests {
             }
         });
         assert!(armed && SOURCE_FAULT.with_borrow(Option::is_none), "{point:?}");
-        assert!(matches!(result, Err(ExportError::AudioSourceIo(ref error))
-            if error.raw_os_error() == Some(super::super::USB_MEDIA_FAILURE_CODES[0])), "{point:?} {result:?}");
+        // Still the source's failure, now saying which track it was.
+        assert!(matches!(result, Err(ExportError::TrackSourceIo { ref title, ref path, ref source })
+            if source.raw_os_error() == Some(super::super::USB_MEDIA_FAILURE_CODES[0])
+                && *title == tracks[0].title
+                && *path == tracks[0].source_path.display().to_string()), "{point:?} {result:?}");
         for (path, bytes) in previous_bytes {
             assert_eq!(std::fs::read(path).unwrap(), bytes, "{point:?}");
         }
@@ -1162,6 +1166,27 @@ mod tests {
         bytes.extend_from_slice(&(rate * 4).to_le_bytes());
         bytes.extend_from_slice(&4_u16.to_le_bytes());
         bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data.to_le_bytes());
+        bytes.resize(44 + data as usize, 0);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A 32-bit PCM WAV: MP3 and 16/24-bit WAV are copied at any rate (#217),
+    /// so a source that still needs conversion must differ in codec.
+    fn generated_convertible_wave(path: &Path, rate: u32, seconds: u32) {
+        let data = rate * 8 * seconds;
+        let mut bytes = Vec::with_capacity(44 + data as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 8).to_le_bytes());
+        bytes.extend_from_slice(&8_u16.to_le_bytes());
+        bytes.extend_from_slice(&32_u16.to_le_bytes());
         bytes.extend_from_slice(b"data");
         bytes.extend_from_slice(&data.to_le_bytes());
         bytes.resize(44 + data as usize, 0);
@@ -1288,7 +1313,7 @@ mod tests {
             artist: "Ànne / &".into(),
             ..Default::default()
         };
-        generated_wave(&first.source_path, 24_000, 1);
+        generated_convertible_wave(&first.source_path, 24_000, 1);
         let existing_audio = crate::layout(&first, 2).audio;
         let carried = |audio: &str, legacy_analysis: &str| {
             let existing = crate::under(root, audio);
@@ -1321,9 +1346,9 @@ mod tests {
         let second_directory = source.path().join("second");
         std::fs::create_dir(&second_directory).unwrap();
         let second = SourceTrack { id: 3, source_path: second_directory.join(basename), ..first.clone() };
-        generated_wave(&second.source_path, 24_000, 1);
+        generated_convertible_wave(&second.source_path, 24_000, 1);
         let short = SourceTrack { id: 4, source_path: source.path().join("Regular.wav"), ..first.clone() };
-        generated_wave(&short.source_path, 24_000, 1);
+        generated_convertible_wave(&short.source_path, 24_000, 1);
         let tracks = [
             carried(&existing_audio, "/PIONEER/USBANLZ/P000/00000001"),
             first,
@@ -1612,7 +1637,7 @@ mod tests {
             ..Default::default()
         };
         generated_wave(&old.source_path, 44_100, 1);
-        generated_wave(&selected.source_path, 24_000, 1);
+        generated_convertible_wave(&selected.source_path, 24_000, 1);
         let publish = |track: &SourceTrack, list_id, compatibility| {
             let playlist = crate::SourcePlaylist {
                 id: list_id,
@@ -1690,7 +1715,7 @@ mod tests {
             analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/original.wav").finish())],
             ..Default::default()
         };
-        generated_wave(&track.source_path, 24_000, 1);
+        generated_convertible_wave(&track.source_path, 24_000, 1);
         let legacy_name = crate::fat_file_name(&format!("{stem}-rbx-cdj-1.wav"));
         assert!(!legacy_name.contains("-rbx-cdj-"), "the old name lost its conversion ID");
         let seed = source.path().join(&legacy_name);
@@ -2053,7 +2078,7 @@ mod tests {
         // allocation. Preserve that distinction rather than guessing a floor.
         let root = temporary.path().join("unknown-conversion");
         let path = temporary.path().join("96khz.wav");
-        generated_wave(&path, 96_000, 1);
+        generated_convertible_wave(&path, 96_000, 1);
         let track = SourceTrack {
             id: 4,
             source_path: path,

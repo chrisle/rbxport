@@ -4107,6 +4107,7 @@ dependencies = [
  "flate2",
  "fs2",
  "image",
+ "mp3lame-encoder",
  "rbl-analysis",
  "rbl-anlz",
  "rbl-audio",

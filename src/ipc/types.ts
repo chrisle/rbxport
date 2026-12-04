@@ -27,6 +27,12 @@ export interface RowDto {
   rating: number;
   /** 0 = not analysed, 1 = analysed. */
   analysed: number;
+  /**
+   * Analysis Lock (`djmdContent.Analysed` bit 0x80): rekordbox's lock icon in
+   * the status column. Left out when false, and for device and file rows,
+   * which have no collection lock.
+   */
+  analysisLocked?: boolean;
   /** Native labels from the requested page; never replace stored dates. */
   dateLabels?: Readonly<Record<string, string>>;
   dateAdded: string;
@@ -657,7 +663,8 @@ export interface Backend {
   onMenu(listener: (id: string) => void): () => void;
 
   /** Rebuilds the native application menu with the active UI translations. */
-  setMenuLabels(labels: Readonly<Record<string, string>>, performance1: boolean): Promise<void>;
+  setMenuLabels(labels: Readonly<Record<string, string>>, released: readonly string[]): Promise<void>;
+  setKeyboardCapture(active: boolean): Promise<void>;
 
   /** Current playlist/device destinations for native menu submenus. */
   setMenuTargets(targets: Readonly<Record<string, readonly { id: string; name: string }[]>>): Promise<void>;
@@ -2122,6 +2129,14 @@ export interface Edits {
    * category holds 50, where rekordbox greys its `+`.
    */
   createMyTag(category: string): Promise<{ id: string; name: string }>;
+  /**
+   * Drags a My Tag to `index` (from 0, among the destination's other tags;
+   * past the end is the end) of `category`, its own or another. Both
+   * categories are renumbered, memberships stay on the tag, and the move is
+   * one step of history. Refused for a category, a full category or one
+   * already holding a tag of that name.
+   */
+  moveMyTag(tag: string, category: string, index: number): Promise<EditHistoryState>;
   /**
    * Renames a My Tag or a category. Refused with "An item with the same
    * name already exists!" when another under the same parent has it.

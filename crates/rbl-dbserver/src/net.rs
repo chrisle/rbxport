@@ -146,6 +146,19 @@ pub fn serve_session(
                 "database request"
             );
             let replies = session.handle(&message);
+            if let Some(stage) = LoadStage::of(&message, &replies) {
+                tracing::debug!(
+                    %peer,
+                    tx = message.transaction,
+                    request = %kind::name(message.kind),
+                    track = ?stage.track,
+                    replies = replies.len(),
+                    reply = %stage.reply,
+                    second_argument = ?stage.second_argument,
+                    blob_bytes = stage.blob_bytes,
+                    "track load request answered"
+                );
+            }
             tracing::trace!(%peer, tx = message.transaction, replies = replies.len(), "database reply");
             for reply in &replies {
                 let bytes = reply.encode();
@@ -163,6 +176,71 @@ pub fn serve_session(
     }
     tracing::debug!(%peer, "database session stopped with the server");
     Ok(())
+}
+
+/// Requests a player makes between choosing a track and finishing its load:
+/// the track's information, artwork, waveforms, grid, VBR and analysis tags,
+/// cues, and the delivery notice. A load that stalls on `NOW LOADING...`
+/// (#677) stops after one of these.
+const LOAD_REQUESTS: [u16; 15] = [
+    kind::METADATA,
+    kind::TRACK_INFO,
+    kind::ARTWORK,
+    kind::CONTENT_ARTWORK,
+    kind::WAVEFORM_PREVIEW,
+    kind::WAVEFORM_DETAIL,
+    kind::BEAT_GRID,
+    kind::VBR,
+    kind::ANLZ_TAG,
+    kind::ANLZ_TAG_2EX,
+    kind::LEGACY_CUES,
+    kind::EXTENDED_CUES,
+    kind::HOT_CUE_BANK,
+    kind::HOT_CUE_BANK_CUES,
+    kind::DELIVERY_INFO,
+];
+
+/// What became of one track-load request, as numbers only. It carries no
+/// path, title or other text from the request or the reply, so a debug log
+/// can be attached to a report.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LoadStage {
+    /// The track id, the request's second argument when it is a number.
+    track: Option<u32>,
+    /// The first reply's kind, named.
+    reply: String,
+    /// The first reply's second argument: the status of a binary reply
+    /// (`0x32` is a refusal) or the row count of a menu header.
+    second_argument: Option<u32>,
+    /// Bytes in every blob of every reply; zero for a refused analysis.
+    blob_bytes: usize,
+}
+
+impl LoadStage {
+    fn of(request: &Message, replies: &[Message]) -> Option<Self> {
+        if !LOAD_REQUESTS.contains(&request.kind) {
+            return None;
+        }
+        let number = |message: &Message, index: usize| match message.arguments.get(index) {
+            Some(crate::Argument::Number(n)) => Some(*n),
+            _ => None,
+        };
+        Some(Self {
+            track: number(request, 1),
+            reply: replies
+                .first()
+                .map_or_else(|| "none".to_owned(), |reply| kind::name(reply.kind)),
+            second_argument: replies.first().and_then(|reply| number(reply, 1)),
+            blob_bytes: replies
+                .iter()
+                .flat_map(|reply| &reply.arguments)
+                .map(|argument| match argument {
+                    crate::Argument::Blob(bytes) => bytes.len(),
+                    _ => 0,
+                })
+                .sum(),
+        })
+    }
 }
 
 /// A message's arguments, one after another, for a log line.
@@ -358,4 +436,62 @@ fn answer_port_query(stream: &mut TcpStream, port: u16) -> io::Result<()> {
     }
     tracing::debug!(%peer, port, "port query answered");
     stream.write_all(&port.to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{menu_header, Argument};
+
+    #[test]
+    fn a_refused_analysis_is_recorded_with_its_status_and_no_bytes() {
+        let request = Message::new(7, kind::WAVEFORM_DETAIL, vec![Argument::Number(0x0101), Argument::Number(42)]);
+        let reply = Message::new(
+            7,
+            0x4702,
+            vec![Argument::Number(0x2904), Argument::Number(0x32), Argument::Number(0), Argument::Blob(Vec::new())],
+        );
+        let stage = LoadStage::of(&request, &[reply]).unwrap_or_default();
+        assert_eq!(stage.track, Some(42));
+        assert_eq!(stage.second_argument, Some(0x32));
+        assert_eq!(stage.blob_bytes, 0);
+    }
+
+    #[test]
+    fn an_answered_analysis_counts_its_bytes() {
+        let request = Message::new(8, kind::BEAT_GRID, vec![Argument::Number(1), Argument::Number(9)]);
+        let reply = Message::new(
+            8,
+            0x4702,
+            vec![Argument::Number(0x2204), Argument::Number(0), Argument::Number(3), Argument::Blob(vec![1, 2, 3])],
+        );
+        let stage = LoadStage::of(&request, &[reply]).unwrap_or_default();
+        assert_eq!((stage.second_argument, stage.blob_bytes), (Some(0), 3));
+    }
+
+    #[test]
+    fn a_menu_reply_reports_its_row_count_and_a_missing_reply_is_named() {
+        let request = Message::new(9, kind::TRACK_INFO, vec![Argument::Number(1), Argument::Number(5)]);
+        let stage = LoadStage::of(&request, &[menu_header(9, u32::from(kind::TRACK_INFO), 7)]).unwrap_or_default();
+        assert_eq!(stage.second_argument, Some(7));
+        let silent = LoadStage::of(&request, &[]).unwrap_or_default();
+        assert_eq!((silent.reply.as_str(), silent.second_argument), ("none", None));
+    }
+
+    #[test]
+    fn a_legacy_cue_read_is_a_load_request_with_its_track_captured() {
+        let request = Message::new(3, kind::LEGACY_CUES, vec![Argument::Number(1), Argument::Number(77)]);
+        let stage = LoadStage::of(&request, &[]).expect("legacy cue read is a load request");
+        assert_eq!(stage.track, Some(77));
+    }
+
+    #[test]
+    fn browsing_requests_and_text_are_not_part_of_a_load_record() {
+        let browse = Message::new(1, kind::ROOT_MENU, vec![Argument::Number(1)]);
+        assert_eq!(LoadStage::of(&browse, &[]), None);
+        let request = Message::new(2, kind::TRACK_INFO, vec![Argument::Number(1), Argument::String("/Music/private.mp3".into())]);
+        let reply = Message::new(2, 0x4702, vec![Argument::String("/Music/private.mp3".into())]);
+        let stage = LoadStage::of(&request, &[reply]).unwrap_or_default();
+        assert!(!format!("{stage:?}").contains("private"));
+    }
 }

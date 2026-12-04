@@ -11,14 +11,19 @@ import { MyTagPanel } from "./MyTagPanel";
 
 let host: HTMLDivElement;
 let root: Root;
-let edits: { putMyTag: ReturnType<typeof vi.fn>; renameMyTag: ReturnType<typeof vi.fn>; deleteMyTag: ReturnType<typeof vi.fn> };
+let edits: { moveMyTag: ReturnType<typeof vi.fn>; putMyTag: ReturnType<typeof vi.fn>; renameMyTag: ReturnType<typeof vi.fn>; deleteMyTag: ReturnType<typeof vi.fn> };
 let backend: Backend;
 
-const CATEGORIES = [{ id: "1", name: "Situation", tags: [{ id: "10", name: "Peak" }, { id: "11", name: "Warm-up" }] }];
+const CATEGORIES = [
+  { id: "1", name: "Situation", tags: [{ id: "10", name: "Peak" }, { id: "11", name: "Warm-up" }, { id: "12", name: "Closer" }] },
+  { id: "2", name: "Genre", tags: [{ id: "20", name: "House" }, { id: "21", name: "Peak" }] },
+  { id: "3", name: "Empty", tags: [] },
+];
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   edits = {
+    moveMyTag: vi.fn().mockResolvedValue({}),
     putMyTag: vi.fn().mockResolvedValue({}),
     renameMyTag: vi.fn().mockResolvedValue(1),
     deleteMyTag: vi.fn().mockResolvedValue(1),
@@ -122,4 +127,102 @@ it("leaves comments alone when the setting is off", async () => {
   expect(edits.putMyTag).toHaveBeenCalledWith(["t1", "t2"], "10", true, false);
   await rename("Warm-up", "Opener");
   expect(edits.renameMyTag).toHaveBeenCalledWith("11", "Opener", undefined);
+});
+
+/** A drag over `row` with the pointer on its upper or lower half. */
+function dragOver(row: HTMLElement, lower: boolean) {
+  row.getBoundingClientRect = () => ({ top: 100, height: 20, bottom: 120, left: 0, right: 50, width: 50, x: 0, y: 100, toJSON: () => ({}) });
+  const event = new Event("dragover", { bubbles: true, cancelable: true }) as Event & { clientY: number; dataTransfer: object };
+  event.clientY = lower ? 115 : 105;
+  event.dataTransfer = {};
+  act(() => { row.dispatchEvent(event); });
+  return event;
+}
+
+function dragEvent(type: string, row: HTMLElement) {
+  const event = new Event(type, { bubbles: true, cancelable: true }) as Event & { dataTransfer: object };
+  event.dataTransfer = { setData: vi.fn(), effectAllowed: "", dropEffect: "" };
+  act(() => { row.dispatchEvent(event); });
+  return event;
+}
+
+function rowOf(name: string, index = 0): HTMLElement {
+  const rows = [...host.querySelectorAll<HTMLElement>('[role="listitem"]')].filter((r) => r.textContent === name);
+  const row = rows[index];
+  if (!row) throw new Error(`no row ${name}`);
+  return row;
+}
+
+it("drags a tag down its category, to the place under the lower half of the row it is dropped on (#1053)", async () => {
+  await mount(false);
+  dragEvent("dragstart", rowOf("Peak"));
+  const over = dragOver(rowOf("Closer"), true);
+  expect(over.defaultPrevented).toBe(true);
+  expect(rowOf("Closer").getAttribute("data-drop")).toBe("after");
+  await act(async () => { dragEvent("drop", rowOf("Closer")); await Promise.resolve(); });
+  expect(edits.moveMyTag).toHaveBeenCalledWith("10", "1", 2);
+});
+
+it("drags a tag up its category: the upper half puts it before the row (#1053)", async () => {
+  await mount(false);
+  dragEvent("dragstart", rowOf("Closer"));
+  dragOver(rowOf("Peak"), false);
+  expect(rowOf("Peak").getAttribute("data-drop")).toBe("before");
+  await act(async () => { dragEvent("drop", rowOf("Peak")); await Promise.resolve(); });
+  expect(edits.moveMyTag).toHaveBeenCalledWith("12", "1", 0);
+});
+
+it("drags a tag into another category, onto a row or onto a heading, and into an empty one (#1053)", async () => {
+  await mount(false);
+  dragEvent("dragstart", rowOf("Warm-up"));
+  dragOver(rowOf("House"), true);
+  await act(async () => { dragEvent("drop", rowOf("House")); await Promise.resolve(); });
+  expect(edits.moveMyTag).toHaveBeenLastCalledWith("11", "2", 1);
+
+  dragEvent("dragstart", rowOf("Closer"));
+  dragOver(rowOf("Genre"), true);
+  expect(rowOf("Genre").getAttribute("data-drop")).toBe("into");
+  await act(async () => { dragEvent("drop", rowOf("Genre")); await Promise.resolve(); });
+  expect(edits.moveMyTag).toHaveBeenLastCalledWith("12", "2", 0);
+
+  dragEvent("dragstart", rowOf("Closer"));
+  dragOver(rowOf("Empty"), true);
+  await act(async () => { dragEvent("drop", rowOf("Empty")); await Promise.resolve(); });
+  expect(edits.moveMyTag).toHaveBeenLastCalledWith("12", "3", 0);
+});
+
+it("does not accept a drop that moves nothing or that the library would refuse (#1053)", async () => {
+  await mount(false);
+  // Onto itself, and to the place it already holds.
+  dragEvent("dragstart", rowOf("Warm-up"));
+  expect(dragOver(rowOf("Warm-up"), true).defaultPrevented).toBe(false);
+  expect(dragOver(rowOf("Closer"), false).defaultPrevented).toBe(false);
+  await act(async () => { dragEvent("drop", rowOf("Closer")); await Promise.resolve(); });
+  // Into a category that already has a tag of that name (Peak is in Genre).
+  dragEvent("dragstart", rowOf("Peak", 0));
+  expect(dragOver(rowOf("House"), true).defaultPrevented).toBe(false);
+  await act(async () => { dragEvent("drop", rowOf("House")); await Promise.resolve(); });
+  expect(edits.moveMyTag).not.toHaveBeenCalled();
+});
+
+it("does not drag when the library is read-only or the name is being edited (#1053)", async () => {
+  const preferences = { ...DEFAULT_PREFERENCES };
+  await act(async () => {
+    root.render(
+      <PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}>
+        <MyTagPanel selection={["t1"]} readOnly libraryReady libraryGeneration={0} onEdit={async () => {}} />
+      </PreferencesProvider>,
+    );
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  });
+  expect(rowOf("Peak").getAttribute("draggable")).toBe("false");
+  expect(dragEvent("dragstart", rowOf("Peak")).defaultPrevented).toBe(true);
+  dragOver(rowOf("Closer"), true);
+  await act(async () => { dragEvent("drop", rowOf("Closer")); await Promise.resolve(); });
+  expect(edits.moveMyTag).not.toHaveBeenCalled();
+});
+
+it("a category heading is not draggable (#1053)", async () => {
+  await mount(false);
+  expect(rowOf("Genre").getAttribute("draggable")).toBeNull();
 });

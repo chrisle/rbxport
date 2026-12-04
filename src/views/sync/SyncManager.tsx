@@ -316,6 +316,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             && "message" in error && error.message === "The library has not finished loading yet.";
           // Only this known native contract is user guidance; arbitrary error
           // messages and details can contain private paths or developer data.
+          // The error's kind alone is logged so a failure is diagnosable (#774).
+          if (!loading) console.warn("sync estimate rejected", error !== null && typeof error === "object" && "kind" in error ? String(error.kind) : typeof error);
           const message = t(loading ? "The library has not finished loading yet."
             : "Could not calculate space. Refresh the device and try again.");
           setEstimates(new Map(destinations.map(path => [path, { volumeId: owners.get(path), estimate: { path, copyBytes: 0, freeBytes: 0, reuseBytes: 0, tracksNew: 0, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: true, unknownSize: true, error: message } }])));

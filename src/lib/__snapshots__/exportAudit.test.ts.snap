@@ -1,0 +1,14 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the Export key map audit (#412) > names every Performance command this app does not build, per group 1`] = `
+{
+  "Browse": 8,
+  "Deck 1": 19,
+  "Deck 2": 21,
+  "File": 1,
+  "General": 2,
+  "Recordings": 1,
+  "Sampler": 23,
+  "View": 2,
+}
+`;
