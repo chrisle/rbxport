@@ -17,7 +17,7 @@ import type { ViewSpec } from "@/ipc/types";
 import { __setBackend } from "@/ipc/client";
 import { createMockBackend } from "@/ipc/backend-mock";
 import { PreferencesProvider } from "@/store/usePreferences";
-import { BROWSE_SCALE_DEFAULT, BROWSE_SCALE_STEPS, DEFAULT_PREFERENCES, browseScale } from "@/lib/preferences";
+import { BROWSE_SCALE_STEPS, DEFAULT_PREFERENCES } from "@/lib/preferences";
 import { defaultLayout, fullArtworkLayout, resolve, toggleColumn, type ColumnSpec } from "@/lib/columns";
 import type { ArtworkMode } from "@/lib/session";
 import {
@@ -184,14 +184,32 @@ describe("artwork display pattern", () => {
     await settle();
     const atDefault = Number.parseInt(rowHeight(), 10);
 
+    // Expectation comes from the rig capture, not from the app's own tables:
+    // Font Size stop 4 / default stop 2 at Line Space stop 0 was 43px / 23px.
+    // Tolerance: rows are whole pixels (rounding at a ~25px base moves the
+    // ratio by ~0.02) and the capture itself is +-1px on 23px (~0.08), so 0.1.
+    const MEASURED_RATIO = 43 / 23;
+    const TOLERANCE = 0.1;
     const largeStep = BROWSE_SCALE_STEPS - 1;
     render({ browseFontSize: largeStep });
     await settle();
     const atLargeFont = Number.parseInt(rowHeight(), 10);
-    expect(atLargeFont).toBeGreaterThan(atDefault);
-    expect(atLargeFont).toBe(
-      Math.round(atDefault * (browseScale(largeStep) / browseScale(BROWSE_SCALE_DEFAULT))),
-    );
+    expect(Math.abs(atLargeFont / atDefault - MEASURED_RATIO)).toBeLessThanOrEqual(TOLERANCE);
+
+    // Smallest Font Size stop: 15px / 23px measured.
+    render({ browseFontSize: 0 });
+    await settle();
+    const atSmallFont = Number.parseInt(rowHeight(), 10);
+    expect(Math.abs(atSmallFont / atDefault - 15 / 23)).toBeLessThanOrEqual(TOLERANCE);
+
+    // Line Space alone is a much smaller lever: stop 4 / stop 0 was 22px / 15px.
+    render({ browseLineSpace: 0 });
+    await settle();
+    const lineSmall = Number.parseInt(rowHeight(), 10);
+    render({ browseLineSpace: largeStep });
+    await settle();
+    const lineLarge = Number.parseInt(rowHeight(), 10);
+    expect(Math.abs(lineLarge / lineSmall - 22 / 15)).toBeLessThanOrEqual(TOLERANCE);
 
     render({ browseFontSize: largeStep, artworkMode: "full", onArtworkMode: noop });
     await settle();
