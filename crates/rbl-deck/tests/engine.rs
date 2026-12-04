@@ -1822,3 +1822,59 @@ fn lead_in_obeys_tempo_and_pause() {
     h.sink.pull(4410);
     assert_eq!(h.engine.snapshot().a.pre_roll_frames, 44100 - 13230);
 }
+
+/// Longest run of all-zero frames in `out`.
+fn longest_silence(out: &[f32]) -> usize {
+    let (mut run, mut worst) = (0, 0);
+    for frame in out.chunks_exact(2) {
+        if frame[0] == 0.0 && frame[1] == 0.0 {
+            run += 1;
+            worst = worst.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    worst
+}
+
+#[test]
+fn resuming_after_a_stop_keeps_sounding_without_a_gap() {
+    // Issue #760: stop/resume stutter. Disposable generated fixture, NullSink:
+    // this covers the decode thread, ring and callback, not a physical device.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ramp.wav");
+    ramp(&path, RATE as usize * 30);
+
+    let h = harness();
+    h.engine.load(Deck::A, &path);
+    h.wait_for_load(1);
+    h.engine.play(Deck::A);
+    h.play_until(Deck::A, 4_096);
+    let before = h.engine.deck_gaps(Deck::A);
+
+    let fade = usize::from(FADE_FRAMES);
+    for (i, pause_ms) in [0_u64, 5, 30, 80, 250].into_iter().enumerate() {
+        h.engine.pause(Deck::A);
+        // The device keeps being pulled while it lingers, then stops.
+        for _ in 0..pause_ms {
+            h.sink.pull(512);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        h.engine.play(Deck::A);
+        let target = h.position(Deck::A) + 8_192;
+        let out = h.play_until(Deck::A, target);
+        assert!(h.position(Deck::A) >= target, "cycle {i}: never resumed");
+        // A fade-out still in flight may precede the fade-in; more than two
+        // fades of silence is a gap in the music.
+        let silence = longest_silence(&out);
+        assert!(
+            silence <= fade * 2,
+            "cycle {i} ({pause_ms} ms): {silence} silent frames after resume"
+        );
+    }
+    let after = h.engine.deck_gaps(Deck::A);
+    assert_eq!(
+        after.starved_frames, before.starved_frames,
+        "starved while resuming: {after:?}"
+    );
+}
