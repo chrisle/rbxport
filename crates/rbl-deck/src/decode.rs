@@ -100,6 +100,15 @@ impl Streamer {
     /// Opens a file and prepares it to be played at `device_rate`.
     pub fn open(path: &Path, device_rate: u32) -> Result<Self> {
         let (source, aifc) = rbl_audio::aifc::open(path).map_err(|e| {
+            // Stage and error class only: the path and the system's text can
+            // name the user's files, and the kind plus the OS code is what
+            // tells a privacy refusal (EPERM 1, EACCES 13) from a missing file.
+            tracing::warn!(
+                operation = "track-open",
+                kind = ?e.kind(),
+                os_error = e.raw_os_error(),
+                "the track could not be opened"
+            );
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 DeckError::TrackAccessDenied(e)
             } else {
@@ -650,6 +659,47 @@ mod tests {
         assert!(!logged.contains("private-name"));
         assert!(!logged.contains(&*dir.path().to_string_lossy()));
         assert!(!logged.contains("unsupported"), "no arbitrary error text is logged");
+    }
+
+    fn open_failure_log(path: &Path) -> (DeckError, String) {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let writer = log.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.try_clone().unwrap()).finish();
+        let error = tracing::subscriber::with_default(subscriber, || Streamer::open(path, 44_100).err().unwrap());
+        (error, std::fs::read_to_string(log.path()).unwrap())
+    }
+
+    #[test]
+    fn open_failure_logs_the_stage_and_kind_without_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("private-name-missing.wav");
+        let (error, logged) = open_failure_log(&missing);
+        assert!(matches!(error, DeckError::Io(_)));
+        assert!(logged.contains("operation=\"track-open\""), "{logged}");
+        assert!(logged.contains("kind=NotFound"), "{logged}");
+        assert!(!logged.contains("private-name"), "{logged}");
+        assert!(!logged.contains(&*dir.path().to_string_lossy()), "{logged}");
+        assert!(!logged.contains("No such file"), "no system error text is logged: {logged}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_open_logs_permission_denied_and_the_os_code_without_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-name-denied.wav");
+        std::fs::write(&path, b"RIFF").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() { return; } // running as root
+        let (error, logged) = open_failure_log(&path);
+        assert!(matches!(error, DeckError::TrackAccessDenied(_)));
+        assert!(logged.contains("operation=\"track-open\""), "{logged}");
+        assert!(logged.contains("kind=PermissionDenied"), "{logged}");
+        assert!(logged.contains("os_error=Some(13)"), "{logged}");
+        assert!(!logged.contains("private-name"), "{logged}");
+        assert!(!logged.contains(&*dir.path().to_string_lossy()), "{logged}");
     }
 
     /// A 16-bit PCM WAV, so the tests need no fixture file.
