@@ -191,6 +191,29 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
   Linux remains separate from descriptor, fixture and browser-mock coverage.
   Root Delete / root or folder file-export reference questions remain tracked
   in #513. Cloud and sharing commands remain excluded.
+- #513 remaining differences, state as of this change:
+  - [OBS static, rekordbox 7.2.19 macOS arm64] New Playlist, Intelligent
+    Playlist and Folder with the Collection root selected target the
+    Playlists root; `parentFor` does the same (regression test in
+    `tree.test.ts`).
+  - [UNKNOWN] TXT/M3U8 export enablement on folder and Playlists-heading
+    nodes. Checked: the static handler (accepts playlist and history nodes),
+    the issue discussion and alphatheta-docs (no menu or export coverage).
+    Needed: a matched rekordbox menu capture on a folder and on the heading,
+    with the file it writes. RBXport keeps both greyed.
+  - [UNKNOWN] Insertion position and selection/focus after a create. RBXport
+    inserts first in a folder and directly below a playlist, and selects the
+    new node; no rekordbox trace establishes either. Needed: create from a
+    folder, a playlist mid-list and the root, with the resulting order read
+    from the library and the focused row noted.
+  - [UNKNOWN] Whether Locate track loaded on deck follows the focused
+    browser. Only the main table answers it. The static evidence found
+    (`BrowseBasicView::performCommand` @0x1003186f8) covers list commands
+    such as Renumber and Reveal, which RBXport already routes by focus;
+    nothing found for Locate. Needed: a rekordbox observation with the
+    sub-browser focused. Every Track and Playlist menu item and key already
+    resolves its side from the browser focus (`menuBarSide`).
+  - Physical rekordbox and device coverage is UNKNOWN for all of the above.
 - [UNKNOWN] When rekordbox greys Track › Analyze Track
   (`BrowseBasicView::isActiveCommand` @0x1003153cc passes the question on
   to the list and tree viewers). RBXport enables it only for the focused
