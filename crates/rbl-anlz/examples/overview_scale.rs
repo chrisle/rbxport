@@ -28,7 +28,7 @@ fn main() {
         if !library.title.get(i).contains(&want) {
             continue;
         }
-        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i));
+        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i)).unwrap();
         let Ok(two) = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "2EX")) else { continue };
         let Some((_, data)) = two.waveform(b"PWV6") else { continue };
 

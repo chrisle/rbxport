@@ -45,6 +45,8 @@ pub enum AnlzError {
         declared: u64,
         section_len: u64,
     },
+    #[error("unsafe analysis data path {0:?}: must stay inside the share root")]
+    UnsafePath(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -851,8 +853,27 @@ impl Anlz {
 }
 
 /// Resolves `djmdContent.AnalysisDataPath` against the share root.
-pub fn resolve(share_root: &Path, analysis_data_path: &str) -> PathBuf {
-    share_root.join(analysis_data_path.trim_start_matches('/'))
+///
+/// The stored value is untrusted (a foreign or tampered library can hold
+/// anything), so it must be a root-relative path such as
+/// `/PIONEER/USBANLZ/xx/yyyy/ANLZ0000.DAT`; the single leading slash is the
+/// device-root marker. Absolute or drive-prefixed values, UNC (`//` or `\\`)
+/// prefixes, any `..` component, NUL bytes and empty paths are rejected with
+/// [`AnlzError::UnsafePath`] so no caller reads or writes outside the root.
+pub fn resolve(share_root: &Path, analysis_data_path: &str) -> Result<PathBuf> {
+    let unsafe_path = || AnlzError::UnsafePath(analysis_data_path.to_owned());
+    let relative = analysis_data_path.strip_prefix('/').unwrap_or(analysis_data_path);
+    let bytes = relative.as_bytes();
+    let drive_prefixed = bytes.get(1) == Some(&b':') && bytes.first().is_some_and(u8::is_ascii_alphabetic);
+    if relative.is_empty()
+        || relative.contains('\0')
+        || relative.starts_with(['/', '\\'])
+        || drive_prefixed
+        || relative.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(unsafe_path());
+    }
+    Ok(share_root.join(relative))
 }
 
 /// The `.EXT` / `.2EX` sibling of a `.DAT` path.
@@ -917,5 +938,56 @@ mod path_tests {
         let named = parse(&parse(&bare.finish()).unwrap().with_path("?/a.wav")).unwrap();
         assert_eq!(named.sections[0].as_path().as_deref(), Some("?/a.wav"));
         assert!(named.beat_grid().is_some());
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    const ROOT: &str = "/share";
+
+    #[test]
+    fn keeps_device_relative_forms_with_or_without_leading_slash() {
+        let expected = Path::new(ROOT).join("PIONEER/USBANLZ/P01A/0000ABCD/ANLZ0000.DAT");
+        for stored in [
+            "/PIONEER/USBANLZ/P01A/0000ABCD/ANLZ0000.DAT",
+            "PIONEER/USBANLZ/P01A/0000ABCD/ANLZ0000.DAT",
+        ] {
+            assert_eq!(resolve(Path::new(ROOT), stored).unwrap(), expected, "{stored}");
+        }
+    }
+
+    #[test]
+    fn rejects_parent_traversal_in_any_position_and_separator() {
+        for stored in [
+            "/../etc/passwd",
+            "../ANLZ0000.DAT",
+            "/PIONEER/../../etc/passwd",
+            "/PIONEER/USBANLZ/..",
+            "/PIONEER\\..\\..\\x",
+        ] {
+            assert!(matches!(resolve(Path::new(ROOT), stored), Err(AnlzError::UnsafePath(_))), "{stored}");
+        }
+    }
+
+    #[test]
+    fn rejects_absolute_and_drive_prefixed_values() {
+        for stored in ["//etc/passwd", "C:\\Windows\\x.DAT", "c:/x.DAT", "/C:/x.DAT", "\\Windows\\x"] {
+            assert!(matches!(resolve(Path::new(ROOT), stored), Err(AnlzError::UnsafePath(_))), "{stored}");
+        }
+    }
+
+    #[test]
+    fn rejects_unc_empty_and_nul_values() {
+        for stored in ["\\\\server\\share\\x.DAT", "//server/share/x.DAT", "", "/", "/PIONEER/a\0b.DAT"] {
+            assert!(matches!(resolve(Path::new(ROOT), stored), Err(AnlzError::UnsafePath(_))), "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn names_that_merely_contain_dots_are_fine() {
+        assert!(resolve(Path::new(ROOT), "/PIONEER/USBANLZ/a..b/ANLZ0000.DAT").is_ok());
     }
 }

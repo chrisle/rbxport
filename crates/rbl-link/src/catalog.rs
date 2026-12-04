@@ -52,7 +52,8 @@ pub trait Source: Send + Sync {
     /// capture its owner, association and share root together before file IO.
     fn analysis_file(&self, library: &Arc<Library>, row: rbl_index::Row) -> Option<PathBuf> {
         let relative = library.analysis_path.get(row as usize);
-        (!relative.is_empty()).then(|| rbl_anlz::resolve(&self.share_root(), relative))
+        if relative.is_empty() { return None; }
+        rbl_anlz::resolve(&self.share_root(), relative).ok()
     }
     /// The preview row and its file. Mutable sources can acquire both in one
     /// snapshot so a metadata-only refresh cannot retire the row mid-lookup.
@@ -3136,7 +3137,7 @@ mod tests {
     }
 
     fn write_preview(root: &std::path::Path, path: &str, value: u8) {
-        let path = rbl_anlz::resolve(root, path);
+        let path = rbl_anlz::resolve(root, path).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, rbl_anlz::AnlzBuilder::new().waveform_preview(b"PWAV", &[value]).finish()).unwrap();
     }
@@ -3213,7 +3214,7 @@ mod tests {
             if !tiny.is_empty() {
                 builder.waveform_preview(b"PWV2", tiny);
             }
-            std::fs::write(rbl_anlz::resolve(root.path(), path), builder.finish()).unwrap();
+            std::fs::write(rbl_anlz::resolve(root.path(), path).unwrap(), builder.finish()).unwrap();
         };
         library.analysis_path = rbl_index::strings::StrColumn::default();
         for path in paths {
@@ -3274,7 +3275,7 @@ mod tests {
         });
         assert_eq!(previews, expected.each_ref(), "every row should recover");
         for path in paths {
-            std::fs::remove_file(rbl_anlz::resolve(root.path(), path)).unwrap();
+            std::fs::remove_file(rbl_anlz::resolve(root.path(), path).unwrap()).unwrap();
         }
         for (id, replies) in track_ids.into_iter().zip(restored) {
             assert_eq!(session.handle(&request(40 + id, id))[0].arguments, replies[0].arguments);
@@ -3445,7 +3446,7 @@ mod tests {
         let write_colour = |path: &str, mode, geometry, value| {
             let (_, tag, extension, stride, header_size): (u16, [u8; 4], [u8; 3], u32, usize) =
                 mode;
-            let dat = rbl_anlz::resolve(root.path(), path);
+            let dat = rbl_anlz::resolve(root.path(), path).unwrap();
             let file = rbl_anlz::sibling(&dat, std::str::from_utf8(&extension).unwrap());
             let payload = vec![value; stride as usize * 1200];
             let mut builder = rbl_anlz::AnlzBuilder::new();
@@ -3650,7 +3651,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = "/track.DAT";
         std::fs::write(
-            rbl_anlz::resolve(root.path(), path),
+            rbl_anlz::resolve(root.path(), path).unwrap(),
             rbl_anlz::AnlzBuilder::new().path("/track.mp3").finish(),
         ).unwrap();
         let source = AnalysisSource {
@@ -3660,7 +3661,7 @@ mod tests {
         let catalog = IndexCatalog::new(Arc::new(source), Played::default());
         let tag = Wanted::Tag { fourcc: *b"PPTH", extension: *b"DAT" };
         let stored_path = catalog.analysis(10, &tag).unwrap();
-        std::fs::remove_file(rbl_anlz::resolve(root.path(), path)).unwrap();
+        std::fs::remove_file(rbl_anlz::resolve(root.path(), path).unwrap()).unwrap();
         assert_eq!(catalog.analysis(10, &Wanted::WaveformPreview), None);
         assert_eq!(catalog.analysis(10, &tag), Some(stored_path));
     }
@@ -3708,7 +3709,7 @@ mod tests {
         waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         let current = if replace_library { analysis_library("/new.DAT") } else { source.library().unwrap() };
         write_preview(root.path(), current.analysis_path.get(0), 9);
-        let changed_file = rbl_anlz::resolve(root.path(), current.analysis_path.get(0));
+        let changed_file = rbl_anlz::resolve(root.path(), current.analysis_path.get(0)).unwrap();
         *source.library.lock() = current;
         // This must complete while file IO is paused, and must prevent its
         // already-started read from repopulating the cache afterward.

@@ -424,7 +424,7 @@ fn save_grid_offset(state: &AppState, track: &str, offset_ms: i16) -> crate::err
     let row = library.row_of(track).ok_or_else(|| AppError::new(ErrorKind::NotFound, "Track not found"))?;
     let relative = state.analysis_path_of(&library, row as usize, track);
     if relative.is_empty() { return Err(AppError::new(ErrorKind::NotFound, "Track has no analysis")); }
-    let dat = rbl_anlz::resolve(&location.share_root, &relative);
+    let dat = rbl_anlz::resolve(&location.share_root, &relative).map_err(|e| crate::analysis::unsafe_analysis_path(&e))?;
     let analysis = rbl_anlz::Anlz::read(&dat).map_err(|e| AppError::internal(e.to_string()))?;
     let bytes = analysis.with_grid_offset(offset_ms)
         .ok_or_else(|| AppError::new(ErrorKind::Malformed, "Track has no complete beat-grid header"))?;
@@ -1133,7 +1133,7 @@ mod grid_offset_tests {
         let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
         let relative = "/PIONEER/USBANLZ/test/ANLZ0000.DAT";
         rbl_db::fixture::set_analysis_path(&location, 1, relative).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, relative);
+        let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let beats = vec![rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 500 }];
         let mut builder = rbl_anlz::AnlzBuilder::new();
@@ -1272,7 +1272,7 @@ mod history_tests {
         let track = rbl_db::fixture::track_id(0);
         let relative = "/preview/ANLZ0000.DAT";
         rbl_db::fixture::set_analysis_path(&location, 0, relative).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, relative);
+        let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let mut builder = rbl_anlz::AnlzBuilder::new();
         builder.waveform_scroll(b"PWV4", 6, &[9; 7200]);
@@ -1336,7 +1336,7 @@ mod history_tests {
         let numeric = track.parse().unwrap();
         for what in &wanted { assert!(catalog.analysis(numeric, what).is_none()); }
         let relative = state.write(|writer| writer.analysis_data_path_for(&track)).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, &relative);
+        let dat = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let mut blue = rbl_anlz::AnlzBuilder::new();
         blue.waveform_preview(b"PWAV", &[0x29; 400]).waveform_preview(b"PWV2", &[9; 100]);
@@ -1380,7 +1380,7 @@ mod history_tests {
         rbl_db::fixture::set_analysis_path(&location, 0, relative).unwrap();
         // Two ordinary master rows may share the same published analysis.
         rbl_db::fixture::set_analysis_path(&location, 1, relative).unwrap();
-        let dat = rbl_anlz::resolve(&location.share_root, relative);
+        let dat = rbl_anlz::resolve(&location.share_root, relative).unwrap();
         std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
         let publish = |value: u8| {
             let mut blue = rbl_anlz::AnlzBuilder::new();

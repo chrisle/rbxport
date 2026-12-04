@@ -172,7 +172,7 @@ fn copied_import_primary_association_and_source_revalidation() {
                 Ok(())
             })
             .unwrap();
-        let target = rbl_anlz::resolve(&rig.location.share_root, &relative);
+        let target = rbl_anlz::resolve(&rig.location.share_root, &relative).unwrap();
         let mut existing = rbl_anlz::write::AnlzBuilder::new();
         existing.path("?/old.wav");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -513,7 +513,7 @@ fn first_copy_legacy_cues_without_pco2_preserves_explicit_authority() {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
-            let target = rbl_anlz::resolve(&rig.location.share_root, &analysis);
+            let target = rbl_anlz::resolve(&rig.location.share_root, &analysis).unwrap();
             let ppth = rbl_anlz::share_tree_ppth(&folder);
             assert_eq!(std::fs::read(&target).unwrap(), dat.with_path(&ppth));
             assert_eq!(

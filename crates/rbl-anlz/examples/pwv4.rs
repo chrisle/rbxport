@@ -20,7 +20,7 @@ fn main() {
     let mut seen = 0;
     for i in (0..library.len()).step_by(997) {
         if seen >= 6 { break; }
-        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i));
+        let dat = rbl_anlz::resolve(&share, library.analysis_path.get(i)).unwrap();
         let (Ok(ext), Ok(ex2)) = (
             rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "EXT")),
             rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "2EX")),

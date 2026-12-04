@@ -816,7 +816,7 @@ impl AppState {
             let relative = Self::link_analysis_path(library, row as usize, &fresh)?.to_owned();
             (Arc::clone(library), row, relative, inner.location.as_ref()?.share_root.clone())
         };
-        Some((library, row, rbl_anlz::resolve(&share, &relative)))
+        Some((library, row, rbl_anlz::resolve(&share, &relative).ok()?))
     }
 
     /// Bind a LINK request's owner, association and root before releasing
@@ -832,7 +832,7 @@ impl AppState {
             (relative, inner.location.as_ref()?.share_root.clone())
         };
         // Pure path resolution; the caller reads it without either lock.
-        Some(rbl_anlz::resolve(&share, &relative))
+        rbl_anlz::resolve(&share, &relative).ok()
     }
 
     /// A track's analysis `.DAT` when it was registered after the index was
@@ -1697,8 +1697,8 @@ mod analysis_owner_tests {
         let state = AppState::with_backups(dir.path().join("backups"));
         let track = rbl_db::fixture::track_id(0);
         state.set_library(read(&first), false, None, 0, first.clone());
-        state.note_analysis(&track, "/first/ANLZ0000.DAT", &rbl_anlz::resolve(&first.share_root, "/first/ANLZ0000.DAT"));
-        let expected_first = rbl_anlz::resolve(&first.share_root, "/first/ANLZ0000.DAT");
+        state.note_analysis(&track, "/first/ANLZ0000.DAT", &rbl_anlz::resolve(&first.share_root, "/first/ANLZ0000.DAT").unwrap());
+        let expected_first = rbl_anlz::resolve(&first.share_root, "/first/ANLZ0000.DAT").unwrap();
         let previous = state.library().unwrap();
         let row = previous.row_of(&track).unwrap() as usize;
         let captured = state.analysis_file_for_snapshot(&previous, row).unwrap();
@@ -1710,16 +1710,16 @@ mod analysis_owner_tests {
         assert_eq!(state.analysis_file_for_snapshot(&current, row), Some(expected_first.clone()));
         state.set_library(read(&second), false, None, 0, second.clone());
         assert_eq!(state.registered_analysis(&track), None, "the other master owns the reused content ID");
-        state.note_analysis(&track, "/second/ANLZ0000.DAT", &rbl_anlz::resolve(&second.share_root, "/second/ANLZ0000.DAT"));
+        state.note_analysis(&track, "/second/ANLZ0000.DAT", &rbl_anlz::resolve(&second.share_root, "/second/ANLZ0000.DAT").unwrap());
         assert_eq!(state.analysis_file_for_snapshot(&current, row), None);
         assert_eq!(captured, expected_first, "a captured path retains its original root after a switch");
         assert_eq!(state.analysis_file_for_snapshot(&state.library().unwrap(), row),
-            Some(rbl_anlz::resolve(&second.share_root, "/second/ANLZ0000.DAT")));
+            Some(rbl_anlz::resolve(&second.share_root, "/second/ANLZ0000.DAT").unwrap()));
         rbl_db::fixture::set_analysis_path(&second, 0, "/indexed.DAT").unwrap();
         state.set_library(read(&second), false, None, 0, second.clone());
         let indexed = state.library().unwrap();
         let indexed_file = state.analysis_file_for_snapshot(&indexed, row);
-        assert_eq!(indexed_file, Some(rbl_anlz::resolve(&second.share_root, "/indexed.DAT")));
+        assert_eq!(indexed_file, Some(rbl_anlz::resolve(&second.share_root, "/indexed.DAT").unwrap()));
         assert_eq!(state.registered_analysis(&track), None, "the new index supersedes its overlay");
         state.set_library(read(&second), false, None, 0, second);
         assert_eq!(state.analysis_file_for_snapshot(&indexed, row), None, "indexed paths also require the current owner");

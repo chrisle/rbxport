@@ -329,7 +329,7 @@ fn analyse_and_save_notated(
         }
         Ok(relative)
     }).map_err(write_error)?;
-    let dat = rbl_anlz::resolve(share, &relative);
+    let dat = rbl_anlz::resolve(share, &relative).map_err(|e| unsafe_analysis_path(&e))?;
     let existing = [
         rbl_anlz::Anlz::read(&dat).ok(),
         rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "EXT")).ok(),
@@ -387,6 +387,13 @@ fn analyse_and_save_notated(
 
 fn detected(key: &rbl_analysis::key::MusicalKey) -> crate::key_tag::DetectedKey {
     crate::key_tag::DetectedKey { classic: key.name.clone(), camelot: key.camelot() }
+}
+
+/// The track's stored `AnalysisDataPath` escapes the share root, so its
+/// analysis files are neither read nor written.
+pub(crate) fn unsafe_analysis_path(e: &rbl_anlz::AnlzError) -> AppError {
+    AppError::new(ErrorKind::Malformed, "This track's analysis path points outside the library, so it was skipped.")
+        .with_detail(e.to_string())
 }
 
 fn decode_error(e: &rbl_audio::AudioError) -> AppError {
@@ -753,7 +760,7 @@ pub async fn edit_phrase<R: tauri::Runtime>(
         if relative.is_empty() {
             return Err(AppError::new(ErrorKind::NotFound, "That track has no analysis."));
         }
-        let ext = rbl_anlz::sibling(&rbl_anlz::resolve(&share, &relative), "EXT");
+        let ext = rbl_anlz::sibling(&rbl_anlz::resolve(&share, &relative).map_err(|e| unsafe_analysis_path(&e))?, "EXT");
         let _edit_guard = state.edit_gate.lock();
         let _files = state.analysis_write.lock();
         let file = rbl_anlz::Anlz::read(&ext).map_err(|e| {
@@ -923,7 +930,7 @@ mod tests {
 
         let result = analyse_and_save(&state, &library, &share, &track, rbl_analysis::AnalysisPreset::Rbxport,
             &AnalysisSettings::default(), &editor, None).expect("analysed");
-        let dat = rbl_anlz::resolve(&share, &result.analysis_path);
+        let dat = rbl_anlz::resolve(&share, &result.analysis_path).unwrap();
         let written = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "2EX")).unwrap().waveform(b"PWV7").unwrap().1.to_vec();
         assert_eq!(library.analysis_path.get(library.row_of(&track).unwrap() as usize), "", "the index has not been re-read");
         assert_eq!(read(&library), written, "but the deck reads the new waveform");
@@ -960,7 +967,7 @@ mod tests {
         // Twenty seconds at 150 columns a second, from the first snapshot on.
         assert!(snapshots.iter().all(|w| w.columns.len() == 3_000), "each snapshot spans the whole track");
         let last = snapshots.last().unwrap();
-        let dat = rbl_anlz::resolve(&share, &result.analysis_path);
+        let dat = rbl_anlz::resolve(&share, &result.analysis_path).unwrap();
         let two = rbl_anlz::Anlz::read(&rbl_anlz::sibling(&dat, "2EX")).unwrap();
         let written = two.waveform(b"PWV7").unwrap().1;
         let preview = crate::commands::drawing_bytes(last, "bandsDetail", None, None);
@@ -1026,7 +1033,7 @@ mod tests {
         assert_eq!(result.duration_sec, 20);
 
         // The three files, parseable, with the grid and every waveform.
-        let dat_path = rbl_anlz::resolve(&share, &result.analysis_path);
+        let dat_path = rbl_anlz::resolve(&share, &result.analysis_path).unwrap();
         let dat = rbl_anlz::Anlz::read(&dat_path).expect("the DAT is there");
         // `PPTH` and the section layout are rekordbox's own share-tree shape
         // (issue #323): `?/<file name>`, not the full path.
