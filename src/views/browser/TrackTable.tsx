@@ -1883,6 +1883,24 @@ export const TrackTable = memo(function TrackTable({
     return () => window.removeEventListener("drop", dropped, true);
   }, [autoscroll, finishDraggingTracks]);
 
+  // On macOS a track row is dragged by the native file source alone. WebKit
+  // would otherwise begin its own HTML5 session for anything draggable inside
+  // a row (an image, a link, a selection) and AppKit would be handed two
+  // simultaneous sessions, the second ending at once with nothing dropped on
+  // Finder. Rows are never draggable themselves; this is the backstop for their
+  // contents. Column headings keep their HTML5 reorder drag.
+  useEffect(() => {
+    if (!nativeTrackDragging()) return;
+    const refuse = (event: DragEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (!scrollRef.current?.contains(target) || !target.closest('[role="row"][aria-selected]')) return;
+      event.preventDefault();
+    };
+    window.addEventListener("dragstart", refuse, true);
+    return () => window.removeEventListener("dragstart", refuse, true);
+  }, []);
+
   const startDraggingTracks = useEventCallback(
     (row: RowDto, index: number) => {
       const generation = ++dragGeneration.current;
