@@ -31,6 +31,18 @@ When changing feature-dependent code, also check the fallback build:
 cargo check -p rbl-deck --no-default-features
 ```
 
+Playback-gap measurement (issue #760) uses generated audio and a test sink:
+
+```sh
+RB_LITE_TEST=1 cargo run --release -p rbl-deck --example gapcheck -- 20 40
+```
+
+It reports, separately, frames the callback left silent in steady playback
+(`DeckGaps::starved_*`) and in the wait after a seek lands
+(`DeckGaps::seek_gap_*`), plus request-to-audio time. The same counters are in
+the report attachment. This exercises the decoder, ring and callback only: it
+says nothing about a physical device or driver and nothing is audible.
+
 The [fixture guide](../tests/fixtures/README.md) describes optional FFmpeg
 regeneration. Ordinary tests consume the committed fixture and do not need
 FFmpeg installed.

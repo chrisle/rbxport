@@ -39,11 +39,16 @@ pub async fn open_report_window(app: tauri::AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn report_attachment(player: State<'_, std::sync::Arc<crate::player::Player>>) -> AppResult<String> {
     let health = player.opened().map(|engine| engine.audio_health()).unwrap_or_default();
+    let gaps = player.opened().map(|engine| [engine.deck_gaps(rbl_deck::Deck::A), engine.deck_gaps(rbl_deck::Deck::B)]).unwrap_or_default();
     crate::commands::blocking("report_attachment", move || {
         let mut text = format!("System information\nrbxport {}\nOS: {} {}\nArchitecture: {}\nAudio deadline load: {:.1}%\nAudio callback overruns: {}\n",
             env!("CARGO_PKG_VERSION"), std::env::consts::OS,
             sysinfo::System::os_version().unwrap_or_default(), std::env::consts::ARCH,
             health.load * 100.0, health.xruns);
+        for (name, g) in ["A", "B"].into_iter().zip(gaps) {
+            let _ = writeln!(text, "Deck {name} silence while audio was due: steady {} frames in {} callbacks; after a seek {} frames in {} callbacks",
+                g.starved_frames, g.starved_callbacks, g.seek_gap_frames, g.seek_gap_callbacks);
+        }
         let sample = crate::diagnostics::sample_shared();
         let _ = writeln!(text, "Process CPU: {:.1}% of one core\nResident memory: {:.1} MiB", sample.cpu, sample.memory_mb);
         text.push_str("\nApplication log (latest file)\n");

@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use rtrb::Consumer;
 
-pub use clock::{DeckClock, DeckSnapshot};
+pub use clock::{DeckClock, DeckGaps, DeckSnapshot};
 pub use fade::FADE_FRAMES;
 pub use sink::{
     default_output_device, output_devices, AudioDevice, CpalSink, NullSink, Render, Sink, StreamWish,
@@ -341,6 +341,7 @@ impl Engine {
                 ramp: Ramp::silent(),
                 last: (0.0, 0.0),
                 generation: 0,
+                after_seek: false,
             });
         }
 
@@ -484,6 +485,12 @@ impl Engine {
 
     /// Device callback deadlines, without opening or polling the device.
     pub fn audio_health(&self) -> AudioHealth { self.sink.health() }
+
+    /// Silence a deck produced because decoded audio was not ready, since the
+    /// engine opened: steady-playback underruns and seek-to-audio gaps apart.
+    pub fn deck_gaps(&self, deck: Deck) -> DeckGaps {
+        self.deck(deck).map(|handle| handle.clock().gaps()).unwrap_or_default()
+    }
 
     /// The metronome's click and volume, shared by both decks.
     pub fn metronome(&self) -> &Arc<MetronomeSettings> {
@@ -986,6 +993,9 @@ struct DeckReader {
     /// only then takes the new one up: without that the jump lands in the
     /// middle of a waveform, at whatever height the old one was cut at.
     generation: u32,
+    /// A seek has been adopted and no audio from it has played yet; silence
+    /// until then is the seek's latency, not a steady-playback underrun.
+    after_seek: bool,
 }
 
 impl DeckReader {
@@ -1044,12 +1054,16 @@ impl DeckReader {
         let frames = out.len() / 2;
         let mut position = self.clock.position();
         let mut done = 0;
+        // Frames of audio that was due and not there, for `DeckGaps`.
+        let mut starved = 0_u64;
+        let mut seek_gap = 0_u64;
         while done < frames {
             // Faded out and the clock has moved on: this is where a seek, a
             // cue or a beat jump actually takes effect, with nothing sounding
             // across the join.
             if self.generation != target && self.ramp.silent_now() {
                 self.adopt(target);
+                self.after_seek = true;
             }
             let changing = self.generation != target;
             // Down for a stop, for a seek that has not landed yet, and for the
@@ -1065,12 +1079,23 @@ impl DeckReader {
                 // milliseconds of a held sample decaying is inaudible, and the
                 // step it replaces is not. The playhead does not move for it:
                 // no audio from the track was played.
+                // Counted for diagnosis only. The fade-out under a seek is
+                // not a gap; the silence after it until the new audio is.
+                let owed = sounding && !changing && !self.clock.end_of_stream();
                 if self.ramp.silent_now() {
                     if changing {
                         self.adopt(target);
+                        self.after_seek = true;
                         continue;
                     }
+                    if owed {
+                        let missing = (frames - done) as u64;
+                        if self.after_seek { seek_gap += missing } else { starved += missing }
+                    }
                     break;
+                }
+                if owed {
+                    if self.after_seek { seek_gap += 1 } else { starved += 1 }
                 }
                 let gain = self.ramp.step(false);
                 if let Some(slot) = out.get_mut(done * 2) {
@@ -1083,6 +1108,9 @@ impl DeckReader {
                 continue;
             };
             self.last = (left, right);
+            if !changing {
+                self.after_seek = false;
+            }
             let gain = self.ramp.step(open);
             if let Some(slot) = out.get_mut(done * 2) {
                 *slot += left * gain;
@@ -1117,6 +1145,7 @@ impl DeckReader {
         }
 
         self.clock.set_position(position);
+        self.clock.add_gaps(starved, seek_gap);
 
         // Ran dry with nothing more coming: the track has ended. An underrun
         // that is not the end leaves the deck playing and writes silence,
@@ -1288,5 +1317,98 @@ mod deck_error_tests {
         let error = decode::Streamer::open(&path, 44_100).err().unwrap();
         assert!(matches!(&error, DeckError::TrackAccessDenied(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
         assert!(error.to_string().ends_with(&format!("({})", std::fs::File::open(&path).unwrap_err())), "{error}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "fixture setup")]
+mod gap_tests {
+    use super::*;
+    use crate::block::BLOCK_FRAMES;
+
+    fn reader() -> (DeckReader, rtrb::Producer<Block>, Arc<DeckClock>) {
+        let clock = Arc::new(DeckClock::default());
+        let (producer, consumer) = rtrb::RingBuffer::<Block>::new(RING_BLOCKS);
+        let reader = DeckReader {
+            consumer,
+            clock: Arc::clone(&clock),
+            current: None,
+            offset: 0,
+            ramp: Ramp::silent(),
+            last: (0.0, 0.0),
+            generation: 0,
+            after_seek: false,
+        };
+        clock.set_loaded(true);
+        clock.set_playing(true);
+        (reader, producer, clock)
+    }
+
+    fn block(generation: u32, position: u64) -> Block {
+        let mut b = Block::empty(generation, position);
+        b.frames = BLOCK_FRAMES as u16;
+        b.samples.fill(0.25);
+        b
+    }
+
+    /// Generated blocks into a fake ring, no device and no decoder: the
+    /// counters are checked against a starvation made on purpose. This is a
+    /// unit result; it says nothing about what a real device or decoder does.
+    #[test]
+    fn a_dry_ring_while_playing_counts_as_starved_and_not_as_a_seek_gap() {
+        let (mut reader, mut producer, clock) = reader();
+        producer.push(block(0, 0)).unwrap();
+        producer.push(block(0, 512)).unwrap();
+        let mut out = vec![0.0_f32; 512 * 2];
+        reader.mix_into(&mut out);
+        reader.mix_into(&mut out);
+        assert_eq!(clock.gaps(), DeckGaps::default(), "a full ring is not a gap");
+
+        out.fill(0.0);
+        reader.mix_into(&mut out);
+        let gaps = clock.gaps();
+        assert!(gaps.starved_frames > 0, "{gaps:?}");
+        assert_eq!(gaps.starved_callbacks, 1);
+        assert_eq!(gaps.seek_gap_frames, 0);
+    }
+
+    #[test]
+    fn silence_after_a_seek_lands_counts_as_a_seek_gap_until_its_audio_arrives() {
+        let (mut reader, mut producer, clock) = reader();
+        for i in 0..4 {
+            producer.push(block(0, i * 512)).unwrap();
+        }
+        let mut out = vec![0.0_f32; 512 * 2];
+        for _ in 0..4 {
+            reader.mix_into(&mut out);
+        }
+        // Drain what is left so the seek lands on an empty ring.
+        clock.bump_generation();
+        let before = clock.gaps();
+        for _ in 0..3 {
+            reader.mix_into(&mut out);
+        }
+        let waiting = clock.gaps();
+        assert!(waiting.seek_gap_frames > before.seek_gap_frames, "{waiting:?}");
+        assert_eq!(waiting.starved_frames, before.starved_frames, "a seek's wait is not an underrun");
+
+        producer.push(block(1, 9_000)).unwrap();
+        reader.mix_into(&mut out);
+        let landed = clock.gaps();
+        reader.mix_into(&mut out);
+        assert_eq!(landed.seek_gap_frames, clock.gaps().seek_gap_frames, "no seek gap once its audio has played");
+        assert!(!reader.after_seek, "audio has played, so the seek is over");
+    }
+
+    #[test]
+    fn a_paused_or_ended_deck_owes_no_audio() {
+        let (mut reader, _producer, clock) = reader();
+        let mut out = vec![0.0_f32; 512 * 2];
+        clock.set_playing(false);
+        reader.mix_into(&mut out);
+        clock.set_playing(true);
+        clock.set_end_of_stream(true);
+        reader.mix_into(&mut out);
+        assert_eq!(clock.gaps(), DeckGaps::default());
     }
 }
