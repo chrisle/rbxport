@@ -166,7 +166,7 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                         .ok()
                         .filter(|cue_reader| cue_reader.opened_file() == Some(owner))
                 });
-                match rbl_index::load_with_cue_reader(&db, cue_reader) {
+                match rbl_index::load_staged(&db, cue_reader) {
                     Ok((library, stats)) => {
                         let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                         tracing::debug!(
@@ -214,8 +214,18 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                         }
                     }
                     Err(e) => {
-                        tracing::error!(error = %e, "could not index the library");
-                        report_problem(&app, dto::LibraryProblemDto::Failed { message: e.to_string() });
+                        // Read-only evidence on the connection already open:
+                        // never a writable open, checkpoint, delete or repair.
+                        let report = db.failure_report();
+                        tracing::error!(
+                            stage = e.stage,
+                            error = %e.source,
+                            %report,
+                            "could not index the library"
+                        );
+                        report_problem(&app, dto::LibraryProblemDto::Failed {
+                            message: library_read_message(e.stage, &e.source.to_string()),
+                        });
                     }
                 }
             }
@@ -229,11 +239,29 @@ pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
                     report_problem(&app, problem);
                     return;
                 }
-                tracing::error!(error = %e, "could not open the library");
-                report_problem(&app, dto::LibraryProblemDto::Failed { message: e.to_string() });
+                let stage = rbl_db::Library::open_stage(&e);
+                let report = rbl_db::detect()
+                    .ok()
+                    .map(|location| rbl_db::diagnose::unopened_report(&location.master_db).to_string());
+                tracing::error!(stage, error = %e, report = report.as_deref(), "could not open the library");
+                report_problem(&app, dto::LibraryProblemDto::Failed {
+                    message: library_read_message(stage, &e.to_string()),
+                });
             }
         }
     });
+}
+
+/// What the window says when the library would not open or index: where it
+/// failed, SQLite's own words, and that the files were left alone. It does not
+/// suggest rebuilding the database or reformatting a drive: nothing here has
+/// shown either is needed.
+fn library_read_message(stage: &str, detail: &str) -> String {
+    format!(
+        "RBXport could not read the library (while {stage}): {detail}. \
+         The library is still selected and nothing in it was changed. \
+         The log has more detail."
+    )
 }
 
 /// Keeps why the library did not load, for a window that asks later, and
@@ -825,6 +853,23 @@ pub fn run() {
         Err(e) => {
             tracing::error!(error = %e, "fatal: could not start the application");
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod library_message_tests {
+    use super::library_read_message;
+
+    #[test]
+    fn names_the_stage_keeps_sqlite_text_and_does_not_suggest_rebuilding() {
+        let message = library_read_message("reading djmdCue", "database disk image is malformed");
+        assert!(message.contains("while reading djmdCue"));
+        assert!(message.contains("database disk image is malformed"));
+        assert!(message.contains("still selected"));
+        let lower = message.to_lowercase();
+        for word in ["rebuild", "format", "recreate", "reinstall"] {
+            assert!(!lower.contains(word), "{word}: {message}");
         }
     }
 }

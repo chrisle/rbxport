@@ -27,3 +27,4 @@ rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"]
 # For the Explorer example, which lists a real folder against the real library.
 rbl-devices = { path = "../rbl-devices" }
 tempfile = "3"
+sha2 = "0.10"

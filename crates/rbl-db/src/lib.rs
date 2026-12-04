@@ -14,6 +14,7 @@
 pub mod cipher;
 pub use cipher::WriteKeyCache;
 pub mod details;
+pub mod diagnose;
 pub mod dropbox;
 pub mod export_info;
 pub mod file_id;

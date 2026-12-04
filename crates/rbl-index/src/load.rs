@@ -202,6 +202,37 @@ pub fn load_with_cue_reader(
     db: &Db,
     cue_reader: Option<Db>,
 ) -> rusqlite::Result<(Library, LoadStats)> {
+    load_staged(db, cue_reader).map_err(|e| e.source)
+}
+
+/// Which step of the index load failed, with SQLite's own error kept intact.
+///
+/// The text names the step first so a log line or the window can say where a
+/// "database disk image is malformed" came from without losing the original.
+#[derive(Debug)]
+pub struct LoadError {
+    pub stage: &'static str,
+    pub source: rusqlite::Error,
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "while {}: {}", self.stage, self.source)
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn at(stage: &'static str) -> impl FnOnce(rusqlite::Error) -> LoadError {
+    move |source| LoadError { stage, source }
+}
+
+/// [`load_with_cue_reader`] reporting the failing step.
+pub fn load_staged(db: &Db, cue_reader: Option<Db>) -> Result<(Library, LoadStats), LoadError> {
     let conn = db.connection();
     let t0 = Instant::now();
     let mut lib = Library::default();
@@ -214,30 +245,35 @@ pub fn load_with_cue_reader(
         "Name",
         &mut lib.artists,
         &mut lib.artist_ids,
-    )?;
+    )
+    .map_err(at("reading djmdArtist"))?;
     let albums = load_lookup(
         conn,
         "djmdAlbum",
         "Name",
         &mut lib.albums,
         &mut lib.album_ids,
-    )?;
+    )
+    .map_err(at("reading djmdAlbum"))?;
     let genres = load_lookup(
         conn,
         "djmdGenre",
         "Name",
         &mut lib.genres,
         &mut lib.genre_ids,
-    )?;
+    )
+    .map_err(at("reading djmdGenre"))?;
     let labels = load_lookup(
         conn,
         "djmdLabel",
         "Name",
         &mut lib.labels,
         &mut lib.label_ids,
-    )?;
+    )
+    .map_err(at("reading djmdLabel"))?;
     let mut key_ids = Vec::new();
-    let keys = load_lookup(conn, "djmdKey", "ScaleName", &mut lib.keys, &mut key_ids)?;
+    let keys = load_lookup(conn, "djmdKey", "ScaleName", &mut lib.keys, &mut key_ids)
+        .map_err(at("reading djmdKey"))?;
 
     let mut stmt = conn.prepare(
         "SELECT ID, Title, ArtistID, AlbumID, GenreID, LabelID, KeyID,
@@ -249,7 +285,8 @@ pub fn load_with_cue_reader(
                 OrgFolderPath, ContentLink, ServiceID, DeviceID
          FROM djmdContent
          WHERE rb_local_deleted = 0",
-    )?;
+    )
+    .map_err(at("preparing the djmdContent read"))?;
 
     // Capacity guesses sized from the real library so the arenas rarely regrow.
     let expected = 40_000;
@@ -274,6 +311,7 @@ pub fn load_with_cue_reader(
         id.and_then(|k| map.get(&k).copied()).unwrap_or(NO_ID)
     };
 
+    (|| -> rusqlite::Result<()> {
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let Some(id_text) = text(r, 0)? else {
@@ -342,9 +380,12 @@ pub fn load_with_cue_reader(
         content_row.insert(numeric_id, row_index);
         lib.ids.push(numeric_id);
     }
+    Ok(())
+    })()
+    .map_err(at("reading djmdContent"))?;
     lib.count = lib.ids.len();
     stats.tracks = lib.count;
-    std::thread::scope(|scope| -> rusqlite::Result<()> {
+    std::thread::scope(|scope| -> Result<(), LoadError> {
         let cue_job = cue_reader.and_then(|reader| {
             let content_row = &content_row;
             let count = lib.len();
@@ -356,19 +397,27 @@ pub fn load_with_cue_reader(
                 .ok()
         });
         if cue_job.is_none() {
-            lib.set_cues(read_cues(conn, lib.len(), &content_row)?);
+            lib.set_cues(
+                read_cues(conn, lib.len(), &content_row).map_err(at("reading cues (djmdCue)"))?,
+            );
         }
-        load_playlists(conn, &mut lib, &content_row, &mut stats)?;
-        load_histories(conn, &mut lib, &content_row, &mut stats)?;
-        lib.set_tag_list(read_tag_list(conn, &content_row)?);
-        lib.set_my_tags(read_my_tags(conn)?);
-        lib.set_color_names(color_names(conn)?);
-        lib.set_track_my_tags(read_track_my_tags(conn, &content_row)?);
-        load_search_extra(conn, &mut lib)?;
+        load_playlists(conn, &mut lib, &content_row, &mut stats)
+            .map_err(at("reading playlists"))?;
+        load_histories(conn, &mut lib, &content_row, &mut stats)
+            .map_err(at("reading histories"))?;
+        lib.set_tag_list(read_tag_list(conn, &content_row).map_err(at("reading the tag list"))?);
+        lib.set_my_tags(read_my_tags(conn).map_err(at("reading My Tags"))?);
+        lib.set_color_names(color_names(conn).map_err(at("reading colour names"))?);
+        lib.set_track_my_tags(
+            read_track_my_tags(conn, &content_row)
+                .map_err(at("reading track My Tags"))?,
+        );
+        load_search_extra(conn, &mut lib).map_err(at("reading search metadata"))?;
         if let Some(job) = cue_job {
             lib.set_cues(
                 job.join()
-                    .unwrap_or_else(|_| read_cues(conn, lib.len(), &content_row))?,
+                    .unwrap_or_else(|_| read_cues(conn, lib.len(), &content_row))
+                    .map_err(at("reading cues (djmdCue)"))?,
             );
         }
         Ok(())

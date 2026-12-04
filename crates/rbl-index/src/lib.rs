@@ -33,6 +33,7 @@ pub use filter::{
     whole_bpm, BpmFilter, Counted, FilterValues, TagCategory, TagFilter, TrackFilter,
 };
 pub use load::{
+    load_staged, LoadError,
     content_version, load, load_with_cue_reader, reload_cues_of, reload_histories, reload_metadata,
     read_color_names, reload_playlists, reload_tag_list, LoadStats,
 };

@@ -50,9 +50,14 @@ impl SchemaProbe {
             .map_err(|e| match &e {
                 rusqlite::Error::SqliteFailure(code, _)
                     if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => DbError::Sqlite(e),
-                _ => DbError::Open(format!(
+                // Only a file SQLite cannot decrypt suggests the passphrase;
+                // a malformed image (a damaged file, or a WAL that does not
+                // belong to it) says nothing about the key.
+                rusqlite::Error::SqliteFailure(code, _)
+                    if code.code == rusqlite::ErrorCode::NotADatabase => DbError::Open(format!(
                     "could not read the schema (usually a wrong passphrase): {e}"
                 )),
+                _ => DbError::Open(format!("could not read the schema: {e}")),
             })?;
 
         // Stored as TEXT ("6000"), not an integer. Reading it as i64 fails, and
