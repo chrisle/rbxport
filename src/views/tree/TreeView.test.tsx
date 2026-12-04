@@ -246,4 +246,29 @@ describe("TreeView folder moves", () => {
     drag(destination, "drop");
     expect(move).toHaveBeenCalledExactlyOnceWith(source, target.id, 1);
   });
+
+  it("drops tracks on a playlist after a folder drag whose dragend never arrived", () => {
+    const move = startMove();
+    const dropTracks = vi.fn();
+    // The folder drag is over without a `dragend` (its row can go away mid-drag); a track drag then begins.
+    act(() => root.render(<TreeView nodes={[rootNode, source, carried, target, existing]} selectedId={source.id}
+      onSelect={() => {}} onMoveNode={move} dragging onDropTracks={dropTracks}
+      initialExpansion={{ expanded: [rootNode.id, source.id, target.id], collapsed: [] }} />));
+    const destination = row(existing.name);
+    const over = drag(destination, "dragover");
+    drag(destination, "drop");
+    expect(over.defaultPrevented).toBe(true);
+    expect(move).not.toHaveBeenCalled();
+    expect(dropTracks).toHaveBeenCalledExactlyOnceWith(existing.id);
+  });
+
+  it("puts the folder down when the drag ends away from its row", () => {
+    const move = startMove();
+    act(() => { document.body.dispatchEvent(new Event("dragend", { bubbles: true })); });
+    const destination = row(target.name);
+    drag(destination, "dragover");
+    drag(destination, "drop");
+    expect(destination.hasAttribute("data-move")).toBe(false);
+    expect(move).not.toHaveBeenCalled();
+  });
 });
