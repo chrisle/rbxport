@@ -161,6 +161,21 @@ When a USB holds both Device Library and OneLibrary, a browse-settings edit
 updates both. If the existing Device Library menus cannot be updated safely,
 the edit is refused and both libraries keep their previous settings.
 
+A USB that already shows a different column, such as COMMENTS carried over from
+rekordbox, keeps it when the Preferences default changes; set **Column** on the
+USB's own Devices tab instead. A new USB with no column chosen starts as
+**Not Specified**.
+
+## What a USB holds after sync
+
+A sync leaves one copy of each selected track's audio, analysis files, and
+four cover files per image, plus the two library databases. When a track
+leaves the selection, the same publication removes its audio, analysis, and any
+cover image no remaining track uses. A repeat sync of an unchanged selection
+adds no files. The space check counts the temporary staging copy of the
+databases as well, so the free space it asks for before a sync is larger than
+what the USB holds afterwards.
+
 ## Musical key notation on USB
 
 - **Preferences → View → Display Type → Key display format** controls how
