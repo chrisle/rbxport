@@ -105,3 +105,17 @@ it("hands the native drag exactly one id list, in the same task as the 5px thres
   expect(native.calls).toHaveLength(1);
   expect(row).not.toBeNull();
 });
+
+it("refuses any HTML5 drag a row's contents begin, so only the native source exists", async () => {
+  await beginNativeDrag();
+  const row = host.querySelector('[role="row"][aria-selected]');
+  if (!row) throw new Error("fixture row missing");
+  const inner = document.createElement("img");
+  row.append(inner);
+  const event = new Event("dragstart", { bubbles: true, cancelable: true });
+  act(() => { inner.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+  const outside = new Event("dragstart", { bubbles: true, cancelable: true });
+  act(() => { host.dispatchEvent(outside); });
+  expect(outside.defaultPrevented).toBe(false);
+});
