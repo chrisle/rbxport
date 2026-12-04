@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import {
   RELATED_NODES, TAG_LIST_NODE, branchIds, childrenOf, containerOf, emptySources, hasChildren,
-  newlyClosed, nodesForSource, parentFor, relatedCriterionOf, sourceOf, subtreeIds, toggle,
+  insertionFor, newlyClosed, nodesForSource, parentFor, relatedCriterionOf, sourceOf, subtreeIds, toggle,
   visibleNodes, withSources, searchTree,
 } from "./tree";
 
@@ -446,5 +446,42 @@ describe("searchTree", () => {
     expect(searchTree(nodes, "house", "folder").map(n => n.id)).toEqual(["root", "folder"]);
     expect(searchTree(nodes, "", "folder")).toEqual(nodes);
     expect(searchTree(nodes, "missing", "all")).toEqual([]);
+  });
+});
+
+describe("insertionFor (#513)", () => {
+  const nodes: TreeNode[] = [
+    { id: "playlists", name: "Playlists", kind: "collection", depth: 0 },
+    { id: "a", name: "A", kind: "playlist", depth: 1 },
+    { id: "gigs", name: "Gigs", kind: "folder", depth: 1, expanded: true },
+    { id: "friday", name: "Friday", kind: "playlist", depth: 2 },
+    { id: "inner", name: "Inner", kind: "folder", depth: 2, expanded: true },
+    { id: "deep", name: "Deep", kind: "playlist", depth: 3 },
+    { id: "deep2", name: "Deep 2", kind: "smartPlaylist", depth: 3 },
+    { id: "saturday", name: "Saturday", kind: "playlist", depth: 2 },
+    { id: "z", name: "Z", kind: "playlist", depth: 1 },
+  ];
+  const by = (id: string) => nodes.find((n) => n.id === id)!;
+
+  it("a folder takes the new node last", () => {
+    expect(insertionFor(nodes, by("gigs"))).toEqual({ parent: "gigs", index: undefined });
+    expect(insertionFor(nodes, by("inner"))).toEqual({ parent: "inner", index: undefined });
+  });
+
+  it("the Playlists heading takes it last at the root", () => {
+    expect(insertionFor(nodes, by("playlists"))).toEqual({ parent: TREE_ROOT, index: undefined });
+  });
+
+  it("a playlist or intelligent playlist takes it directly after itself", () => {
+    expect(insertionFor(nodes, by("a"))).toEqual({ parent: TREE_ROOT, index: 1 });
+    expect(insertionFor(nodes, by("z"))).toEqual({ parent: TREE_ROOT, index: 3 });
+    expect(insertionFor(nodes, by("friday"))).toEqual({ parent: "gigs", index: 1 });
+    expect(insertionFor(nodes, by("saturday"))).toEqual({ parent: "gigs", index: 3 });
+    expect(insertionFor(nodes, by("deep"))).toEqual({ parent: "inner", index: 1 });
+    expect(insertionFor(nodes, by("deep2"))).toEqual({ parent: "inner", index: 2 });
+  });
+
+  it("a node no longer in the tree is appended", () => {
+    expect(insertionFor(nodes, { id: "gone", name: "Gone", kind: "playlist", depth: 1 }).index).toBeUndefined();
   });
 });

@@ -84,7 +84,7 @@ import { MyTagPanel } from "@/views/browser/MyTagPanel";
 import { columnContextFor, useColumns, type ColumnContext } from "@/store/useColumns";
 import { useExplorer } from "@/store/useExplorer";
 import { explorerPath, hasLooseId, importLoose, isLooseId } from "@/lib/explorer";
-import { childrenOf, containerOf, parentFor, subtreeIds, withSources } from "@/lib/tree";
+import { childrenOf, containerOf, insertionFor, subtreeIds, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
 import type { Deck as SyncDeck } from "@/lib/sync";
 import { LayoutDualIcon } from "@/components/icons";
@@ -1814,10 +1814,8 @@ function AppBody() {
       const { context, epoch } = playlistTree;
       const changed = t("The library changed. Try this edit again.");
       if (context === null || epoch !== libraryReadyEpoch.current || !tree.includes(node)) { refuse(changed); return; }
-      // Preserve insertion: first inside a folder, directly below a playlist.
-      const parent = parentFor(tree, node);
-      const index =
-        node.kind === "folder" ? 0 : childrenOf(tree, parent).findIndex((n) => n.id === node.id) + 1;
+      // Last inside a folder or the Playlists heading, directly below a playlist.
+      const { parent, index } = insertionFor(tree, node);
       let createdId: string | undefined;
       void writeNow(async (backend) => {
         if (epoch !== libraryReadyEpoch.current) throw new Error(changed);
@@ -1835,8 +1833,9 @@ function AppBody() {
 
   const createFolderIn = useCallback(
     (node: TreeNode) => {
+      const { parent, index } = insertionFor(tree, node);
       write(async (backend) => {
-        await backend.edits.createFolder("New folder", parentFor(tree, node));
+        await backend.edits.createFolder("New folder", parent, index);
         return "Created New folder.";
       });
     },
@@ -1846,7 +1845,7 @@ function AppBody() {
   // The intelligent playlist editor: over a new rule under a node, or over
   // an existing playlist's, read from the backend first.
   const [smartEditor, setSmartEditor] = useState<
-    { mode: "create"; parent: string; name: string; rule: SmartRule } | { mode: "edit"; id: string; name: string; rule: SmartRule } | null
+    { mode: "create"; parent: string; index: number | undefined; name: string; rule: SmartRule } | { mode: "edit"; id: string; name: string; rule: SmartRule } | null
   >(null);
   // The My Tags a rule can name, read each time the editor opens so a tag
   // made since is there to pick.
@@ -1869,7 +1868,7 @@ function AppBody() {
     (node: TreeNode) => {
       setSmartEditor({
         mode: "create",
-        parent: parentFor(tree, node),
+        ...insertionFor(tree, node),
         name: "Untitled Intelligent List",
         rule: { logic: "all", conditions: [] },
       });
@@ -1897,7 +1896,7 @@ function AppBody() {
       if (editing === null) return;
       write(async (backend) => {
         if (editing.mode === "create") {
-          await backend.edits.createSmartPlaylist(name, editing.parent, rule);
+          await backend.edits.createSmartPlaylist(name, editing.parent, rule, editing.index);
           return `Created ${name}.`;
         }
         await backend.edits.setSmartRule(editing.id, rule);

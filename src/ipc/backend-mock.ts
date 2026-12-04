@@ -1113,20 +1113,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (context !== playlistContext) throw new Error("the selected library has changed");
       return createPlaylist(name, parent, index);
     },
-    createFolder: (name, parent) => {
+    createFolder: (name, parent, index) => {
       const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
       const id = `made-${nextId++}`;
-      insertUnder(parent, { id, name, kind: "folder", depth, expanded: true });
+      insertUnder(parent, { id, name, kind: "folder", depth, expanded: true }, index);
       return recordCreation(id, parent, "Create Folder");
     },
     // The mock keeps the rule and answers it back; it does not evaluate
     // one, so a made intelligent playlist opens empty here.
-    createSmartPlaylist: (name, parent, rule) => {
+    createSmartPlaylist: (name, parent, rule, index) => {
       const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
       const id = `made-${nextId++}`;
       smartRules.set(id, rule);
       membership.set(id, []);
-      insertUnder(parent, { id, name, kind: "smartPlaylist", depth, childCount: 0 });
+      insertUnder(parent, { id, name, kind: "smartPlaylist", depth, childCount: 0 }, index);
       return recordCreation(id, parent, "Create Intelligent Playlist");
     },
     setSmartRule: async (playlist, rule) => {

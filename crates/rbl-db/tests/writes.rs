@@ -442,7 +442,7 @@ fn undo_of_a_creation_refuses_when_the_new_row_changed_since() {
 #[test]
 fn an_intelligent_playlist_creation_and_rule_edit_undo_exactly() {
     let mut f = fixture();
-    let (id, made) = f.writer.create_smart_playlist_with_undo("Smart", ROOT, |id| format!("<NODE Id=\"{id}\"/>")).unwrap();
+    let (id, made) = f.writer.create_smart_playlist_with_undo("Smart", ROOT, None, |id| format!("<NODE Id=\"{id}\"/>")).unwrap();
     let first = format!("<NODE Id=\"{id}\"/>");
     let (_, edit) = f.writer.set_smart_list_with_undo(&id, "<NODE Id=\"2\"/>").unwrap();
     conflict(f.writer.undo_creation(&made), "the playlist's rule has changed since");

@@ -31,6 +31,27 @@ export function parentFor(nodes: readonly TreeNode[], node: TreeNode): string {
 }
 
 /**
+ * Where a new playlist, intelligent playlist or folder made from `node`'s
+ * command goes: `parent` as `parentFor` has it, and `index` among that
+ * parent's children, `undefined` meaning last.
+ *
+ * [OBS static] rekordbox 7.2.19 `treeMessageAddItem`: a node that can hold
+ * items (a folder, or the Playlists heading) takes the new one as its last
+ * child; a playlist or intelligent playlist takes it directly after itself,
+ * among its siblings. Device coverage UNKNOWN. (rekordbox also steps over a
+ * Cue Analysis playlist right after the selection; this tree has none.)
+ */
+export function insertionFor(
+  nodes: readonly TreeNode[],
+  node: TreeNode,
+): { parent: string; index: number | undefined } {
+  const parent = parentFor(nodes, node);
+  if (node.kind === "folder" || node.kind === "collection") return { parent, index: undefined };
+  const at = childrenOf(nodes, parent).findIndex((n) => n.id === node.id);
+  return { parent, index: at < 0 ? undefined : at + 1 };
+}
+
+/**
  * The node a node actually sits under, `TREE_ROOT` for the top level.
  *
  * Not `parentFor`, which answers a different question: that one takes a

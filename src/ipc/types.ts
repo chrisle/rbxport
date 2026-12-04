@@ -2033,11 +2033,12 @@ export interface Edits {
   createPlaylist(name: string, parent: string, index?: number): Promise<number>;
   /** Same ordinary create, with the exact saved row for pane-local selection. */
   createPlaylistWithResult(name: string, parent: string, index: number | undefined, context: string): Promise<CreatedPlaylist>;
-  /** Create New Intelligent Playlist: a rule under `parent`. */
-  createSmartPlaylist(name: string, parent: string, rule: SmartRule): Promise<number>;
+  /** Create New Intelligent Playlist: a rule under `parent`, at `index` among its children (omitted, last). */
+  createSmartPlaylist(name: string, parent: string, rule: SmartRule, index?: number): Promise<number>;
   /** Replaces an intelligent playlist's rule. */
   setSmartRule(playlist: string, rule: SmartRule): Promise<number>;
-  createFolder(name: string, parent: string): Promise<number>;
+  /** `index` is the place among `parent`'s children; omitted, it goes last. */
+  createFolder(name: string, parent: string, index?: number): Promise<number>;
   renamePlaylist(id: string, name: string): Promise<EditHistoryState>;
   /**
    * Moves a playlist or folder under `parent`.

@@ -193,6 +193,35 @@ describe("mock edits", () => {
     expect(names).toEqual(["First", "A", "Middle", "B"]);
   });
 
+  it("creates a folder and an intelligent playlist at the given place, and undo/redo keep it (#513)", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    await backend.edits.createFolder("Sets", TREE_ROOT);
+    const folder = (await backend.playlistTree()).find((n) => n.name === "Sets")!;
+    await backend.edits.createPlaylist("A", folder.id);
+    await backend.edits.createPlaylist("B", folder.id);
+    const order = async () =>
+      (await backend.playlistTree()).filter((n) => n.depth === folder.depth + 1 && ["A", "B", "F", "S"].includes(n.name)).map((n) => n.name);
+    await backend.edits.createFolder("F", folder.id, 1);
+    await backend.edits.createSmartPlaylist("S", folder.id, { logic: "all", conditions: [] }, 2);
+    expect(await order()).toEqual(["A", "F", "S", "B"]);
+    await backend.edits.undoEdit();
+    expect(await order()).toEqual(["A", "F", "B"]);
+    await backend.edits.undoEdit();
+    expect(await order()).toEqual(["A", "B"]);
+    await backend.edits.redoEdit();
+    await backend.edits.redoEdit();
+    expect(await order()).toEqual(["A", "F", "S", "B"]);
+    // No index: last.
+    await backend.edits.createFolder("Z", folder.id);
+    const tree = await backend.playlistTree();
+    const start = tree.findIndex((n) => n.id === folder.id);
+    const kids: string[] = [];
+    for (let i = start + 1; i < tree.length && tree[i]!.depth > folder.depth; i += 1) {
+      if (tree[i]!.depth === folder.depth + 1) kids.push(tree[i]!.name);
+    }
+    expect(kids).toEqual(["A", "F", "S", "B", "Z"]);
+  });
+
   it("undoes and redoes a folder deletion with its subtree", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     await backend.edits.createFolder("Sets", TREE_ROOT);
