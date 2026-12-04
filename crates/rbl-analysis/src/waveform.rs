@@ -19,8 +19,11 @@ fn column_boundary(column: u64, sample_rate: u32) -> usize {
     ((column * rate + cps / 2) / cps) as usize
 }
 
-/// The number of columns needed to cover `total_samples`, i.e.
-/// `ceil(total_samples * COLUMNS_PER_SEC / sample_rate)`.
+/// The number of columns [`compute`], [`Builder::finish`] and
+/// [`Builder::snapshot`] all lay out for `total_samples`: one per boundary
+/// [`column_boundary`] places at or before the last sample, plus a short tail
+/// only when samples remain past the final such boundary. Never an empty
+/// column, even when a boundary lands exactly on the end.
 fn column_count(total_samples: usize, sample_rate: u32) -> usize {
     if total_samples == 0 {
         return 0;
@@ -28,7 +31,9 @@ fn column_count(total_samples: usize, sample_rate: u32) -> usize {
     let cps = COLUMNS_PER_SEC as u64;
     let rate = u64::from(sample_rate.max(1));
     let total = total_samples as u64;
-    (total * cps).div_ceil(rate) as usize
+    // Largest k with column_boundary(k) = floor((k * rate + cps / 2) / cps) <= total.
+    let closed = (total * cps + cps / 2 - 1) / rate;
+    usize::try_from(closed).unwrap_or(usize::MAX) + usize::from(column_boundary(closed, sample_rate) < total_samples)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -292,7 +297,8 @@ pub fn compute(samples: &[f32], sample_rate: u32) -> Waveform {
 
     let mut start = 0_usize;
     for k in 1..=total_columns {
-        // The last column always runs to the end, regardless of rounding.
+        // The last column always runs to the end: a short tail, or the sample
+        // the final boundary sits on.
         let end = if k == total_columns {
             samples.len()
         } else {
@@ -546,6 +552,43 @@ mod pack_tests {
                 consumed = end;
             }
             assert_eq!(consumed, n, "rate {rate}: columns cover every sample with no gap or overlap");
+        }
+    }
+
+    #[test]
+    fn every_column_rule_agrees_for_every_length_at_every_rate() {
+        for &rate in &RATES {
+            for n in 1..2000_usize {
+                let samples: Vec<f32> = (0..n).map(|i| ((i % 97) as f32 / 97.0) - 0.5).collect();
+                let whole = compute(&samples, rate);
+                let expected = column_count(n, rate);
+                assert_eq!(whole.columns.len(), expected, "rate {rate} n {n}: compute");
+                let mut builder = Builder::new(rate);
+                builder.push(&samples);
+                assert_eq!(builder.snapshot(n).columns.len(), expected, "rate {rate} n {n}: snapshot");
+                let streamed = builder.finish();
+                assert_eq!(streamed.columns.len(), expected, "rate {rate} n {n}: finish");
+                assert_eq!(streamed.columns, whole.columns, "rate {rate} n {n}: same columns");
+                // No empty column: every one starts before the end.
+                let last_start = column_boundary((expected - 1) as u64, rate);
+                assert!(last_start < n, "rate {rate} n {n}: last column would be empty");
+                // At most one sample of drift against the exact timeline.
+                let exact = n as f64 * 150.0 / f64::from(rate);
+                assert!(
+                    (expected as f64 - exact).abs() < 1.0 + 150.0 / f64::from(rate),
+                    "rate {rate} n {n}: {expected} columns vs {exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rates_150_divides_keep_the_fixed_size_columns_for_every_length() {
+        for &rate in &[44_100_u32, 48_000] {
+            let per = rate as usize / 150;
+            for n in 1..2000_usize {
+                assert_eq!(column_count(n, rate), n.div_ceil(per), "rate {rate} n {n}");
+            }
         }
     }
 
