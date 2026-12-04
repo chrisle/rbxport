@@ -3208,6 +3208,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       };
     },
     setMenuLabels: () => wait(undefined),
+    setKeyboardCapture: () => wait(undefined),
     setMenuTargets: (targets) => {
       Object.assign(window, { __menuTargets: targets });
       return wait(undefined);

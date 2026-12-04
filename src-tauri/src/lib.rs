@@ -577,6 +577,7 @@ pub fn run() {
             file_drag::drag_tracks,
             menu::set_history_menu,
             menu::set_menu_labels,
+            menu::set_keyboard_capture,
             menu::set_menu_enabled,
             menu::set_menu_targets,
             commands::library_summary,

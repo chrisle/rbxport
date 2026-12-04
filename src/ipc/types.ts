@@ -664,6 +664,7 @@ export interface Backend {
 
   /** Rebuilds the native application menu with the active UI translations. */
   setMenuLabels(labels: Readonly<Record<string, string>>, released: readonly string[]): Promise<void>;
+  setKeyboardCapture(active: boolean): Promise<void>;
 
   /** Current playlist/device destinations for native menu submenus. */
   setMenuTargets(targets: Readonly<Record<string, readonly { id: string; name: string }[]>>): Promise<void>;
