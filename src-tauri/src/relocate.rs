@@ -39,7 +39,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
@@ -336,8 +337,9 @@ const IN_COLLECTION_LISTED: usize = 1000;
 
 /// How many directory entries one run looks at in all, so a search folder
 /// that is the root of a large disk ends rather than runs for an hour.
-/// [ASSUME] rekordbox has no bound, only its progress window's Cancel; rbx's
-/// search has no Cancel, so it has this instead.
+/// [OBS rekordbox 7.2.19 static] rekordbox has no bound, only its progress
+/// window's Cancel; rbx has both, this bound being a deliberate difference
+/// (#454). [`Walks::with_cancel`] is the Cancel.
 const MAX_ENTRIES: usize = 2_000_000;
 
 /// The search folders, each walked once, on first use, and kept for the run.
@@ -354,6 +356,7 @@ const MAX_ENTRIES: usize = 2_000_000;
 pub struct Walks {
     walked: HashMap<PathBuf, HashMap<String, PathBuf>>,
     budget: usize,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Walks {
@@ -362,13 +365,33 @@ impl Walks {
     }
 
     fn with_budget(budget: usize) -> Self {
-        Self { walked: HashMap::new(), budget }
+        Self { walked: HashMap::new(), budget, cancel: Arc::default() }
+    }
+
+    /// Ends the search when `cancel` is set, as the Cancel button of
+    /// rekordbox's "Searching..." window does: the folder being walked stops
+    /// at its next entry and no further name is looked up.
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Whether the search has been cancelled.
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 
     /// The first file called `name` under `folder`, in the iterator's order.
     pub fn find(&mut self, folder: &Path, name: &str) -> Option<PathBuf> {
+        if self.cancelled() {
+            return None;
+        }
         if !self.walked.contains_key(folder) {
-            let found = walk(folder, &mut self.budget);
+            let found = walk(folder, &mut self.budget, &self.cancel);
+            // A walk cut short by Cancel is not a complete answer.
+            if self.cancelled() {
+                return None;
+            }
             self.walked.insert(folder.to_path_buf(), found);
         }
         self.walked.get(folder).and_then(|found| found.get(name)).cloned()
@@ -384,7 +407,7 @@ impl Default for Walks {
 /// Every file under `folder`, by name, the first met in a depth-first walk
 /// winning. A link to a folder is followed once: a link back up the tree
 /// would otherwise be walked forever.
-fn walk(folder: &Path, budget: &mut usize) -> HashMap<String, PathBuf> {
+fn walk(folder: &Path, budget: &mut usize, cancel: &AtomicBool) -> HashMap<String, PathBuf> {
     use std::collections::HashSet;
     let mut found: HashMap<String, PathBuf> = HashMap::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
@@ -396,7 +419,7 @@ fn walk(folder: &Path, budget: &mut usize) -> HashMap<String, PathBuf> {
             continue;
         };
         let Ok(entry) = entry else { continue };
-        if *budget == 0 {
+        if *budget == 0 || cancel.load(Ordering::Relaxed) {
             break;
         }
         *budget -= 1;
@@ -741,6 +764,8 @@ pub struct Plan {
     pub in_collection: Vec<PathBuf>,
     /// Tracks for which no file was found.
     pub unresolved: u32,
+    /// The search was cancelled; `moves` holds what was found before.
+    pub cancelled: bool,
 }
 
 /// Searches for each wanted track in turn, as rekordbox's `$_0` does.
@@ -762,11 +787,21 @@ pub fn plan(
     // each successful relocate (the inner lambda @0x1012aa5d4..0x1012aa61c).
     let mut last: Option<PathBuf> = None;
     for track in wanted {
+        // Cancel keeps everything found before it, as rekordbox keeps what
+        // was relocated before the cancel [OBS static, #454].
+        if walks.cancelled() {
+            out.cancelled = true;
+            break;
+        }
         let found = by_id(track).or_else(|| {
             let first = last.as_ref().and_then(|file| file.parent()).map(Path::to_path_buf);
             first.iter().chain(roots).find_map(|root| walks.find(root, &track.name))
         });
         let Some(found) = found else {
+            if walks.cancelled() {
+                out.cancelled = true;
+                break;
+            }
             out.unresolved += 1;
             continue;
         };
@@ -805,6 +840,36 @@ fn record_relocation(state: &AppState, moves: &[(String, PathBuf)], manual: bool
     Ok(count)
 }
 
+/// The running Auto Relocate search's Cancel flag, if one is running.
+static SEARCH: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+fn begin_search() -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut running) = SEARCH.lock() {
+        *running = Some(Arc::clone(&cancel));
+    }
+    cancel
+}
+
+fn end_search() {
+    if let Ok(mut running) = SEARCH.lock() {
+        *running = None;
+    }
+}
+
+/// Cancels the running Auto Relocate search, as the Cancel button of
+/// rekordbox's "Searching..." window does [OBS rekordbox 7.2.19 static,
+/// #454]: tracks already found are still relocated. Does nothing when no
+/// search runs. Auto Relocate itself stays hidden from the UI (#415).
+#[tauri::command]
+pub fn cancel_auto_relocate() {
+    if let Ok(running) = SEARCH.lock() {
+        if let Some(cancel) = running.as_ref() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Points missing tracks at their moved files, as rekordbox's Auto Relocate
 /// finds them: the tracks named, or every missing track when none are.
 ///
@@ -822,6 +887,7 @@ pub async fn auto_relocate<R: tauri::Runtime>(
     let library = state.library()?;
     let state_for_reload = Arc::clone(&state);
     let writing = Arc::clone(&state);
+    let cancel = begin_search();
     // `blocking` is `spawn_blocking` with a name: the walk and the writes
     // happen off the async thread.
     let report = blocking("auto_relocate", move || {
@@ -847,7 +913,7 @@ pub async fn auto_relocate<R: tauri::Runtime>(
             .collect();
 
         let roots = search_roots(&search, music, video, desktop);
-        let mut walks = Walks::new();
+        let mut walks = Walks::new().with_cancel(cancel);
         let plan = plan(
             &wanted,
             &roots,
@@ -871,7 +937,9 @@ pub async fn auto_relocate<R: tauri::Runtime>(
         };
         Ok(RelocateReportDto { relocated, unresolved, in_collection, in_collection_total })
     })
-    .await?;
+    .await;
+    end_search();
+    let report = report?;
 
     // Only reload if anything moved; a search that found nothing has not
     // changed the library.
@@ -1264,6 +1332,56 @@ mod tests {
         let mut walks = Walks::with_budget(3);
         let found = (0..10).filter(|at| walks.find(dir.path(), &format!("{at}.mp3")).is_some()).count();
         assert_eq!(found, 3);
+    }
+
+    #[test]
+    fn a_cancelled_search_keeps_what_it_found_and_looks_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("a.mp3"));
+        touch(&dir.path().join("b.mp3"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut walks = Walks::new().with_cancel(Arc::clone(&cancel));
+        let roots = [dir.path().to_path_buf()];
+        let seen = std::cell::Cell::new(0);
+        let plan = plan(
+            &[wanted("1", "a.mp3"), wanted("2", "b.mp3")],
+            &roots,
+            &mut walks,
+            |_| {
+                // The first track's lookup is answered; Cancel arrives before the second.
+                seen.set(seen.get() + 1);
+                if seen.get() == 2 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                None
+            },
+            untaken,
+        );
+        assert!(plan.cancelled);
+        assert_eq!(plan.moves, vec![("1".to_owned(), dir.path().join("a.mp3"))]);
+        assert_eq!(plan.unresolved, 0);
+    }
+
+    #[test]
+    fn a_search_cancelled_before_it_starts_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("a.mp3"));
+        let mut walks = Walks::new().with_cancel(Arc::new(AtomicBool::new(true)));
+        let roots = [dir.path().to_path_buf()];
+        let plan = plan(&[wanted("1", "a.mp3")], &roots, &mut walks, no_id, untaken);
+        assert!(plan.cancelled);
+        assert!(plan.moves.is_empty());
+        assert_eq!(plan.unresolved, 0);
+    }
+
+    #[test]
+    fn cancel_does_nothing_when_no_search_runs() {
+        cancel_auto_relocate();
+        let flag = begin_search();
+        assert!(!flag.load(Ordering::Relaxed));
+        cancel_auto_relocate();
+        assert!(flag.load(Ordering::Relaxed));
+        end_search();
     }
 
     #[cfg(target_os = "macos")]

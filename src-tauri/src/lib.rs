@@ -694,6 +694,7 @@ pub fn run() {
             commands::import_folder_playlist,
             commands::relocate_track,
             relocate::auto_relocate,
+            relocate::cancel_auto_relocate,
             relocate::relocation_targets,
             relocate::relocate_by_location,
             preferences::open_preferences,
