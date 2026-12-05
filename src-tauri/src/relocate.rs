@@ -612,6 +612,16 @@ fn windows_name_info_path(drive: char, buf: &[u8]) -> Option<PathBuf> {
     name.starts_with('\\').then(|| PathBuf::from(format!("{drive}:{name}")))
 }
 
+/// The root directory of `drive` (`X:\`), the hint handle `OpenFileById`
+/// needs.
+///
+/// Never the `\\.\X:` volume device: opening that with read-data access is
+/// denied to a user who is not an administrator.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_volume_root(drive: char) -> String {
+    format!("{}:\\", drive.to_ascii_uppercase())
+}
+
 /// The drive letter of a stored path, as rekordbox takes it: the text before
 /// the first `:` (`0x141938624`), which must be one ASCII letter.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -641,12 +651,21 @@ mod volfs {
     /// the access 0x120089 rekordbox asks for.
     const ACCESS: u32 = 0x0012_0089;
 
+    /// `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, all the hint handle is used for.
+    const HINT_ACCESS: u32 = 0x0010_0080;
+
     /// [OBS rekordbox 7.2.14 Windows, static] nothing for id 0; opens the
     /// drive of the old path (`CreateFileW`, `OPEN_EXISTING`,
     /// `FILE_FLAG_BACKUP_SEMANTICS`), `OpenFileById` with the id as a
     /// `FileIdType` descriptor, then `FileNameInfo` into a 1024-byte buffer.
-    /// [ASSUME] the drive is opened as `\\.\X:`, the form a volume handle
-    /// needs; rekordbox's own string is built as the letter and `:`.
+    /// [ASSUME] the drive is opened as its root directory `X:\`, not the
+    /// `\\.\X:` volume device: rekordbox 7.2.14 builds the letter and `:` and
+    /// opens it with `FILE_FLAG_BACKUP_SEMANTICS` (alphatheta-docs
+    /// `platform/rekordbox-auto-relocate.md`, Windows), and `OpenFileById`
+    /// takes any file or directory on the volume as its hint. The device open
+    /// asks for `FILE_READ_DATA`, which a non-administrator is denied, so the
+    /// lookup silently gave `None` (#433). The hint needs only
+    /// [`HINT_ACCESS`]. Not observed on a real NTFS volume.
     pub(super) fn path_of(old: &Path, file_id: u64) -> Option<PathBuf> {
         if file_id == 0 {
             return None;
@@ -654,10 +673,10 @@ mod volfs {
         let drive = super::windows_drive_of(&old.to_string_lossy())?;
         // perf-ok: one volume open and one open by id per missing track, under `blocking`.
         let volume = std::fs::OpenOptions::new()
-            .access_mode(ACCESS)
+            .access_mode(HINT_ACCESS)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(format!(r"\\.\{drive}:"))
+            .open(super::windows_volume_root(drive))
             .ok()?;
         // SAFETY: an all-zero descriptor is valid; the fields set below are
         // the ones `FileIdType` reads.
@@ -1294,6 +1313,18 @@ mod tests {
         assert_eq!(windows_drive_of("DD:/a.mp3"), None);
         assert_eq!(windows_drive_of(":/a.mp3"), None);
         assert_eq!(windows_drive_of("1:/a.mp3"), None);
+    }
+
+    #[test]
+    fn the_volume_hint_is_the_drive_root_never_a_device() {
+        assert_eq!(windows_volume_root('D'), "D:\\");
+        assert_eq!(windows_volume_root('c'), "C:\\");
+        for old in ["D:/Music/a.mp3", r"c:\Music\a.mp3"] {
+            let root = windows_volume_root(windows_drive_of(old).unwrap());
+            assert!(!root.starts_with(r"\\.\") && !root.starts_with(r"\\?\"), "{root}");
+            assert_eq!(root.len(), 3);
+            assert!(root.ends_with(":\\"));
+        }
     }
 
     #[test]
