@@ -713,7 +713,12 @@ impl AppState {
         )
     }
 
-    #[cfg(test)]
+    /// Publishes an already-opened library, panicking if the database file
+    /// changed underneath it. Production loads go through
+    /// [`Self::set_library_from_db`]; this is public (but hidden) only so the
+    /// integration tests under `tests/`, which compile against the non-`cfg(test)`
+    /// library, can build an `AppState` over a disposable fixture.
+    #[doc(hidden)]
     pub fn set_library(
         &self, library: Library, read_only: bool, db_version: Option<i64>, load_ms: u64,
         location: rbl_db::LibraryLocation,
