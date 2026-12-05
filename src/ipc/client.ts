@@ -316,7 +316,7 @@ async function realBackend(): Promise<Backend> {
       if (typeof picked !== "string") return null;
       return invoke<number>("export_loop_wav", { track, inMs, outMs, path: picked });
     },
-    exportPlaylistFile: async (playlistId, name, format) => {
+    exportPlaylistFile: async (playlistId, name, format, kind) => {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const picked = await save({
         title: `Export ${name} as ${format}`,
@@ -324,7 +324,7 @@ async function realBackend(): Promise<Backend> {
         filters: [{ name: format === "txt" ? "Text" : "M3U playlist", extensions: [format] }],
       });
       if (typeof picked !== "string") return null;
-      return invoke<number>("export_playlist_file", { playlist: playlistId, path: picked, format });
+      return invoke<number>("export_playlist_file", { playlist: playlistId, path: picked, format, kind: kind ?? null });
     },
     importXml: async (confirmReplace) => {
       const { open } = await import("@tauri-apps/plugin-dialog");

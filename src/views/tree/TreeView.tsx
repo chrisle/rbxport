@@ -24,7 +24,7 @@ import { usePreferences } from "@/store/usePreferences";
 import type { TreeExpansion } from "@/lib/session";
 import { runCommand } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
-import { publishTreeMenuState } from "@/lib/menuBar";
+import { exportsToFile, publishTreeMenuState } from "@/lib/menuBar";
 import { deviceDropPath } from "@/lib/deviceLibrary";
 import { useTranslation } from "@/i18n";
 
@@ -554,6 +554,11 @@ export const TreeView = memo(function TreeView({
     run(selectedNode);
     return true;
   };
+  const onFileExport = onExportFile && ((format: "m3u8" | "txt") => {
+    if (selectedNode === null || !exportsToFile(selectedNode.kind)) return false;
+    onExportFile(selectedNode, format);
+    return true;
+  });
   useCommands({
     // Menu and key dispatch follow the focused tree or its paired list.
     // Keep search ownership here even when its results are no longer focused.
@@ -578,8 +583,8 @@ export const TreeView = memo(function TreeView({
     createIntelligentPlaylist: onSelected(onCreateSmartPlaylist),
     createFolder: onSelected(onCreateFolder && createFolder),
     deletePlaylist: onSelected(onDeleteNode),
-    exportPlaylistTxt: onSelected(onExportFile && ((node) => onExportFile(node, "txt"))),
-    exportPlaylistM3u8: onSelected(onExportFile && ((node) => onExportFile(node, "m3u8"))),
+    exportPlaylistTxt: () => onFileExport?.("txt") ?? false,
+    exportPlaylistM3u8: () => onFileExport?.("m3u8") ?? false,
   }, side);
   useEffect(() => {
     const parent = selectedNode?.kind === "collection" ? TREE_ROOT : selectedNode?.id;
