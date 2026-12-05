@@ -255,6 +255,7 @@ async function realBackend(): Promise<Backend> {
       return bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
     },
     anyAnalysisLocked: (ids) => invoke<boolean>("any_analysis_locked", { tracks: [...ids] }),
+    anyAnalysisUnlocked: (ids) => invoke<boolean>("any_analysis_unlocked", { tracks: [...ids] }),
     gridState: (trackId, deviceSource) => invoke<GridState>("grid_state", { track: trackId, deviceSource: deviceSource ?? null }),
     trackCues: (trackId, device) => device
       ? invoke<Cue[]>("device_track_cues", { track: trackId, path: device.path, format: device.format, deviceTrackId: device.trackId })

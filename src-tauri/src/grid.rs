@@ -1045,6 +1045,23 @@ pub async fn any_analysis_locked(
     }).await
 }
 
+/// The complement of [`any_analysis_locked`]: some selected master row is not
+/// locked. Feeds the native Analyze Track and Analysis Lock On items.
+#[tauri::command]
+pub async fn any_analysis_unlocked(
+    state: State<'_, Arc<AppState>>,
+    tracks: Vec<String>,
+) -> AppResult<bool> {
+    if tracks.is_empty() { return Ok(false); }
+    if !valid_lock_selection(&tracks, state.library()?.len()) {
+        return Err(AppError::new(ErrorKind::Malformed, "Invalid analysis-lock selection."));
+    }
+    let state = Arc::clone(&state);
+    blocking("any_analysis_unlocked", move || {
+        state.read_db(|db| selected_analysis_unlocked(db.connection(), &tracks)).map_err(write_error)
+    }).await
+}
+
 // Selection IDs are the index's decimal u64 master IDs, never device/file IDs.
 // Bound by the loaded library rather than an arbitrary transport row cap.
 fn valid_lock_selection(tracks: &[String], master_rows: usize) -> bool {
@@ -1056,18 +1073,31 @@ fn valid_lock_selection(tracks: &[String], master_rows: usize) -> bool {
 }
 
 fn selected_analysis_locked(db: &rusqlite::Connection, tracks: &[String]) -> Result<bool, rbl_db::DbError> {
+    selected_analysis_state(db, tracks, true)
+}
+
+/// Whether any selected live master row is NOT analysis-locked. Rekordbox
+/// enables Analyze Track and Analysis Lock On only then [OBS static:
+/// ListViewer::isActiveCommand 0x1003dc540, RowDataTrack::isAnalysisEnabled
+/// 0x100ce3f00]. The other row gates in that routine are [UNKNOWN].
+fn selected_analysis_unlocked(db: &rusqlite::Connection, tracks: &[String]) -> Result<bool, rbl_db::DbError> {
+    selected_analysis_state(db, tracks, false)
+}
+
+fn selected_analysis_state(db: &rusqlite::Connection, tracks: &[String], locked_rows: bool) -> Result<bool, rbl_db::DbError> {
     if tracks.is_empty() { return Ok(false); }
+    let test = if locked_rows { "!=0" } else { "=0" };
     // A single read transaction keeps every chunk on the same committed view.
     let transaction = db.unchecked_transaction()?;
-    let mut locked = false;
+    let mut found = false;
     for chunk in tracks.chunks(512) {
         let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM djmdContent WHERE rb_local_deleted=0 AND (COALESCE(Analysed,0)&128)!=0 AND ID IN ({placeholders}))");
-        locked = transaction.query_row(&sql, rusqlite::params_from_iter(chunk), |row| row.get(0))?;
-        if locked { break; }
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM djmdContent WHERE rb_local_deleted=0 AND (COALESCE(Analysed,0)&128){test} AND ID IN ({placeholders}))");
+        found = transaction.query_row(&sql, rusqlite::params_from_iter(chunk), |row| row.get(0))?;
+        if found { break; }
     }
     transaction.commit()?;
-    Ok(locked)
+    Ok(found)
 }
 
 fn set_collection_analysis_lock(
@@ -1139,6 +1169,31 @@ mod tests {
         db.execute("INSERT INTO djmdContent VALUES('600',128,0)", []).unwrap();
         let across_chunks: Vec<_> = (1..=600).map(|id| id.to_string()).collect();
         assert!(super::selected_analysis_locked(&db, &across_chunks).unwrap());
+    }
+
+    #[test]
+    fn native_menu_unlocked_metadata_is_the_complement_over_live_rows() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE djmdContent(ID TEXT, Analysed INTEGER, rb_local_deleted INTEGER); INSERT INTO djmdContent VALUES('1',105,0),('2',233,0),('3',0,1),('4',128,0),('5',NULL,0);").unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Empty, all-locked, deleted-only and unknown selections have no unlocked row.
+        for sel in [ids(&[]), ids(&["2"]), ids(&["2", "4"]), ids(&["3"]), ids(&["999"])] {
+            assert!(!super::selected_analysis_unlocked(&db, &sel).unwrap(), "{sel:?}");
+        }
+        // Mixed, unlocked and NULL (never analysed) selections enable.
+        for sel in [ids(&["1", "2"]), ids(&["1"]), ids(&["5"]), ids(&["2", "5"])] {
+            assert!(super::selected_analysis_unlocked(&db, &sel).unwrap(), "{sel:?}");
+        }
+        // Unlocking the last locked row flips an all-locked selection.
+        db.execute("UPDATE djmdContent SET Analysed=Analysed&127 WHERE ID='4'", []).unwrap();
+        assert!(super::selected_analysis_unlocked(&db, &ids(&["2", "4"])).unwrap());
+        // An unlocked row in a later chunk is found; 600 locked rows are not.
+        db.execute("DELETE FROM djmdContent", []).unwrap();
+        for id in 1..=600 { db.execute("INSERT INTO djmdContent VALUES(?,128,0)", [id.to_string()]).unwrap(); }
+        let all: Vec<_> = (1..=600).map(|id| id.to_string()).collect();
+        assert!(!super::selected_analysis_unlocked(&db, &all).unwrap());
+        db.execute("UPDATE djmdContent SET Analysed=0 WHERE ID='600'", []).unwrap();
+        assert!(super::selected_analysis_unlocked(&db, &all).unwrap());
     }
 
 

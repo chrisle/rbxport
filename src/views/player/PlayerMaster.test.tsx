@@ -71,12 +71,14 @@ it("toggles the collection analysis lock from the GRID padlock without beats", a
     expect(gridLock).toHaveBeenLastCalledWith(unanalysed.id, true);
     expect(button.getAttribute("aria-pressed")).toBe("true");
     expect(await backend.anyAnalysisLocked([unanalysed.id])).toBe(true);
+    expect(await backend.anyAnalysisUnlocked([unanalysed.id])).toBe(false);
     expect(downbeat.disabled).toBe(true);
 
     await flush(() => button.click());
     expect(gridLock).toHaveBeenLastCalledWith(unanalysed.id, false);
     expect(button.getAttribute("aria-pressed")).toBe("false");
     expect(await backend.anyAnalysisLocked([unanalysed.id])).toBe(false);
+    expect(await backend.anyAnalysisUnlocked([unanalysed.id])).toBe(true);
 
     // The browser context menu uses the same backend operation. Its event
     // refreshes the loaded deck without applying the command's return value.

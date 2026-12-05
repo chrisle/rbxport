@@ -2499,6 +2499,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return wait(bytes);
     },
     anyAnalysisLocked: (ids) => wait(ids.some(id => analysisLocks.has(id))),
+    anyAnalysisUnlocked: (ids) => wait(ids.some(id => all.some(row => row.id === id) && !analysisLocks.has(id))),
     gridState: (trackId, source) => {
       const held = gridOf(trackId, source);
       if (held) return wait(gridStateOf(held, trackId));

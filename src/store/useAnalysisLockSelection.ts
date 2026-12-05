@@ -1,8 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
 import { getBackend } from "@/ipc/client";
 
+type Query = "anyAnalysisLocked" | "anyAnalysisUnlocked";
+
 /** Native menu metadata only; commands keep their existing authoritative write checks. */
 export function useAnalysisLockSelection(ids: ReadonlySet<string>, owner: unknown, enabled: boolean): boolean {
+  // An unknown lock state must not advertise an unlock operation.
+  return useSelectionLockState("anyAnalysisLocked", false, ids, owner, enabled);
+}
+
+/**
+ * Whether some selected master row is NOT analysis-locked, for Analyze Track
+ * and Analysis Lock On. An unreadable state advertises them (as before this
+ * query existed); the command itself re-checks and the write layer refuses.
+ */
+export function useAnalysisUnlockedSelection(ids: ReadonlySet<string>, owner: unknown, enabled: boolean): boolean {
+  return useSelectionLockState("anyAnalysisUnlocked", true, ids, owner, enabled);
+}
+
+function useSelectionLockState(query: Query, onError: boolean, ids: ReadonlySet<string>, owner: unknown, enabled: boolean): boolean {
   const evaluation = useMemo(() => ({ ids, owner, enabled }), [ids, owner, enabled]);
   const [snapshot, setSnapshot] = useState<{ evaluation: object; locked: boolean } | null>(null);
   useEffect(() => {
@@ -17,11 +33,10 @@ export function useAnalysisLockSelection(ids: ReadonlySet<string>, owner: unknow
       try {
         const backend = await getBackend();
         if (!live || current !== request) return;
-        const locked = await backend.anyAnalysisLocked([...ids]);
+        const locked = await backend[query]([...ids]);
         if (live && current === request) setSnapshot({ evaluation, locked });
       } catch {
-        // An unknown lock state must not advertise an unlock operation.
-        if (live && current === request) setSnapshot({ evaluation, locked: false });
+        if (live && current === request) setSnapshot({ evaluation, locked: onError });
       }
     };
     const focus = () => { void refresh(); };
@@ -39,6 +54,6 @@ export function useAnalysisLockSelection(ids: ReadonlySet<string>, owner: unknow
       stopGrid?.();
       stopLibrary?.();
     };
-  }, [ids, evaluation, enabled]);
+  }, [ids, evaluation, enabled, query, onError]);
   return enabled && snapshot?.evaluation === evaluation && snapshot.locked;
 }

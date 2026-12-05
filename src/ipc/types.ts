@@ -465,6 +465,8 @@ export interface Backend {
    */
   /** Lock metadata for selected master IDs; one read transaction, no analysis-file read. */
   anyAnalysisLocked(ids: readonly string[]): Promise<boolean>;
+  /** Some selected master row is not analysis-locked (enables Analyze Track and Analysis Lock On). */
+  anyAnalysisUnlocked(ids: readonly string[]): Promise<boolean>;
   gridState(trackId: string, deviceSource?: DeviceTrackSource): Promise<GridState>;
 
   /** A track's cue points, ordered by position. */
