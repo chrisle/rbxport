@@ -302,6 +302,11 @@ pub struct SourcePlaylist {
     /// Recorded on the stick so the next sync can start from the same
     /// selection.
     pub id: u64,
+    /// `djmdHistory.ID` of the History session this playlist was written
+    /// from, or 0 when it is not one. A session has no library playlist id
+    /// (`id` is 0), and its name is neither unique nor stable, so this is
+    /// what finds the same session again on the stick (#513).
+    pub history_id: u64,
     pub name: String,
     /// Master-library parent folder id; 0 for the root.
     pub parent_id: u64,
@@ -1047,7 +1052,7 @@ fn playlist_ids(playlists: &[SourcePlaylist], previous: Option<&Manifest>) -> Re
     let mut keys = BTreeSet::new();
     for (position, p) in playlists.iter().enumerate() {
         if p.id != 0 && !keys.insert(p.id) { return Err(ExportError::Conflict("Duplicate source playlist ID".into())); }
-        let known = previous.and_then(|m| m.playlists.iter().enumerate().find(|(_, old)| if p.id != 0 { p.id == old.library_id } else { p.name == old.name && p.folder == old.folder })).map(|(i, old)| if old.export_id == 0 { u32::try_from(i + 1).unwrap_or(0) } else { old.export_id });
+        let known = previous.and_then(|m| m.playlists.iter().enumerate().find(|(_, old)| if p.id != 0 { p.id == old.library_id } else if p.history_id != 0 { p.history_id == old.history_id } else { old.history_id == 0 && p.name == old.name && p.folder == old.folder })).map(|(i, old)| if old.export_id == 0 { u32::try_from(i + 1).unwrap_or(0) } else { old.export_id });
         let id = (p.device_id != 0).then_some(p.device_id).or(known).unwrap_or_else(|| {
             let mut id = u32::try_from(position + 1).unwrap_or(1);
             while used.contains(&id) { id = id.saturating_add(1); }
@@ -2746,7 +2751,7 @@ fn export_cancellable_inner(
             .iter()
             .enumerate()
             .map(|(i, p)| manifest::ManifestPlaylist {
-                library_id: p.id, name: p.name.clone(), export_id: playlist_ids[i], folder: p.folder, device_only: p.device_only,
+                library_id: p.id, history_id: p.history_id, name: p.name.clone(), export_id: playlist_ids[i], folder: p.folder, device_only: p.device_only,
                 library_entries: if p.device_only { None } else { library_entries.get(&p.id).cloned() },
             })
             .collect(),

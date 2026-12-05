@@ -57,6 +57,11 @@ pub struct ManifestPlaylist {
     pub folder: bool,
     /// `djmdPlaylist.ID`, or 0 when the playlist did not come from the library.
     pub library_id: u64,
+    /// `djmdHistory.ID` of the History session the playlist was written
+    /// from, or 0. Such a playlist has no library id; this, not its name,
+    /// says which session it is (#513).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_id: u64,
     pub name: String,
     /// The library's entries of the playlist at this sync, in order, by
     /// [`track_key`]: what the next sync compares the library's playlist
@@ -238,6 +243,10 @@ pub fn hash(bytes: &[u8]) -> u64 {
     h
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -292,7 +301,7 @@ mod tests {
                 preserved: Some(false),
                 copy_stamp: Some((1234, 1_789_000_000_000_000_000)),
             }],
-            playlists: vec![ManifestPlaylist { device_only: false, export_id: 1, folder: false, library_id: 9, name: "Set".to_owned(), library_entries: Some(vec!["#42".to_owned()]) }],
+            playlists: vec![ManifestPlaylist { device_only: false, export_id: 1, folder: false, library_id: 9, history_id: 0, name: "Set".to_owned(), library_entries: Some(vec!["#42".to_owned()]) }],
             loose: vec![42],
         };
         manifest.save(dir.path()).unwrap();

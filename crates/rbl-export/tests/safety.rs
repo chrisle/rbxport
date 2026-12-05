@@ -809,3 +809,90 @@ fn legacy_version_with_an_unknown_layout_is_rejected_unchanged() {
     assert!(err.contains("futureField"), "{err}");
     assert_eq!(bytes, std::fs::read(path).unwrap());
 }
+
+/// A History session: a plain playlist with no library id, told apart by
+/// the history it came from and never by its name (#513).
+fn session(history_id: u64, name: &str, indices: &[usize]) -> SourcePlaylist {
+    SourcePlaylist { history_id, name: name.into(), track_indices: indices.to_vec(), ..Default::default() }
+}
+
+fn sync_sessions(root: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist], keep_unlisted: bool) -> rbl_export::Result<rbl_export::ExportReport> {
+    let sync = SyncSource {
+        db_id: 123,
+        tree: playlists.iter().filter(|p| p.id != 0).map(|p| rbl_export::SyncNode { id: p.id, parent: p.parent_id, attribute: u8::from(p.folder) }).collect(),
+        automatic: false,
+        cloud_db_id: 0,
+    };
+    rbl_export::export_cancellable(
+        root, tracks, playlists, &[],
+        &rbl_export::ExportOptions { sync: Some(&sync), keep_unlisted, ..Default::default() },
+        &mut |_| {}, &|| false,
+    )
+}
+
+/// The stick's playlist names and their entry counts, in the Device Library
+/// and in OneLibrary.
+fn both_catalogs(root: &Path) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+    let s = rbl_export::snapshot::Snapshot::read(root).unwrap();
+    let read = |library: &Option<rbl_export::snapshot::Library>| {
+        let mut rows: Vec<(String, usize)> = library.as_ref().unwrap().playlists.iter().filter(|p| !p.folder).map(|p| (p.name.clone(), p.tracks.len())).collect();
+        rows.sort();
+        rows
+    };
+    (read(&s.legacy), read(&s.one))
+}
+
+#[test]
+fn history_sessions_keep_their_own_row_whatever_their_name_shares() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let tracks = [track(src.path(), 1), track(src.path(), 2), track(src.path(), 3)];
+    let mut library = playlist(10, &[2]);
+    library.name = "SAME".into();
+    let first = session(11, "SAME", &[0]);
+    let second = session(12, "SAME", &[0, 1]);
+
+    // Two sessions and a library playlist with one name: three playlists.
+    sync_sessions(usb.path(), &tracks, &[library.clone(), first.clone(), second.clone()], false).unwrap();
+    let manifest = Manifest::load(usb.path()).unwrap();
+    let row = |history: u64| manifest.playlists.iter().find(|p| p.history_id == history && history != 0).unwrap().export_id;
+    let (legacy, one) = both_catalogs(usb.path());
+    let expected = [("SAME".to_owned(), 1), ("SAME".to_owned(), 1), ("SAME".to_owned(), 2)];
+    assert_eq!((legacy.as_slice(), one.as_slice()), (&expected[..], &expected[..]));
+    assert_ne!(row(11), row(12));
+    assert!(manifest.playlists.iter().any(|p| p.library_id == 10 && p.history_id == 0));
+    assert!(verify(usb.path()).unwrap().is_ok());
+
+    // A rename and a new order change neither session's row, and a device-only
+    // playlist of the same name is neither taken over nor taken off.
+    edit(usb.path(), "INSERT INTO playlist VALUES(99,1,'SAME',NULL,0,0); INSERT INTO playlist_content VALUES(99,1,1)");
+    let mut renamed = first.clone();
+    renamed.name = "Renamed".into();
+    sync_sessions(usb.path(), &tracks, &[second.clone(), renamed, library.clone()], false).unwrap();
+    let after = Manifest::load(usb.path()).unwrap();
+    let again = |history: u64| after.playlists.iter().find(|p| p.history_id == history).unwrap().export_id;
+    assert_eq!((again(11), again(12)), (row(11), row(12)));
+    assert_eq!(after.playlists.iter().filter(|p| p.device_only).count(), 1);
+    let (legacy, one) = both_catalogs(usb.path());
+    let expected = [("Renamed".to_owned(), 1), ("SAME".to_owned(), 1), ("SAME".to_owned(), 1), ("SAME".to_owned(), 2)];
+    assert_eq!((legacy.as_slice(), one.as_slice()), (&expected[..], &expected[..]));
+    assert!(verify(usb.path()).unwrap().is_ok());
+}
+
+#[test]
+fn an_unnamed_or_same_named_session_is_not_taken_for_a_playlist_of_the_stick() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let tracks = [track(src.path(), 1), track(src.path(), 2)];
+    sync_sessions(usb.path(), &tracks, &[session(21, "History 21", &[0])], false).unwrap();
+    // A ordinary playlist with no library id, as one made on the player
+    // would be carried, and named as a session is: it keeps its own row.
+    edit(usb.path(), "INSERT INTO playlist VALUES(99,1,'Mine',NULL,0,0); INSERT INTO playlist_content VALUES(99,1,1)");
+    sync_sessions(usb.path(), &tracks, &[session(21, "History 21", &[0]), session(22, "Mine", &[1])], true).unwrap();
+    let manifest = Manifest::load(usb.path()).unwrap();
+    assert_eq!(manifest.playlists.iter().filter(|p| p.history_id != 0).count(), 2);
+    let (legacy, one) = both_catalogs(usb.path());
+    let expected = [("History 21".to_owned(), 1), ("Mine".to_owned(), 1), ("Mine".to_owned(), 1)];
+    assert_eq!((legacy.as_slice(), one.as_slice()), (&expected[..], &expected[..]));
+    assert!(verify(usb.path()).unwrap().is_ok());
+}
