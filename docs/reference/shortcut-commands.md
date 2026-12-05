@@ -187,6 +187,14 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
   have no invented destination-picker shortcut. The established static
   Track/Playlist commands are configurable in Keyboard, unbound in Export;
   Performance presets keep their existing source-derived keys.
+- Playlist › Export Playlist (device submenu) stays greyed on a History
+  node. Stock rekordbox enables it for a database-browse playlist or history
+  list with a device connected [OBS static, `TreeViewer::isActiveCommand`
+  @0x10155c434, rekordbox 7.2.19], but the exporter (`export_playlist`,
+  `ExportSelection::from_playlists`) resolves numeric library playlist ids
+  only; a history is not a library playlist, so exporting one needs new
+  exporter semantics (stick identity, sync record, naming). Pinned by a
+  menuBar test. [UNKNOWN] Physical-device behavior (#513).
 - Native menu state and language-rebuild acceptance on macOS, Windows and
   Linux remains separate from descriptor, fixture and browser-mock coverage.
   Root Delete / root or folder file-export reference questions remain tracked

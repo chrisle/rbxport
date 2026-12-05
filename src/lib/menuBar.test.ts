@@ -156,6 +156,22 @@ describe("menuBarEnabled", () => {
     ]);
   });
 
+  it("keeps Export Playlist greyed on a history node even with a stick connected", () => {
+    // Stock rekordbox enables 0x5100-0x54ff for isDbBrowse && (isPlayList ||
+    // isHistoryList) with a device [OBS static, TreeViewer::isActiveCommand,
+    // rekordbox 7.2.19]. rbxport's exporter takes library playlist ids only,
+    // so a history stays greyed (#513). Physical-device coverage UNKNOWN.
+    const sticks = [{ id: "/Volumes/USB", name: "USB" }];
+    const out = menuBarEnabled({
+      focus: TREE, lists: {}, trees: { main: { kind: "history", hasChildren: true, devices: sticks } }, has: () => true,
+    });
+    expect(out["export-playlist"]).toBe(false);
+    const playlist = menuBarEnabled({
+      focus: TREE, lists: {}, trees: { main: { kind: "playlist", hasChildren: false, devices: sticks } }, has: () => true,
+    });
+    expect(playlist["export-playlist"]).toBe(true);
+  });
+
   it("offers Sort Items on the Playlists heading", () => {
     // rekordbox-playlist-menu-playlists-root.png also has Delete Playlist and
     // Export live there; its root behavior remains outside this change.
