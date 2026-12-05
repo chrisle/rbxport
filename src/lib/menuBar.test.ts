@@ -156,6 +156,18 @@ describe("menuBarEnabled", () => {
     ]);
   });
 
+  it("enables Export Playlist on the Playlists heading only with a device and something under it", () => {
+    const sticks = [{ id: "E:/", name: "USB" }];
+    const on = (hasChildren: boolean, devices: typeof sticks) =>
+      menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind: "collection", hasChildren, devices } }, has: () => true })["export-playlist"];
+    expect(on(true, sticks)).toBe(true);
+    expect(on(true, [])).toBe(false);
+    expect(on(false, sticks)).toBe(false);
+    for (const kind of ["history", "histories", "devicePlaylist"] as const) {
+      expect(menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind, hasChildren: true, devices: sticks } }, has: () => true })["export-playlist"]).toBe(false);
+    }
+  });
+
   it("offers Sort Items on the Playlists heading", () => {
     // rekordbox-playlist-menu-playlists-root.png also has Delete Playlist and
     // Export live there; its root behavior remains outside this change.

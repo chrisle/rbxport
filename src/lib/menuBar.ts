@@ -180,7 +180,8 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   live("relocate", tracks && anyMissing);
 
   const kind = tree?.kind ?? null;
-  live("export-playlist", (kind === "playlist" || kind === "smartPlaylist" || kind === "folder") && (tree?.devices?.length ?? 0) > 0);
+  // The Playlists heading exports what is under it, so it needs something there.
+  live("export-playlist", (kind === "playlist" || kind === "smartPlaylist" || kind === "folder" || (kind === "collection" && tree?.hasChildren === true)) && (tree?.devices?.length ?? 0) > 0);
   live("import-playlist", kind === "devicePlaylist" && !tree?.busy);
   // Create New Playlist / Intelligent Playlist / Folder, 0x500a-0x500c: the
   // Collection or anything in the Playlists tree.

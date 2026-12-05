@@ -3388,9 +3388,16 @@ function AppBody() {
       refuse(t("That device is no longer connected."));
       return;
     }
+    // The Playlists heading exports each top-level playlist and folder in
+    // turn, through the same path as Export Folder; a failure stops the rest.
+    const ids = node.kind === "collection"
+      ? childrenOf(tree, TREE_ROOT).filter((n) => n.kind === "playlist" || n.kind === "smartPlaylist" || n.kind === "folder").map((n) => n.id)
+      : [node.id];
     // Said in the note already; nothing else to do with it here.
-    void writeToDevice(node.id, device, { retainFailure: true }).catch(() => undefined);
-  }, [devices, refuse, t, writeToDevice]);
+    void (async () => {
+      for (const id of ids) await writeToDevice(id, device, { retainFailure: true });
+    })().catch(() => undefined);
+  }, [devices, refuse, t, tree, writeToDevice]);
 
   // The top of the current view, kept only to write the next start's opening
   // screen. The library itself still lives entirely in Rust.

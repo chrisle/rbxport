@@ -262,7 +262,11 @@ export function treeMenu(
     ? { label, action: null, submenu: true, items: devices.map((d) => ({ label: d.name, action: `exportTo:${d.id}` as const })) }
     : { label, action: null, submenu: true };
   if (kind === "collection") {
+    // Export Playlist on the heading writes what is under it, folder by
+    // folder, so it is offered only while something is [OBS static, rekordbox
+    // 7.2.19 `TreeViewer::isActiveCommand` @0x10155c434, 0x5100-0x54ff].
     return [
+      ...(hasChildren ? [exportRow("Export Playlist"), SEPARATOR] : []),
       { label: "Create New Playlist", action: "createPlaylist" },
       { label: "Create New Intelligent Playlist", action: "createSmartPlaylist" },
       { label: "Create New Folder", action: "createFolder" },

@@ -109,6 +109,7 @@ describe("treeMenu", () => {
     // #443: rekordbox's Playlists heading has Sort Items too, once there is
     // something under it (showTreeViewPopupMenu @0x10011b3cc).
     expect(entriesOf(treeMenu("collection")).map((e) => e.label)).toEqual([
+      "Export Playlist",
       "Create New Playlist",
       "Create New Intelligent Playlist",
       "Create New Folder",
@@ -120,6 +121,12 @@ describe("treeMenu", () => {
       "Create New Folder",
     ]);
     expect(treeMenu("collection", [], false).at(-1)).not.toBe(SEPARATOR);
+  });
+
+  it("lists the connected devices under Export Playlist on the Playlists heading", () => {
+    const row = entriesOf(treeMenu("collection", [{ id: "E:/", name: "USB" }])).find((e) => e.label === "Export Playlist");
+    expect(row).toMatchObject({ submenu: true, items: [{ label: "USB", action: "exportTo:E:/" }] });
+    expect(entriesOf(treeMenu("collection")).find((e) => e.label === "Export Playlist")).not.toHaveProperty("items");
   });
 
   it("leaves Sort Items out of an empty folder's menu rather than greying it", () => {

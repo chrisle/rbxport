@@ -38,7 +38,9 @@ vi.mock("@/views/tree/TreeView", () => ({
     held.menuDevices = props.exportDevices;
     held.currentExport = props.onExport;
     return <button onClick={() => {
-      const clicked: TreeNode = { id: "playlist-clicked", name: "Clicked", kind: held.menuKind === "folder" ? "folder" : "playlist", depth: 0, childCount: 1 };
+      const clicked: TreeNode = held.menuKind === "collection"
+        ? { id: "playlists", name: "Playlists", kind: "collection", depth: 0 }
+        : { id: "playlist-clicked", name: "Clicked", kind: held.menuKind === "folder" ? "folder" : "playlist", depth: 0, childCount: 1 };
       const path = props.exportDevices[0]?.id;
       if (path) held.menuChoice = () => held.currentExport?.(clicked, path);
     }}>Open playlist export menu</button>;
@@ -146,6 +148,20 @@ it("exports the clicked playlist to a current destination and reports translated
   });
 });
 
+
+it("exports the Playlists heading's top-level playlists and folders in turn through the folder path", async () => {
+  held.menuKind = "collection";
+  held.exportPlaylist.mockResolvedValue({ tracks: 0, playlists: 1, bytesCopied: 0, analysisFiles: 0,
+    reused: 0, removed: 0, tracksAdded: 0, tracksUpdated: 0,
+    playlistsAdded: 1, playlistsRemoved: 0, skipped: [], failed: [], verified: true });
+  const tree = await held.backend!.playlistTree();
+  const top = tree.slice(tree.findIndex((n) => n.kind === "collection") + 1).filter((n) => n.depth === 1 && ["playlist", "smartPlaylist", "folder"].includes(n.kind)).map((n) => n.id);
+  expect(top.length).toBeGreaterThan(0);
+  await mountAndOpenMenu();
+  await act(async () => { held.menuChoice?.(); for (let i = 0; i < 10; i += 1) await Promise.resolve(); });
+  expect(held.exportPlaylist.mock.calls.map((call: unknown[]) => call[0])).toEqual(top);
+  expect(held.exportPlaylist.mock.calls.every((call) => call[1] === device.path)).toBe(true);
+});
 
 it.each(["folder", "playlist"] as const)("retains %s export failure and log access until the next export action", async (kind) => {
   held.menuKind = kind;
