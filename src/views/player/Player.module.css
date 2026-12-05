@@ -846,6 +846,10 @@
 }
 .downbeat::before { border-top-color: var(--c-downbeat-head); }
 .downbeat::after { border-bottom-color: var(--c-downbeat-head); }
+/* Bar 1 when Set 1st Bar moved it: a wider line in the heads' red. */
+.beat.firstBar,
+.downbeat.firstBar,
+.detail[data-pcm] .firstBar { width: 3px; margin-left: -1px; background: var(--c-downbeat-head); }
 
 /* The bar count, sitting above the playhead in the strip the waveform leaves
    clear at the top of the band. */

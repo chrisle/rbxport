@@ -2230,7 +2230,9 @@ export type GridEdit =
   | { kind: "stretch"; byMs: number; timeMs: number }
   | { kind: "tap"; bpm: number; anchorMs: number }
   /** Move the grid so the beat nearest `timeMs` lands on it. */
-  | { kind: "align"; timeMs: number };
+  | { kind: "align"; timeMs: number }
+  /** rekordbox's Set 1st Bar: the beat nearest `timeMs` starts bar 1, no beat moves. */
+  | { kind: "firstBar"; timeMs: number };
 
 export interface GridEditOptions {
   deviceSource?: DeviceTrackSource;
@@ -2261,6 +2263,8 @@ export interface GridState {
    * track, whose grid is edited on the stick (#660). Absent means true.
    */
   lockable?: boolean;
+  /** Where bar 1 starts when Set 1st Bar moved it; absent or null otherwise. */
+  firstBarMs?: number | null;
 }
 
 /** One of the folders the Explorer starts from. */

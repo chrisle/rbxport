@@ -640,3 +640,42 @@ fn a_grid_edit_empties_the_extended_grid_and_nothing_else() {
         "nothing to empty"
     );
 }
+
+/// rekordbox's Set 1st Bar is the `PQT2` header word at 36: Horizon's export,
+/// with bar 1 moved to its 7th beat, carries this header [OBS]. Emptying the
+/// extended grid keeps it; setting it on a file without `PQT2` adds an empty
+/// one before `PWV5`, as rekordbox orders them.
+#[test]
+fn the_first_bar_lives_in_the_extended_grid_header_and_survives_emptying() {
+    let horizon = hex("000000000100000200000000000343f80000003d000243f80002c0b50000020c035c9c040000000700000000");
+    let file = build(&[
+        (b"PPTH", vec![0, 0, 0, 4], vec![0, b'a', 0, 0]),
+        (b"PQT2", horizon, vec![0; 4]),
+        (b"PWV5", vec![0; 12], vec![1, 2]),
+    ]);
+    let parsed = parse(&file).unwrap();
+    assert_eq!(parsed.first_bar(), 7);
+    let cleared = parse(&parsed.with_extended_grid_cleared().unwrap()).unwrap();
+    assert_eq!(cleared.first_bar(), 7, "an emptied grid keeps the user's first bar");
+    assert!(cleared.section(b"PQT2").unwrap().payload.is_empty());
+    assert!(parsed.with_first_bar(7).is_none(), "nothing to change");
+
+    let without = parse(&build(&[
+        (b"PPTH", vec![0, 0, 0, 4], vec![0, b'a', 0, 0]),
+        (b"PWV5", vec![0; 12], vec![1, 2]),
+    ]))
+    .unwrap();
+    assert_eq!(without.first_bar(), 0);
+    let set = parse(&without.with_first_bar(9).unwrap()).unwrap();
+    assert_eq!(set.first_bar(), 9);
+    let tags: Vec<_> = set.sections.iter().map(|s| s.tag).collect();
+    assert_eq!(tags, [FourCc::new(b"PPTH"), FourCc::new(b"PQT2"), FourCc::new(b"PWV5")]);
+    assert_eq!(set.sections[0], without.sections[0]);
+    assert_eq!(set.sections[2], without.sections[1]);
+    let unset = parse(&set.with_first_bar(0).unwrap()).unwrap();
+    assert_eq!(unset.first_bar(), 0);
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+}

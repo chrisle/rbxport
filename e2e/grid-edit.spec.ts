@@ -356,3 +356,19 @@ test("Info saves zero BPM metadata while the grid and its Undo stay usable", asy
     await expect(metadata).toHaveValue("0.00");
   }
 });
+
+test("Set 1st Bar sits beside the downbeat mark, keeps the tempo, and undoes", async ({ page }) => {
+  await load(page);
+  const original = await bpm(page);
+  const firstBar = button(page, "Set the 1st bar here");
+  await expect(firstBar).toBeVisible();
+  // It fits the row: inside the panel, not clipped off its end.
+  const [inner, outer] = [await firstBar.boundingBox(), await gridPanel(page).boundingBox()];
+  expect(inner && outer && inner.x + inner.width <= outer.x + outer.width).toBe(true);
+  await playAWhile(page);
+  await firstBar.click();
+  await expect(button(page, "Undo the last grid edit")).toBeEnabled();
+  await expect(bpmField(page)).toHaveValue(`${original.toFixed(2)}`);
+  await button(page, "Undo the last grid edit").click();
+  await expect(button(page, "Undo the last grid edit")).toBeDisabled();
+});

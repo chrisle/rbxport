@@ -504,6 +504,9 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
                 .map(|path| read_import_anlz(&within_usb_path(root, path)?, "USB", "EXT", id))
                 .transpose()?;
             let has_source_ext = source_ext.is_some();
+            // rekordbox's Set 1st Bar (`Anlz::first_bar`). Only a stick EXT with
+            // a `PQT2` speaks to it; without one the library's stays as it is.
+            let source_bar = source_ext.as_ref().filter(|ext| ext.has_extended_grid()).map(rbl_anlz::Anlz::first_bar);
             let source_cues = source_ext.as_ref().unwrap_or(&source_dat);
             let grid_only = source_cues.section(b"PCO2").is_none();
             if grid_only {
@@ -591,13 +594,22 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
                     }
                     differs |= grid_order_changed;
                 }
+                let bar_changed = extension == "EXT" && source_bar.is_some_and(|bar| bar != dest.first_bar());
+                differs |= bar_changed;
                 let bytes = if extension == "EXT" && grid_only {
-                    if !grid_changed { continue; }
-                    let Some(cleared) = dest.with_extended_grid_cleared() else { continue; };
-                    cleared
+                    if !grid_changed && !bar_changed { continue; }
+                    match dest.with_extended_grid_cleared() {
+                        Some(cleared) => cleared,
+                        None if bar_changed => dest.to_bytes(),
+                        None => continue,
+                    }
                 } else if extension == "EXT" && !(grid_order_changed && !cues_changed && !bpm_changed) {
                     dest.with_extended_grid_cleared().unwrap_or_else(|| dest.to_bytes())
                 } else { dest.to_bytes() };
+                let bytes = match source_bar.filter(|_| bar_changed) {
+                    Some(bar) => rbl_anlz::parse(&bytes).ok().and_then(|ext| ext.with_first_bar(bar)).unwrap_or(bytes),
+                    None => bytes,
+                };
                 identities.push(identity);
                 files.push((target, bytes));
             }
@@ -1770,6 +1782,19 @@ mod tests {
         import_then_unchanged("library cue moved");
         assert!(rows(&state).contains(&(1000, None, 0, 0, Some(String::new()))));
         assert_eq!((std::fs::read(&target).unwrap(), std::fs::read(target.with_extension("EXT")).unwrap()), files);
+
+        // (e): a stick track whose bar 1 rekordbox moved (Set 1st Bar, in the
+        // EXT's `PQT2`) brings it in; the same stick again is unchanged.
+        let stick_ext = usb.join(anlz).join("ANLZ0000.EXT");
+        let moved = rbl_anlz::Anlz::read(&stick_ext).unwrap().with_first_bar(3).unwrap();
+        std::fs::write(&stick_ext, moved).unwrap();
+        import_then_unchanged("bar 1 moved on the stick");
+        assert_eq!(rbl_anlz::Anlz::read(&target.with_extension("EXT")).unwrap().first_bar(), 3);
+        // A stick EXT without `PQT2` says nothing about bar 1: the library's stays.
+        write_stick(&usb.join(anlz), &cues);
+        let again = import_cues();
+        assert_eq!((again.tracks, again.unchanged), (0, 1));
+        assert_eq!(rbl_anlz::Anlz::read(&target.with_extension("EXT")).unwrap().first_bar(), 3);
     }
 
     /// A stick rekordbox wrote to an HFS+ drive (`.PIONEER`, `OneLibrary`

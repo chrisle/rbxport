@@ -252,6 +252,17 @@ describe("recovered grid control behavior", () => {
     act(() => grid.mark()); await settle();
     expect(edits.gridEdit).toHaveBeenCalledWith(id, { kind: "downbeat", timeMs: 1600 }, { deck: "a", deviceSource: source });
   });
+  it("the 1st bar button sends Set 1st Bar at the playhead, and not while adjusting from a beat", async () => {
+    mount();
+    playhead = 2100;
+    act(() => grid.firstBar()); await settle();
+    expect(edits.gridEdit).toHaveBeenCalledWith("t1", { kind: "firstBar", timeMs: 2100 }, { deck: "a" });
+    edits.gridEdit.mockClear();
+    act(() => grid.adjustFrom()); await settle();
+    edits.gridEdit.mockClear();
+    act(() => grid.firstBar()); await settle();
+    expect(edits.gridEdit).not.toHaveBeenCalled();
+  });
   it("binds edit, undo and redo to the loaded device row", async () => {
     const source: DeviceTrackSource = { path: "/Volumes/TEST", format: "oneLibrary", trackId: 7 };
     mount({ trackId: "file:/Volumes/TEST/Contents/a.mp3", deviceSource: source, state: gridState({ lockable: false }) });

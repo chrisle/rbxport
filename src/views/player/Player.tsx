@@ -28,7 +28,7 @@ import { useElementSize } from "@/store/useElementSize";
 import { Artwork } from "@/components/Artwork";
 import {
   CueLoopIcon, EjectIcon, GridAlignAllIcon, GridAlignHereIcon, GridCutIcon, GridDoubleIcon, GridHalveIcon,
-  GridLockIcon, GridLockOpenIcon, GridMarkIcon, GridMetronomeIcon, GridNarrowIcon, GridRedoIcon,
+  GridFirstBarIcon, GridLockIcon, GridLockOpenIcon, GridMarkIcon, GridMetronomeIcon, GridNarrowIcon, GridRedoIcon,
   GridShiftBackIcon, GridShiftForwardIcon, GridUndoIcon, GridWidenIcon, RecordIcon,
 } from "@/components/icons";
 import { formatBpm } from "@/lib/format";
@@ -486,7 +486,7 @@ export const OverviewTempoMarkers = memo(function OverviewTempoMarkers({ grid, t
 
 /** The detail beat grid, with heavier downbeats and labels at tempo changes. */
 const BeatGrid = memo(function BeatGrid({
-  beats, grid, totalMs, window, everyBeat = true, fromMs = null,
+  beats, grid, totalMs, window, everyBeat = true, fromMs = null, firstBarMs = null,
 }: {
   beats: readonly { timeMs: number; downbeat: boolean }[];
   grid: TrackBeatGrid;
@@ -496,6 +496,8 @@ const BeatGrid = memo(function BeatGrid({
   everyBeat?: boolean;
   /** While editing from a boundary, rekordbox hides the earlier grid. */
   fromMs?: number | null;
+  /** Bar 1's beat when Set 1st Bar placed it, drawn heavier so it can be found. */
+  firstBarMs?: number | null;
 }) {
   if (totalMs <= 0 || beats.length === 0) return null;
   const span = Math.max(window.to - window.from, 1e-6);
@@ -509,7 +511,7 @@ const BeatGrid = memo(function BeatGrid({
         return (
           <span
             key={beat.timeMs}
-            className={beat.downbeat ? styles.downbeat : styles.beat}
+            className={`${beat.downbeat ? styles.downbeat : styles.beat}${beat.timeMs === firstBarMs ? ` ${styles.firstBar}` : ""}`}
             style={{ left: `${((at - window.from) / span) * 100}%` }}
             data-testid="beat-grid-marker"
             data-beat-ms={beat.timeMs}
@@ -657,7 +659,10 @@ const CALL_DRIFT = 0.15;
  * updates the beat grid without changing the phrase display.
  */
 const GRID_EDITS: readonly (readonly { id: string; label: string }[])[] = [
-  [{ id: "mark", label: "Mark the downbeat here" }],
+  [
+    { id: "mark", label: "Mark the downbeat here" },
+    { id: "first-bar", label: "Set the 1st bar here" },
+  ],
   [{ id: "tap", label: "Tap the tempo" }],
   [
     { id: "shift-back", label: "Shift the grid earlier" },
@@ -691,6 +696,7 @@ type IconComponent = (props: { className?: string | undefined }) => React.ReactE
 /** Each button's face; TAP is a word, and the lock changes with its state. */
 const EDIT_ICONS: Record<string, IconComponent> = {
   mark: GridMarkIcon,
+  "first-bar": GridFirstBarIcon,
   "shift-back": GridShiftBackIcon,
   "shift-forward": GridShiftForwardIcon,
   widen: GridWidenIcon,
@@ -747,7 +753,7 @@ function gridButton(
       : "";
   const locked = editor.hasGrid && (editor.state?.locked ?? false);
   const once = (action: () => void, title: string): GridButton => ({
-    disabled: !editor.canEdit || (editor.fromMs !== null && ["mark", "tap", "shift-back", "shift-forward"].includes(id)),
+    disabled: !editor.canEdit || (editor.fromMs !== null && ["mark", "first-bar", "tap", "shift-back", "shift-forward"].includes(id)),
     pressed: undefined,
     title: editor.canEdit ? title : locked ? "The beat grid is locked" : reason || title,
     handlers: { onClick: action },
@@ -760,6 +766,8 @@ function gridButton(
   switch (id) {
     case "mark":
       return once(editor.mark, withCut("Make the beat nearest the playhead beat 1"));
+    case "first-bar":
+      return once(editor.firstBar, "Start bar 1 at the beat nearest the playhead; no beat moves");
     case "tap":
       // A tap counts when the button goes down, not when it comes up:
       // rekordbox's TapButton is set triggered-on-mouse-down (GridViewPanel
@@ -1213,6 +1221,7 @@ export const Player = memo(function Player({
     [cues],
   );
   const beatCount = viewPrefs.beatCount;
+  const firstBarMs = gridState?.firstBarMs ?? null;
 
   /*
    * The playhead, written straight to its elements every frame.
@@ -1257,7 +1266,7 @@ export const Player = memo(function Player({
       }
       if (needsRedraw(at, drawn.current, span)) setAnchor(at);
       if (barsLabel.current) {
-        const text = beatCountText(seconds, bpm, beatCount, memorySeconds, grid);
+        const text = beatCountText(seconds, bpm, beatCount, memorySeconds, grid, firstBarMs);
         if (barsLabel.current.textContent !== text) barsLabel.current.textContent = text;
       }
       const progress = overviewElement.current;
@@ -1268,7 +1277,7 @@ export const Player = memo(function Player({
     // and the head would otherwise sit where the last track left it.
     apply(positionRef.current);
     return subscribe(apply);
-  }, [total, bpm, span, overview.width, detail.width, positionRef, subscribe, beatCount, memorySeconds, grid, overviewRef, simple, dual]);
+  }, [total, bpm, span, overview.width, detail.width, positionRef, subscribe, beatCount, memorySeconds, grid, firstBarMs, overviewRef, simple, dual]);
 
   /*
    * The layer's new anchor, taken only once it is on screen.
@@ -2801,6 +2810,7 @@ export const Player = memo(function Player({
                 window={window}
                 everyBeat={showsEveryBeat(bars)}
                 fromMs={gridEditor.fromMs}
+                firstBarMs={firstBarMs}
               />
               {/* The edit boundary, while one is set: where the grid edits start. */}
               {gridEditor.fromMs !== null && total > 0 ? (

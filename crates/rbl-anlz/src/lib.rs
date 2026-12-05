@@ -63,6 +63,9 @@ pub use write::AnlzBuilder;
 /// Bytes of section framing before the tag-specific header fields.
 pub const SECTION_FRAME: usize = 12;
 
+/// Where in a `PQT2` header rekordbox keeps the first bar; see [`Anlz::first_bar`].
+const FIRST_BAR: usize = 36;
+
 /// A beat in the grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Beat {
@@ -729,6 +732,43 @@ impl Anlz {
         self.section(b"PQT2").is_some()
     }
 
+    /// rekordbox's Set 1st Bar: the 1-based `PQTZ` beat that starts bar 1, in
+    /// the `PQT2` header word at byte 36, or 0 when none was set. Observed on
+    /// a 2026-12 rekordbox export whose track had bar 1 moved to its 7th beat,
+    /// which a DJ controller then counted from; rekordbox keeps it even in an
+    /// otherwise empty `PQT2` [OBS].
+    #[must_use]
+    pub fn first_bar(&self) -> u32 {
+        self.section(b"PQT2")
+            .and_then(|s| s.header.get(FIRST_BAR..FIRST_BAR + 4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_be_bytes)
+    }
+
+    /// The file with [`Anlz::first_bar`] set to `beat` (0 clears it) and every
+    /// other byte as it was. A file without a `PQT2` gains an empty one before
+    /// `PWV5`, where rekordbox puts it, or at the end. `None` when nothing changes.
+    #[must_use]
+    pub fn with_first_bar(&self, beat: u32) -> Option<Vec<u8>> {
+        if self.first_bar() == beat {
+            return None;
+        }
+        let mut sections = self.sections.clone();
+        let at = if let Some(at) = sections.iter().position(|s| s.tag == FourCc::new(b"PQT2")) {
+            at
+        } else {
+            let at = sections.iter().position(|s| s.tag == FourCc::new(b"PWV5")).unwrap_or(sections.len());
+            sections.insert(at, write::extended_grid_empty_section());
+            at
+        };
+        let header = &mut sections.get_mut(at)?.header;
+        if header.len() < FIRST_BAR + 4 {
+            header.resize(FIRST_BAR + 4, 0);
+        }
+        header.get_mut(FIRST_BAR..FIRST_BAR + 4)?.copy_from_slice(&beat.to_be_bytes());
+        Some(write::render(&self.header_extra, &sections))
+    }
+
     /// The file with its `PQT2` emptied and every other section byte-for-byte
     /// as it was, or `None` when there is no filled `PQT2` to empty.
     ///
@@ -748,9 +788,14 @@ impl Anlz {
         if self.sections.get(at).is_some_and(|s| s.payload.is_empty()) {
             return None;
         }
+        let first_bar = self.first_bar();
         let mut sections = self.sections.clone();
         if let Some(slot) = sections.get_mut(at) {
             *slot = write::extended_grid_empty_section();
+            // The first bar is the user's, not derived from the grid: keep it.
+            if let Some(word) = slot.header.get_mut(FIRST_BAR..FIRST_BAR + 4) {
+                word.copy_from_slice(&first_bar.to_be_bytes());
+            }
         }
         Some(write::render(&self.header_extra, &sections))
     }
