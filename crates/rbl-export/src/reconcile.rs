@@ -680,6 +680,7 @@ fn retain_device_only(
         };
         playlists.push(SourcePlaylist {
             id: retained_id(p.id),
+            history_id: 0,
             device_id: p.id,
             device_only: !kept_owned.contains_key(&p.id),
             name: p.name.clone(),
@@ -978,6 +979,7 @@ pub fn all(
         .map(|p| {
             Ok(SourcePlaylist {
                 id: ids[&p.id],
+                history_id: 0,
                 device_id: p.id,
                 device_only: manifest
                     .and_then(|m| m.playlists.iter().find(|n| n.export_id == p.id))

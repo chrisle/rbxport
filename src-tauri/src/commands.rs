@@ -1359,15 +1359,16 @@ pub async fn export_playlist<R: tauri::Runtime>(
 /// A library whose id cannot be read is an error, and one with no id owns
 /// nothing: reading either as 0 would match a legacy manifest (`db_id` 0) or
 /// a stick of another library whose id was also damaged (#774).
+#[cfg(test)]
 fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> AppResult<(Vec<String>, bool)> {
     held_with_histories(state, library, stick).map(|(playlists, _, automatic)| (playlists, automatic))
 }
 
 /// [`held_on_stick`] and the History sessions the stick holds from this
-/// library. A session is written with no library id, so it is found again by
-/// its name: a manifest playlist of ours that is not the stick's own, with
-/// no library id, named for exactly one session (a name two sessions share
-/// cannot be told apart, and is left to the exporter's own handling).
+/// library. A session is written with no library id and its manifest entry
+/// records the session's own id (`history_id`), so it is found again by that
+/// id and never by its name, which sessions share, may leave empty and can
+/// change. A playlist with no library id and no history id is not a session.
 fn held_with_histories(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> AppResult<(Vec<String>, Vec<u64>, bool)> {
     let none = || Ok((Vec::new(), Vec::new(), false));
     let Some(manifest) = rbl_export::Manifest::load(stick) else { return none() };
@@ -1387,11 +1388,11 @@ fn held_with_histories(state: &AppState, library: &rbl_index::Library, stick: &s
     }
     let sessions = {
         let histories = library.histories();
-        let mut held = Vec::new();
-        for p in manifest.playlists.iter().filter(|p| !p.folder && !p.device_only && p.library_id == 0) {
-            let mut named = (0..histories.len()).filter(|&i| !histories.is_folder(i) && histories.name(i).trim() == p.name);
-            if let (Some(index), None) = (named.next(), named.next()) {
-                held.push(histories.ids.get(index).copied().unwrap_or(0));
+        let mut held: Vec<u64> = Vec::new();
+        for p in manifest.playlists.iter().filter(|p| !p.folder && !p.device_only && p.library_id == 0 && p.history_id != 0) {
+            let in_library = histories.index_of(p.history_id).is_some_and(|index| !histories.is_folder(index));
+            if in_library && !held.contains(&p.history_id) {
+                held.push(p.history_id);
             }
         }
         held
@@ -1424,8 +1425,8 @@ fn playlist_export_selection(
     check_reserved_stick(volume, stick)?;
     let (mut playlists, mut histories, automatic) = held_with_histories(state, library, stick)?;
     if let Some(session) = chosen.strip_prefix(HISTORY_EXPORT_PREFIX) {
-        // A session goes beside what the stick holds as a playlist that is
-        // not in the library, recognised again by its name.
+        // A session goes beside what the stick holds, recognised again by its
+        // history id.
         let session = session.parse::<u64>().map_err(|_| AppError::new(ErrorKind::NotFound, "That history is not in the library."))?;
         if !histories.contains(&session) {
             histories.push(session);
@@ -2094,7 +2095,7 @@ impl ExportSelection {
             }
         }
         let mut rows_of: Vec<Vec<u32>> = named.iter().map(|(_, _, source)| library.source_rows(source)).collect();
-        let mut sessions: Vec<(String, Vec<u32>)> = Vec::with_capacity(history_ids.len());
+        let mut sessions: Vec<(u64, String, Vec<u32>)> = Vec::with_capacity(history_ids.len());
         {
             let histories = library.histories();
             let mut seen = std::collections::HashSet::new();
@@ -2110,11 +2111,11 @@ impl ExportSelection {
                 }
                 let name = histories.name(index).trim();
                 let name = if name.is_empty() { format!("History {id}") } else { name.to_owned() };
-                sessions.push((name, histories.members.get(index).cloned().unwrap_or_default()));
+                sessions.push((id, name, histories.members.get(index).cloned().unwrap_or_default()));
             }
         }
         let history_start = rows_of.len();
-        rows_of.extend(sessions.iter().map(|(_, rows)| rows.clone()));
+        rows_of.extend(sessions.iter().map(|(_, _, rows)| rows.clone()));
         // A loose track the library no longer has is left off without a
         // word: the stick's record outlives the track.
         let loose_rows: Vec<u32> = loose.iter().filter_map(|&id| library.row_of_id(id)).collect();
@@ -2169,9 +2170,9 @@ impl ExportSelection {
         let mut tracks: Vec<rbl_export::SourceTrack> = Vec::new();
         let mut position: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let mut source_playlists = Vec::with_capacity(named.len());
-        let named: Vec<(u64, String)> = named.into_iter().map(|(id, name, _)| (id, name))
-            .chain(sessions.into_iter().map(|(name, _)| (0, name))).collect();
-        for (at, ((id, name), rows)) in named.into_iter().zip(rows_of).enumerate() {
+        let named: Vec<(u64, u64, String)> = named.into_iter().map(|(id, name, _)| (id, 0, name))
+            .chain(sessions.into_iter().map(|(history, name, _)| (0, history, name))).collect();
+        for (at, ((id, history_id, name), rows)) in named.into_iter().zip(rows_of).enumerate() {
             let session = at >= history_start;
             let mut track_indices = Vec::with_capacity(rows.len());
             for row in rows {
@@ -2184,7 +2185,7 @@ impl ExportSelection {
                 track_indices.push(at);
             }
             let entries_changed_ms = if session { None } else { entries_changed.latest.get(&id).copied() };
-            source_playlists.push(rbl_export::SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id, name, track_indices, entries_changed_ms });
+            source_playlists.push(rbl_export::SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id, history_id, name, track_indices, entries_changed_ms });
         }
         for row in loose_rows {
             if let std::collections::hash_map::Entry::Vacant(entry) = position.entry(row) {
@@ -2213,7 +2214,7 @@ impl ExportSelection {
         let mut folders = Vec::new();
         for id in ancestors {
             let Some(index) = tree_view.index_of(id) else { return Err(AppError::internal("Missing playlist ancestor")); };
-            folders.push(rbl_export::SourcePlaylist { device_id: 0, device_only: false, id, name: tree_view.name(index).to_owned(), parent_id: sync.tree.iter().find(|n| n.id == id).map_or(0, |n| n.parent), folder: true, track_indices: Vec::new(), entries_changed_ms: None });
+            folders.push(rbl_export::SourcePlaylist { device_id: 0, device_only: false, id, history_id: 0, name: tree_view.name(index).to_owned(), parent_id: sync.tree.iter().find(|n| n.id == id).map_or(0, |n| n.parent), folder: true, track_indices: Vec::new(), entries_changed_ms: None });
         }
         folders.append(&mut source_playlists);
         source_playlists = folders;
@@ -6687,6 +6688,135 @@ mod tests {
         // Export Track adds to the stick without dropping the session either.
         export_track_to(&state, &location, &stick, &rbl_db::fixture::track_id(5));
         assert_eq!(named(&stick).len(), 2, "{:?}", named(&stick));
+    }
+
+    /// Names the library's History session `id` (all sessions share the fixture's shape).
+    fn name_history(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, id: &str, name: &str) {
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        db.connection().execute("UPDATE djmdHistory SET Name = ?1 WHERE ID = ?2", [name, id]).unwrap();
+        drop(db);
+        reload(state, location);
+    }
+
+    /// The manifest's sessions' history ids, sorted, and the stick's playlist
+    /// names in the Device Library and in OneLibrary, each sorted, after
+    /// checking the stick verifies.
+    fn session_rows(stick: &std::path::Path) -> (Vec<u64>, Vec<String>, Vec<String>) {
+        assert!(rbl_export::verify(stick).unwrap().is_ok());
+        let mut ids: Vec<u64> = rbl_export::Manifest::load(stick).unwrap().playlists.iter().filter(|p| p.history_id != 0).map(|p| p.history_id).collect();
+        ids.sort_unstable();
+        let snapshot = rbl_export::snapshot::Snapshot::read(stick).unwrap();
+        let names = |library: &Option<rbl_export::snapshot::Library>| {
+            let mut names: Vec<String> = library.as_ref().unwrap().playlists.iter().filter(|p| !p.folder).map(|p| p.name.clone()).collect();
+            names.sort();
+            names
+        };
+        (ids, names(&snapshot.legacy), names(&snapshot.one))
+    }
+
+    /// Exports both sessions, then a library playlist and a loose track, and
+    /// checks both sessions are still on the stick after each, by id.
+    fn sessions_survive_later_exports(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, stick: &std::path::Path, expected: &[String]) {
+        let history = |n: usize| format!("{}{}", super::HISTORY_EXPORT_PREFIX, rbl_db::fixture::history_id(n));
+        let ids = [0, 1].map(|n| rbl_db::fixture::history_id(n).parse::<u64>().unwrap());
+        let mut expected: Vec<String> = expected.to_vec();
+        let check = |expected: &[String]| {
+            let mut sorted = expected.to_vec();
+            sorted.sort();
+            let (held, legacy, one) = session_rows(stick);
+            assert_eq!(held, ids, "both sessions are on the stick by history id");
+            assert_eq!((&legacy, &one), (&sorted, &sorted));
+        };
+        export_playlist_to(state, location, stick, &history(0));
+        export_playlist_to(state, location, stick, &history(1));
+        check(&expected);
+        let a = rbl_db::fixture::playlist_id(0);
+        export_playlist_to(state, location, stick, &a);
+        {
+            let library = state.library().unwrap();
+            let playlists = library.playlists();
+            expected.push(playlists.name(playlists.index_of(a.parse().unwrap()).unwrap()).to_owned());
+        }
+        check(&expected);
+        export_track_to(state, location, stick, &rbl_db::fixture::track_id(5));
+        check(&expected);
+        // The same sessions again are the same rows.
+        export_playlist_to(state, location, stick, &history(0));
+        check(&expected);
+    }
+
+    /// #513: two sessions that share a name are two playlists, and both
+    /// survive a later Export Playlist and Export Track.
+    #[test]
+    fn sessions_sharing_a_name_both_survive_later_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        for n in [0, 1] {
+            name_history(&state, &location, &rbl_db::fixture::history_id(n), "SAME");
+        }
+        sessions_survive_later_exports(&state, &location, stick_dir.path(), &["SAME".to_owned(), "SAME".to_owned()]);
+    }
+
+    /// #513: an unnamed session is written as "History {id}" and found again
+    /// by its id, not by an empty name.
+    #[test]
+    fn an_unnamed_session_survives_later_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        name_history(&state, &location, &rbl_db::fixture::history_id(0), "  ");
+        let expected = [format!("History {}", rbl_db::fixture::history_id(0)), "HISTORY 2026-09-02".to_owned()];
+        sessions_survive_later_exports(&state, &location, stick_dir.path(), &expected);
+    }
+
+    /// #513: a session renamed in the library after it was exported is still
+    /// the same stick playlist, carrying the new name, after later exports.
+    #[test]
+    fn a_renamed_session_survives_later_exports_under_its_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path();
+        let history = |n: usize| format!("{}{}", super::HISTORY_EXPORT_PREFIX, rbl_db::fixture::history_id(n));
+        export_playlist_to(&state, &location, stick, &history(0));
+        export_playlist_to(&state, &location, stick, &history(1));
+        name_history(&state, &location, &rbl_db::fixture::history_id(0), "Renamed");
+        export_playlist_to(&state, &location, stick, &rbl_db::fixture::playlist_id(0));
+        let (held, legacy, one) = session_rows(stick);
+        assert_eq!(held.len(), 2);
+        for names in [&legacy, &one] {
+            assert!(names.contains(&"Renamed".to_owned()) && !names.contains(&"HISTORY 2026-09-01".to_owned()), "{names:?}");
+            assert_eq!(names.len(), 3, "{names:?}");
+        }
+        export_track_to(&state, &location, stick, &rbl_db::fixture::track_id(5));
+        let (held, legacy, one) = session_rows(stick);
+        assert_eq!((held.len(), legacy.len(), one.len()), (2, 3, 3));
+    }
+
+    /// #513: a session named as a library playlist is neither that playlist
+    /// nor taken for it, whichever was exported first, through later exports.
+    #[test]
+    fn a_session_named_as_a_library_playlist_stays_apart_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path();
+        let a = rbl_db::fixture::playlist_id(0);
+        let name = {
+            let library = state.library().unwrap();
+            let playlists = library.playlists();
+            playlists.name(playlists.index_of(a.parse().unwrap()).unwrap()).to_owned()
+        };
+        name_history(&state, &location, &rbl_db::fixture::history_id(0), &name);
+        let history = format!("{}{}", super::HISTORY_EXPORT_PREFIX, rbl_db::fixture::history_id(0));
+        export_playlist_to(&state, &location, stick, &a);
+        export_playlist_to(&state, &location, stick, &history);
+        export_playlist_to(&state, &location, stick, &a);
+        export_track_to(&state, &location, stick, &rbl_db::fixture::track_id(5));
+        export_playlist_to(&state, &location, stick, &history);
+        let (held, legacy, one) = session_rows(stick);
+        assert_eq!(held, [rbl_db::fixture::history_id(0).parse::<u64>().unwrap()]);
+        assert_eq!((&legacy, &one), (&vec![name.clone(), name.clone()], &vec![name.clone(), name]));
+        let manifest = rbl_export::Manifest::load(stick).unwrap();
+        let library_owned = manifest.playlists.iter().filter(|p| p.library_id.to_string() == a).count();
+        assert_eq!(library_owned, 1);
     }
 
     /// A stick an older rbxport synced records no library id. It counts as
