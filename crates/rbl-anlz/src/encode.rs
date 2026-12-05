@@ -430,7 +430,12 @@ pub fn share_tree_ppth(audio_path: &str) -> String {
 /// authored it and this cannot. `PQT2` is the one exception: it is an
 /// extended copy of the grid, and a stale one beside a new grid is worse
 /// than none, so it is dropped (nothing here can write one; see
-/// [`Anlz::has_extended_grid`]).
+/// [`Anlz::has_extended_grid`] That drop also discards any first-bar
+/// metadata in its header (`[36..44]`, [UNKNOWN] meaning): whether an offset
+/// recorded against the old grid still holds for a newly authored one is
+/// unknown, so none is carried into a section this writer would have to
+/// create. The bytes do survive grid edits and
+/// [`Anlz::with_extended_grid_cleared`], which keep the existing file.
 ///
 /// The sections are laid out as rekordbox 7.2.19 lays out its own share-tree
 /// files [OBS: its demo-track analysis, and 7.2.14's on the rig]:
@@ -961,11 +966,14 @@ mod tests {
         let mut previous = ext.clone();
         previous.header_extra = vec![9; 16];
         previous.sections.push(Section::new(b"PSSI", vec![0; 8], vec![1, 2, 3]));
-        previous.sections.push(Section::new(b"PQT2", vec![0; 32], vec![0; 8]));
+        previous.sections.push(Section::new(b"PQT2", { let mut h = vec![0; 44]; h[36..44].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); h }, vec![0; 8]));
         let again = author("/Music/track.mp3", &beats, &columns, Existing { ext: Some(&previous), ..Existing::default() });
         let reread = crate::parse(&again.ext).unwrap();
         assert!(reread.section(b"PSSI").is_some());
         assert!(!reread.has_extended_grid());
+        // Documented drop: first-bar metadata (header[36..44], [UNKNOWN]) goes
+        // with the section; see `author`.
+        assert!(reread.section(b"PQT2").is_none());
         assert_eq!(reread.header_extra, vec![9; 16]);
         assert_eq!(reread.sections.iter().filter(|s| s.tag == FourCc::new(b"PWV3")).count(), 1);
     }

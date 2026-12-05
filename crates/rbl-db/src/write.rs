@@ -5879,6 +5879,10 @@ impl Writer {
     /// stale one beside a new grid is worse than none. New immutable files
     /// are flushed before BPM and `AnalysisDataPath` commit together. A crash
     /// can leave unreferenced files, but cannot change the old grid in place.
+    ///
+    /// Dropping `PQT2` also drops its first-bar metadata (header[36..44],
+    /// [UNKNOWN] meaning): a retimed grid may not match an offset recorded
+    /// against the old one, so this path is left unchanged.
     pub fn set_bpm(&mut self, content: &str, value: &str) -> Result<Changed> {
         let bpm: f64 = value.trim().parse().map_err(|_| DbError::WriteRefused(format!("{value:?} is not a BPM")))?;
         if !bpm.is_finite() || !(20.0..=400.0).contains(&bpm) {

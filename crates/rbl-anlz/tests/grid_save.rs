@@ -30,3 +30,44 @@ fn retiming_or_an_invalid_old_checksum_clears_payload() {
     let saved=parse(&bad.with_extended_grid_edit(&old,&old,0).unwrap()).unwrap();
     assert_eq!(saved.section(b"PQT2").unwrap().payload, [] as [u8; 0]);
 }
+
+/// First-bar metadata (header[36..44], meaning [UNKNOWN]) is synthetic here:
+/// the test only proves the bytes are carried, not what they mean.
+const FIRST_BAR: [u8; 8] = [0xA1, 0xB2, 0xC3, 0xD4, 0x05, 0x06, 0x07, 0x08];
+fn with_first_bar() -> (rbl_anlz::Anlz, Vec<Beat>) {
+    let (mut file, beats) = fixture();
+    file.sections[0].header[36..44].copy_from_slice(&FIRST_BAR);
+    (file, beats)
+}
+#[test]
+fn first_bar_metadata_survives_renumbering_and_payload_clearing() {
+    let (file, old) = with_first_bar();
+    let mut renumbered = old.clone(); renumbered[0].beat_number = 4; renumbered[1].beat_number = 1;
+    let saved = parse(&file.with_extended_grid_edit(&old, &renumbered, 0).unwrap()).unwrap();
+    assert_eq!(&saved.section(b"PQT2").unwrap().header[36..44], FIRST_BAR);
+    let mut retimed = old.clone(); retimed[1].time_ms += 1;
+    let saved = parse(&file.with_extended_grid_edit(&old, &retimed, 0).unwrap()).unwrap();
+    let section = saved.section(b"PQT2").unwrap();
+    assert!(section.payload.is_empty());
+    assert_eq!(&section.header[36..44], FIRST_BAR);
+}
+#[test]
+fn first_bar_metadata_survives_clearing_the_extended_grid() {
+    let (file, _) = with_first_bar();
+    let cleared = parse(&file.with_extended_grid_cleared().unwrap()).unwrap();
+    let section = cleared.section(b"PQT2").unwrap();
+    assert!(section.payload.is_empty());
+    assert_eq!(&section.header[36..44], FIRST_BAR);
+    assert!(section.header[8..36].iter().all(|&b| b == 0), "no grid copy remains");
+    assert_eq!(&section.header[4..8], 0x0100_0002_u32.to_be_bytes());
+    // An empty section with metadata is already emptied: nothing to rewrite.
+    assert!(cleared.with_extended_grid_cleared().is_none());
+}
+#[test]
+fn a_short_pqt2_header_has_no_metadata_to_carry() {
+    let mut builder = AnlzBuilder::new();
+    builder.raw(FourCc::new(b"PQT2"), vec![0; 32], vec![1, 2]);
+    let file = parse(&builder.finish()).unwrap();
+    let cleared = parse(&file.with_extended_grid_cleared().unwrap()).unwrap();
+    assert_eq!(cleared.section(b"PQT2").unwrap().header, rbl_anlz::write::extended_grid_empty_section().header);
+}

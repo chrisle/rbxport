@@ -739,6 +739,11 @@ impl Anlz {
     /// rekordbox 7.2.11 accepted on a registered analysis and left in place
     /// when it loaded the track (recorded 2026-09-17, see
     /// `rbl-db/src/write.rs`).
+    ///
+    /// The header's `[36..44]` bytes (tag offsets `0x30`/`0x34`) are kept:
+    /// the 7.2.11 static audit calls them optional first-bar metadata, which
+    /// is not part of the grid copy being discarded. Their meaning is
+    /// [UNKNOWN]; they are carried, not interpreted.
     #[must_use]
     pub fn with_extended_grid_cleared(&self) -> Option<Vec<u8>> {
         let at = self
@@ -750,7 +755,9 @@ impl Anlz {
         }
         let mut sections = self.sections.clone();
         if let Some(slot) = sections.get_mut(at) {
-            *slot = write::extended_grid_empty_section();
+            // The first-bar metadata (header[36..44], meaning [UNKNOWN]) is
+            // not a copy of the old grid, so it is carried over untouched.
+            *slot = write::extended_grid_empty_section_keeping(slot);
         }
         Some(write::render(&self.header_extra, &sections))
     }
@@ -803,6 +810,8 @@ impl Anlz {
         let mut next = self.clone();
         let slot = next.sections.get_mut(at)?;
         if slot.header.len() < 36 {
+            // Too short to hold first-bar metadata (header[36..44]), so
+            // there is nothing to carry into the replacement.
             *slot = write::extended_grid_empty_section();
         } else {
             slot.header.get_mut(8..36)?.fill(0);
