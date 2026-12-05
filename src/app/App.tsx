@@ -84,7 +84,7 @@ import { MyTagPanel } from "@/views/browser/MyTagPanel";
 import { columnContextFor, useColumns, type ColumnContext } from "@/store/useColumns";
 import { useExplorer } from "@/store/useExplorer";
 import { explorerPath, hasLooseId, importLoose, isLooseId } from "@/lib/explorer";
-import { childrenOf, containerOf, createdNode, insertionFor, subtreeIds, withSources } from "@/lib/tree";
+import { childrenOf, containerOf, createdNode, HISTORY_EXPORT_PREFIX, insertionFor, isHistorySession, subtreeIds, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
 import type { Deck as SyncDeck } from "@/lib/sync";
 import { LayoutDualIcon } from "@/components/icons";
@@ -3392,7 +3392,7 @@ function AppBody() {
     // turn, through the same path as Export Folder; a failure stops the rest.
     const ids = node.kind === "collection"
       ? childrenOf(tree, TREE_ROOT).filter((n) => n.kind === "playlist" || n.kind === "smartPlaylist" || n.kind === "folder").map((n) => n.id)
-      : [node.id];
+      : [isHistorySession(tree, node) ? `${HISTORY_EXPORT_PREFIX}${node.id}` : node.id];
     // Said in the note already; nothing else to do with it here.
     void (async () => {
       for (const id of ids) await writeToDevice(id, device, { retainFailure: true });

@@ -44,6 +44,8 @@ export interface TreeMenuState {
   kind: TreeNode["kind"] | null;
   /** Whether the selected folder or Playlists heading has a child row. */
   hasChildren: boolean;
+  /** The selected node is a History session rather than a year or month. */
+  historySession?: boolean | undefined;
   devices?: readonly MenuTarget[] | undefined;
   busy?: boolean | undefined;
 }
@@ -181,7 +183,10 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
 
   const kind = tree?.kind ?? null;
   // The Playlists heading exports what is under it, so it needs something there.
-  live("export-playlist", (kind === "playlist" || kind === "smartPlaylist" || kind === "folder" || (kind === "collection" && tree?.hasChildren === true)) && (tree?.devices?.length ?? 0) > 0);
+  // A history list too, with a device connected [OBS static, rekordbox
+  // 7.2.19 `TreeViewer::isActiveCommand` @0x10155c434]; a year or month holds
+  // no tracks and stays greyed.
+  live("export-playlist", (kind === "playlist" || kind === "smartPlaylist" || kind === "folder" || (kind === "collection" && tree?.hasChildren === true) || (kind === "history" && tree?.historySession === true)) && (tree?.devices?.length ?? 0) > 0);
   live("import-playlist", kind === "devicePlaylist" && !tree?.busy);
   // Create New Playlist / Intelligent Playlist / Folder, 0x500a-0x500c: the
   // Collection or anything in the Playlists tree.
@@ -273,7 +278,7 @@ export function publishListMenuState(side: BrowserSide, state: ListMenuState | n
 /** A tree's report; null when it goes away. */
 export function publishTreeMenuState(side: BrowserSide, state: TreeMenuState | null): void {
   const next = state ?? undefined;
-  if (trees[side]?.kind === next?.kind && trees[side]?.hasChildren === next?.hasChildren &&
+  if (trees[side]?.kind === next?.kind && trees[side]?.hasChildren === next?.hasChildren && trees[side]?.historySession === next?.historySession &&
     trees[side]?.devices === next?.devices && trees[side]?.busy === next?.busy &&
     (trees[side] === undefined) === (next === undefined)) return;
   if (next === undefined) delete trees[side];

@@ -16,6 +16,7 @@ const held = vi.hoisted(() => ({
   exportPlaylist: vi.fn(),
   script: null as Parameters<Backend["serveScripts"]>[0] | null,
   menuKind: "playlist",
+  historyNode: null as TreeNode | null,
   menuChoice: null as (() => void) | null,
   currentExport: null as ((node: TreeNode, path: string) => void) | null,
   menuDevices: [] as { id: string; name: string }[],
@@ -38,7 +39,7 @@ vi.mock("@/views/tree/TreeView", () => ({
     held.menuDevices = props.exportDevices;
     held.currentExport = props.onExport;
     return <button onClick={() => {
-      const clicked: TreeNode = held.menuKind === "collection"
+      const clicked: TreeNode = held.menuKind === "history" && held.historyNode ? held.historyNode : held.menuKind === "collection"
         ? { id: "playlists", name: "Playlists", kind: "collection", depth: 0 }
         : { id: "playlist-clicked", name: "Clicked", kind: held.menuKind === "folder" ? "folder" : "playlist", depth: 0, childCount: 1 };
       const path = props.exportDevices[0]?.id;
@@ -161,6 +162,30 @@ it("exports the Playlists heading's top-level playlists and folders in turn thro
   await act(async () => { held.menuChoice?.(); for (let i = 0; i < 10; i += 1) await Promise.resolve(); });
   expect(held.exportPlaylist.mock.calls.map((call: unknown[]) => call[0])).toEqual(top);
   expect(held.exportPlaylist.mock.calls.every((call) => call[1] === device.path)).toBe(true);
+});
+
+it("exports a History session under its own wire id, apart from library playlist ids (#513)", async () => {
+  held.exportPlaylist.mockResolvedValue({ tracks: 1, playlists: 1, bytesCopied: 0, analysisFiles: 0,
+    reused: 0, removed: 0, tracksAdded: 1, tracksUpdated: 0,
+    playlistsAdded: 1, playlistsRemoved: 0, skipped: [], failed: [], verified: true });
+  const tree = await held.backend!.playlistTree();
+  held.historyNode = tree.find((n) => n.kind === "history" && n.expanded === undefined) ?? null;
+  expect(held.historyNode).not.toBeNull();
+  held.menuKind = "history";
+  await mountAndOpenMenu();
+  await act(async () => { held.menuChoice?.(); for (let i = 0; i < 10; i += 1) await Promise.resolve(); });
+  expect(held.exportPlaylist).toHaveBeenCalledTimes(1);
+  expect(held.exportPlaylist.mock.calls[0]?.slice(0, 2)).toEqual([`history:${held.historyNode?.id}`, device.path]);
+});
+
+it("never gives a History year or month the history wire id (#513)", async () => {
+  const tree = await held.backend!.playlistTree();
+  held.historyNode = tree.find((n) => n.kind === "history" && n.expanded !== undefined) ?? null;
+  expect(held.historyNode).not.toBeNull();
+  held.menuKind = "history";
+  await mountAndOpenMenu();
+  await act(async () => { held.menuChoice?.(); for (let i = 0; i < 10; i += 1) await Promise.resolve(); });
+  expect(String(held.exportPlaylist.mock.calls[0]?.[0] ?? "")).not.toMatch(/^history:/);
 });
 
 it.each(["folder", "playlist"] as const)("retains %s export failure and log access until the next export action", async (kind) => {

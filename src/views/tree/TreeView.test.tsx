@@ -156,6 +156,27 @@ it("native playlist export uses the selected row and refuses a removed device de
   expect(exported).toHaveBeenCalledTimes(1);
 });
 
+it("native playlist export dispatches a selected History session, not a year or month (#513)", () => {
+  const year: TreeNode = { id: "y", name: "2026", kind: "history", depth: 1, expanded: true };
+  const month: TreeNode = { id: "m", name: "September", kind: "history", depth: 2, expanded: false };
+  const session: TreeNode = { id: "s", name: "HISTORY 2026-09-01", kind: "history", depth: 3 };
+  const nodes = [year, month, session];
+  const devices = [{ id: "E:/", name: "USB" }];
+  const exported = vi.fn();
+  const run = (selected: TreeNode, exportDevices = devices) => {
+    act(() => root.render(<TreeView nodes={nodes} selectedId={selected.id} onSelect={() => {}} onExport={exported} exportDevices={exportDevices} />));
+    let result = false;
+    act(() => { result = runCommand("exportPlaylist", { scope: "main", target: "E:/" }); });
+    return result;
+  };
+  expect(run(session)).toBe(true);
+  expect(exported).toHaveBeenCalledExactlyOnceWith(session, "E:/");
+  expect(run(year)).toBe(false);
+  expect(run(month)).toBe(false);
+  expect(run(session, [])).toBe(false);
+  expect(exported).toHaveBeenCalledTimes(1);
+});
+
 it("an Explorer directory imports its own node and greys the action without write access", () => {
   const directory: TreeNode = { id: "dir:0:/Music/A Set", name: "A Set", kind: "directory", depth: 1 };
   const imported = vi.fn();

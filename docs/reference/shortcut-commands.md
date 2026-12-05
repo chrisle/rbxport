@@ -186,7 +186,15 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
   commands; removed destinations are refused. Export Playlist is also live on
   the Playlists heading while something is under it, and writes each top-level
   playlist and folder to the chosen device in turn through the folder export
-  path; History nodes stay greyed. [UNKNOWN] Physical-device behavior. Dynamic destination commands
+  path. It is live on a selected History session (not a year or month, which
+  hold no tracks) [OBS static, `TreeViewer::isActiveCommand` @0x10155c434,
+  rekordbox 7.2.19]: the session's tracks, in play order, are written as a
+  plain playlist named for the session, with no library id, at the stick's
+  root, sent as `history:<id>` so it never collides with a library playlist
+  id; it is matched again by name on the next export and kept when other
+  playlists or tracks are exported. [ASSUME] The name and play-order
+  membership match rekordbox's own export. [UNKNOWN] Physical-device and
+  rekordbox-written-stick behavior. Dynamic destination commands
   have no invented destination-picker shortcut. The established static
   Track/Playlist commands are configurable in Keyboard, unbound in Export;
   Performance presets keep their existing source-derived keys.
