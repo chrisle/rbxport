@@ -109,6 +109,11 @@ const CREATE_NODES: ReadonlySet<TreeNode["kind"]> = new Set([
   "allTracks", "collection", "folder", "playlist", "smartPlaylist",
 ]);
 
+/** The tree nodes whose displayed list Export a playlist to a file writes. */
+export function exportsToFile(kind: TreeNode["kind"] | null): boolean {
+  return kind === "playlist" || kind === "smartPlaylist" || kind === "folder" || kind === "collection";
+}
+
 export interface MenuBarInput {
   focus: BrowserFocus;
   lists: Partial<Record<BrowserSide, ListMenuState>>;
@@ -185,10 +190,13 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   // Renumber Track Order, 0x500e: a playlist that is not intelligent, whose
   // list is the one that renumbers.
   live("renumber-track-order", kind === "playlist");
-  // Export a playlist to a file, 0x5005/0x5006: a playlist. rekordbox also
-  // offers it on a folder and the heading; what it writes then is not known.
-  live("export-playlist-txt", kind === "playlist" || kind === "smartPlaylist");
-  live("export-playlist-m3u8", kind === "playlist" || kind === "smartPlaylist");
+  // Export a playlist to a file, 0x5005/0x5006: any node that shows a list
+  // of the Playlists tree, the folder and the Playlists heading included,
+  // with or without children [OBS static: `TreeViewer::isActiveCommand`
+  // @0x10155c434 enables both on `isPlayList`, kind 2]. History and device
+  // nodes stay greyed: the menu never enables them.
+  live("export-playlist-txt", exportsToFile(kind));
+  live("export-playlist-m3u8", exportsToFile(kind));
   out["export-playlist-file"] = out["export-playlist-txt"] === true || out["export-playlist-m3u8"] === true;
   return out;
 }

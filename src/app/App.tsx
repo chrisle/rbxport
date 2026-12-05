@@ -3344,8 +3344,10 @@ function AppBody() {
       const backend = await getBackend();
       report(`Choosing where to write ${node.name}…`);
       try {
-        const written = await backend.exportPlaylistFile(node.id, node.name, format);
-        if (written === null) {
+        const written = await backend.exportPlaylistFile(node.id, node.name, format, node.kind);
+        // Cancelled, or an empty list as M3U8: rekordbox writes no file for
+        // zero rows [OBS static: `savePlaylistAsText` @0x1003144ec] and says nothing.
+        if (written === null || (format === "m3u8" && written === 0)) {
           setNote(null);
           return;
         }

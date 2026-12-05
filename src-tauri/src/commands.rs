@@ -5036,20 +5036,33 @@ pub async fn export_playlist_file(
     playlist: String,
     path: String,
     format: String,
+    kind: Option<String>,
 ) -> AppResult<u32> {
     let library = state.library()?;
     blocking("export_playlist_file", move || {
         let playlists = library.playlists();
-        let Some(index) = playlist.parse::<u64>().ok().and_then(|numeric| playlists.index_of(numeric)) else {
-            return Err(AppError::new(ErrorKind::NotFound, "That playlist is not in the library."));
-        };
-        let source = if playlists.is_smart(index) {
-            rbl_index::TrackSource::SmartPlaylist(index)
+        // The list the browser shows for the node: the Playlists heading
+        // lists the collection, a folder what is under it.
+        let source = if kind.as_deref() == Some("collection") {
+            rbl_index::TrackSource::Collection
         } else {
-            rbl_index::TrackSource::Playlist(index)
+            let Some(index) = playlist.parse::<u64>().ok().and_then(|numeric| playlists.index_of(numeric)) else {
+                return Err(AppError::new(ErrorKind::NotFound, "That playlist is not in the library."));
+            };
+            if playlists.is_folder(index) {
+                rbl_index::TrackSource::PlaylistFolder(index)
+            } else if playlists.is_smart(index) {
+                rbl_index::TrackSource::SmartPlaylist(index)
+            } else {
+                rbl_index::TrackSource::Playlist(index)
+            }
         };
         let rows = library.source_rows_unlocked(&playlists, &source);
         drop(playlists);
+        // M3U8 writes nothing for zero rows; TXT still writes its header.
+        if rows.is_empty() && format != "txt" {
+            return Ok(0);
+        }
         let text = match format.as_str() {
             "txt" => playlist_txt(&library, &rows),
             _ => playlist_m3u8(&library, &rows),

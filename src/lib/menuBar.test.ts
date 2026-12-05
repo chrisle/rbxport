@@ -148,12 +148,11 @@ describe("menuBarEnabled", () => {
   });
 
   it("offers a folder's items", () => {
-    // rekordbox-playlist-menu-folder.png: Create x3, Delete Playlist, and Sort
-    // Items live; Renumber greyed. rekordbox also offers file export on a
-    // folder; what it writes is not known, so it is greyed here.
+    // rekordbox-playlist-menu-folder.png: Create x3, Delete Playlist, Sort
+    // Items and Export a playlist to a file live; Renumber greyed.
     expect(enabled(TREE, null, "folder")).toEqual([
       "create-folder", "create-intelligent-playlist", "create-playlist", "delete-playlist",
-      "sort-items",
+      "export-playlist-file", "export-playlist-m3u8", "export-playlist-txt", "sort-items",
     ]);
   });
 
@@ -163,7 +162,9 @@ describe("menuBarEnabled", () => {
     // rekordbox-playlist-menu-collection-list-focused.png: Create x3; the
     // Playlists heading's Sort Items command also has a selected root.
     const create = ["create-folder", "create-intelligent-playlist", "create-playlist"];
-    expect(enabled(TREE, null, "collection")).toEqual([...create, "delete-playlist", "sort-items"]);
+    expect(enabled(TREE, null, "collection")).toEqual([
+      ...create, "delete-playlist", "export-playlist-file", "export-playlist-m3u8", "export-playlist-txt", "sort-items",
+    ]);
     expect(enabled(LIST, { selected: 1, rows: [{}] }, "allTracks").filter((id) => id.startsWith("create"))).toEqual(create);
   });
 
@@ -192,6 +193,22 @@ describe("menuBarEnabled", () => {
     expect(menuBarEnabled({ ...input, focus: { pane: "tree", side: "sub" }, trees: { sub: input.trees.main } })["sort-items"])
       .toBe(true);
     expect(menuBarItem("sort-items")).toMatchObject({ action: "sortItems", owner: "tree", writes: true });
+  });
+
+  it("offers file export on a folder and the heading with or without children, never history or devices", () => {
+    // [OBS static] TreeViewer::isActiveCommand @0x10155c434: isPlayList only.
+    const exports = (kind: TreeMenuState["kind"], hasChildren: boolean) => {
+      const out = menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind, hasChildren } }, has: () => true });
+      return [out["export-playlist-txt"], out["export-playlist-m3u8"], out["export-playlist-file"]];
+    };
+    for (const kind of ["playlist", "smartPlaylist", "folder", "collection"] as const) {
+      expect(exports(kind, true)).toEqual([true, true, true]);
+      expect(exports(kind, false)).toEqual([true, true, true]);
+    }
+    for (const kind of ["history", "histories", "device", "devicePlaylist", "deviceFolder", "allTracks", "explorer"] as const) {
+      expect(exports(kind, true)).toEqual([false, false, false]);
+    }
+    expect(menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind: "folder", hasChildren: false } }, has: (action) => action !== "exportPlaylistTxt" })["export-playlist-txt"]).toBe(false);
   });
 
   it("greys an item nothing on screen answers", () => {

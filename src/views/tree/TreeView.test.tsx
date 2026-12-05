@@ -272,3 +272,24 @@ describe("TreeView folder moves", () => {
     expect(move).not.toHaveBeenCalled();
   });
 });
+
+it("native file export runs on a playlist, folder and the heading, and refuses history and device nodes", () => {
+  const nodes = (kind: TreeNode["kind"]): TreeNode => ({ id: `n-${kind}`, name: kind, kind, depth: 0, childCount: 0 });
+  const exported = vi.fn();
+  for (const kind of ["playlist", "smartPlaylist", "folder", "collection"] as const) {
+    const node = nodes(kind);
+    act(() => root.render(<TreeView nodes={[node]} selectedId={node.id} onSelect={() => {}} onExportFile={exported} />));
+    act(() => { expect(runCommand("exportPlaylistTxt", { scope: "main" })).toBe(true); });
+    act(() => { expect(runCommand("exportPlaylistM3u8", { scope: "main" })).toBe(true); });
+    expect(exported).toHaveBeenNthCalledWith(exported.mock.calls.length - 1, node, "txt");
+    expect(exported).toHaveBeenLastCalledWith(node, "m3u8");
+  }
+  expect(exported).toHaveBeenCalledTimes(8);
+  for (const kind of ["history", "device", "devicePlaylist"] as const) {
+    const node = nodes(kind);
+    act(() => root.render(<TreeView nodes={[node]} selectedId={node.id} onSelect={() => {}} onExportFile={exported} />));
+    act(() => { expect(runCommand("exportPlaylistTxt", { scope: "main" })).toBe(false); });
+    act(() => { expect(runCommand("exportPlaylistM3u8", { scope: "main" })).toBe(false); });
+  }
+  expect(exported).toHaveBeenCalledTimes(8);
+});
