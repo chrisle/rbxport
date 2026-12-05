@@ -578,7 +578,7 @@ export const TreeView = memo(function TreeView({
     },
     exportPlaylist: ({ target, subject }) => {
       const node = subject === undefined ? selectedNode : nodes.find(item => item.id === subject);
-      if (!target || !onExport || !node || !["playlist", "smartPlaylist", "folder"].includes(node.kind) || !exportDevices?.some(item => item.id === target)) return false;
+      if (!target || !onExport || !node || !["playlist", "smartPlaylist", "folder", "collection"].includes(node.kind) || (node.kind === "collection" && childrenOf(nodes, TREE_ROOT).length === 0) || !exportDevices?.some(item => item.id === target)) return false;
       onExport(node, target);
       return true;
     },

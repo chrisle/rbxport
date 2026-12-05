@@ -183,7 +183,10 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
 - Track Add To Playlist / Export Track and Playlist Export Playlist use live
   destinations from the focused browser. Import Playlist acts on a selected
   device playlist. Their native and context entries run the same guarded
-  commands; removed destinations are refused. Dynamic destination commands
+  commands; removed destinations are refused. Export Playlist is also live on
+  the Playlists heading while something is under it, and writes each top-level
+  playlist and folder to the chosen device in turn through the folder export
+  path; History nodes stay greyed. [UNKNOWN] Physical-device behavior. Dynamic destination commands
   have no invented destination-picker shortcut. The established static
   Track/Playlist commands are configurable in Keyboard, unbound in Export;
   Performance presets keep their existing source-derived keys.

@@ -128,6 +128,23 @@ it("refuses device import while library protection or a device job blocks the sa
 });
 
 
+it("native playlist export on the Playlists heading dispatches the heading only with a device and something under it", () => {
+  const heading: TreeNode = { id: "playlists", name: "Playlists", kind: "collection", depth: 0 };
+  const child: TreeNode = { id: "p1", name: "One", kind: "playlist", depth: 1, childCount: 1 };
+  const devices = [{ id: "E:/", name: "USB" }];
+  const exported = vi.fn();
+  const mount = (nodes: TreeNode[], exportDevices: typeof devices) =>
+    act(() => root.render(<TreeView nodes={nodes} selectedId={heading.id} onSelect={() => {}} onExport={exported} exportDevices={exportDevices} />));
+  mount([heading, child], devices);
+  act(() => { expect(runCommand("exportPlaylist", { scope: "main", target: "E:/" })).toBe(true); });
+  expect(exported).toHaveBeenCalledExactlyOnceWith(heading, "E:/");
+  mount([heading, child], []);
+  act(() => { expect(runCommand("exportPlaylist", { scope: "main", target: "E:/" })).toBe(false); });
+  mount([heading], devices);
+  act(() => { expect(runCommand("exportPlaylist", { scope: "main", target: "E:/" })).toBe(false); });
+  expect(exported).toHaveBeenCalledTimes(1);
+});
+
 it("native playlist export uses the selected row and refuses a removed device destination", () => {
   const node: TreeNode = { id: "selected", name: "Selected", kind: "playlist", depth: 0, childCount: 1 };
   const exported = vi.fn();
