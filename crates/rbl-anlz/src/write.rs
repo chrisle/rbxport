@@ -75,6 +75,30 @@ pub fn extended_grid_empty_section() -> Section {
     Section::new(b"PQT2", header, Vec::new())
 }
 
+/// Where the 7.2.11 static audit puts optional first-bar metadata in a
+/// `PQT2` header: tag offsets `0x30` and `0x34`, after the 12-byte tag
+/// header. Its units and meaning are [UNKNOWN]; it is carried, never read.
+pub const PQT2_FIRST_BAR_METADATA: std::ops::Range<usize> = 36..44;
+
+/// An empty `PQT2` section that keeps `previous`'s first-bar metadata bytes
+/// ([`PQT2_FIRST_BAR_METADATA`]) verbatim.
+///
+/// Everything else in the header is the empty form of
+/// [`extended_grid_empty_section`]. A `previous` header too short to hold
+/// those bytes has nothing to carry, so the result is the plain empty
+/// section. No payload is invented and the bytes are not interpreted.
+#[must_use]
+pub fn extended_grid_empty_section_keeping(previous: &Section) -> Section {
+    let mut section = extended_grid_empty_section();
+    if let (Some(from), Some(to)) = (
+        previous.header.get(PQT2_FIRST_BAR_METADATA),
+        section.header.get_mut(PQT2_FIRST_BAR_METADATA),
+    ) {
+        to.copy_from_slice(from);
+    }
+    section
+}
+
 /// Builds an ANLZ file section by section.
 #[derive(Debug)]
 pub struct AnlzBuilder {
