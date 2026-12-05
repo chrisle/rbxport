@@ -459,7 +459,7 @@ export interface TreeViewProps {
   /** Opens the Sync Manager from the foot of the rail. */
   onOpenSync?: () => void;
   /** Create New Intelligent Playlist under the node, and Edit the Intelligent Playlist. */
-  onCreateSmartPlaylist?: (parent: TreeNode) => void;
+  onCreateSmartPlaylist?: (parent: TreeNode, onCreated?: (created: TreeNode) => void) => void;
   onEditSmartPlaylist?: (node: TreeNode) => void;
   /** Add Artwork on a playlist or folder. */
   onAddArtwork?: (node: TreeNode) => void;
@@ -521,7 +521,12 @@ export const TreeView = memo(function TreeView({
   const [creationOwner] = useState(() => ({ live: false, version: 0 }));
   useLayoutEffect(() => {
     creationOwner.live = true;
-    const retire = () => { creationOwner.version++; };
+    // Typing and clicking in the intelligent playlist dialog is the command
+    // being answered, not the user moving on.
+    const retire = (e: Event) => {
+      if (e.target instanceof Element && e.target.closest("[data-smart-editor]")) return;
+      creationOwner.version++;
+    };
     window.addEventListener("mousedown", retire, true);
     window.addEventListener("keydown", retire, true);
     return () => {
@@ -537,18 +542,22 @@ export const TreeView = memo(function TreeView({
   // the new item, then the inline name editor; live behavior not observed].
   // The rename commits through the ordinary rename, and only if the name changed.
   const beginRenameRef = useRef<(node: TreeNode) => void>(() => {});
-  const createdBy = (create: ((node: TreeNode, onCreated?: (created: TreeNode) => void) => void) | undefined) =>
+  // An intelligent playlist is named in its own dialog, so it is selected and
+  // nothing more [OBS static: `CriteriaCallback::willHideWindow` @0x101588b54
+  // calls `TreeViewer::setSelectItem` @0x10155d2b4, no edit, no focus grab].
+  const createdBy = (create: ((node: TreeNode, onCreated?: (created: TreeNode) => void) => void) | undefined, rename = true) =>
     (node: TreeNode) => {
       if (!create) return;
       const version = ++creationOwner.version;
       create(node, (made) => {
         if (!creationOwner.live || creationOwner.version !== version) return;
         onSelect(made);
-        beginRenameRef.current(made);
+        if (rename) beginRenameRef.current(made);
       });
     };
   const createPlaylist = createdBy(onCreatePlaylist);
   const createFolder = createdBy(onCreateFolder);
+  const createSmartPlaylist = createdBy(onCreateSmartPlaylist, false);
   const onSelected = (run: ((node: TreeNode) => void) | undefined) => () => {
     if (!run || selectedNode === null) return false;
     run(selectedNode);
@@ -580,7 +589,7 @@ export const TreeView = memo(function TreeView({
       return true;
     },
     createPlaylist: onSelected(onCreatePlaylist && createPlaylist),
-    createIntelligentPlaylist: onSelected(onCreateSmartPlaylist),
+    createIntelligentPlaylist: onSelected(onCreateSmartPlaylist && createSmartPlaylist),
     createFolder: onSelected(onCreateFolder && createFolder),
     deletePlaylist: onSelected(onDeleteNode),
     exportPlaylistTxt: () => onFileExport?.("txt") ?? false,
@@ -917,7 +926,7 @@ export const TreeView = memo(function TreeView({
                 createFolder(menu.node);
                 break;
               case "createSmartPlaylist":
-                onCreateSmartPlaylist?.(menu.node);
+                createSmartPlaylist(menu.node);
                 break;
               case "editSmartPlaylist":
                 onEditSmartPlaylist?.(menu.node);
