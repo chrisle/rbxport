@@ -19,7 +19,10 @@ coverage is UNKNOWN: nothing below was observed on hardware.
 | Cloud share state (`shareOnCloud` / `updateSharedOnCloudState`) | Not implemented, infeasible: rekordbox calls `updateSharedOnCloudState` when the new path leaves a cloud service's root, and otherwise stores a service-relative path. Both need the live Dropbox / Google Drive service state (service root, share status), which rbx does not hold. Cloud-shared rows keep their existing path policy. |
 | Track kinds (browse type 1 and 6) | Equivalent: rbx relocates only live `djmdContent` rows, which are collection and video tracks. |
 | Missing scan writes nothing | Already true: `relocate::scan` reads the in-memory index (`is_missing`) and has no writer. |
-| Preferences pane | Out of scope here (UI); see `src/lib/preferences.ts`. |
+| Preferences pane: Music/Movies/Desktop/User toggles | Backend matches. `advanced.relocateMusic/Video/Desktop/UserFolders` default `true/true/true/false` (audit `AutoRelocateSelect{Music,Movie,Desktop,User}Folder` = 1/1/1/0); pinned by `preferences.test.ts`. `search_roots` walks user folders (only when ticked and existing), then Music, Movies/Videos, Desktop, as rekordbox does. |
+| Preferences pane: folder list storage | Deliberate difference: rbx stores `advanced.relocateFolders` as a JSON array, not one `;`-joined `AutoRelocateSearchPaths` string, so a folder name containing `;` stays one folder (rekordbox splits it [hypothesis]). Folders listed twice are walked once (`search_roots`); rekordbox does not de-duplicate. Add-at-top and case-sensitive Del are pane behaviour, not implemented (no pane). |
+| Preferences pane: reset | No reset exists in rbx (no pane). The audit's `reset()` restores the four toggles and keeps the folder list; the stored state is independent per key, so that behaviour holds by construction (test in `preferences.test.ts`). |
+| Preferences pane: UI and labels | Not built; gated by #415 (Auto Relocate stays hidden). When built: label the second box "Movies" on macOS and "Video" on Windows (audit: constructor sets "Video", macOS `lookAndFeelChanged` replaces it; Windows 7.2.14 shows "Video"). Code names it `video`. Physical device and firmware coverage UNKNOWN. |
 
 ## ContentLink 0x80 deliberate difference
 
