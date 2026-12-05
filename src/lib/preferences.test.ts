@@ -180,6 +180,34 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { relocateFolders: ["/a"] } }).advanced.relocateUserFolders).toBe(true);
   });
 
+  it("keeps the search-folder list as a list, so a folder with a semicolon stays one folder (#454)", () => {
+    // [OBS rekordbox 7.2.19 static] rekordbox joins `AutoRelocateSearchPaths`
+    // with `;` and splits it back, so such a name becomes two entries
+    // [hypothesis]. rbxport stores a JSON array and is not subject to that.
+    const folders = ["/Volumes/a;b/Music", "/Volumes/c"];
+    const out = sanitisePreferences(JSON.parse(JSON.stringify({ advanced: { relocateFolders: folders } })));
+    expect(out.advanced.relocateFolders).toEqual(folders);
+  });
+
+  it("restoring the four boxes' defaults leaves the folder list alone (#454)", () => {
+    // [OBS rekordbox 7.2.19 static, `DetailAutoRelocate::reset`] reset sets
+    // the four toggles to 1, 1, 1, 0 and does not clear the folder list.
+    // rbxport has no reset button; the same state is a stored object with the
+    // four defaults and a folder list, which must read back with both intact.
+    const out = sanitisePreferences({
+      advanced: {
+        relocateFolders: ["/Volumes/Tunes"],
+        relocateMusic: true,
+        relocateVideo: true,
+        relocateDesktop: true,
+        relocateUserFolders: false,
+      },
+    }).advanced;
+    expect([out.relocateMusic, out.relocateVideo, out.relocateDesktop, out.relocateUserFolders])
+      .toEqual([true, true, true, false]);
+    expect(out.relocateFolders).toEqual(["/Volumes/Tunes"]);
+  });
+
   it("checks for updates unless the store plainly says not to", () => {
     // A store written before the switch existed has no such key.
     expect(sanitisePreferences({ advanced: {} }).advanced.checkUpdates).toBe(true);

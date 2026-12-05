@@ -749,13 +749,13 @@ fn search_roots(
     video: Option<PathBuf>,
     desktop: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = search
-        .folders
-        .iter()
-        .map(PathBuf::from)
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for folder in search.folders.iter().map(PathBuf::from) {
         // perf-ok: one `stat` per configured folder, under `blocking`.
-        .filter(|folder| folder.exists())
-        .collect();
+        if folder.exists() && !roots.contains(&folder) {
+            roots.push(folder);
+        }
+    }
     let system = [(search.music, music), (search.video, video), (search.desktop, desktop)];
     for (ticked, folder) in system {
         if let Some(folder) = folder.filter(|_| ticked) {
@@ -1708,6 +1708,25 @@ mod tests {
         let only_desktop = RelocateSearch { desktop: true, ..RelocateSearch::default() };
         assert_eq!(search_roots(&only_desktop, music, video, desktop), [PathBuf::from("/m/Desktop")]);
         assert_eq!(search_roots(&RelocateSearch::default(), None, None, None), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_folder_listed_twice_is_searched_once() {
+        // rekordbox does not de-duplicate (static audit, #454); a repeat can
+        // only walk the same tree again for the same first match, so rbx
+        // keeps one. Deliberate, see docs/reference/auto-relocate-parity.md.
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let mine_text = mine.to_string_lossy().into_owned();
+        let search = RelocateSearch {
+            folders: vec![mine_text.clone(), mine_text],
+            music: true,
+            video: false,
+            desktop: false,
+        };
+        // The user's folder is the Music folder too: walked once, in the user's slot.
+        assert_eq!(search_roots(&search, Some(mine.clone()), None, None), [mine]);
     }
 
     #[test]
