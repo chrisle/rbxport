@@ -234,6 +234,7 @@ export function SmartPlaylistEditor({ title, name: initialName, rule: initialRul
         role="dialog"
         aria-modal="true"
         aria-label={title}
+        data-smart-editor=""
       >
         <header className={styles.titlebar}>{title}</header>
         <div className={styles.body}>

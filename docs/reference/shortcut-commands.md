@@ -206,6 +206,23 @@ Later navigation, input, library replacement or closing the secondary browser
 retires that pending selection. Creation does not force keyboard focus or
 start renaming. Existing generation-only creation callers remain supported.
 
+Create New Intelligent Playlist selects the made node the same way, but only
+after the criteria dialog is confirmed and the write has landed: cancelling,
+or a refused write, selects nothing. The new node is the single intelligent
+playlist the refreshed tree has that the tree at the confirmed save did not
+(never a name match), selected in the tree (main or secondary) that issued
+the command. Typing or clicking inside the dialog does not retire the pending
+selection; input elsewhere does. It starts no inline rename (the name is
+entered in the dialog) and does not take keyboard focus. Editing an existing
+intelligent playlist (rule or name) never changes the selection.
+[OBS static] rekordbox 7.2.19 (macOS arm64): `TreeViewer::treeMessageAddItem`
+@0x1015703d0 opens `CriteriaWindowManager` (call @0x101570fe8);
+`CriteriaCallback::willHideWindow` @0x101588b54, when not cancelled, finds
+the child whose listId equals the new id and calls `TreeViewer::setSelectItem`
+@0x10155d2b4; there is no `startEdit` and no `grabKeyboardFocus` call.
+[UNKNOWN] live behavior and Windows were not observed; no physical-device or
+native-input coverage is claimed.
+
 ## Keyboard audit (#412)
 
 [OBS static] rekordbox 7.2.19 (macOS arm64) Export (Preset) and the two

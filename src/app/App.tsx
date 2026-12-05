@@ -1853,7 +1853,12 @@ function AppBody() {
   // The intelligent playlist editor: over a new rule under a node, or over
   // an existing playlist's, read from the backend first.
   const [smartEditor, setSmartEditor] = useState<
-    { mode: "create"; parent: string; index: number | undefined; name: string; rule: SmartRule } | { mode: "edit"; id: string; name: string; rule: SmartRule } | null
+    {
+      mode: "create"; parent: string; index: number | undefined; name: string; rule: SmartRule;
+      // Who asked, and in which library: a confirmed save selects the made
+      // node there, never in a library that has since been replaced.
+      onCreated: ((created: TreeNode) => void) | undefined; context: string | null; epoch: number;
+    } | { mode: "edit"; id: string; name: string; rule: SmartRule } | null
   >(null);
   // The My Tags a rule can name, read each time the editor opens so a tag
   // made since is there to pick.
@@ -1873,15 +1878,18 @@ function AppBody() {
     };
   }, [smartEditorOpen]);
   const createSmartPlaylistIn = useCallback(
-    (node: TreeNode) => {
+    (node: TreeNode, onCreated?: (created: TreeNode) => void) => {
       setSmartEditor({
         mode: "create",
         ...insertionFor(tree, node),
         name: "Untitled Intelligent List",
         rule: { logic: "all", conditions: [] },
+        onCreated,
+        context: playlistTree.context,
+        epoch: libraryReadyEpoch.current,
       });
     },
-    [tree],
+    [tree, playlistTree.context],
   );
   const editSmartPlaylist = useCallback(
     (node: TreeNode) => {
@@ -1902,17 +1910,31 @@ function AppBody() {
       const editing = smartEditor;
       setSmartEditor(null);
       if (editing === null) return;
-      write(async (backend) => {
-        if (editing.mode === "create") {
+      if (editing.mode === "create") {
+        const before = tree;
+        const { context, epoch, onCreated } = editing;
+        // Confirmed in the editor, so the new node is selected in the tree
+        // that asked [OBS static, rekordbox 7.2.19 arm64:
+        // `CriteriaCallback::willHideWindow` @0x101588b54 ->
+        // `TreeViewer::setSelectItem` @0x10155d2b4]; no rename, no focus.
+        // The one node that was not there before, never a name match.
+        void writeNow(async (backend) => {
           await backend.edits.createSmartPlaylist(name, editing.parent, rule, editing.index);
           return `Created ${name}.`;
-        }
+        }, (snapshot) => {
+          if (context === null || snapshot.context !== context || epoch !== libraryReadyEpoch.current) return;
+          const made = createdNode(before, snapshot.nodes, "smartPlaylist");
+          if (made) onCreated?.(made);
+        });
+        return;
+      }
+      write(async (backend) => {
         await backend.edits.setSmartRule(editing.id, rule);
         if (name !== editing.name) await backend.edits.renamePlaylist(editing.id, name);
         return `Saved ${name}.`;
       });
     },
-    [smartEditor, write],
+    [smartEditor, write, writeNow, tree],
   );
 
   // Add Artwork on a playlist: pick a picture, file it with the playlist.
