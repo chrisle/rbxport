@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rbl_anlz::grid::{ apply_with_duration, tempo_x100, Edit};
+use rbl_anlz::grid::{apply_with_duration, first_bar_after, nearest_index, tempo_x100, Edit};
 use rbl_anlz::Beat;
 use rbl_index::Library;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,8 @@ pub enum GridEdit {
     Tap { bpm: f64, anchor_ms: u32 },
     /// Move the grid so the beat nearest this time lands on it.
     Align { time_ms: u32 },
+    /// rekordbox's Set 1st Bar: the beat nearest this time starts bar 1.
+    FirstBar { time_ms: u32 },
 }
 
 impl From<GridEdit> for Edit {
@@ -59,6 +61,7 @@ impl From<GridEdit> for Edit {
             GridEdit::Stretch { by_ms, time_ms } => Self::Stretch { by_ms, time_ms },
             GridEdit::Tap { bpm, anchor_ms } => Self::Tap { bpm, anchor_ms },
             GridEdit::Align { time_ms } => Self::Align { time_ms },
+            GridEdit::FirstBar { time_ms } => Self::FirstBar { time_ms },
         }
     }
 }
@@ -80,6 +83,8 @@ pub struct GridStateDto {
     /// can, a Devices tree track's cannot (its lock would be the stick's,
     /// which rbxport does not write).
     pub lockable: bool,
+    /// Where bar 1 starts when rekordbox's Set 1st Bar moved it.
+    pub first_bar_ms: Option<u32>,
 }
 
 /// What one action asks for.
@@ -156,6 +161,8 @@ struct HistoryEntry {
     label: &'static str,
     /// Row-only zero markers must survive later grid edits and Undo/Redo.
     row_bpms: Option<(u32, u32, String)>,
+    /// The first bar (`Anlz::first_bar`) before and after the edit.
+    bars: (u32, u32),
 }
 
 impl GridEdit {
@@ -170,6 +177,7 @@ impl GridEdit {
             Self::Tap { .. } => "Tap Tempo",
             Self::Stretch { .. } => "Adjust Tempo",
             Self::Align { .. } => "Align Beat Grid",
+            Self::FirstBar { .. } => "Set 1st Bar",
         }
     }
 }
@@ -230,7 +238,7 @@ impl GridEditor {
     #[cfg(test)]
     pub(crate) fn seed_history(&self, track: &str) {
         self.histories.lock().entry(track.to_owned()).or_default()
-            .undo.push(HistoryEntry { before: Vec::new(), after: Vec::new(), label: "Seeded", row_bpms: None });
+            .undo.push(HistoryEntry { before: Vec::new(), after: Vec::new(), label: "Seeded", row_bpms: None, bars: (0, 0) });
     }
 
     /// Whether the track has any undo or redo entry.
@@ -264,7 +272,7 @@ impl GridEditor {
         f(held.get_or_insert_with(|| read_locks(&self.locks_path)))
     }
 
-    fn state_for(&self, track: &str, beats: &[Beat]) -> GridStateDto {
+    fn state_for(&self, track: &str, beats: &[Beat], bar: u32) -> GridStateDto {
         let histories = self.histories.lock();
         let history = histories.get(track);
         GridStateDto {
@@ -276,6 +284,7 @@ impl GridEditor {
             redo_label: history.and_then(|h| h.redo.last().map(|entry| entry.label)),
             locked: self.is_locked(track),
             lockable: true,
+            first_bar_ms: bar.checked_sub(1).and_then(|i| beats.get(i as usize)).map(|b| b.time_ms),
         }
     }
 
@@ -402,6 +411,27 @@ fn read_dat_snapshot(dat: &Path) -> AppResult<(rbl_anlz::Anlz, Vec<Beat>, Vec<u8
     Ok((parsed, beats, original))
 }
 
+/// The first bar a track's `.EXT` holds (`Anlz::first_bar`); 0 without one.
+fn read_first_bar(ext: &Path) -> AppResult<u32> {
+    if !ext.exists() { return Ok(0); }
+    rbl_anlz::Anlz::read(ext).map(|ext| ext.first_bar()).map_err(|e| AppError::internal(e.to_string()))
+}
+
+/// The `.EXT` an action leaves: its extended grid fitted to `next` and its
+/// first bar set to `bar`, or `None` when the file stays as it is.
+fn next_ext(ext: &rbl_anlz::Anlz, dat: &rbl_anlz::Anlz, next: &[Beat], bar: u32) -> AppResult<Option<Vec<u8>>> {
+    let edited = ext.with_extended_grid_edit(&dat.beat_grid().unwrap_or_default(), next, dat.grid_offset().unwrap_or(0));
+    let base = match &edited {
+        Some(bytes) => rbl_anlz::parse(bytes).map_err(|e| AppError::internal(e.to_string()))?,
+        None => ext.clone(),
+    };
+    Ok(base.with_first_bar(bar).or(edited))
+}
+
+fn no_ext_for_bar() -> AppError {
+    AppError::new(ErrorKind::NotFound, "This track has no .EXT analysis file to keep its first bar in. Analyze it again first.")
+}
+
 /// The grid as the panel sees it, without changing anything.
 pub fn state_of(editor: &GridEditor, library: &Library, share: &Path, track: &str) -> AppResult<GridStateDto> {
     state_with(editor, library, share, track, None)
@@ -413,7 +443,7 @@ pub(crate) fn state_with(editor: &GridEditor, library: &Library, share: &Path, t
     registered: Option<&str>) -> AppResult<GridStateDto> {
     let files = files_of(library, share, track, registered)?;
     let (_, beats) = read_dat(&files.dat)?;
-    Ok(editor.state_for(track, &beats))
+    Ok(editor.state_for(track, &beats, read_first_bar(&files.ext)?))
 }
 
 // A collection track's analysis lock lives in its row and still applies when
@@ -430,6 +460,7 @@ fn collection_grid_state(editor: &GridEditor, library: &Library, share: &Path, t
             redo_label: None,
             locked: editor.is_locked(track),
             lockable: true,
+            first_bar_ms: None,
         }),
         result => result,
     }
@@ -457,8 +488,8 @@ pub fn apply(
 /// Records what just happened in the track's undo/redo history — the part
 /// of [`apply_options`] after the write has already landed. `before` and
 /// `after` are the grid the action found and the grid it wrote.
-fn record_history(editor: &GridEditor, track: &str, action: GridAction, before: Vec<Beat>, after: Vec<Beat>,
-    options: &GridOptions, row_bpms: Option<(u32, u32, String)>) {
+fn record_history(editor: &GridEditor, track: &str, action: GridAction, (before, bar_before): (Vec<Beat>, u32),
+    (after, bar_after): (Vec<Beat>, u32), options: &GridOptions, row_bpms: Option<(u32, u32, String)>) {
     let mut histories = editor.histories.lock();
     let history = histories.entry(track.to_owned()).or_default();
     match action {
@@ -470,11 +501,12 @@ fn record_history(editor: &GridEditor, track: &str, action: GridAction, before: 
                 // Undo still goes back to the grid before the first tap.
                 Some(open) if transaction.is_some() && history.transaction.as_ref() == transaction => {
                     open.after = after;
+                    open.bars.1 = bar_after;
                     if let Some((_, after, _)) = &mut open.row_bpms {
                         *after = row_bpms.as_ref().map_or_else(|| u32::from(tempo_x100(&open.after)), |(_, bpm, _)| *bpm);
                     }
                 },
-                _ => history.undo.push(HistoryEntry { before, after, label: edit.label(), row_bpms }),
+                _ => history.undo.push(HistoryEntry { before, after, label: edit.label(), row_bpms, bars: (bar_before, bar_after) }),
             }
             history.transaction = transaction.cloned();
             if history.undo.len() > HISTORY_CAP { history.undo.remove(0); }
@@ -500,12 +532,14 @@ fn conflict(action: GridAction, label: &str) -> AppError {
         format!("Can't {what} {label}: the track's beat grid has changed since. The newer change was kept."))
 }
 
-/// The grid an action leaves, or `None` when an edit changes nothing.
+/// The grid and first bar an action leaves, or `None` when an edit changes
+/// nothing. `bar` is the track's first bar now (`Anlz::first_bar`).
 /// `duration_ms` is the track's length when known; `locked` refuses an edit.
 /// Undo and Redo refuse, and drop their entry, when the grid is no longer
 /// the one the entry expects.
-fn plan_next(editor: &GridEditor, track: &str, beats: &[Beat], action: GridAction, options: &GridOptions,
-    duration_ms: Option<u32>, locked: bool) -> AppResult<Option<Vec<Beat>>> {
+#[allow(clippy::too_many_arguments, reason = "the grid as found and what the action asks of it")]
+fn plan_next(editor: &GridEditor, track: &str, beats: &[Beat], bar: u32, action: GridAction, options: &GridOptions,
+    duration_ms: Option<u32>, locked: bool) -> AppResult<Option<(Vec<Beat>, u32)>> {
     match action {
         GridAction::Edit { edit, from_ms } => {
             if locked {
@@ -522,7 +556,11 @@ fn plan_next(editor: &GridEditor, track: &str, beats: &[Beat], action: GridActio
             if next.is_empty() {
                 return Err(AppError::new(ErrorKind::Malformed, "That edit would leave the track without a beat."));
             }
-            Ok((next != beats).then_some(next))
+            let next_bar = match edit {
+                GridEdit::FirstBar { time_ms } => nearest_index(&next, time_ms).map_or(0, |i| u32::try_from(i + 1).unwrap_or(0)),
+                _ => first_bar_after(beats, &next, from_ms, edit.into(), bar),
+            };
+            Ok((next != beats || next_bar != bar).then_some((next, next_bar)))
         }
         GridAction::Undo | GridAction::Redo => {
             let mut histories = editor.histories.lock();
@@ -532,8 +570,12 @@ fn plan_next(editor: &GridEditor, track: &str, beats: &[Beat], action: GridActio
                 let what = if action == GridAction::Undo { "undo" } else { "redo" };
                 return Err(AppError::new(ErrorKind::NotFound, format!("Nothing to {what}.")));
             };
-            let (expected, target) = if action == GridAction::Undo { (&entry.after, &entry.before) } else { (&entry.before, &entry.after) };
-            if expected.as_slice() != beats {
+            let ((expected, expected_bar), (target, target_bar)) = if action == GridAction::Undo {
+                ((&entry.after, entry.bars.1), (&entry.before, entry.bars.0))
+            } else {
+                ((&entry.before, entry.bars.0), (&entry.after, entry.bars.1))
+            };
+            if expected.as_slice() != beats || expected_bar != bar {
                 // Only that entry goes, as #506 drops a conflicting library
                 // entry: left on top it would block every older one, which
                 // may still fit (an outside write that put the grid back).
@@ -542,7 +584,7 @@ fn plan_next(editor: &GridEditor, track: &str, beats: &[Beat], action: GridActio
                 from.pop();
                 return Err(conflict(action, label));
             }
-            Ok(Some(target.clone()))
+            Ok(Some((target.clone(), target_bar)))
         }
     }
 }
@@ -564,6 +606,7 @@ fn apply_options(editor: &GridEditor, library: &Library, location: &rbl_db::Libr
     crate::file_journal::recover(&editor.journal_root, location)?;
     let files = files_of(library, &location.share_root, track, options.registered.as_deref())?;
     let (parsed, beats) = read_dat(&files.dat)?;
+    let bar = read_first_bar(&files.ext)?;
 
     let old_row_bpm = row_tempo(location, track)?;
     let history_bpms = {
@@ -593,14 +636,14 @@ fn apply_options(editor: &GridEditor, library: &Library, location: &rbl_db::Libr
     let duration = options.duration_ms.or_else(|| row.and_then(|i| library.length_sec.get(i)).map(|s| s.saturating_mul(1000)));
     let planned = if options.metadata_bpm == Some(0) {
         if locked { return Err(AppError::new(ErrorKind::ReadOnly, "The beat grid is locked. Unlock it to edit.")); }
-        Some(beats.clone())
+        Some((beats.clone(), bar))
     } else {
-        plan_next(editor, track, &beats, action, options, duration, locked)?
-            .or_else(|| options.metadata_bpm.filter(|bpm| *bpm != old_row_bpm).map(|_| beats.clone()))
+        plan_next(editor, track, &beats, bar, action, options, duration, locked)?
+            .or_else(|| options.metadata_bpm.filter(|bpm| *bpm != old_row_bpm).map(|_| (beats.clone(), bar)))
     };
-    let Some(next) = planned else {
+    let Some((next, next_bar)) = planned else {
         return Ok(GridOutcome {
-            state: editor.state_for(track, &beats),
+            state: editor.state_for(track, &beats, bar),
             bpm_changed: false,
             written: false,
             beats: wire_beats(&beats),
@@ -612,21 +655,23 @@ fn apply_options(editor: &GridEditor, library: &Library, location: &rbl_db::Libr
     let row_bpms = history_bpms.map(|(before, after)| (before, after, files.relative.clone()))
         .or_else(|| (old_row_bpm == 0 || options.metadata_bpm == Some(0)).then(|| (old_row_bpm, new_bpm, files.relative.clone())));
     let bpm_changed = if row_bpms.is_some() { new_bpm != old_row_bpm } else { new_bpm != u32::from(tempo_x100(&beats)) };
-    if next == beats {
+    if next == beats && next_bar == bar {
         if bpm_changed { set_bpm(new_bpm, false, old_row_bpm)?; }
         if bpm_changed || !matches!(action, GridAction::Edit { .. }) {
-            record_history(editor, track, action, beats, next.clone(), options, row_bpms);
+            record_history(editor, track, action, (beats, bar), (next.clone(), next_bar), options, row_bpms);
         }
         return Ok(GridOutcome {
-            state: editor.state_for(track, &next), bpm_changed, written: bpm_changed, beats: wire_beats(&next),
+            state: editor.state_for(track, &next, next_bar), bpm_changed, written: bpm_changed, beats: wire_beats(&next),
         });
     }
+    if next_bar != bar && !files.ext.exists() { return Err(no_ext_for_bar()); }
     editor.back_up(&files.dat, &files.relative, "DAT")?;
     editor.back_up(&files.ext, &files.relative, "EXT")?;
-    let mut changed_files = vec![(files.dat.clone(), parsed.with_beat_grid(&next))];
+    // A first bar alone lives in the `.EXT`: the `.DAT` is left as it is.
+    let mut changed_files = if next == beats { Vec::new() } else { vec![(files.dat.clone(), parsed.with_beat_grid(&next))] };
     if files.ext.exists() {
         let ext = rbl_anlz::Anlz::read(&files.ext).map_err(|e| AppError::internal(e.to_string()))?;
-        if let Some(cleared) = ext.with_extended_grid_edit(&parsed.beat_grid().unwrap_or_default(), &next, parsed.grid_offset().unwrap_or(0)) { changed_files.push((files.ext.clone(), cleared)); }
+        if let Some(bytes) = next_ext(&ext, &parsed, &next, next_bar)? { changed_files.push((files.ext.clone(), bytes)); }
     }
     let journal = crate::file_journal::FileJournal::prepare_grid(&editor.journal_root, location, track,
         new_bpm, &files.relative, &changed_files)?;
@@ -640,10 +685,10 @@ fn apply_options(editor: &GridEditor, library: &Library, location: &rbl_db::Libr
     }
     journal.commit()?;
 
-    record_history(editor, track, action, beats, next.clone(), options, row_bpms);
+    record_history(editor, track, action, (beats, bar), (next.clone(), next_bar), options, row_bpms);
 
     Ok(GridOutcome {
-        state: GridStateDto { locked: editor.is_locked(track) || database_locked(location, track)?, ..editor.state_for(track, &next) },
+        state: GridStateDto { locked: editor.is_locked(track) || database_locked(location, track)?, ..editor.state_for(track, &next, next_bar) },
         bpm_changed,
         written: true,
         beats: wire_beats(&next),
@@ -783,7 +828,8 @@ pub(crate) fn device_state(editor: &GridEditor, assets: &crate::device_library::
     let _lease = device_read_lease(&assets.mount)?;
     let grid = DeviceGrid::of(assets)?;
     let (_, beats) = read_dat(&grid.dat)?;
-    Ok(GridStateDto { locked: false, lockable: false, ..editor.state_for(track, &beats) })
+    let bar = if grid.ext_present { read_first_bar(&grid.ext)? } else { 0 };
+    Ok(GridStateDto { locked: false, lockable: false, ..editor.state_for(track, &beats, bar) })
 }
 
 /// Why a grid edit to a stick must be refused, if it must: rekordbox holds
@@ -816,24 +862,29 @@ pub(crate) fn apply_device(editor: &GridEditor, assets: &crate::device_library::
     }
     let grid = DeviceGrid::of(assets)?;
     let (parsed, beats, original) = read_dat_snapshot(&grid.dat)?;
+    let ext_original = if grid.ext_present { Some(std::fs::read(&grid.ext).map_err(|e| AppError::internal(e.to_string()))?) } else { None };
+    let ext = ext_original.as_deref().map(rbl_anlz::parse).transpose().map_err(|e| AppError::internal(e.to_string()))?;
+    let bar = ext.as_ref().map_or(0, rbl_anlz::Anlz::first_bar);
     let unchanged = |beats: &[Beat]| GridOutcome {
-        state: GridStateDto { locked: false, lockable: false, ..editor.state_for(track, beats) },
+        state: GridStateDto { locked: false, lockable: false, ..editor.state_for(track, beats, bar) },
         bpm_changed: false,
         written: false,
         beats: wire_beats(beats),
     };
-    let Some(next) = plan_next(editor, track, &beats, action, options, options.duration_ms, false)? else {
+    let Some((next, next_bar)) = plan_next(editor, track, &beats, bar, action, options, options.duration_ms, false)? else {
         return Ok(unchanged(&beats));
     };
-    editor.back_up_device(&grid.dat, &grid.backup_key(&grid.dat)?)?;
-    let mut files = vec![rbl_export::device_library::GridFile {
-        path: grid.relative(&grid.dat)?, original, replacement: parsed.with_beat_grid(&next),
-    }];
-    if grid.ext_present {
-        editor.back_up_device(&grid.ext, &grid.backup_key(&grid.ext)?)?;
-        let original = std::fs::read(&grid.ext).map_err(|e| AppError::internal(e.to_string()))?;
-        let ext = rbl_anlz::parse(&original).map_err(|e| AppError::internal(e.to_string()))?;
-        if let Some(replacement) = ext.with_extended_grid_edit(&parsed.beat_grid().unwrap_or_default(), &next, parsed.grid_offset().unwrap_or(0)) {
+    if next_bar != bar && ext.is_none() { return Err(no_ext_for_bar()); }
+    let mut files = Vec::new();
+    if next != beats {
+        editor.back_up_device(&grid.dat, &grid.backup_key(&grid.dat)?)?;
+        files.push(rbl_export::device_library::GridFile {
+            path: grid.relative(&grid.dat)?, original, replacement: parsed.with_beat_grid(&next),
+        });
+    }
+    if let (Some(ext), Some(original)) = (&ext, ext_original) {
+        if let Some(replacement) = next_ext(ext, &parsed, &next, next_bar)? {
+            editor.back_up_device(&grid.ext, &grid.backup_key(&grid.ext)?)?;
             files.push(rbl_export::device_library::GridFile { path: grid.relative(&grid.ext)?, original, replacement });
         }
     }
@@ -849,9 +900,9 @@ pub(crate) fn apply_device(editor: &GridEditor, assets: &crate::device_library::
         known.retain(|(path, _)| !written.iter().any(|(file, _)| file == path));
         known.extend(written);
     }
-    record_history(editor, track, action, beats, next.clone(), options, None);
+    record_history(editor, track, action, (beats, bar), (next.clone(), next_bar), options, None);
     Ok(GridOutcome {
-        state: GridStateDto { locked: false, lockable: false, ..editor.state_for(track, &next) },
+        state: GridStateDto { locked: false, lockable: false, ..editor.state_for(track, &next, next_bar) },
         bpm_changed,
         written: true,
         beats: wire_beats(&next),
@@ -1398,7 +1449,7 @@ mod tests {
         assert_eq!(std::fs::read(&dat).unwrap(), before_dat);
         assert_eq!(std::fs::read(dat.with_extension("EXT")).unwrap(), before_ext);
         assert!(f.dat().beat_grid().unwrap().iter().all(|b| b.tempo_x100 > 0));
-        assert_eq!(f.editor.state_for(&Fixture::track(), &grid()).bpm_x100, 12_000);
+        assert_eq!(f.editor.state_for(&Fixture::track(), &grid(), 0).bpm_x100, 12_000);
         assert!(!f.editor.backup_dir.exists(), "metadata does not back up analysis");
         through_writer(&f, &state, GridAction::Undo).unwrap();
         assert_eq!(row_bpm(&state), old_bpm);
@@ -1589,7 +1640,7 @@ mod tests {
         let typed = f.dat().beat_grid().unwrap();
         assert!(typed.iter().all(|b| b.tempo_x100 == 15_000));
         assert_eq!(row_bpm(&state), 15_000);
-        let after_typing = f.editor.state_for(&Fixture::track(), &typed);
+        let after_typing = f.editor.state_for(&Fixture::track(), &typed, 0);
         assert_eq!((after_typing.can_undo, after_typing.undo_label, after_typing.can_redo), (true, Some("Set Tempo"), false));
         assert_eq!(f.editor.histories.lock()[&Fixture::track()].undo.len(), 2, "the nudge's entry survived the typed BPM");
 
@@ -1606,7 +1657,7 @@ mod tests {
         through_writer(&f, &state, GridAction::Undo).unwrap();
         assert_eq!(f.dat().beat_grid().unwrap(), grid(), "the earlier nudge undid too");
         assert_eq!(row_bpm(&state), 12_000);
-        assert!(!f.editor.state_for(&Fixture::track(), &grid()).can_undo);
+        assert!(!f.editor.state_for(&Fixture::track(), &grid(), 0).can_undo);
     }
 
     #[test]
@@ -1617,7 +1668,7 @@ mod tests {
         let state = app_state(&f);
         set_tempo(&state, &f.editor, &Fixture::track(), "125").unwrap();
         let now = f.dat().beat_grid().unwrap();
-        let after = f.editor.state_for(&Fixture::track(), &now);
+        let after = f.editor.state_for(&Fixture::track(), &now, 0);
         assert_eq!((after.can_redo, after.undo_label), (false, Some("Set Tempo")));
     }
 
@@ -1656,7 +1707,7 @@ mod tests {
         assert_eq!(refused.message, "Can't undo Double Tempo: the track's beat grid has changed since. The newer change was kept.");
         assert_eq!(f.dat().beat_grid().unwrap(), elsewhere, "the newer grid stays");
         assert_eq!(f.bpms.len(), 1, "the row was not written either");
-        let now = f.editor.state_for(&Fixture::track(), &elsewhere);
+        let now = f.editor.state_for(&Fixture::track(), &elsewhere, 0);
         assert!(!now.can_undo && !now.can_redo, "the conflicting entry was dropped");
     }
 
@@ -1670,7 +1721,7 @@ mod tests {
         f.edit(GridEdit::Double);
         written_elsewhere(&f, &nudged);
         assert_eq!(f.run(GridAction::Undo).unwrap_err().kind, ErrorKind::Conflict);
-        let left = f.editor.state_for(&Fixture::track(), &nudged);
+        let left = f.editor.state_for(&Fixture::track(), &nudged, 0);
         assert_eq!((left.undo_label, left.can_redo), (Some("Shift Beat Grid Right"), false));
         f.run(GridAction::Undo).unwrap();
         assert_eq!(f.dat().beat_grid().unwrap(), grid());
@@ -1681,14 +1732,14 @@ mod tests {
         let mut f = open();
         f.edit(GridEdit::Halve);
         f.run(GridAction::Undo).unwrap();
-        f.editor.histories.lock().entry("other".into()).or_default().undo.push(HistoryEntry { before: grid(), after: grid(), label: "Set Tempo", row_bpms: None });
+        f.editor.histories.lock().entry("other".into()).or_default().undo.push(HistoryEntry { before: grid(), after: grid(), label: "Set Tempo", row_bpms: None, bars: (0, 0) });
         let elsewhere: Vec<Beat> = grid().into_iter().map(|b| Beat { time_ms: b.time_ms + 3, ..b }).collect();
         written_elsewhere(&f, &elsewhere);
         let refused = f.run(GridAction::Redo).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::Conflict);
         assert_eq!(refused.message, "Can't redo Halve Tempo: the track's beat grid has changed since. The newer change was kept.");
         assert_eq!(f.dat().beat_grid().unwrap(), elsewhere);
-        assert!(f.editor.state_for("other", &grid()).can_undo, "an unrelated track's history is preserved");
+        assert!(f.editor.state_for("other", &grid(), 0).can_undo, "an unrelated track's history is preserved");
     }
 
     #[test]
@@ -1702,6 +1753,7 @@ mod tests {
         // start to zero, because Tauri refuses this with a bare string (#107).
         assert!(serde_json::from_str::<GridEdit>(r#"{"kind":"downbeat","timeMs":-120}"#).is_err());
         assert_eq!(Edit::from(GridEdit::Halve), Edit::Halve);
+        assert_eq!(serde_json::from_str::<GridEdit>(r#"{"kind":"firstBar","timeMs":1500}"#).unwrap(), GridEdit::FirstBar { time_ms: 1500 });
     }
 
     /// 200 BPM from 100 ms for ten beats, then a tempo change to 100 BPM:
@@ -1745,6 +1797,46 @@ mod tests {
         let beats = f.dat().beat_grid().unwrap();
         assert!(beats.iter().filter(|b| b.time_ms < 1000).all(|b| b.tempo_x100 == 20_000));
         assert!(beats.iter().filter(|b| b.time_ms >= 1000).all(|b| b.tempo_x100 == 15_000));
+    }
+
+    #[test]
+    fn set_first_bar_keeps_every_beat_stays_on_its_beat_and_undoes() {
+        let mut f = open();
+        let numbers = |f: &Fixture| f.dat().beat_grid().unwrap().iter().map(|b| b.beat_number).collect::<Vec<_>>();
+        // The beat nearest the playhead, the third, starts bar 1 and becomes
+        // a 1; no beat moves.
+        let outcome = f.edit(GridEdit::FirstBar { time_ms: 1450 });
+        assert!(outcome.written);
+        assert_eq!(f.ext().first_bar(), 3);
+        assert_eq!(f.times(), grid().iter().map(|b| b.time_ms).collect::<Vec<_>>());
+        assert_eq!(numbers(&f), [3, 4, 1, 2, 3, 4, 1, 2]);
+        assert_eq!((outcome.state.first_bar_ms, outcome.state.undo_label), (Some(1500), Some("Set 1st Bar")));
+        assert_eq!(state_of(&f.editor, &f.library, &f.location.share_root, &Fixture::track()).unwrap().first_bar_ms, Some(1500));
+
+        // Already a downbeat: only the `.EXT` changes.
+        let dat = std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE)).unwrap();
+        f.edit(GridEdit::FirstBar { time_ms: 3500 });
+        assert_eq!(f.ext().first_bar(), 7);
+        assert_eq!(std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE)).unwrap(), dat);
+
+        // A nudge adds a beat in front: bar 1 moves with its beat, not its index.
+        let nudged = f.edit(GridEdit::Nudge { ms: 20 });
+        assert_eq!((f.ext().first_bar(), nudged.state.first_bar_ms), (8, Some(3520)));
+
+        for (bar, at) in [(7, Some(3500)), (3, Some(1500)), (0, None)] {
+            let undone = f.run(GridAction::Undo).unwrap();
+            assert_eq!((f.ext().first_bar(), undone.state.first_bar_ms), (bar, at));
+        }
+        assert_eq!(numbers(&f), [1, 2, 3, 4, 1, 2, 3, 4]);
+        f.run(GridAction::Redo).unwrap();
+        assert_eq!(f.ext().first_bar(), 3);
+
+        // Without an `.EXT` there is nowhere to keep it: refused, nothing written.
+        std::fs::remove_file(rbl_anlz::resolve(&f.location.share_root, RELATIVE).with_extension("EXT")).unwrap();
+        let dat = std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE)).unwrap();
+        let refused = f.run(GridAction::Edit { edit: GridEdit::FirstBar { time_ms: 2500 }, from_ms: None }).unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::NotFound);
+        assert_eq!(std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE)).unwrap(), dat);
     }
 
     #[test]
@@ -1795,7 +1887,7 @@ mod tests {
         let undone = f.run(GridAction::Undo).unwrap();
         assert_eq!(f.bpms, vec![12_048, 12_000]);
         assert_eq!(f.times(), (0..8).map(|i| 500 + i * 500).collect::<Vec<_>>());
-        assert_eq!(undone.state, GridStateDto { bpm_x100: 12_000, beats: 8, can_undo: false, can_redo: true, undo_label: None, redo_label: Some("Adjust Tempo"), locked: false, lockable: true });
+        assert_eq!(undone.state, GridStateDto { bpm_x100: 12_000, beats: 8, can_undo: false, can_redo: true, undo_label: None, redo_label: Some("Adjust Tempo"), locked: false, lockable: true, first_bar_ms: None });
 
         let redone = f.run(GridAction::Redo).unwrap();
         assert_eq!(f.bpms, vec![12_048, 12_000, 12_048]);
@@ -1806,7 +1898,7 @@ mod tests {
 
         // A new edit forgets what could have been redone.
         f.run(GridAction::Undo).unwrap();
-        assert!(f.editor.state_for(&Fixture::track(), &grid()).can_redo);
+        assert!(f.editor.state_for(&Fixture::track(), &grid(), 0).can_redo);
         let edited = f.edit(GridEdit::Nudge { ms: 1 });
         assert!(!edited.state.can_redo, "a fresh edit ends the redo stack");
         assert_eq!(edited.state.undo_label, Some("Shift Beat Grid Right"));
@@ -1852,8 +1944,8 @@ mod tests {
         assert!(apply(&f.editor, &f.library, &f.location, &Fixture::track(), GridAction::Undo, &mut refuse).is_err());
         assert_eq!(f.dat().beat_grid().unwrap(), before_dat);
         assert_eq!(std::fs::read(rbl_anlz::resolve(&f.location.share_root, RELATIVE).with_extension("EXT")).unwrap(), before_ext);
-        assert!(f.editor.state_for(&Fixture::track(), &before_dat).can_undo);
-        assert!(!f.editor.state_for(&Fixture::track(), &before_dat).can_redo);
+        assert!(f.editor.state_for(&Fixture::track(), &before_dat, 0).can_undo);
+        assert!(!f.editor.state_for(&Fixture::track(), &before_dat, 0).can_redo);
         f.run(GridAction::Undo).unwrap();
         assert_eq!(f.dat().beat_grid().unwrap(), grid());
     }
@@ -1938,7 +2030,7 @@ mod tests {
         assert_eq!(f.times()[0], 1, "one edit in, not back at 500");
         let err = f.run(GridAction::Undo).unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotFound);
-        assert!(!f.editor.state_for(&Fixture::track(), &grid()).can_undo);
+        assert!(!f.editor.state_for(&Fixture::track(), &grid(), 0).can_undo);
 
         // Everything undone is still redoable: the cap is on the undo stack
         // after a push, and a redo puts grids back without being capped.
@@ -2001,7 +2093,10 @@ mod tests {
             }
         }
 
-        fn exported() -> Stick {
+        fn exported() -> Stick { exported_with(&[]) }
+
+        /// [`exported`], with these analysis files beside the `.DAT`.
+        fn exported_with(more: &[(&str, Vec<u8>)]) -> Stick {
             let (src, dest, app) = (tempfile::tempdir().unwrap(), crate::test_stick::stick(), tempfile::tempdir().unwrap());
             let audio = src.path().join("source-1.mp3");
             std::fs::write(&audio, vec![1_u8; 2048]).unwrap();
@@ -2011,7 +2106,8 @@ mod tests {
                 title: "Track 1".into(),
                 bpm_x100: 12_000,
                 duration_sec: 300,
-                analysis: vec![("DAT".into(), AnlzBuilder::new().path("/x.mp3").beat_grid(&grid()).finish())],
+                analysis: [("DAT".to_owned(), AnlzBuilder::new().path("/x.mp3").beat_grid(&grid()).finish())].into_iter()
+                    .chain(more.iter().map(|(extension, bytes)| ((*extension).to_owned(), bytes.clone()))).collect(),
                 ..Default::default()
             };
             rbl_export::export(dest.path(), &[track], &[]).unwrap();
@@ -2023,6 +2119,31 @@ mod tests {
             let s = exported();
             let state = device_state(&s.editor, &s.assets(Format::DeviceLibrary), "file:track-1").unwrap();
             assert_eq!((state.bpm_x100, state.beats, state.locked, state.lockable), (12_000, 8, false, false));
+        }
+
+        #[test]
+        fn set_first_bar_on_a_stick_writes_its_ext_and_undoes() {
+            let ext = AnlzBuilder::new().path("/x.mp3").cue_lists(true).finish();
+            let s = exported_with(&[("EXT", ext)]);
+            let format = Format::DeviceLibrary;
+            let ext_of = |s: &Stick| rbl_anlz::Anlz::read(&rbl_anlz::sibling(&s.assets(format).analysis_dat().unwrap(), "EXT")).unwrap();
+            let libraries = |s: &Stick| [Format::DeviceLibrary, Format::OneLibrary].map(|f| std::fs::read(s.dest.path().join("PIONEER/rekordbox").join(f.file_name())).unwrap());
+            let before = libraries(&s);
+            let done = s.run(format, GridAction::Edit { edit: GridEdit::FirstBar { time_ms: 1500 }, from_ms: None }).unwrap();
+            assert!(done.written && !done.bpm_changed);
+            assert_eq!((ext_of(&s).first_bar(), done.state.first_bar_ms), (3, Some(1500)));
+            assert_eq!(s.beats(format)[2].beat_number, 1);
+            assert_eq!(libraries(&s), before, "bar 1 changes no row");
+            assert_eq!(device_state(&s.editor, &s.assets(format), "file:track-1").unwrap().first_bar_ms, Some(1500));
+            s.run(format, GridAction::Undo).unwrap();
+            assert_eq!(ext_of(&s).first_bar(), 0);
+            assert_eq!(s.beats(format), grid());
+
+            // A stick track without an `.EXT` has nowhere to keep it.
+            let bare = exported();
+            let refused = bare.run(format, GridAction::Edit { edit: GridEdit::FirstBar { time_ms: 1500 }, from_ms: None }).unwrap_err();
+            assert_eq!(refused.kind, ErrorKind::NotFound);
+            assert_eq!(bare.beats(format), grid());
         }
 
         #[test]

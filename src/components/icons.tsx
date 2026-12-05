@@ -162,6 +162,13 @@ export const GridMarkIcon = (props: IconProps) => (
   </svg>
 );
 
+/** Set 1st Bar: the mark's line with a flag where the bar count starts. */
+export const GridFirstBarIcon = (props: IconProps) => (
+  <svg viewBox="0 0 48 46" aria-hidden focusable="false" {...props}>
+    <rect x="22.4" y="10.3" width="3.2" height="25.55" fill="currentColor"/> <rect x="25.6" y="10.3" width="9" height="7" fill="currentColor"/>
+  </svg>
+);
+
 export const GridMetronomeIcon = (props: IconProps) => (
   <svg viewBox="0 0 48 46" aria-hidden focusable="false" {...props}>
     <rect x="15" y="18.2" width="3.1" height="7.9" fill="currentColor"/> <rect x="21.6" y="15" width="3.2" height="14.3" fill="currentColor"/> <rect x="28" y="11.9" width="3.4" height="22.2" fill="currentColor"/>
