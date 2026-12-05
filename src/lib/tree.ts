@@ -84,6 +84,25 @@ export function containerOf(nodes: readonly TreeNode[], node: TreeNode): string 
 }
 
 /**
+ * What Export Playlist sends for a History session. A history is not a library
+ * playlist and its id can equal a playlist's, so the two never share a bare id.
+ * Keep in step with `HISTORY_EXPORT_PREFIX` in `src-tauri/src/commands.rs`.
+ */
+export const HISTORY_EXPORT_PREFIX = "history:";
+
+/**
+ * A History session: the one history node nothing is filed under. A year or
+ * month is a history node too, told apart by a child or by the open/closed
+ * state the backend gives a folder, and holds no tracks of its own.
+ */
+export function isHistorySession(nodes: readonly TreeNode[], node: TreeNode): boolean {
+  if (node.kind !== "history" || node.expanded !== undefined) return false;
+  const at = nodes.findIndex((n) => n.id === node.id);
+  const next = at < 0 ? undefined : nodes[at + 1];
+  return at >= 0 && !(next !== undefined && next.depth > node.depth);
+}
+
+/**
  * The nodes sitting directly under `parent`, in tree order.
  *
  * One pass over the flat array rather than a `containerOf` per node, which

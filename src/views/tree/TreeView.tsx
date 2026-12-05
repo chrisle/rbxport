@@ -15,7 +15,7 @@ import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, Sma
 import { ContextMenu } from "@/components/ContextMenu";
 import { deviceTreeMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
 import {
-  branchIds, childrenOf, containerOf, emptySources, newlyClosed, nodesForSource, sourceOf,
+  branchIds, childrenOf, containerOf, emptySources, isHistorySession, newlyClosed, nodesForSource, sourceOf,
   subtreeIds, toggle, visibleNodes, searchTree, type TreeSearchScope, type Source,
 } from "@/lib/tree";
 import { SourceRail } from "./SourceRail";
@@ -578,7 +578,7 @@ export const TreeView = memo(function TreeView({
     },
     exportPlaylist: ({ target, subject }) => {
       const node = subject === undefined ? selectedNode : nodes.find(item => item.id === subject);
-      if (!target || !onExport || !node || !["playlist", "smartPlaylist", "folder", "collection"].includes(node.kind) || (node.kind === "collection" && childrenOf(nodes, TREE_ROOT).length === 0) || !exportDevices?.some(item => item.id === target)) return false;
+      if (!target || !onExport || !node || !(["playlist", "smartPlaylist", "folder", "collection"].includes(node.kind) || isHistorySession(nodes, node)) || (node.kind === "collection" && childrenOf(nodes, TREE_ROOT).length === 0) || !exportDevices?.some(item => item.id === target)) return false;
       onExport(node, target);
       return true;
     },
@@ -600,6 +600,7 @@ export const TreeView = memo(function TreeView({
     publishTreeMenuState(side, {
       kind: selectedNode?.kind ?? null,
       hasChildren: parent !== undefined && childrenOf(nodes, parent).length > 0,
+      historySession: selectedNode !== null && isHistorySession(nodes, selectedNode),
       devices: exportDevices, busy: deviceBusy,
     });
   }, [side, selectedNode, nodes, exportDevices, deviceBusy]);

@@ -1360,10 +1360,20 @@ pub async fn export_playlist<R: tauri::Runtime>(
 /// nothing: reading either as 0 would match a legacy manifest (`db_id` 0) or
 /// a stick of another library whose id was also damaged (#774).
 fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> AppResult<(Vec<String>, bool)> {
-    let Some(manifest) = rbl_export::Manifest::load(stick) else { return Ok((Vec::new(), false)) };
+    held_with_histories(state, library, stick).map(|(playlists, _, automatic)| (playlists, automatic))
+}
+
+/// [`held_on_stick`] and the History sessions the stick holds from this
+/// library. A session is written with no library id, so it is found again by
+/// its name: a manifest playlist of ours that is not the stick's own, with
+/// no library id, named for exactly one session (a name two sessions share
+/// cannot be told apart, and is left to the exporter's own handling).
+fn held_with_histories(state: &AppState, library: &rbl_index::Library, stick: &std::path::Path) -> AppResult<(Vec<String>, Vec<u64>, bool)> {
+    let none = || Ok((Vec::new(), Vec::new(), false));
+    let Some(manifest) = rbl_export::Manifest::load(stick) else { return none() };
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
     if db_id == 0 {
-        return Ok((Vec::new(), false));
+        return none();
     }
     let record = if manifest.db_id == 0 {
         rbl_export::sync_record::read_for_owner(stick, db_id)
@@ -1373,8 +1383,19 @@ fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::pa
     let ours = manifest.db_id == db_id
         || (manifest.db_id == 0 && record.is_some());
     if !ours {
-        return Ok((Vec::new(), false));
+        return none();
     }
+    let sessions = {
+        let histories = library.histories();
+        let mut held = Vec::new();
+        for p in manifest.playlists.iter().filter(|p| !p.folder && !p.device_only && p.library_id == 0) {
+            let mut named = (0..histories.len()).filter(|&i| !histories.is_folder(i) && histories.name(i).trim() == p.name);
+            if let (Some(index), None) = (named.next(), named.next()) {
+                held.push(histories.ids.get(index).copied().unwrap_or(0));
+            }
+        }
+        held
+    };
     let playlists = library.playlists();
     let held = manifest
         .playlists
@@ -1382,7 +1403,7 @@ fn held_on_stick(state: &AppState, library: &rbl_index::Library, stick: &std::pa
         .filter(|p| !p.folder && !p.device_only && p.library_id != 0 && playlists.index_of(p.library_id).is_some())
         .map(|p| p.library_id.to_string())
         .collect();
-    Ok((held, record.is_some_and(|r| r.automatic)))
+    Ok((held, sessions, record.is_some_and(|r| r.automatic)))
 }
 
 /// What Export Playlist / Export Folder writes to `stick`: what it already
@@ -1401,11 +1422,18 @@ fn playlist_export_selection(
     delete_unlisted_music: bool,
 ) -> AppResult<ExportSelection> {
     check_reserved_stick(volume, stick)?;
-    let (mut playlists, automatic) = held_on_stick(state, library, stick)?;
-    if !playlists.iter().any(|id| id == chosen) {
+    let (mut playlists, mut histories, automatic) = held_with_histories(state, library, stick)?;
+    if let Some(session) = chosen.strip_prefix(HISTORY_EXPORT_PREFIX) {
+        // A session goes beside what the stick holds as a playlist that is
+        // not in the library, recognised again by its name.
+        let session = session.parse::<u64>().map_err(|_| AppError::new(ErrorKind::NotFound, "That history is not in the library."))?;
+        if !histories.contains(&session) {
+            histories.push(session);
+        }
+    } else if !playlists.iter().any(|id| id == chosen) {
         playlists.push(chosen.to_owned());
     }
-    let mut selection = ExportSelection::from_playlists(state, library, share, &playlists, automatic)?;
+    let mut selection = ExportSelection::from_sources(state, library, share, &playlists, &histories, &[], automatic)?;
     selection.keep_unlisted = true;
     let kept = selection.for_stick_bound(state, library, share, stick, delete_unlisted_music, volume)?;
     Ok(match kept {
@@ -1777,7 +1805,7 @@ fn track_export_selection(
     tracks: &[String],
 ) -> AppResult<ExportSelection> {
     check_reserved_stick(volume, stick)?;
-    let (playlists, automatic) = held_on_stick(state, library, stick)?;
+    let (playlists, histories, automatic) = held_with_histories(state, library, stick)?;
     // Another library's record names its own content IDs, as in `held_on_stick`.
     // An unreadable id is an error and no id owns nothing, never 0 matching a
     // legacy manifest's 0 (#774).
@@ -1794,7 +1822,7 @@ fn track_export_selection(
             loose.push(id);
         }
     }
-    let mut selection = ExportSelection::from_playlists_and_tracks(state, library, share, &playlists, &loose, automatic)?;
+    let mut selection = ExportSelection::from_sources(state, library, share, &playlists, &histories, &loose, automatic)?;
     selection.keep_unlisted = true;
     Ok(selection)
 }
@@ -1909,7 +1937,15 @@ pub(crate) struct ExportSelection {
     /// than make it hold exactly this (a SYNC): see
     /// [`rbl_export::ExportOptions::keep_unlisted`].
     pub keep_unlisted: bool,
+    /// The History sessions (`djmdHistory.ID`) written as playlists of their
+    /// own, kept so a selection rebuilt for a stick still carries them.
+    pub histories: Vec<u64>,
 }
+
+/// The wire id Export Playlist sends for a History session. A history is not
+/// a library playlist and its numeric id may equal a playlist's, so the two
+/// never share a bare number.
+pub(crate) const HISTORY_EXPORT_PREFIX: &str = "history:";
 
 /// What exporting the folder at `folder` writes, in tree order: the
 /// playlists (plain and intelligent) under it at any depth, and the folder
@@ -2001,6 +2037,26 @@ impl ExportSelection {
         loose: &[u64],
         automatic: bool,
     ) -> AppResult<Self> {
+        Self::from_sources(state, library, share, playlist_ids, &[], loose, automatic)
+    }
+
+    /// [`from_playlists_and_tracks`](Self::from_playlists_and_tracks) with
+    /// History sessions, each a plain playlist named for the session that
+    /// holds its tracks in play order. A session is not in the library's
+    /// playlist tree, so it carries no library id (0, as a stick's own
+    /// playlist does), sits at the stick's root and is matched again by name
+    /// on the next export. A year or month folder holds no tracks and is
+    /// refused. [ASSUME] rekordbox names the exported playlist for the
+    /// session [UNKNOWN: physical-device and rekordbox output not observed].
+    pub(crate) fn from_sources(
+        state: &AppState,
+        library: &rbl_index::Library,
+        share: &std::path::Path,
+        playlist_ids: &[String],
+        history_ids: &[u64],
+        loose: &[u64],
+        automatic: bool,
+    ) -> AppResult<Self> {
         let _editing = state.edit_gate.lock();
         let _analysis = state.analysis_write.lock();
         // Named first and read after: `source_rows` takes the playlists
@@ -2037,7 +2093,28 @@ impl ExportSelection {
                 }
             }
         }
-        let rows_of: Vec<Vec<u32>> = named.iter().map(|(_, _, source)| library.source_rows(source)).collect();
+        let mut rows_of: Vec<Vec<u32>> = named.iter().map(|(_, _, source)| library.source_rows(source)).collect();
+        let mut sessions: Vec<(String, Vec<u32>)> = Vec::with_capacity(history_ids.len());
+        {
+            let histories = library.histories();
+            let mut seen = std::collections::HashSet::new();
+            for &id in history_ids {
+                let Some(index) = histories.index_of(id) else {
+                    return Err(AppError::new(ErrorKind::NotFound, "That history is not in the library."));
+                };
+                if histories.is_folder(index) {
+                    return Err(AppError::new(ErrorKind::Conflict, "Choose a single history to export, not a year or month."));
+                }
+                if !seen.insert(index) {
+                    continue;
+                }
+                let name = histories.name(index).trim();
+                let name = if name.is_empty() { format!("History {id}") } else { name.to_owned() };
+                sessions.push((name, histories.members.get(index).cloned().unwrap_or_default()));
+            }
+        }
+        let history_start = rows_of.len();
+        rows_of.extend(sessions.iter().map(|(_, rows)| rows.clone()));
         // A loose track the library no longer has is left off without a
         // word: the stick's record outlives the track.
         let loose_rows: Vec<u32> = loose.iter().filter_map(|&id| library.row_of_id(id)).collect();
@@ -2092,7 +2169,10 @@ impl ExportSelection {
         let mut tracks: Vec<rbl_export::SourceTrack> = Vec::new();
         let mut position: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let mut source_playlists = Vec::with_capacity(named.len());
-        for ((id, name, _), rows) in named.into_iter().zip(rows_of) {
+        let named: Vec<(u64, String)> = named.into_iter().map(|(id, name, _)| (id, name))
+            .chain(sessions.into_iter().map(|(name, _)| (0, name))).collect();
+        for (at, ((id, name), rows)) in named.into_iter().zip(rows_of).enumerate() {
+            let session = at >= history_start;
             let mut track_indices = Vec::with_capacity(rows.len());
             for row in rows {
                 let at = if let Some(at)=position.get(&row) { *at } else {
@@ -2103,7 +2183,7 @@ impl ExportSelection {
                 };
                 track_indices.push(at);
             }
-            let entries_changed_ms = entries_changed.latest.get(&id).copied();
+            let entries_changed_ms = if session { None } else { entries_changed.latest.get(&id).copied() };
             source_playlists.push(rbl_export::SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id, name, track_indices, entries_changed_ms });
         }
         for row in loose_rows {
@@ -2142,7 +2222,7 @@ impl ExportSelection {
         // the ancestors were gathered in id order (#315).
         let rank = tree_rank(&tree_view);
         source_playlists.sort_by_key(|p| rank.get(&p.id).copied().unwrap_or(usize::MAX));
-        Ok(Self { tracks, playlists: source_playlists, invalid_playlist_timestamps: entries_changed.invalid_storage, my_tags, sync, keep_unlisted: false })
+        Ok(Self { tracks, playlists: source_playlists, invalid_playlist_timestamps: entries_changed.invalid_storage, my_tags, sync, keep_unlisted: false, histories: history_ids.to_vec() })
     }
 
     /// This selection with the loose tracks a stick's record names added,
@@ -2200,7 +2280,8 @@ impl ExportSelection {
         if missing.is_empty() {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
-        let playlist_ids: Vec<String> = self.playlists.iter().filter(|p| !p.folder).map(|p| p.id.to_string()).collect();
+        // A History session has no library id; it is rebuilt from `histories`.
+        let playlist_ids: Vec<String> = self.playlists.iter().filter(|p| !p.folder && p.id != 0).map(|p| p.id.to_string()).collect();
         let loose: Vec<u64> = self
             .tracks
             .iter()
@@ -2209,7 +2290,7 @@ impl ExportSelection {
             .map(|(_, t)| t.id)
             .chain(missing)
             .collect();
-        let mut kept = Self::from_playlists_and_tracks(state, library, share, &playlist_ids, &loose, self.sync.automatic)?;
+        let mut kept = Self::from_sources(state, library, share, &playlist_ids, &self.histories, &loose, self.sync.automatic)?;
         kept.keep_unlisted = self.keep_unlisted;
         Ok(std::borrow::Cow::Owned(kept))
     }
@@ -5592,7 +5673,7 @@ mod tests {
                 SourcePlaylist { id: 8, name: "Play".into(), parent_id: 7, track_indices: vec![0, 0, 2, usize::MAX], ..Default::default() },
                 SourcePlaylist { id: 9, name: "Play".into(), track_indices: vec![0, 1], ..Default::default() },
             ],
-            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, invalid_playlist_timestamps: Default::default(),
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, histories: Vec::new(), invalid_playlist_timestamps: Default::default(),
         };
         let files = super::missing_export_files(&selection, |path| {
             checked.set(checked.get() + 1);
@@ -5616,7 +5697,7 @@ mod tests {
                 SourcePlaylist { id: 8, parent_id: 7, name: "Play".into(), track_indices: vec![0], ..Default::default() },
                 SourcePlaylist { id: 9, parent_id: 99, name: "Other".into(), track_indices: vec![0], ..Default::default() },
             ],
-            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, invalid_playlist_timestamps: Default::default(),
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, histories: Vec::new(), invalid_playlist_timestamps: Default::default(),
         };
         let files = super::missing_export_files(&selection, |_| false);
         assert_eq!(files[0].title, "Untitled track");
@@ -6522,6 +6603,90 @@ mod tests {
         assert!(held.contains(&(empty, true)), "the empty folder stays: {held:?}");
         assert!(held.contains(&(inside, false)) && held.contains(&(folder, true)) && held.contains(&(a, false)), "{held:?}");
         assert!(rbl_export::verify(&stick).unwrap().is_ok());
+    }
+
+    /// #513: Export Playlist on a History session writes its tracks, in play
+    /// order, as a plain playlist of the session's name that is not in the
+    /// library (id 0), at the stick's root.
+    #[test]
+    fn a_history_session_is_selected_as_a_named_playlist_outside_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let library = state.library().unwrap();
+        let history = rbl_db::fixture::history_id(1);
+        let selection = super::playlist_export_selection(
+            &state, &library, &location.share_root, stick_dir.path(), &captured(stick_dir.path()),
+            &format!("{}{history}", super::HISTORY_EXPORT_PREFIX), false,
+        ).unwrap();
+        let session: Vec<_> = selection.playlists.iter().filter(|p| p.id == 0).collect();
+        assert_eq!(session.len(), 1);
+        let session = session[0];
+        assert_eq!((session.name.as_str(), session.folder, session.parent_id), ("HISTORY 2026-09-02", false, 0));
+        let per = rbl_db::fixture::Shape::default().tracks_per_playlist;
+        let tracks = rbl_db::fixture::Shape::default().tracks;
+        let expected: Vec<String> = (0..per).map(|t| rbl_db::fixture::track_id((per + t) % tracks)).collect();
+        let members: Vec<String> = session.track_indices.iter().map(|&i| selection.tracks[i].id.to_string()).collect();
+        assert_eq!(members, expected);
+        assert_eq!(selection.histories, [history.parse::<u64>().unwrap()]);
+        assert!(selection.keep_unlisted);
+    }
+
+    /// #513: a year or month folder, an unknown id and a malformed id are
+    /// refused rather than written as an empty or wrong playlist; ordinary
+    /// playlist selection carries no history.
+    #[test]
+    fn a_history_folder_or_unknown_history_is_refused_and_playlists_carry_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let library = state.library().unwrap();
+        let stick = stick_dir.path();
+        for chosen in ["history:202609", "history:2026", "history:999999999", "history:not-a-number"] {
+            assert!(
+                super::playlist_export_selection(&state, &library, &location.share_root, stick, &captured(stick), chosen, false).is_err(),
+                "{chosen}"
+            );
+        }
+        let a = rbl_db::fixture::playlist_id(0);
+        let selection = super::playlist_export_selection(&state, &library, &location.share_root, stick, &captured(stick), &a, false).unwrap();
+        assert!(selection.histories.is_empty());
+        assert!(selection.playlists.iter().all(|p| p.id != 0));
+        // A bare number is still a library playlist id, never a history's.
+        assert!(super::playlist_export_selection(&state, &library, &location.share_root, stick, &captured(stick), &rbl_db::fixture::history_id(0), false).is_err());
+    }
+
+    /// #513: the session lands on the stick under its name, is written again
+    /// as the same playlist, and stays when a library playlist is exported
+    /// after it (and the library playlist stays when the session follows).
+    #[test]
+    fn exporting_a_history_session_is_stable_and_keeps_what_the_stick_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
+        let stick = stick_dir.path().to_path_buf();
+        let a = rbl_db::fixture::playlist_id(0);
+        let history = format!("{}{}", super::HISTORY_EXPORT_PREFIX, rbl_db::fixture::history_id(0));
+        let named = |stick: &std::path::Path| -> Vec<(String, u64)> {
+            rbl_export::Manifest::load(stick).unwrap().playlists.iter().filter(|p| !p.folder).map(|p| (p.name.clone(), p.library_id)).collect()
+        };
+
+        export_playlist_to(&state, &location, &stick, &history);
+        assert_eq!(named(&stick), [("HISTORY 2026-09-01".to_owned(), 0)]);
+        assert!(rbl_export::verify(&stick).unwrap().is_ok());
+
+        export_playlist_to(&state, &location, &stick, &history);
+        assert_eq!(named(&stick).len(), 1, "the same session is the same playlist");
+
+        export_playlist_to(&state, &location, &stick, &a);
+        let held = named(&stick);
+        assert!(held.contains(&("HISTORY 2026-09-01".to_owned(), 0)) && held.iter().any(|(_, id)| id.to_string() == a), "{held:?}");
+        assert_eq!(held.len(), 2);
+
+        export_playlist_to(&state, &location, &stick, &history);
+        assert_eq!(named(&stick).len(), 2);
+        assert!(rbl_export::verify(&stick).unwrap().is_ok());
+
+        // Export Track adds to the stick without dropping the session either.
+        export_track_to(&state, &location, &stick, &rbl_db::fixture::track_id(5));
+        assert_eq!(named(&stick).len(), 2, "{:?}", named(&stick));
     }
 
     /// A stick an older rbxport synced records no library id. It counts as

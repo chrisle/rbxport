@@ -168,6 +168,24 @@ describe("menuBarEnabled", () => {
     }
   });
 
+  it("enables Export Playlist on a History session with a device, not on a year or month (#513)", () => {
+    // Stock rekordbox enables it for a history list with a device connected
+    // [OBS static, TreeViewer::isActiveCommand @0x10155c434, 7.2.19].
+    // Physical-device behavior is UNKNOWN.
+    const sticks = [{ id: "E:/", name: "USB" }];
+    const on = (historySession: boolean | undefined, devices: typeof sticks, kind: "history" | "playlist" = "history") =>
+      menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind, hasChildren: false, historySession, devices } }, has: () => true })["export-playlist"];
+    expect(on(true, sticks)).toBe(true);
+    expect(on(true, [])).toBe(false);
+    expect(on(false, sticks)).toBe(false);
+    expect(on(undefined, sticks)).toBe(false);
+    // Ordinary playlist behavior is unchanged, and the file exports stay off for a history.
+    expect(on(undefined, sticks, "playlist")).toBe(true);
+    const out = menuBarEnabled({ focus: TREE, lists: {}, trees: { main: { kind: "history", hasChildren: false, historySession: true, devices: sticks } }, has: () => true });
+    expect(out["export-playlist-txt"]).toBe(false);
+    expect(out["export-playlist-m3u8"]).toBe(false);
+  });
+
   it("offers Sort Items on the Playlists heading", () => {
     // rekordbox-playlist-menu-playlists-root.png also has Delete Playlist and
     // Export live there; its root behavior remains outside this change.

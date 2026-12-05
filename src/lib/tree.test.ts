@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import {
   RELATED_NODES, TAG_LIST_NODE, branchIds, childrenOf, containerOf, emptySources, hasChildren,
-  insertionFor, newlyClosed, nodesForSource, parentFor, relatedCriterionOf, sourceOf, subtreeIds, toggle,
+  insertionFor, isHistorySession, newlyClosed, nodesForSource, parentFor, relatedCriterionOf, sourceOf, subtreeIds, toggle,
   visibleNodes, withSources, searchTree,
 } from "./tree";
 
@@ -483,5 +483,28 @@ describe("insertionFor (#513)", () => {
 
   it("a node no longer in the tree is appended", () => {
     expect(insertionFor(nodes, { id: "gone", name: "Gone", kind: "playlist", depth: 1 }).index).toBeUndefined();
+  });
+});
+
+describe("isHistorySession", () => {
+  const nodes: TreeNode[] = [
+    { id: "histories", name: "Histories", kind: "histories", depth: 0, expanded: true },
+    { id: "y", name: "2026", kind: "history", depth: 1, expanded: true },
+    { id: "m", name: "September", kind: "history", depth: 2, expanded: false },
+    { id: "s1", name: "One", kind: "history", depth: 3 },
+    { id: "s2", name: "Two", kind: "history", depth: 3 },
+    { id: "empty", name: "Empty month", kind: "history", depth: 2, expanded: false },
+    { id: "loose", name: "Top-level session", kind: "history", depth: 1 },
+    { id: "p", name: "Playlist", kind: "playlist", depth: 1 },
+  ];
+  const at = (id: string) => nodes.find((n) => n.id === id) as TreeNode;
+  it("is a history with nothing under it and no folder state", () => {
+    expect(["s1", "s2", "loose"].map((id) => isHistorySession(nodes, at(id)))).toEqual([true, true, true]);
+  });
+  it("is not a year, a month (even an empty one), the heading, or a playlist", () => {
+    expect(["histories", "y", "m", "empty", "p"].map((id) => isHistorySession(nodes, at(id)))).toEqual([false, false, false, false, false]);
+  });
+  it("is false for a node not in the list", () => {
+    expect(isHistorySession([], { id: "x", name: "x", kind: "history", depth: 1 })).toBe(false);
   });
 });
