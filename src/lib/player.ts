@@ -941,7 +941,9 @@ export function waveSlice(
  * The other two count down to the next memory cue at or after the
  * playhead, in bars and beats or in whole beats, the way a CDJ's count-down
  * does; with no cue ahead there is nothing to count, and nothing is shown.
- * Four beats to the bar, which is what the grid gives.
+ * Four beats to the bar, which is what the grid gives. When rekordbox's Set
+ * 1st Bar moved bar 1 (`firstBarMs`), bars count from that beat and the
+ * beats before it count down to it, -2.2 then -2.1 then -1.4 … -1.1, as rekordbox does.
  */
 export function beatCountText(
   seconds: number,
@@ -951,6 +953,8 @@ export function beatCountText(
   memorySeconds: readonly number[],
   /** The same timestamped grid used to draw the beat lines. */
   grid: BeatGrid = NO_BEATS,
+  /** Where bar 1 starts when Set 1st Bar moved it. */
+  firstBarMs: number | null = null,
 ): string {
   if (!Number.isFinite(seconds)) return "";
   if (mode === "position" && grid.times.length > 0) {
@@ -960,7 +964,14 @@ export function beatCountText(
     // nearest beat. The grid may start after zero or change tempo mid-track.
     const index = grid.times[next] === ms ? next : next - 1;
     const firstNumber = grid.numbers[0] || 1;
-    const ordinal = index + firstNumber - 1;
+    const barStart = firstBarMs === null ? -1 : lowerBound(grid.times, firstBarMs);
+    const fromFirstBar = barStart >= 0 && barStart < grid.times.length;
+    const ordinal = fromFirstBar ? index - barStart : index + firstNumber - 1;
+    if (fromFirstBar && ordinal < 0) {
+      // Counting down to bar 1: the beat just before it is -1.1, four before it -1.4.
+      const left = -ordinal - 1;
+      return `-${Math.floor(left / 4) + 1}.${(left % 4) + 1} Bars`;
+    }
     const bar = Math.floor(ordinal / 4);
     const number = index >= 0 ? (grid.numbers[index] || 1) : ((ordinal % 4 + 4) % 4) + 1;
     // The beat just before 1.1 is -1.4; there is no bar zero.
