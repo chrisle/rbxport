@@ -1,4 +1,4 @@
-import { useAnalysisLockSelection } from "@/store/useAnalysisLockSelection";
+import { useAnalysisLockSelection, useAnalysisUnlockedSelection } from "@/store/useAnalysisLockSelection";
 import type { LoadedTrack } from "@/ipc/types";
 /**
  * The track browser.
@@ -2113,6 +2113,18 @@ export const TrackTable = memo(function TrackTable({
     run([...selection.ids]);
     return true;
   };
+  const onUnlockedSelection = (run: (ids: string[]) => unknown) => (ids: string[]) => {
+    // Explorer and device lists never read the lock state for these items.
+    if (spec.source.kind === "device" || spec.source.kind === "folder" || hasLooseId(selection.ids)) {
+      run(ids);
+      return;
+    }
+    void getBackend()
+      .then((backend) => backend.anyAnalysisUnlocked(ids))
+      // An unreadable state runs the command: the write layer still refuses.
+      .catch(() => true)
+      .then((unlocked) => { if (unlocked) run(ids); });
+  };
   useCommands({
     addToPlaylist: ({ target }) => {
       const destinations = spec.source.kind === "device" ? deviceMenu?.playlists : playlists;
@@ -2127,8 +2139,10 @@ export const TrackTable = memo(function TrackTable({
       return true;
     },
     importToCollection: onSelection(onImportToCollection),
-    analyseSelection: onSelection(onAnalyse),
-    analysisLockOn: onSelection(onAnalysisLock && ((ids) => onAnalysisLock(ids, true))),
+    // Greyed in rekordbox when every selected row is analysis-locked, so the
+    // shortcut must not run there either [OBS static 0x1003dc540].
+    analyseSelection: onSelection(onAnalyse && onUnlockedSelection(onAnalyse)),
+    analysisLockOn: onSelection(onAnalysisLock && onUnlockedSelection((ids) => onAnalysisLock(ids, true))),
     analysisLockOff: onSelection(onAnalysisLock && ((ids) => onAnalysisLock(ids, false))),
     reloadTag: onSelection(onReloadTag),
     removeFromCollection: onSelection(onRemoveFromCollection && ((ids) => void onRemoveFromCollection(ids))),
@@ -2151,8 +2165,9 @@ export const TrackTable = memo(function TrackTable({
       return true;
     },
   }, listScope);
-  const anyAnalysisLocked = useAnalysisLockSelection(selection.ids, view.token,
-    spec.source.kind !== "device" && spec.source.kind !== "folder" && !view.swapping && !view.loading);
+  const lockQueryEnabled = spec.source.kind !== "device" && spec.source.kind !== "folder" && !view.swapping && !view.loading;
+  const anyAnalysisLocked = useAnalysisLockSelection(selection.ids, view.token, lockQueryEnabled);
+  const anyAnalysisUnlocked = useAnalysisUnlockedSelection(selection.ids, view.token, lockQueryEnabled);
   // What the native Track menu needs to grey its items, kept current.
   useEffect(() => {
     if (spec.source.kind === "device") {
@@ -2164,9 +2179,9 @@ export const TrackTable = memo(function TrackTable({
       source: spec.source.kind,
       selected: selection.ids.size,
       rows,
-      loose: hasLooseId(selection.ids), playlists, devices, anyAnalysisLocked,
+      loose: hasLooseId(selection.ids), playlists, devices, anyAnalysisLocked, anyAnalysisUnlocked,
     });
-  }, [listScope, spec.source.kind, selection.ids, view.token, selectedRows, playlists, devices, deviceMenu, anyAnalysisLocked]);
+  }, [listScope, spec.source.kind, selection.ids, view.token, selectedRows, playlists, devices, deviceMenu, anyAnalysisLocked, anyAnalysisUnlocked]);
   useEffect(() => () => publishListMenuState(listScope, null), [listScope]);
 
   // Whether the Delete key speaks to this list: rekordbox's list hears it

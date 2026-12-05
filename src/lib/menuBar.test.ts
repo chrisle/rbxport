@@ -50,7 +50,7 @@ describe("menuBarEnabled", () => {
     // was on another machine, so Reload Tag and Show in Explorer were greyed
     // too; for a file that is there they are live [OBS static: 0x4003 and
     // 0x400d test `isValidMediaPath`].
-    expect(enabled(LIST, { selected: 1, rows: [{ missing: false }] }, "allTracks")).toEqual([
+    expect(enabled(LIST, { selected: 1, rows: [{ missing: false }], anyAnalysisUnlocked: true }, "allTracks")).toEqual([
       "analysis-lock", "analysis-lock-on", "analyze-track",
       "create-folder", "create-intelligent-playlist", "create-playlist",
       "reload-tag", "remove-from-collection", "show-in-finder",
@@ -93,13 +93,13 @@ describe("menuBarEnabled", () => {
   });
 
   it("takes rows never fetched to be present", () => {
-    expect(enabled(LIST, { selected: 3, rows: [{ missing: true }] }, "allTracks")).toContain("analyze-track");
+    expect(enabled(LIST, { selected: 3, rows: [{ missing: true }], anyAnalysisUnlocked: true }, "allTracks")).toContain("analyze-track");
   });
 
   it("offers Analyze Track in the focused sub-browser", () => {
     const out = menuBarEnabled({
       focus: { pane: "list", side: "sub" },
-      lists: { sub: { source: "collection", selected: 1, rows: [{}], loose: false } },
+      lists: { sub: { source: "collection", selected: 1, rows: [{}], loose: false, anyAnalysisUnlocked: true } },
       trees: {},
       has: () => true,
     });
@@ -115,7 +115,7 @@ describe("menuBarEnabled", () => {
     try {
       const input = {
         focus: LIST,
-        lists: { main: { source: "collection" as const, selected: 1, rows: [{}], loose: false } },
+        lists: { main: { source: "collection" as const, selected: 1, rows: [{}], loose: false, anyAnalysisUnlocked: true } },
         trees: { main: { kind: "folder" as const, hasChildren: true } },
         has,
       };
@@ -322,4 +322,54 @@ it("enables native Off only for a known selected master lock, including a missin
   }
   expect(enabled(LIST, { source: "device", selected: 1, anyAnalysisLocked: true }, "allTracks")).not.toContain("analysis-lock-off");
   expect(enabled(LIST, { source: "folder", selected: 1, rows: [{}] }, "allTracks")).toContain("analysis-lock-off");
+});
+
+
+describe("Analyze Track and Analysis Lock On need an unlocked row [OBS static 0x1003dc540]", () => {
+  const both = ["analyze-track", "analysis-lock-on"];
+  const on = (list: Partial<ListMenuState>) => enabled(LIST, { selected: 1, rows: [{ missing: false }], ...list }, "allTracks");
+
+  it("greys both when every selected row is analysis-locked", () => {
+    const out = on({ anyAnalysisUnlocked: false, anyAnalysisLocked: true });
+    for (const id of both) expect(out).not.toContain(id);
+    expect(out).toContain("analysis-lock-off");
+  });
+
+  it("enables both for a mixed or an unlocked selection", () => {
+    for (const locked of [true, false]) {
+      const out = on({ selected: 2, rows: [{}, {}], anyAnalysisUnlocked: true, anyAnalysisLocked: locked });
+      for (const id of both) expect(out).toContain(id);
+    }
+  });
+
+  it("greys both while the lock state is pending", () => {
+    const out = on({});
+    for (const id of both) expect(out).not.toContain(id);
+  });
+
+  it("still greys both for a missing-only selection", () => {
+    const out = on({ rows: [{ missing: true }], anyAnalysisUnlocked: true });
+    for (const id of both) expect(out).not.toContain(id);
+  });
+
+  it("keeps the Explorer fallback and greys devices", () => {
+    const out = enabled(LIST, { source: "folder", selected: 1, rows: [{}] }, "allTracks");
+    for (const id of both) expect(out).toContain(id);
+    const stick = enabled(LIST, { source: "device", selected: 1, anyAnalysisUnlocked: true }, "allTracks");
+    for (const id of both) expect(stick).not.toContain(id);
+  });
+
+  it.each(["main", "sub"] as const)("answers the focused %s list", (side) => {
+    const state: ListMenuState = { source: "collection", selected: 1, rows: [{}], loose: false, anyAnalysisUnlocked: false };
+    const run = (anyAnalysisUnlocked: boolean) => menuBarEnabled({
+      focus: { pane: "list", side },
+      lists: { [side]: { ...state, anyAnalysisUnlocked } },
+      trees: {},
+      has: () => true,
+    });
+    expect(run(false)["analyze-track"]).toBe(false);
+    expect(run(false)["analysis-lock-on"]).toBe(false);
+    expect(run(true)["analyze-track"]).toBe(true);
+    expect(run(true)["analysis-lock-on"]).toBe(true);
+  });
 });

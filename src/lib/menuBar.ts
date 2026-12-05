@@ -32,6 +32,8 @@ export interface ListMenuState {
   loose: boolean;
   /** Authoritative selected master-row lock state; absent while pending. */
   anyAnalysisLocked?: boolean;
+  /** Authoritative: some selected master row is not analysis-locked; absent while pending. */
+  anyAnalysisUnlocked?: boolean;
   playlists?: readonly MenuTarget[] | undefined;
   devices?: readonly MenuTarget[] | undefined;
   busy?: boolean | undefined;
@@ -154,11 +156,17 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   // Import To Collection, 0x400f: a selection in a browse of files outside
   // the collection. rbxport imports the loose files of the selection.
   live("import-to-collection", list !== undefined && n > 0 && list.loose);
-  // Analyze Track, 0x4000: a selected track that is not missing.
-  live("analyze-track", tracks && anyPresent);
+  // Analyze Track 0x4000 and Analysis Lock On 0x4012 share one predicate: a
+  // selected track that is not missing AND some selected row that is not
+  // analysis-locked, so both grey when every row is locked [OBS static:
+  // ListViewer::isActiveCommand 0x1003dc540, loop 0x1003dccd8..0x1003dce10,
+  // RowDataTrack::isAnalysisEnabled 0x100ce3f00]. Explorer keeps the folder
+  // fallback it has for Lock Off, where the lock state is not read.
+  const anyUnlocked = list?.source === "folder" || list?.anyAnalysisUnlocked === true;
+  live("analyze-track", tracks && anyPresent && anyUnlocked);
   // Analysis Lock Off needs a locked master row. Explorer preserves its
   // independently established folder-browse fallback (stock 0x4013).
-  live("analysis-lock-on", tracks && anyPresent);
+  live("analysis-lock-on", tracks && anyPresent && anyUnlocked);
   live("analysis-lock-off", tracks && (list.source === "folder" || list.anyAnalysisLocked === true));
   out["analysis-lock"] = out["analysis-lock-on"] === true || out["analysis-lock-off"] === true;
   // Reload Tag, 0x4003: a present file, not in a history or the Tag List.
@@ -247,7 +255,7 @@ function changed(): void {
 function sameList(a: ListMenuState | undefined, b: ListMenuState | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.source === b.source && a.selected === b.selected && a.loose === b.loose &&
-    a.anyAnalysisLocked === b.anyAnalysisLocked &&
+    a.anyAnalysisLocked === b.anyAnalysisLocked && a.anyAnalysisUnlocked === b.anyAnalysisUnlocked &&
     a.playlists === b.playlists && a.devices === b.devices && a.busy === b.busy &&
     a.rows.length === b.rows.length && a.rows.every((row, i) => row.missing === b.rows[i]?.missing);
 }

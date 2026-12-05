@@ -191,11 +191,26 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
   Linux remains separate from descriptor, fixture and browser-mock coverage.
   Root Delete / root or folder file-export reference questions remain tracked
   in #513. Cloud and sharing commands remain excluded.
-- [UNKNOWN] When rekordbox greys Track › Analyze Track
-  (`BrowseBasicView::isActiveCommand` @0x1003153cc passes the question on
-  to the list and tree viewers). RBXport enables it only for the focused
-  main-browser list with a nonempty selection of collection-backed rows,
-  at least one treated as present, and a registered analysis command.
+- Track › Analyze Track (0x4000) and Analysis Lock On (0x4012) share one
+  enable predicate. [OBS static, rekordbox 7.2.19]
+  `BrowseBasicView::isActiveCommand` @0x1003153cc sends 0x4000-0x49ff to the
+  focused component cast to a `ListViewer`; `ListViewer::isActiveCommand`
+  @0x1003dc540 (arm @0x1003dc5c8, per-row loop 0x1003dccd8..0x1003dce10,
+  `RowDataTrack::isAnalysisEnabled` @0x100ce3f00) answers only for its own
+  list box, so the focused list answers, main or sub. Both items are enabled
+  only when some selected eligible row is not analysis-locked (the bit
+  Analysis Lock Off 0x4013 tests, `djmdContent.Analysed & 128`), so both are
+  greyed when every eligible selected row is locked. RBXport enables them for
+  the focused list (`lists[menuBarSide(focus)]`) with a nonempty selection of
+  collection-backed rows, at least one treated as present, at least one
+  unlocked (`any_analysis_unlocked`, the complement of Lock Off's
+  `any_analysis_locked`), and a registered command. The keyboard commands
+  re-check the same query and do nothing on an all-locked selection. Explorer
+  keeps its folder fallback (lock state not read); device lists stay greyed.
+  [UNKNOWN] The meaning of the other row flags the routine tests (bits 1, 5,
+  24, 27) and of row types 1 and 6; RBXport does not model them. Native menu
+  and keyboard behaviour on physical hardware and live macOS/Windows menus
+  is UNKNOWN.
 
 Show in Finder (`showInFinder`): rbxport defaults to Command+R on macOS and Ctrl+R on Windows. Select one track in the active browser or playlist to reveal and highlight its audio file in the system file manager. Change or remove the shortcut in Preferences › Keyboard › Track. Missing files and multiple selections are not revealed; typing in a field does not trigger it. This default is an rbxport choice. Performance presets retain their own mappings: Performance 1 leaves reveal unbound so Command/Ctrl+R still runs Jump Reverse; Performance 2 binds reveal to Command/Ctrl+R.
 

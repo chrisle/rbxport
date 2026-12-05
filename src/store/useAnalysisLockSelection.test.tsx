@@ -4,12 +4,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { __setBackend } from "@/ipc/client";
 import type { Backend } from "@/ipc/types";
-import { useAnalysisLockSelection } from "./useAnalysisLockSelection";
+import { useAnalysisLockSelection, useAnalysisUnlockedSelection } from "./useAnalysisLockSelection";
 let root: Root;
 let locked = false;
 let changed: (id: string) => void;
 let reloaded: () => void;
 const query = vi.fn<Backend["anyAnalysisLocked"]>();
+const unlockedQuery = vi.fn<Backend["anyAnalysisUnlocked"]>();
 function Probe({ ids, owner = "collection", enabled = true }: { ids: ReadonlySet<string>; owner?: string; enabled?: boolean }) {
   locked = useAnalysisLockSelection(ids, owner, enabled);
   return <button disabled={!locked}>Analysis Lock Off</button>;
@@ -19,7 +20,8 @@ const render = (ids: ReadonlySet<string>, owner = "collection", enabled = true) 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   query.mockReset().mockResolvedValue(false);
-  __setBackend({ anyAnalysisLocked: query,
+  unlockedQuery.mockReset().mockResolvedValue(true);
+  __setBackend({ anyAnalysisLocked: query, anyAnalysisUnlocked: unlockedQuery,
     onGridChanged: (listener: (id: string) => void) => { changed = listener; return () => {}; },
     onLibraryChanged: (listener: () => void) => { reloaded = listener; return () => {}; },
   } as unknown as Backend);
@@ -67,4 +69,39 @@ it("does not publish a pending response after unmount", async () => {
   let old!: (value: boolean) => void;
   query.mockReturnValueOnce(new Promise(resolve => { old = resolve; })); render(new Set(["1"])); await settle();
   act(() => root.render(null)); act(() => old(true)); await settle(); expect(locked).toBe(false);
+});
+
+// The complement query shares the lock hook's staleness rules.
+let unlocked = false;
+function UnlockedProbe({ ids, owner = "collection", enabled = true }: { ids: ReadonlySet<string>; owner?: string; enabled?: boolean }) {
+  unlocked = useAnalysisUnlockedSelection(ids, owner, enabled);
+  return <button disabled={!unlocked}>Analyze Track</button>;
+}
+const renderUnlocked = (ids: ReadonlySet<string>, owner = "collection", enabled = true) => act(() => root.render(<UnlockedProbe ids={ids} owner={owner} enabled={enabled} />));
+it("unlocked: follows lock and unlock events for the selected row only", async () => {
+  renderUnlocked(new Set(["1"])); await settle(); expect(unlocked).toBe(true);
+  unlockedQuery.mockResolvedValue(false); act(() => changed("1")); await settle(); expect(unlocked).toBe(false);
+  unlockedQuery.mockResolvedValue(true); act(() => changed("1")); await settle(); expect(unlocked).toBe(true);
+  act(() => changed("other")); await settle(); expect(unlockedQuery).toHaveBeenCalledTimes(3);
+});
+it("unlocked: retires a pending answer when the selection or source changes", async () => {
+  let old!: (value: boolean) => void;
+  unlockedQuery.mockReturnValueOnce(new Promise(resolve => { old = resolve; }));
+  renderUnlocked(new Set(["1"])); await settle(); renderUnlocked(new Set(["2"]), "other-source"); await settle();
+  unlockedQuery.mockResolvedValue(false); act(() => reloaded()); await settle();
+  act(() => old(true)); await settle(); expect(unlocked).toBe(false);
+});
+it("unlocked: is false while pending, when disabled or empty, and re-evaluates after reenable", async () => {
+  unlockedQuery.mockReturnValue(new Promise(() => {}));
+  renderUnlocked(new Set(["1"])); expect(unlocked).toBe(false);
+  unlockedQuery.mockResolvedValue(true);
+  renderUnlocked(new Set()); await settle(); renderUnlocked(new Set(["1"]), "device", false); await settle();
+  expect(unlocked).toBe(false);
+  const ids = new Set(["1"]); renderUnlocked(ids); await settle(); expect(unlocked).toBe(true);
+  unlockedQuery.mockResolvedValue(false); renderUnlocked(ids, "collection", false); expect(unlocked).toBe(false);
+  renderUnlocked(ids); expect(unlocked).toBe(false);
+});
+it("unlocked: an unreadable state keeps the commands offered; a refresh on focus applies", async () => {
+  unlockedQuery.mockRejectedValue(new Error("read failed")); renderUnlocked(new Set(["1"])); await settle(); expect(unlocked).toBe(true);
+  unlockedQuery.mockResolvedValue(false); act(() => { window.dispatchEvent(new Event("focus")); }); await settle(); expect(unlocked).toBe(false);
 });
