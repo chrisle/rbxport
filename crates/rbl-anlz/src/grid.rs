@@ -17,6 +17,10 @@ pub enum Edit {
     /// Move the beat nearest the playhead by milliseconds, holding the start.
     Stretch { by_ms: i32, time_ms: u32 },
     Align { time_ms: u32 },
+    /// Make the beat nearest the playhead beat 1 without moving any beat:
+    /// the grid half of rekordbox's Set 1st Bar, whose index the caller
+    /// stores in the `.EXT` (see `Anlz::first_bar`).
+    FirstBar { time_ms: u32 },
 }
 
 const MAX_BEATS: usize = 1 << 20;
@@ -142,6 +146,11 @@ pub fn apply_with_duration(beats: &[Beat], from_ms: Option<u32>, edit: Edit, end
             }
             out
         }
+        Edit::FirstBar { time_ms } => {
+            let mut out = beats.to_vec();
+            if let Some(at) = nearest_index(&out, time_ms) { renumber(&mut out, at, 1); }
+            out
+        }
         Edit::Stretch { by_ms, time_ms } => {
             let Some(interval) = stretch_interval(beats, start, time_ms, by_ms) else { return beats.to_vec() };
             let bpm = u16::try_from(rounded(6_000_000.0 / interval)).unwrap_or(MAX_BPM_X100);
@@ -179,6 +188,30 @@ pub fn apply_with_duration(beats: &[Beat], from_ms: Option<u32>, edit: Edit, end
     }
 }
 
+/// Where a stored first bar (1-based beat index, 0 for none) lands after
+/// `edit` turned `old` into `new`, so that it stays on its beat. Double and
+/// Halve keep the original beats' times, so the bar is found by time. The
+/// other edits keep beat order but `fit` may add a beat in front, so the bar
+/// moves by as many places as the edit's first beat did; that beat moves by
+/// the nudge, or by less than half a beat. An index past the old grid is
+/// left as found. Rekordbox's own rule here is [UNKNOWN].
+#[must_use]
+pub fn first_bar_after(old: &[Beat], new: &[Beat], from_ms: Option<u32>, edit: Edit, first_bar: u32) -> u32 {
+    let Some((at, beat)) = first_bar.checked_sub(1).and_then(|i| old.get(i as usize).map(|b| (i as usize, b))) else {
+        return first_bar;
+    };
+    let index = match edit {
+        Edit::Double | Edit::Halve | Edit::FirstBar { .. } => nearest_index(new, beat.time_ms),
+        _ => {
+            let start = start_index(old, from_ms);
+            let moved = if let Edit::Nudge(ms) = edit { i64::from(ms) } else { 0 };
+            let target = u32::try_from((i64::from(old[start].time_ms) + moved).max(0)).unwrap_or(u32::MAX);
+            nearest_index(new, target).and_then(|now| (at + now).checked_sub(start)).filter(|i| *i < new.len())
+        }
+    };
+    index.map_or(0, |i| u32::try_from(i + 1).unwrap_or(0))
+}
+
 /// Convenience for callers without a duration: bound to the final stored beat.
 #[must_use]
 pub fn apply(beats: &[Beat], edit: Edit) -> Vec<Beat> { apply_from(beats, None, edit) }
@@ -192,6 +225,20 @@ mod tests {
     use super::*;
     fn grid() -> Vec<Beat> { (0..9).map(|i| Beat { time_ms: i * 500, beat_number: u16::try_from(i % 4 + 1).unwrap_or(0), tempo_x100: 12000 }).collect() }
     fn times(beats: &[Beat]) -> Vec<u32> { beats.iter().map(|b| b.time_ms).collect() }
+    #[test]
+    fn first_bar_renumbers_without_moving_and_follows_inserted_beats() {
+        let out = apply_with_duration(&grid(), None, Edit::FirstBar { time_ms: 1100 }, 4000);
+        assert_eq!(times(&out), times(&grid()));
+        assert_eq!(out.iter().map(|b| b.beat_number).collect::<Vec<_>>(), [3, 4, 1, 2, 3, 4, 1, 2, 3]);
+        // A nudge right lets `fit` add a beat in front: bar 1 stays on its beat.
+        let moved = apply_with_duration(&grid(), None, Edit::Nudge(600), 5000);
+        assert_eq!(moved[0].time_ms, 100);
+        assert_eq!(first_bar_after(&grid(), &moved, None, Edit::Nudge(600), 3), 4);
+        assert_eq!(first_bar_after(&grid(), &moved, None, Edit::Nudge(600), 0), 0);
+        // Double keeps the old beats where they were.
+        let doubled = apply_with_duration(&grid(), None, Edit::Double, 4000);
+        assert_eq!(first_bar_after(&grid(), &doubled, None, Edit::Double, 3), 5);
+    }
     #[test]
     fn recovered_stretch_uses_target_distance_and_even_rounding() {
         let out = apply_with_duration(&grid(), None, Edit::Stretch { by_ms: 1, time_ms: 1000 }, 4000);

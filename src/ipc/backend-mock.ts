@@ -1722,15 +1722,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const duration = options?.durationMs ?? held.durationMs;
       const next = applyEditFrom(held.beats, options?.fromMs ?? null, edit, duration);
       if (next.length === 0) return failed("malformed", "That edit would leave the track without a beat.");
-      if (sameGrid(next, held.beats)) return wait(gridStateOf(held, track));
+      // Set 1st Bar keeps the beat nearest the playhead as bar 1's start.
+      const firstBarMs = edit.kind === "firstBar"
+        ? next.reduce((best, b) => Math.abs(b.timeMs - edit.timeMs) < Math.abs(best - edit.timeMs) ? b.timeMs : best, next[0]!.timeMs)
+        : held.firstBarMs;
+      if (sameGrid(next, held.beats) && firstBarMs === held.firstBarMs) return wait(gridStateOf(held, track));
       const label = edit.kind === "nudge"
         ? (edit.ms < 0 ? "Shift Beat Grid Left" : "Shift Beat Grid Right")
         : { double: "Double Tempo", halve: "Halve Tempo", downbeat: "Set Downbeat",
-          tempo: "Set Tempo", tap: "Tap Tempo", stretch: "Adjust Tempo", align: "Align Beat Grid" }[edit.kind];
-      if (!options?.transaction || held.transaction !== options.transaction) held.undo.push({ beats: held.beats, label, bpm: all.find((r) => r.id === track)?.bpmX100 });
+          tempo: "Set Tempo", tap: "Tap Tempo", stretch: "Adjust Tempo", align: "Align Beat Grid", firstBar: "Set 1st Bar" }[edit.kind];
+      if (!options?.transaction || held.transaction !== options.transaction) held.undo.push({ beats: held.beats, label, bpm: all.find((r) => r.id === track)?.bpmX100, firstBarMs: held.firstBarMs });
       held.transaction = edit.kind === "tap" ? options?.transaction : undefined;
       held.redo = [];
       held.beats = next;
+      held.firstBarMs = firstBarMs;
       return gridChanged(track, held, options?.deviceSource);
     },
     gridUndo: (track, _deck, source) => {
@@ -1740,8 +1745,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       held.transaction = undefined;
       const previous = held.undo.pop();
       if (!previous) return notFound("Nothing to undo.");
-      held.redo.push({ beats: held.beats, label: previous.label, bpm: all.find((r) => r.id === track)?.bpmX100 });
+      held.redo.push({ beats: held.beats, label: previous.label, bpm: all.find((r) => r.id === track)?.bpmX100, firstBarMs: held.firstBarMs });
       held.beats = previous.beats;
+      held.firstBarMs = previous.firstBarMs;
       return gridChanged(track, held, source, source ? undefined : previous.bpm);
     },
     gridRedo: (track, _deck, source) => {
@@ -1751,8 +1757,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       held.transaction = undefined;
       const next = held.redo.pop();
       if (!next) return notFound("Nothing to redo.");
-      held.undo.push({ beats: held.beats, label: next.label, bpm: all.find((r) => r.id === track)?.bpmX100 });
+      held.undo.push({ beats: held.beats, label: next.label, bpm: all.find((r) => r.id === track)?.bpmX100, firstBarMs: held.firstBarMs });
       held.beats = next.beats;
+      held.firstBarMs = next.firstBarMs;
       return gridChanged(track, held, source, source ? undefined : next.bpm);
     },
     gridLock: (track, on) => {
@@ -1787,9 +1794,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     durationMs: number;
     beats: EditableBeat[];
     transaction?: string | undefined;
-    undo: { beats: EditableBeat[]; label: string; bpm?: number | undefined }[];
-    redo: { beats: EditableBeat[]; label: string; bpm?: number | undefined }[];
+    undo: { beats: EditableBeat[]; label: string; bpm?: number | undefined; firstBarMs?: number | undefined }[];
+    redo: { beats: EditableBeat[]; label: string; bpm?: number | undefined; firstBarMs?: number | undefined }[];
     locked: boolean;
+    /** Set 1st Bar's beat, as the real backend reads it from the `.EXT`. */
+    firstBarMs?: number | undefined;
   }
   const gridStore = new Map<string, HeldGrid>();
   const analysisLocks = new Set<string>();
@@ -1833,6 +1842,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     undoLabel: held.undo.at(-1)?.label ?? null,
     redoLabel: held.redo.at(-1)?.label ?? null,
     locked: held.locked,
+    firstBarMs: held.firstBarMs ?? null,
   });
   const gridChanged = async (trackId: string, held: HeldGrid, source?: DeviceTrackSource, metadataBpm = tempoX100(held.beats)): Promise<GridState> => {
     const row = all[Number.parseInt(trackId, 10) - 100000];

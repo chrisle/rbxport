@@ -28,7 +28,7 @@ import { useElementSize } from "@/store/useElementSize";
 import { Artwork } from "@/components/Artwork";
 import {
   CueLoopIcon, EjectIcon, GridAlignAllIcon, GridAlignHereIcon, GridCutIcon, GridDoubleIcon, GridHalveIcon,
-  GridLockIcon, GridLockOpenIcon, GridMarkIcon, GridMetronomeIcon, GridNarrowIcon, GridRedoIcon,
+  GridFirstBarIcon, GridLockIcon, GridLockOpenIcon, GridMarkIcon, GridMetronomeIcon, GridNarrowIcon, GridRedoIcon,
   GridShiftBackIcon, GridShiftForwardIcon, GridUndoIcon, GridWidenIcon, RecordIcon,
 } from "@/components/icons";
 import { formatBpm } from "@/lib/format";
@@ -657,7 +657,10 @@ const CALL_DRIFT = 0.15;
  * updates the beat grid without changing the phrase display.
  */
 const GRID_EDITS: readonly (readonly { id: string; label: string }[])[] = [
-  [{ id: "mark", label: "Mark the downbeat here" }],
+  [
+    { id: "mark", label: "Mark the downbeat here" },
+    { id: "first-bar", label: "Set the 1st bar here" },
+  ],
   [{ id: "tap", label: "Tap the tempo" }],
   [
     { id: "shift-back", label: "Shift the grid earlier" },
@@ -691,6 +694,7 @@ type IconComponent = (props: { className?: string | undefined }) => React.ReactE
 /** Each button's face; TAP is a word, and the lock changes with its state. */
 const EDIT_ICONS: Record<string, IconComponent> = {
   mark: GridMarkIcon,
+  "first-bar": GridFirstBarIcon,
   "shift-back": GridShiftBackIcon,
   "shift-forward": GridShiftForwardIcon,
   widen: GridWidenIcon,
@@ -747,7 +751,7 @@ function gridButton(
       : "";
   const locked = editor.hasGrid && (editor.state?.locked ?? false);
   const once = (action: () => void, title: string): GridButton => ({
-    disabled: !editor.canEdit || (editor.fromMs !== null && ["mark", "tap", "shift-back", "shift-forward"].includes(id)),
+    disabled: !editor.canEdit || (editor.fromMs !== null && ["mark", "first-bar", "tap", "shift-back", "shift-forward"].includes(id)),
     pressed: undefined,
     title: editor.canEdit ? title : locked ? "The beat grid is locked" : reason || title,
     handlers: { onClick: action },
@@ -760,6 +764,8 @@ function gridButton(
   switch (id) {
     case "mark":
       return once(editor.mark, withCut("Make the beat nearest the playhead beat 1"));
+    case "first-bar":
+      return once(editor.firstBar, "Start bar 1 at the beat nearest the playhead; no beat moves");
     case "tap":
       // A tap counts when the button goes down, not when it comes up:
       // rekordbox's TapButton is set triggered-on-mouse-down (GridViewPanel

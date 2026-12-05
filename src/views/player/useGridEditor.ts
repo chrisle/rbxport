@@ -35,6 +35,8 @@ export interface GridEditorActions {
   tapBpmX100: number | null;
   tap: () => void;
   mark: () => void;
+  /** Set 1st Bar: the beat nearest the playhead starts bar 1. */
+  firstBar: () => void;
   shift: (direction: -1 | 1, held?: boolean) => void;
   stretch: (direction: -1 | 1, held?: boolean) => void;
   double: () => void;
@@ -163,6 +165,7 @@ export function useGridEditor(deck: GridEditorDeck): GridEditorActions {
     send(() => ({ change, transaction }), boundary, after);
   }, [send, fromMs]);
   const mark = useCallback(() => { if (fromMs === null) edit({ kind: "downbeat", timeMs: playheadMs() }); }, [edit, fromMs, playheadMs]);
+  const firstBar = useCallback(() => { if (fromMs === null) edit({ kind: "firstBar", timeMs: playheadMs() }); }, [edit, fromMs, playheadMs]);
   const shift = useCallback((direction: -1 | 1, held = false) => {
     if (!isCurrent() || fromMs !== null || !canEdit || trackId === null) return;
     const ms = direction * (held ? HELD_SHIFT_MS : SHIFT_MS);
@@ -234,5 +237,5 @@ export function useGridEditor(deck: GridEditorDeck): GridEditorActions {
     cancelTaps();
     run(edits => edits.gridLock(trackId, !state.locked));
   }, [canToggleLock, trackId, state, cancelTaps, run, isCurrent]);
-  return { state, nudging, hasGrid, canEdit, canToggleLock, fromMs, tapBpmX100: tapTempo(taps), tap, mark, shift, stretch, double, halve, adjustAll, adjustFrom, align, setBpm, undo, redo, toggleLock };
+  return { state, nudging, hasGrid, canEdit, canToggleLock, fromMs, tapBpmX100: tapTempo(taps), tap, mark, firstBar, shift, stretch, double, halve, adjustAll, adjustFrom, align, setBpm, undo, redo, toggleLock };
 }

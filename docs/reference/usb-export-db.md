@@ -644,6 +644,19 @@ ignores it is wrong by exactly that much.
 
 `PQT2` mirrors the grid with a per-beat u16 whose derivation is unknown.
 
+Its header word at byte 36 (after the 12-byte frame) is rekordbox's **Set 1st
+Bar**: the 1-based `PQTZ` beat that starts bar 1, or 0 when the user never
+moved it. A December 2026 rekordbox export whose track had bar 1 set to
+its 7th beat carried 7 there, and a DJ controller counted bars from that beat
+[OBS]. Tracks with a moved first bar can carry an otherwise empty `PQT2`
+holding only this word, and a track without one may have no `PQT2` at all
+[OBS]. The word sits outside the per-beat data and its checksum, so rbxport
+keeps it whenever it empties or refits `PQT2`, takes the stick's value on a
+USB import that brings a `PQT2`, and writes it from the GRID panel's
+**Set the 1st bar here**. That button makes the beat nearest the playhead a 1
+without moving any beat. Whether rekordbox also renumbers, and where it moves
+bar 1 after other grid edits, is [UNKNOWN]; rbxport keeps bar 1 on its beat.
+
 ### Waveforms
 
 | Tag | File | Stride | Columns | Payload |
@@ -1370,7 +1383,8 @@ BPM is clamped to 40.00–499.00 and grid arithmetic rounds ties to even.
 #### PQT2 preservation
 
 Preserve PQT2 only when a checksum over the old times, beat numbers, tempos,
-endpoints and offset all still agree; otherwise it is written empty.
+endpoints and offset all still agree; otherwise it is written empty. The
+first-bar word (see `PQTZ` above) is kept either way.
 
 #### Source cue export
 
