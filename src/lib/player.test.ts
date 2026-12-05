@@ -875,6 +875,19 @@ describe("beatCountText", () => {
     expect(beatCountText(downbeat - 0.001, 136, "position", [], shiftedGrid)).toBe("8.4 Bars");
   });
 
+  it("counts from Set 1st Bar's beat, and down to it before (Horizon: bar 1 on beat 7)", () => {
+    const grid = {
+      times: Uint32Array.from({ length: 12 }, (_, i) => 61 + i * 345),
+      numbers: Uint8Array.from({ length: 12 }, (_, i) => (i + 2) % 4 + 1),
+      tempos: new Uint16Array(12).fill(17_400),
+    };
+    const at = (beat: number) => grid.times[beat]! / 1000;
+    expect([0, 1, 2, 5, 6, 7, 10].map((beat) => beatCountText(at(beat), 174, "position", [], grid, grid.times[6])))
+      .toEqual(["-2.2 Bars", "-2.1 Bars", "-1.4 Bars", "-1.1 Bars", "1.1 Bars", "1.2 Bars", "2.1 Bars"]);
+    // Without it, the partial bar before the first downbeat is bar 1, as before.
+    expect(beatCountText(at(6), 174, "position", [], grid)).toBe("3.1 Bars");
+  });
+
   it("follows an edited grid and tempo changes instead of the displayed BPM", () => {
     const grid = {
       times: Uint32Array.from([18, 518, 1018, 1518, 2018, 2418, 2818, 3218, 3618]),
