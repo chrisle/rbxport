@@ -1,0 +1,27 @@
+.box { margin: 8px 0 0 calc(var(--s-pref-control-inset) - var(--s-pref-section-pad-x)); display: flex; flex-direction: column; gap: 10px; font-size: var(--f-size-pref-small); }
+.list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.rule { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; background: var(--c-raised); border-radius: 2px; }
+.ruleText { min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.arrow { color: var(--c-text-dim); }
+.dim { color: var(--c-text-dim); }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.editor { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--c-raised); border-radius: 2px; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.fieldRow { display: flex; gap: 8px; align-items: center; }
+.input { flex: 1; min-width: 0; height: var(--s-pref-button-h); padding: 0 8px; box-sizing: border-box; border: 1px solid var(--c-pref-button-border); border-radius: 2px; background: var(--c-black); color: var(--c-icon-on); font: inherit; }
+.roots { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.children { margin-left: 18px; }
+.root { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; border-bottom: 1px solid var(--c-raised); }
+.rootHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.samples { color: var(--c-text-dim); overflow-wrap: anywhere; }
+.counts { width: 100%; border-collapse: collapse; }
+.counts th, .counts td { padding: 4px 8px; text-align: left; border-bottom: 1px solid var(--c-raised); font-weight: 400; }
+.counts td { font-variant-numeric: tabular-nums; }
+.sample { overflow-wrap: anywhere; }
+.warn { color: var(--c-error); line-height: 1.45; }
+.backdrop { position: fixed; inset: 0; z-index: 110; display: grid; place-items: center; padding: 24px; box-sizing: border-box; background: var(--c-modal-scrim); }
+.dialog { width: min(560px, 100%); max-height: 100%; overflow: auto; padding: 24px; box-sizing: border-box; border: 1px solid var(--c-pref-button-border); border-radius: 8px; background: var(--c-black); color: var(--c-icon-on); box-shadow: 0 16px 48px rgb(0 0 0 / 55%); }
+.dialog:focus { outline: none; }
+.dialog h3 { margin: 0 0 12px; font-size: var(--f-size-pref-title); }
+.dialog p { margin: 0 0 8px; line-height: 1.45; }
+.dialogActions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }

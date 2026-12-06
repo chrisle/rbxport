@@ -15,6 +15,19 @@ import {
   loadPreferences,
 } from "./preferences";
 
+describe("path mappings (#1057)", () => {
+  it("keeps rules out of preferences: stored JSON written before them loads exactly as before", () => {
+    const stored: Record<string, unknown> = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } };
+    const loaded = sanitisePreferences(stored);
+    expect(sanitisePreferences(stored)).toEqual(loaded);
+    expect(loaded).toEqual({ ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } });
+    expect(loaded.advanced.protectLibrary).toBe(false);
+    expect(JSON.stringify(loaded)).not.toMatch(/pathMapping|pathRules/i);
+    expect(Object.keys(sanitisePreferences({})).sort()).toEqual(Object.keys(DEFAULT_PREFERENCES).sort());
+    expect(Object.keys(loaded).sort()).toEqual(Object.keys(DEFAULT_PREFERENCES).sort());
+  });
+});
+
 describe("sanitisePreferences", () => {
   it("keeps the chosen output device and treats anything else as the system default (#799)", () => {
     expect(DEFAULT_PREFERENCES.audio.outputDevice).toBeNull();
