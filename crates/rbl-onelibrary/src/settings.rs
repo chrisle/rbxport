@@ -65,6 +65,17 @@ pub struct ColorName {
     pub name: String,
 }
 
+/// The two columns rekordbox 7.3 adds to `property` (`appName`,
+/// `appVersion`). A stick that has them carries this value, whose presence
+/// records the extended layout; the values are the stick's own and may be NULL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyMetadata73 {
+    /// `property.appName`.
+    pub app_name: Option<String>,
+    /// `property.appVersion`.
+    pub app_version: Option<String>,
+}
+
 /// Everything the device tabs read from `exportLibrary.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickSettings {
@@ -81,6 +92,9 @@ pub struct StickSettings {
     pub sub_column: Option<i64>,
     /// The eight colour comments in `color_id` order.
     pub colors: Vec<ColorName>,
+    /// The rekordbox 7.3 `property` columns, when the stick has that layout.
+    /// `None` for the canonical six-column layout and for fresh databases.
+    pub property_7_3: Option<PropertyMetadata73>,
 }
 
 impl Default for StickSettings {
@@ -127,6 +141,7 @@ impl Default for StickSettings {
                     name: (*name).to_owned(),
                 })
                 .collect(),
+            property_7_3: None,
         }
     }
 }
@@ -199,7 +214,20 @@ impl StickSettings {
             .filter_map(std::result::Result::ok)
             .collect();
 
-        Ok(Self { device_name, background_color_type, categories, sorts, sub_column, colors })
+        let property_7_3 = if crate::property_layout(conn)? == crate::PropertyLayout::Extended {
+            let (app_name, app_version) = conn
+                .query_row(
+                    "SELECT CAST(appName AS TEXT), CAST(appVersion AS TEXT) FROM property LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_default();
+            Some(PropertyMetadata73 { app_name, app_version })
+        } else {
+            None
+        };
+
+        Ok(Self { device_name, background_color_type, categories, sorts, sub_column, colors, property_7_3 })
     }
 
     /// Updates the rows in place, in one transaction.

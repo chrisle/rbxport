@@ -186,6 +186,7 @@ pub fn apply(current: &DeviceSettings, dto: &DeviceSettingsDto) -> AppResult<Dev
                 .iter()
                 .map(|c| ColorName { id: c.id, name: c.name.clone() })
                 .collect(),
+            property_7_3: existing.property_7_3.clone(),
         }),
         None => None,
     };
@@ -522,6 +523,32 @@ mod tests {
         assert!(library.categories[0].visible);
         assert_eq!(library.sub_column, Some(2));
         assert_eq!(next.dev.unwrap().key_display, KeyDisplay::Alphanumeric);
+    }
+
+    #[test]
+    fn rekordbox_7_3_property_metadata_survives_settings_rebuild() {
+        use rbl_onelibrary::settings::PropertyMetadata73;
+        for meta in [
+            Some(PropertyMetadata73 { app_name: Some("rekordbox".into()), app_version: Some("7.3.0".into()) }),
+            Some(PropertyMetadata73 { app_name: None, app_version: None }),
+            None,
+        ] {
+            let stick = DeviceSettings {
+                dev: Some(DevSetting::default()),
+                library: Some(StickSettings { property_7_3: meta.clone(), ..StickSettings::default() }),
+                legacy_menus: None,
+                device_library_background: Some(0),
+                has_device_library: true,
+                has_one_library: true,
+            };
+            let mut dto = to_dto(&stick);
+            dto.device_name = "FRIDAY".to_owned();
+            let next = apply(&stick, &dto).unwrap().library.unwrap();
+            assert_eq!(next.device_name, "FRIDAY");
+            assert_eq!(next.property_7_3, meta);
+        }
+        // A fresh default carries none: no invented application values.
+        assert_eq!(StickSettings::default().property_7_3, None);
     }
 
     #[test]

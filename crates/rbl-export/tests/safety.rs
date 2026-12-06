@@ -729,6 +729,67 @@ fn legacy_db_version_with_the_known_schema_is_accepted_and_rewritten() {
     assert_eq!(version, "10000");
 }
 
+/// rekordbox 7.3.0 (build 0379) writes `appName` and `appVersion` into
+/// `property` with dbVersion "1000" (#1316). A sync rebuilds the database, so
+/// the columns, their values or NULLs and the version must come back.
+#[test]
+fn rekordbox_7_3_property_metadata_survives_sync() {
+    for (name, version) in [(Some("rekordbox"), Some("7.3.0")), (None, None), (Some("rekordbox"), None)] {
+        let src = tempfile::tempdir().unwrap();
+        let usb = common::stick();
+        let first = track(src.path(), 1);
+        sync(usb.path(), std::slice::from_ref(&first), &[]).unwrap();
+        let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
+        let fresh = rbl_onelibrary::ExportLibrary::open_read_only(&path).unwrap();
+        assert_eq!(fresh.property_layout().unwrap(), rbl_onelibrary::PropertyLayout::Canonical);
+        drop(fresh);
+        edit(
+            usb.path(),
+            "ALTER TABLE property ADD COLUMN appName varchar; ALTER TABLE property ADD COLUMN appVersion varchar;
+             UPDATE property SET dbVersion='1000'",
+        );
+        let set = |column: &str, value: Option<&str>| {
+            let literal = value.map_or("NULL".to_owned(), |v| format!("'{v}'"));
+            edit(usb.path(), &format!("UPDATE property SET {column}={literal}"));
+        };
+        set("appName", name);
+        set("appVersion", version);
+
+        // A real content change: a second track.
+        let second = track(src.path(), 2);
+        sync(usb.path(), &[first, second], &[]).unwrap();
+
+        let db = rbl_onelibrary::ExportLibrary::open_read_only(&path).unwrap();
+        assert_eq!(db.property_layout().unwrap(), rbl_onelibrary::PropertyLayout::Extended);
+        assert!(db.schema_differences().unwrap().is_empty());
+        let (db_version, app_name, app_version, contents): (String, Option<String>, Option<String>, i64) = db
+            .connection()
+            .query_row("SELECT dbVersion, appName, appVersion, numberOfContents FROM property", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(db_version, "1000");
+        assert_eq!((app_name.as_deref(), app_version.as_deref()), (name, version));
+        assert_eq!(contents, 2);
+        assert_eq!(db.count("content").unwrap(), 2);
+        assert!(verify(usb.path()).unwrap().is_ok());
+    }
+}
+
+#[test]
+fn a_partial_rekordbox_7_3_property_layout_is_rejected_unchanged() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let t = track(src.path(), 1);
+    sync(usb.path(), std::slice::from_ref(&t), &[]).unwrap();
+    edit(usb.path(), "UPDATE property SET dbVersion='1000'; ALTER TABLE property ADD COLUMN appName varchar");
+    let path = usb.path().join("PIONEER/rekordbox/exportLibrary.db");
+    let bytes = std::fs::read(&path).unwrap();
+    let err = sync(usb.path(), &[t], &[]).unwrap_err().to_string();
+    assert!(err.contains("table property") && err.contains("appName"), "{err}");
+    assert_eq!(bytes, std::fs::read(path).unwrap());
+}
+
 #[test]
 fn integer_typed_db_version_is_read_not_a_sql_error() {
     let src = tempfile::tempdir().unwrap();

@@ -125,8 +125,14 @@ impl ExportLibrary {
         for statement in build::SCHEMA {
             reference.execute(statement, [])?;
         }
-        let expected = table_columns(&reference)?;
+        let mut expected = table_columns(&reference)?;
         let found = table_columns(&self.conn)?;
+        // rekordbox 7.3 adds exactly two ordinary columns to `property`; that
+        // one layout is as known as the canonical one. Any other change stays
+        // a difference.
+        if found.get("property") == Some(&extended_property_columns(&reference)?) {
+            expected.insert("property".to_owned(), extended_property_columns(&reference)?);
+        }
         let describe = |columns: &[Column]| columns.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
         let mut out = Vec::new();
         for (table, columns) in &expected {
@@ -144,6 +150,11 @@ impl ExportLibrary {
         Ok(out)
     }
 
+    /// Which of the two known `property` layouts this database has.
+    pub fn property_layout(&self) -> Result<PropertyLayout> {
+        property_layout(&self.conn)
+    }
+
     /// Rows in a table.
     pub fn count(&self, table: &str) -> Result<i64> {
         // The name comes from `tables()`, i.e. from the database itself, but it
@@ -151,6 +162,48 @@ impl ExportLibrary {
         let sql = format!("SELECT COUNT(*) FROM \"{}\"", table.replace('"', "\"\""));
         Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
     }
+}
+
+/// The `property` table layouts RBXport recognises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyLayout {
+    /// The six columns of [`build::SCHEMA`].
+    Canonical,
+    /// rekordbox 7.3: the canonical six plus ordinary `appName` and
+    /// `appVersion` varchar columns.
+    Extended,
+    /// Anything else, which the schema guard reports.
+    Other,
+}
+
+/// The `property` columns of the rekordbox 7.3 layout, derived from the
+/// canonical table in `reference` plus the two added columns.
+fn extended_property_columns(reference: &Connection) -> Result<Vec<Column>> {
+    let mut columns = table_columns(reference)?.remove("property").unwrap_or_default();
+    for name in ["appName", "appVersion"] {
+        columns.push(Column { name: name.to_owned(), declared_type: "varchar".to_owned(), hidden: 0 });
+    }
+    columns.sort();
+    Ok(columns)
+}
+
+/// Classifies the `property` table of `conn` by its exact columns.
+pub(crate) fn property_layout(conn: &Connection) -> Result<PropertyLayout> {
+    let reference = Connection::open_in_memory()?;
+    for statement in build::SCHEMA {
+        reference.execute(statement, [])?;
+    }
+    let canonical = table_columns(&reference)?.remove("property");
+    let found = table_columns(conn)?.remove("property");
+    Ok(if found.is_none() {
+        PropertyLayout::Other
+    } else if found == canonical {
+        PropertyLayout::Canonical
+    } else if found == Some(extended_property_columns(&reference)?) {
+        PropertyLayout::Extended
+    } else {
+        PropertyLayout::Other
+    })
 }
 
 fn table_names(conn: &Connection) -> Result<Vec<String>> {
@@ -268,6 +321,39 @@ mod schema_guard_tests {
         assert!(matches!(differences.as_slice(), [difference] if difference.contains("table artist") &&
             difference.contains("nameForSearch varchar (virtual generated)") &&
             difference.ends_with("expected (artist_id integer, name varchar, nameForSearch varchar)")), "{differences:?}");
+    }
+
+    fn extended() -> ExportLibrary {
+        let db = reference();
+        db.conn.execute_batch("ALTER TABLE property ADD COLUMN appName varchar; ALTER TABLE property ADD COLUMN appVersion varchar;").unwrap();
+        db
+    }
+
+    #[test]
+    fn schema_guard_accepts_rekordbox_7_3_property_columns() {
+        let db = extended();
+        assert!(db.schema_differences().unwrap().is_empty());
+        assert_eq!(db.property_layout().unwrap(), PropertyLayout::Extended);
+        assert_eq!(reference().property_layout().unwrap(), PropertyLayout::Canonical);
+    }
+
+    #[test]
+    fn schema_guard_rejects_partial_or_mistyped_rekordbox_7_3_property_columns() {
+        for sql in [
+            "ALTER TABLE property ADD COLUMN appName varchar",
+            "ALTER TABLE property ADD COLUMN appVersion varchar",
+            "ALTER TABLE property ADD COLUMN appName integer; ALTER TABLE property ADD COLUMN appVersion varchar",
+            "ALTER TABLE property ADD COLUMN appName varchar; ALTER TABLE property ADD COLUMN appVersion text",
+            "ALTER TABLE property ADD COLUMN appName varchar; ALTER TABLE property ADD COLUMN appVersion varchar; ALTER TABLE property ADD COLUMN extra varchar",
+            "ALTER TABLE property ADD COLUMN appName varchar; ALTER TABLE property ADD COLUMN appVersion varchar GENERATED ALWAYS AS (appName) VIRTUAL",
+            "ALTER TABLE property ADD COLUMN appName varchar GENERATED ALWAYS AS (deviceName) STORED; ALTER TABLE property ADD COLUMN appVersion varchar",
+        ] {
+            let db = reference();
+            db.conn.execute_batch(sql).unwrap();
+            let differences = db.schema_differences().unwrap();
+            assert!(matches!(differences.as_slice(), [d] if d.contains("table property")), "{sql}: {differences:?}");
+            assert_eq!(db.property_layout().unwrap(), PropertyLayout::Other, "{sql}");
+        }
     }
 
     #[test]
