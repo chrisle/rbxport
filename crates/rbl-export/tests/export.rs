@@ -1472,3 +1472,43 @@ fn the_my_tag_master_id_is_not_rekordbox_6s() {
     let master = ext.rows(ext.table(rbl_pdb::PageType::PlaylistTree).expect("type 7, the master row"))[0];
     assert_eq!(ext.u4_at(master, 0x18), 6_230_575);
 }
+
+/// #824: exportLibrary.db describes the converted file's real rate and depth,
+/// the same as the pdb row and the manifest profile.
+#[test]
+fn converted_tracks_carry_the_written_rate_and_depth_in_export_library_db() {
+    use rbl_export::{CompatibilityFormat, ExportOptions, export_with_options};
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures");
+    // (fixture, format, extension, rate, depth)
+    for (fixture, format, ext, rate, depth) in [
+        ("stereo-96k.flac", CompatibilityFormat::Wav, "wav", 48_000_i64, 24_i64),
+        ("stereo-96k.flac", CompatibilityFormat::Aiff, "aiff", 48_000, 24),
+        ("stereo-96k.flac", CompatibilityFormat::Mp3, "mp3", 44_100, 16),
+        ("clicks-22k-alac.m4a", CompatibilityFormat::Wav, "wav", 44_100, 16),
+    ] {
+        let src = tempfile::tempdir().unwrap();
+        let dest = common::stick();
+        let source = src.path().join(fixture);
+        std::fs::copy(fixtures.join(fixture), &source).unwrap();
+        let tracks = vec![SourceTrack { id: 5, source_path: source, title: "T".into(), artist: "A".into(), ..Default::default() }];
+        export_with_options(dest.path(), &tracks, &[], &[],
+            &ExportOptions { compatibility: Some(format), ..Default::default() }, &mut |_| {}).unwrap();
+        let manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+        let audio = dest.path().join(manifest.tracks[0].audio.trim_start_matches('/'));
+        assert_eq!(audio.extension().unwrap(), ext);
+        let one = rbl_onelibrary::ExportLibrary::open_read_only(&dest.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        let (db_rate, db_depth): (i64, i64) = one.connection()
+            .query_row("SELECT samplingRate, bitDepth FROM content", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!((db_rate, db_depth), (rate, depth), "{fixture} -> {ext}");
+        let pdb_bytes = std::fs::read(dest.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+        let pdb = rbl_pdb::Pdb::parse(&pdb_bytes).unwrap();
+        let rows = pdb.track_rows(pdb.table(rbl_pdb::PageType::Tracks).unwrap());
+        assert_eq!((i64::from(rows[0].sample_rate), i64::from(rows[0].sample_depth)), (db_rate, db_depth));
+        if ext == "wav" {
+            // The header of the file actually written.
+            let bytes = std::fs::read(&audio).unwrap();
+            assert_eq!(i64::from(u32::from_le_bytes(bytes[24..28].try_into().unwrap())), rate);
+            assert_eq!(i64::from(u16::from_le_bytes(bytes[34..36].try_into().unwrap())), depth);
+        }
+    }
+}
