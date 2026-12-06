@@ -1803,13 +1803,13 @@ mod tests {
     fn set_first_bar_keeps_every_beat_stays_on_its_beat_and_undoes() {
         let mut f = open();
         let numbers = |f: &Fixture| f.dat().beat_grid().unwrap().iter().map(|b| b.beat_number).collect::<Vec<_>>();
-        // The beat nearest the playhead, the third, starts bar 1 and becomes
-        // a 1; no beat moves.
+        // The beat nearest the playhead, the third, starts bar 1 without
+        // changing the beat grid.
         let outcome = f.edit(GridEdit::FirstBar { time_ms: 1450 });
         assert!(outcome.written);
         assert_eq!(f.ext().first_bar(), 3);
         assert_eq!(f.times(), grid().iter().map(|b| b.time_ms).collect::<Vec<_>>());
-        assert_eq!(numbers(&f), [3, 4, 1, 2, 3, 4, 1, 2]);
+        assert_eq!(numbers(&f), [1, 2, 3, 4, 1, 2, 3, 4]);
         assert_eq!((outcome.state.first_bar_ms, outcome.state.undo_label), (Some(1500), Some("Set 1st Bar")));
         assert_eq!(state_of(&f.editor, &f.library, &f.location.share_root, &Fixture::track()).unwrap().first_bar_ms, Some(1500));
 
@@ -2132,7 +2132,7 @@ mod tests {
             let done = s.run(format, GridAction::Edit { edit: GridEdit::FirstBar { time_ms: 1500 }, from_ms: None }).unwrap();
             assert!(done.written && !done.bpm_changed);
             assert_eq!((ext_of(&s).first_bar(), done.state.first_bar_ms), (3, Some(1500)));
-            assert_eq!(s.beats(format)[2].beat_number, 1);
+            assert_eq!(s.beats(format), grid(), "bar 1 leaves PQTZ numbering untouched");
             assert_eq!(libraries(&s), before, "bar 1 changes no row");
             assert_eq!(device_state(&s.editor, &s.assets(format), "file:track-1").unwrap().first_bar_ms, Some(1500));
             s.run(format, GridAction::Undo).unwrap();

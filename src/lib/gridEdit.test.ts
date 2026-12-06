@@ -19,10 +19,9 @@ describe("Ghidra-derived beat-grid vectors", () => {
     expect(out.find(b => b.timeMs === 1600)?.number).toBe(1);
     expect(times(out)).toEqual([100,600,1100,1600,2100,2600,3100,3600]);
   });
-  it("sets the 1st bar by renumbering without moving a beat", () => {
+  it("sets the 1st bar without changing the beat grid", () => {
     const out = applyEditFrom(grid(), null, {kind: "firstBar", timeMs: 1100}, 4000);
-    expect(times(out)).toEqual(times(grid()));
-    expect(out.map(b => b.number)).toEqual([3, 4, 1, 2, 3, 4, 1, 2, 3]);
+    expect(out).toEqual(grid());
   });
   it("saves the presses of a held stretch as one stretch with the same grid (#196)", () => {
     // A grid over the whole track, as analysis leaves it: 120 BPM for 200 s.
