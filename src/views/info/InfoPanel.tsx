@@ -48,6 +48,7 @@ import { FIELD_LABEL } from "./fieldLabel";
 import type { Backend, RelatedPlaylist, RowDto, SelectionDetails, TrackDetails, TrackField, TrackLookups } from "@/ipc/types";
 import { RatingStar } from "@/components/RatingStar";
 import { useTranslation } from "@/i18n";
+import { tagWriteOptions } from "@/lib/tagWrite";
 import styles from "./InfoPanel.module.css";
 import {
   acceptable, COLOR_CHOICES, commitsTyping, dateSegments, selectionView, singleView, summaryFacts, type InfoView,
@@ -370,7 +371,6 @@ function InfoForm({ view, lookups, readOnly, onRate, onComment, onEdit, colorOwn
   // into each file, as rekordbox's `modifyTrack` writes it.
   const preferences = usePreferences();
   const colorNames = useColorNames(colorOwner);
-  const writeKeyTag = preferences.analysis.writeKeyTag;
   // Add "My Tag" to the "Comments" (#605): a toggle here rewrites the
   // track's comment as a tick in the My Tag panel does.
   const myTagComments = preferences.advanced.myTagComments;
@@ -378,9 +378,9 @@ function InfoForm({ view, lookups, readOnly, onRate, onComment, onEdit, colorOwn
   const commit = useCallback(
     (field: TrackField, value: string) => {
       void onEdit(`${FIELD_LABEL[field]} saved.`, (b) =>
-        b.edits.setTrackField(ids, field, value, { writeKeyTag: field === "key" && writeKeyTag }));
+        b.edits.setTrackField(ids, field, value, tagWriteOptions(preferences, field)));
     },
-    [ids, onEdit, writeKeyTag],
+    [ids, onEdit, preferences],
   );
 
   const setColor = useCallback(

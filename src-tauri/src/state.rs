@@ -117,6 +117,15 @@ pub(crate) enum LibraryEdit {
         tracks: Vec<rbl_db::write::TrackEdit>,
         files: Vec<crate::key_tag::KeyTagWrite>,
     },
+    /// An edit that also wrote the track's field into audio files, with
+    /// "Write metadata edits to the audio file's tags" on (#1238): the
+    /// library's steps, as `Track`, and each file written with the items its
+    /// tag held and now holds. Undo and Redo put both back or neither. An
+    /// edit that wrote no file is a `Track` entry.
+    TagEdit {
+        tracks: Vec<rbl_db::write::TrackEdit>,
+        files: Vec<crate::tag_write::FileTagWrite>,
+    },
     /// One My Tag set per track: the Info tab's toggles edit one track,
     /// a tick in the My Tag panel every selected track. `comments` are the
     /// comments Add "My Tag" to the "Comments" rewrote with it (#605), put
@@ -160,7 +169,7 @@ impl LibraryEdit {
             Self::ReplacePlaylistContents(edits) => edits.is_empty(),
             Self::AddPlaylistTracks { addition, .. } => addition.is_empty(),
             Self::ReorderPlaylist(edit) => edit.is_empty(),
-            Self::Track(edits) | Self::KeyEdit { tracks: edits, .. } => {
+            Self::Track(edits) | Self::KeyEdit { tracks: edits, .. } | Self::TagEdit { tracks: edits, .. } => {
                 edits.is_empty() || edits.iter().all(rbl_db::write::TrackEdit::is_empty)
             }
             Self::TrackTags { tags, comments } => {

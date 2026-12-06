@@ -100,6 +100,10 @@ pub struct EditHistoryDto {
     pub can_redo: bool,
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
+    /// What an edit made with "Write metadata edits to the audio file's
+    /// tags" on did with the files (#1238); absent for every other result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_write: Option<crate::tag_write::TagWriteReport>,
 }
 
 /// Exact row identity from an ordinary playlist creation.

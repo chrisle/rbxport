@@ -819,6 +819,7 @@ fn history_dto(generation: u32, history: &EditHistory) -> EditHistoryDto {
         can_redo: !history.redo.is_empty(),
         undo_label: history.undo.last().map(|entry| entry.label.to_owned()),
         redo_label: history.redo.last().map(|entry| entry.label.to_owned()),
+        tag_write: None,
     }
 }
 
@@ -884,7 +885,7 @@ fn touched_by(edit: &LibraryEdit) -> Touched {
         // Tokens keep their database row ids private; a full reload after an
         // undo is uncommon and guarantees every view and sort follows it.
         // The index's My Tag list (filters, panel) is read in a full load.
-        LibraryEdit::Track(_) | LibraryEdit::KeyEdit { .. } | LibraryEdit::TrackTags { .. } | LibraryEdit::Relocate(_)
+        LibraryEdit::Track(_) | LibraryEdit::KeyEdit { .. } | LibraryEdit::TagEdit { .. } | LibraryEdit::TrackTags { .. } | LibraryEdit::Relocate(_)
         | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_) | LibraryEdit::DeleteTracks(_) => Touched::Tracks,
         LibraryEdit::Cues(revision) => Touched::Cues(revision.content().to_owned()),
         LibraryEdit::ListRemoval(removal) => match removal.list() {
@@ -906,6 +907,11 @@ fn check_history(writer: &rbl_db::write::Writer, edit: &LibraryEdit, undo: bool)
         LibraryEdit::KeyEdit { tracks, files } => {
             tracks.iter().try_for_each(|value| writer.check_track_edit(value, undo))?;
             crate::key_tag::check_restore(files, undo, TRACK_EDIT)
+        }
+        // The same for the files a metadata edit wrote (#1238).
+        LibraryEdit::TagEdit { tracks, files } => {
+            tracks.iter().try_for_each(|value| writer.check_track_edit(value, undo))?;
+            crate::tag_write::check_restore(files, undo, TRACK_EDIT)
         }
         LibraryEdit::TrackTags { tags, comments } => {
             tags.iter().try_for_each(|value| writer.check_tag_edit(value, undo))?;
@@ -980,6 +986,24 @@ fn apply_history(writer: &mut rbl_db::write::Writer, edit: &LibraryEdit, undo: b
             };
             let written: Vec<_> = if undo { files.iter().rev().collect() } else { files.iter().collect() };
             let stranded = crate::key_tag::revert(&written, undo);
+            if stranded == 0 {
+                return Err(error);
+            }
+            Err(rbl_db::DbError::Io(std::io::Error::other(format!(
+                "{error}; {stranded} of {} files could not be changed back",
+                files.len()
+            ))))
+        }
+        // As a key edit: the files first, then the library, each put back
+        // when the other fails (#1238).
+        LibraryEdit::TagEdit { tracks, files } => {
+            crate::tag_write::restore(files, undo, TRACK_EDIT)?;
+            let error = match step_track_edits(writer, tracks, undo) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let written: Vec<_> = if undo { files.iter().rev().collect() } else { files.iter().collect() };
+            let stranded = crate::tag_write::revert(&written, undo);
             if stranded == 0 {
                 return Err(error);
             }
@@ -5539,7 +5563,7 @@ where
 /// Undoes `applied`, last first, after `error` stopped [`each_track`].
 /// Returns the error to report: `error` itself, or one that also says how
 /// many tracks could not be put back.
-fn roll_back(
+pub(crate) fn roll_back(
     w: &mut rbl_db::write::Writer,
     applied: &[rbl_db::write::TrackEdit],
     error: rbl_db::DbError,

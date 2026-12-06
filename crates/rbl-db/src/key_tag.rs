@@ -72,11 +72,11 @@ impl From<lofty::error::LoftyError> for KeyTagError {
     }
 }
 
-type Result<T> = std::result::Result<T, KeyTagError>;
+pub(crate) type Result<T> = std::result::Result<T, KeyTagError>;
 
 /// The formats rekordbox writes a key into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Format {
+pub(crate) enum Format {
     Mp3,
     Aiff,
     Flac,
@@ -84,7 +84,7 @@ enum Format {
 
 /// One file at a time: an analysis and a key edit of the same track must
 /// not both build a replacement from the same original.
-static WRITING: Mutex<()> = Mutex::new(());
+pub(crate) static WRITING: Mutex<()> = Mutex::new(());
 
 const TKEY: &str = "TKEY";
 const INITIALKEY: &str = "INITIALKEY";
@@ -191,7 +191,7 @@ pub fn read_key(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn format_of(path: &Path) -> Result<Option<Format>> {
+pub(crate) fn format_of(path: &Path) -> Result<Option<Format>> {
     let probe = lofty::probe::Probe::open(path)?.guess_file_type()?;
     Ok(match probe.file_type() {
         Some(FileType::Mpeg) => Some(Format::Mp3),
@@ -206,7 +206,7 @@ fn format_of(path: &Path) -> Result<Option<Format>> {
 /// owned by someone else has write bits and still cannot be written, and a
 /// rename over it would replace it anyway, since that needs only the folder.
 /// So the file is opened for writing, without truncating or writing to it.
-fn can_write(path: &Path, meta: &fs::Metadata) -> Result<bool> {
+pub(crate) fn can_write(path: &Path, meta: &fs::Metadata) -> Result<bool> {
     if meta.permissions().readonly() {
         return Ok(false);
     }
@@ -218,7 +218,7 @@ fn can_write(path: &Path, meta: &fs::Metadata) -> Result<bool> {
 }
 
 /// How many names the file has.
-fn links(meta: &fs::Metadata) -> u64 {
+pub(crate) fn links(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -234,7 +234,7 @@ fn links(meta: &fs::Metadata) -> u64 {
 const TEMP_TAG: &str = ".rbx-key-";
 
 /// A name in the same directory, so the rename is a rename and not a copy.
-fn temp_beside(path: &Path) -> PathBuf {
+pub(crate) fn temp_beside(path: &Path) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -245,7 +245,7 @@ fn temp_beside(path: &Path) -> PathBuf {
 /// Removes this file's replacements left behind by a crash between the copy
 /// and the rename: names of exactly `temp_beside`'s shape for this file, last
 /// changed over an hour ago, so a write still in progress elsewhere is safe.
-fn remove_stale_temps(path: &Path) {
+pub(crate) fn remove_stale_temps(path: &Path) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
     let prefix = format!(".{}{TEMP_TAG}", name.to_string_lossy());
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -294,7 +294,7 @@ fn replace_via(path: &Path, temp: &Path, format: Format, key: Option<&str>, meta
 
 /// The creation date is the original file's: a key is not a new file, and
 /// rekordbox's in-place write does not change it.
-fn keep_created(file: &File, meta: &fs::Metadata) {
+pub(crate) fn keep_created(file: &File, meta: &fs::Metadata) {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(created) = meta.created() {
         #[cfg(target_os = "macos")]
@@ -313,7 +313,7 @@ fn keep_created(file: &File, meta: &fs::Metadata) {
 /// write (mode `0666`, say) cannot be given back to them without root, so it
 /// is not replaced. A group the user is not in cannot be kept either; that is
 /// logged, and the file is still replaced, since its owner keeps it.
-fn keep_owner(file: &File, meta: &fs::Metadata) -> Result<()> {
+pub(crate) fn keep_owner(file: &File, meta: &fs::Metadata) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{fchown, MetadataExt};
@@ -337,7 +337,7 @@ fn keep_owner(file: &File, meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-fn sync_parent(path: &Path) {
+pub(crate) fn sync_parent(path: &Path) {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
         if let Ok(dir) = File::open(dir) {
@@ -356,7 +356,7 @@ fn parse_options() -> ParseOptions {
     ParseOptions::new().parsing_mode(ParsingMode::Strict).read_properties(false)
 }
 
-fn read_id3(path: &Path, format: Format) -> Result<Option<Id3v2Tag>> {
+pub(crate) fn read_id3(path: &Path, format: Format) -> Result<Option<Id3v2Tag>> {
     let mut file = BufReader::new(File::open(path)?);
     Ok(match format {
         Format::Mp3 => lofty::mpeg::MpegFile::read_from(&mut file, parse_options())?.id3v2().cloned(),
@@ -375,7 +375,7 @@ fn tkey(tag: &Id3v2Tag) -> Option<(String, TextEncoding)> {
 
 /// The raw `ID3v2` tag of the file, header included: at the start of an MP3,
 /// in the `ID3 ` chunk of an AIFF.
-fn raw_id3(path: &Path, format: Format) -> Result<Option<Vec<u8>>> {
+pub(crate) fn raw_id3(path: &Path, format: Format) -> Result<Option<Vec<u8>>> {
     let mut file = BufReader::new(File::open(path)?);
     match format {
         Format::Mp3 => {
@@ -481,7 +481,7 @@ fn raw_frame_ids(tag: &[u8]) -> Result<Vec<String>> {
 /// earlier one. A tag with two `COMM eng ""` frames, or two `TKEY`s, would
 /// lose one in the rewrite. `TagLib` keeps them all, and rekordbox replaces
 /// only the first `TKEY`; this cannot, so it leaves such a file alone.
-fn lofty_read_everything(raw: &[u8], tag: Option<&Id3v2Tag>) -> Result<()> {
+pub(crate) fn lofty_read_everything(raw: &[u8], tag: Option<&Id3v2Tag>) -> Result<()> {
     use std::collections::HashMap;
     let version = raw.get(3).copied().unwrap_or(4);
     let mut kept: HashMap<&str, usize> = HashMap::new();
@@ -550,7 +550,7 @@ fn write_id3(original: &Path, temp: &Path, format: Format, key: Option<&str>) ->
 }
 
 /// Each frame as something comparable: its id and everything in it.
-fn frame_prints(tag: Option<&Id3v2Tag>) -> Vec<String> {
+pub(crate) fn frame_prints(tag: Option<&Id3v2Tag>) -> Vec<String> {
     let mut prints: Vec<String> = tag
         .into_iter()
         .flatten()
@@ -562,31 +562,31 @@ fn frame_prints(tag: Option<&Id3v2Tag>) -> Vec<String> {
 
 // --- FLAC -----------------------------------------------------------------
 
-const FLAC_STREAMINFO: u8 = 0;
-const FLAC_PADDING: u8 = 1;
-const FLAC_VORBIS_COMMENT: u8 = 4;
-const FLAC_MAX_BLOCK: usize = 0x00FF_FFFF;
+pub(crate) const FLAC_STREAMINFO: u8 = 0;
+pub(crate) const FLAC_PADDING: u8 = 1;
+pub(crate) const FLAC_VORBIS_COMMENT: u8 = 4;
+pub(crate) const FLAC_MAX_BLOCK: usize = 0x00FF_FFFF;
 
-struct FlacBlock {
-    kind: u8,
-    data: Vec<u8>,
+pub(crate) struct FlacBlock {
+    pub(crate) kind: u8,
+    pub(crate) data: Vec<u8>,
 }
 
-struct Flac {
+pub(crate) struct Flac {
     /// Anything before `fLaC`: an `ID3v2` tag some tools put there, kept as it is.
-    prefix: Vec<u8>,
-    blocks: Vec<FlacBlock>,
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) blocks: Vec<FlacBlock>,
     /// Where the audio frames begin.
-    audio_at: u64,
+    pub(crate) audio_at: u64,
 }
 
-struct Comments {
-    vendor: Vec<u8>,
-    fields: Vec<Vec<u8>>,
+pub(crate) struct Comments {
+    pub(crate) vendor: Vec<u8>,
+    pub(crate) fields: Vec<Vec<u8>>,
 }
 
 impl Flac {
-    fn comments(&self) -> Option<Comments> {
+    pub(crate) fn comments(&self) -> Option<Comments> {
         self.blocks.iter().find(|b| b.kind == FLAC_VORBIS_COMMENT).and_then(|b| Comments::parse(&b.data))
     }
 }
@@ -613,7 +613,7 @@ impl Comments {
         (at == data.len()).then_some(Self { vendor, fields })
     }
 
-    fn render(&self) -> Option<Vec<u8>> {
+    pub(crate) fn render(&self) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let n = |len: usize| u32::try_from(len).ok().map(u32::to_le_bytes);
         out.extend_from_slice(&n(self.vendor.len())?);
@@ -626,13 +626,13 @@ impl Comments {
         Some(out)
     }
 
-    fn is_named(field: &[u8], name: &str) -> bool {
+    pub(crate) fn is_named(field: &[u8], name: &str) -> bool {
         field.len() > name.len()
             && field.get(name.len()) == Some(&b'=')
             && field.get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
     }
 
-    fn first_value(&self, name: &str) -> Option<String> {
+    pub(crate) fn first_value(&self, name: &str) -> Option<String> {
         self.fields
             .iter()
             .find(|f| Self::is_named(f, name))
@@ -658,13 +658,13 @@ impl Comments {
     }
 }
 
-fn read_exact_vec<R: Read>(reader: &mut R, n: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_exact_vec<R: Read>(reader: &mut R, n: usize) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     reader.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-fn read_flac<R: Read + Seek>(reader: &mut R) -> Result<Flac> {
+pub(crate) fn read_flac<R: Read + Seek>(reader: &mut R) -> Result<Flac> {
     let bad = |what: &str| KeyTagError::Tag(format!("FLAC: {what}"));
     let mut prefix = Vec::new();
     let mut magic = read_exact_vec(reader, 4)?;
@@ -849,12 +849,12 @@ fn id3_len(path: &Path) -> Result<u64> {
     Ok(10 + size + footer)
 }
 
-fn same_mp3_audio(original: &Path, temp: &Path) -> Result<()> {
+pub(crate) fn same_mp3_audio(original: &Path, temp: &Path) -> Result<()> {
     same_tail(original, id3_len(original)?, temp, id3_len(temp)?)
 }
 
 /// Whether everything from `a_at` in `a` equals everything from `b_at` in `b`.
-fn same_tail(first: &Path, first_at: u64, second: &Path, second_at: u64) -> Result<()> {
+pub(crate) fn same_tail(first: &Path, first_at: u64, second: &Path, second_at: u64) -> Result<()> {
     let mut left = BufReader::with_capacity(1 << 16, File::open(first)?);
     let mut right = BufReader::with_capacity(1 << 16, File::open(second)?);
     left.seek(SeekFrom::Start(first_at))?;
@@ -919,7 +919,7 @@ fn aiff_chunks(path: &Path) -> Result<Vec<([u8; 4], Vec<u8>)>> {
     Ok(chunks)
 }
 
-fn same_aiff_chunks(original: &Path, temp: &Path) -> Result<()> {
+pub(crate) fn same_aiff_chunks(original: &Path, temp: &Path) -> Result<()> {
     if aiff_chunks(original)? != aiff_chunks(temp)? {
         return Err(KeyTagError::Verify("an AIFF chunk other than ID3 changed".into()));
     }

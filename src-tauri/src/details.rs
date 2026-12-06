@@ -675,6 +675,7 @@ pub async fn set_track_field<R: tauri::Runtime>(
     field: String,
     value: String,
     write_key_tag: Option<bool>,
+    write_metadata_tags: Option<bool>,
 ) -> AppResult<crate::dto::EditHistoryDto> {
     let Some(which) = rbl_db::write::TrackField::parse(&field) else {
         return Err(AppError::new(ErrorKind::ReadOnly, format!("{field} cannot be edited here.")));
@@ -708,6 +709,7 @@ pub async fn set_track_field<R: tauri::Runtime>(
                 can_redo: !history.redo.is_empty(),
                 undo_label: history.undo.last().map(|entry| entry.label.to_owned()),
                 redo_label: history.redo.last().map(|entry| entry.label.to_owned()),
+                tag_write: None,
             }
         };
         let _ = tauri::Emitter::emit(&app, "edit-history:changed", dto.clone());
@@ -726,24 +728,48 @@ pub async fn set_track_field<R: tauri::Runtime>(
     // and the history entry keeps each one written with the key its tag
     // held, so Undo and Redo put the file back with the library (#507).
     let key_tag = which == rbl_db::write::TrackField::Key && write_key_tag == Some(true);
-    let library = if key_tag { Some(state.library()?) } else { None };
+    // "Write metadata edits to the audio file's tags" (#1238), off unless the
+    // frontend says it is on. It covers the key too, so a key edit is written
+    // once, by the one path.
+    let tag_files = write_metadata_tags == Some(true);
+    let library = if key_tag || tag_files { Some(state.library()?) } else { None };
     let key = value.trim().to_owned();
-    recorded_edit(app, state, "set_track_field", Touched::Tracks, crate::commands::TRACK_EDIT, move |w| {
+    let report = Arc::new(parking_lot::Mutex::new(None));
+    let reported = Arc::clone(&report);
+    let mut dto = recorded_edit(app, state, "set_track_field", Touched::Tracks, crate::commands::TRACK_EDIT, move |w| {
         let edit = each_track(w, &tracks, |w, track| w.set_field_with_undo(track, which, &value))?;
-        let (Some(library), LibraryEdit::Track(steps)) = (library, &edit) else { return Ok(edit) };
+        let LibraryEdit::Track(steps) = edit else { return Ok(edit) };
+        let Some(library) = library else { return Ok(LibraryEdit::Track(steps)) };
+        let path_of = |track: &str| {
+            let row = library.row_of(track)?;
+            Some(library.folder_path.get(row as usize).to_owned())
+        };
+        if tag_files {
+            // The library is written; now the files, all or nothing. A file
+            // that cannot be written puts the library's rows back too.
+            let targets: Vec<(String, String)> =
+                steps.iter().map(|step| (step.content().to_owned(), path_of(step.content()).unwrap_or_default())).collect();
+            return match crate::tag_write::write_edit(&targets, which, &value) {
+                Ok((files, tag_report)) => {
+                    *reported.lock() = Some(tag_report);
+                    Ok(if files.is_empty() { LibraryEdit::Track(steps) } else { LibraryEdit::TagEdit { tracks: steps, files } })
+                }
+                Err(error) => Err(crate::commands::roll_back(w, &steps, error)),
+            };
+        }
         let files: Vec<_> = steps
             .iter()
             .filter_map(|step| {
                 let track = step.content();
-                let row = library.row_of(track)?;
-                crate::key_tag::write_recorded(track, library.folder_path.get(row as usize), &key)
+                crate::key_tag::write_recorded(track, &path_of(track)?, &key)
             })
             .collect();
         if files.is_empty() {
-            return Ok(edit);
+            return Ok(LibraryEdit::Track(steps));
         }
-        let LibraryEdit::Track(tracks) = edit else { return Ok(edit) };
-        Ok(LibraryEdit::KeyEdit { tracks, files })
+        Ok(LibraryEdit::KeyEdit { tracks: steps, files })
     })
-    .await
+    .await?;
+    dto.tag_write = report.lock().take();
+    Ok(dto)
 }

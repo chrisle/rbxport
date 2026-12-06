@@ -22,6 +22,7 @@ pub mod import;
 pub mod itunes;
 pub mod key;
 pub mod key_tag;
+pub mod tag_fields;
 pub mod locate;
 pub mod my_tag_comment;
 pub mod new_library;
