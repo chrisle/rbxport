@@ -32,10 +32,74 @@ export async function dragTracksToDesktop(ids: readonly string[]): Promise<void>
   await invoke("drag_tracks", { ids: [...ids] });
 }
 
+/** Locations a drop's own `text/uri-list` named, by the `File` they belong to. */
+const uriListPaths = new WeakMap<File, string>();
+
+/**
+ * The local path a `file:` URI names, or null for any other URI. A Windows
+ * drive URI (`file:///C:/Music/a.mp3`) becomes `C:\Music\a.mp3`.
+ */
+function fileUriPath(uri: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "file:" || (url.hostname !== "" && url.hostname !== "localhost")) return null;
+  let path: string;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+  const drive = /^\/([A-Za-z]:)(\/.*)?$/.exec(path);
+  if (drive) path = `${drive[1]}${(drive[2] ?? "\\").replace(/\//g, "\\")}`;
+  return path.length > 1 ? path.replace(/[\\/]+$/, "") : null;
+}
+
+/**
+ * Some drag sources hand the webview `File`s without a path, and no native
+ * drop event follows (WebKitGTK from a source that does not offer the drag
+ * to the host, #576), yet the same drop's `text/uri-list` names each file.
+ * Call this from a capture-phase `drop` listener, while the data is readable,
+ * so `droppedFilePaths` can use it later. Nothing is recorded unless every
+ * dropped file is matched to exactly one `file:` URI of the same name.
+ */
+export function rememberDroppedFileLocations(data: Pick<DataTransfer, "files" | "getData"> | null | undefined): void {
+  if (!data || data.files.length === 0) return;
+  const files = Array.from(data.files);
+  if (files.every((file) => Boolean((file as File & { path?: string }).path))) return;
+  let list: string;
+  try {
+    list = data.getData("text/uri-list");
+  } catch {
+    return;
+  }
+  const nfc = (name: string) => name.normalize("NFC");
+  const unclaimed: string[] = [];
+  for (const line of list.split(/\r?\n/)) {
+    const uri = line.trim();
+    if (uri === "" || uri.startsWith("#")) continue;
+    const path = fileUriPath(uri);
+    if (path === null) return;
+    unclaimed.push(path);
+  }
+  if (unclaimed.length !== files.length) return;
+  const matched: string[] = [];
+  for (const file of files) {
+    const at = unclaimed.findIndex((path) => nfc(path.split(/[\\/]/).pop() ?? "") === nfc(file.name));
+    const [path] = unclaimed.splice(at, 1);
+    if (at < 0 || path === undefined) return;
+    matched.push(path);
+  }
+  files.forEach((file, index) => uriListPaths.set(file, matched[index] as string));
+}
+
 /** Resolve a DOM file drop without intercepting the webview's internal drags. */
 export async function droppedFilePaths(files: File[]): Promise<string[]> {
   if (files.length === 0) throw new Error("No files were dropped.");
-  const paths = files.map((file) => (file as File & { path?: string }).path);
+  const paths = files.map((file) => (file as File & { path?: string }).path || (isTauri ? uriListPaths.get(file) : undefined));
   if (paths.every((path): path is string => Boolean(path))) return paths;
   if (!isTauri) throw new Error("Drop files in the desktop app to import them.");
   const webview2 = (window as { chrome?: { webview?: WebView2Bridge } }).chrome?.webview;

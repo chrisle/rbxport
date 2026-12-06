@@ -30,7 +30,7 @@ import { useReportWindow } from "@/store/useReportWindow";
 import type { TrackSearchField } from "@/lib/search";
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { droppedFilePaths, getBackend, subscribeNativeFileDrops } from "@/ipc/client";
+import { droppedFilePaths, getBackend, rememberDroppedFileLocations, subscribeNativeFileDrops } from "@/ipc/client";
 import type {
   Backend, DeckId, DeckTick, Device, ImportReport, LibraryProblem, LibrarySummary, RowDto, SortColumn, TrackField, TreeNode, ViewSpec,
 } from "@/ipc/types";
@@ -195,6 +195,7 @@ function AppBody() {
     // Native file drags can land anywhere, including outside a drop target.
     // Cancel WebKit's file navigation without stopping playlist/deck handlers.
     const preventFileNavigation = (event: DragEvent) => {
+      if (event.type === "drop") rememberDroppedFileLocations(event.dataTransfer);
       if (event.dataTransfer?.types.includes("Files") || event.dataTransfer?.files.length) {
         event.preventDefault();
       }
