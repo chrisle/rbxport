@@ -23,6 +23,7 @@ import type {
   DeckId, DeviceTrackSource, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
 } from "./types";
 import { TREE_ROOT } from "./types";
+import { createMockPathMappings } from "./mock-path-mappings";
 import { gridSourceKey, applyEditFrom, validateEdit, isDynamicFrom, tempoX100, type EditableBeat } from "@/lib/gridEdit";
 import { toCamelot } from "@/lib/camelot";
 import { wholeBpm } from "@/lib/trackFilter";
@@ -2041,6 +2042,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   const failed = (kind: AppErrorDto["kind"], message: string) =>
     Promise.reject(Object.assign(new Error(message), { kind }));
   const refuse = (message: string) => failed("readOnly", message);
+  const pathMappings = createMockPathMappings();
+  /** Runs a synchronous mock step, turning a throw into a rejection. */
+  const settle = <T,>(step: () => T): Promise<T> => {
+    try { return wait(step()); } catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))); }
+  };
   // An Undo or Redo refused because what it would write changed since, in
   // the real backend's words.
   const historyConflict = (action: "undo" | "redo", label: string, reason: unknown) =>
@@ -2746,6 +2752,16 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         cues: 8 * 1024 ** 2, beatGrids: 16 * 1024 ** 2, phrases: 4 * 1024 ** 2, other: 2 * 1024 ** 2 };
       return wait({ ...backupSizes });
     },
+    getPathMappings: () => wait(pathMappings.getPathMappings()),
+    discoverPathRoots: (parent) => wait(pathMappings.discoverPathRoots(parent)),
+    previewPathMappings: (rules) => wait(pathMappings.previewPathMappings(rules)),
+    savePathMappings: (rules) => settle(() => pathMappings.savePathMappings(rules)),
+    planMappedPathWrite: () => wait(pathMappings.planMappedPathWrite()),
+    writeMappedPaths: (request) => settle(() => {
+      // A read-only library refuses it, as the real command does.
+      if (!(options.writable ?? readFlagFromUrl("writable"))) throw Object.assign(new Error("Editing is locked while rekordbox is running. Quit rekordbox to enable editing."), { kind: "readOnly" });
+      return pathMappings.writeMappedPaths(request);
+    }),
     listBackups: () => wait([...backups.values()].filter(backup => backup.path.startsWith(`${backupDirectory}/rbexport-`) && backup.name.endsWith(".zip")).map(backup => ({ ...backup })).sort((a, b) => b.createdAt - a.createdAt)),
     backUpLibrary: () => wait(saveBackup()),
     backupProgress: () => wait({ ...backupProgress }),

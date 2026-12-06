@@ -615,6 +615,18 @@ export interface Backend {
 
   /** Opens an https address in the person's browser. */
   openUrl(url: string): Promise<void>;
+  /** The explicit cross-platform path mappings kept on this computer (#1057). */
+  getPathMappings(): Promise<PathMappingsState>;
+  /** Unresolved source roots; with `parent`, that root's child folders. */
+  discoverPathRoots(parent?: string): Promise<PathRoot[]>;
+  /** What a draft rule list would do, without saving or writing anything. */
+  previewPathMappings(rules: PathRule[]): Promise<PathMappingPreview>;
+  /** Keeps the rules on this computer and re-resolves the library; rejects an invalid or duplicate rule. */
+  savePathMappings(rules: PathRule[]): Promise<PathMappingsState>;
+  /** What writing the saved rules into the library would change; writes nothing. */
+  planMappedPathWrite(): Promise<MappedPathWritePlan>;
+  /** The only call that writes mapped paths into the library; refused unless `confirm` is true. */
+  writeMappedPaths(request: { confirm: boolean; backup: boolean; expectedTracks: number }): Promise<MappedPathWriteReport>;
   /** The backups this app has taken, newest first. */
   listBackups(): Promise<Backup[]>;
   /** The configured directory, including before the first backup exists. */
@@ -1769,6 +1781,33 @@ export interface BackupProgress {
   totalBytes: number;
   error: string | null;
   path: string | null;
+}
+
+/** One stored source root and the local folder it stands for. */
+export interface PathRule { source: string; target: string }
+/** `narrow` lies inside `broad`; the narrower rule wins for its tracks. */
+export interface PathOverlap { broad: PathRule; narrow: PathRule }
+export interface PathMappingsState { rules: PathRule[]; overlaps: PathOverlap[]; warning: string | null }
+export interface PathRoot { source: string; tracks: number; missing: number; samples: string[] }
+export interface PathTranslation { stored: string; local: string; found: boolean }
+export interface PathRuleCount { tracks: number; found: number; missing: number }
+export interface PathMappingPreview {
+  total: number; mapped: number; mappedFound: number; mappedMissing: number;
+  foundBefore: number; missingBefore: number; foundAfter: number; missingAfter: number;
+  samples: PathTranslation[];
+  /** Parallel to the draft rules array. */
+  perRule: PathRuleCount[];
+  overlaps: PathOverlap[];
+}
+export interface MappedPathChange { id: string; before: string; after: string }
+export interface MappedPathSkipCounts { noFile: number; cloudShared: number; unstorable: number }
+export interface MappedPathWritePlan { tracks: number; samples: MappedPathChange[]; skipped: MappedPathSkipCounts }
+export interface MappedPathWriteReport {
+  written: number;
+  skipped: number;
+  skippedBy: MappedPathSkipCounts & { changed: number };
+  /** The backup taken first; null when none was requested. */
+  backup: string | null;
 }
 
 export interface Backup {

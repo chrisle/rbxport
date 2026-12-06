@@ -15,6 +15,7 @@ import type {
   DatabaseDrive, EditHistoryState, ItunesLibrary, LibraryProblem, LibrarySummary, LinkPeerSeen, Meters,
   LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateReport, RowDto, ScriptRequest, Tick,
   TreeNode, ViewHandle,
+  MappedPathWritePlan, MappedPathWriteReport, PathMappingPreview, PathMappingsState, PathRoot, PathRule,
   SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist,
 } from "./types";
 import { tauriInvoke } from "./invoke";
@@ -454,6 +455,13 @@ async function realBackend(): Promise<Backend> {
     onImportProgress: (listener) => subscribe<ExportProgress>("import:progress", listener),
     exportProgress: () => invoke<ExportProgress[]>("export_progress"),
     cancelExport: (path) => invoke<void>("cancel_export", { path }),
+    getPathMappings: () => invoke<PathMappingsState>("get_path_mappings"),
+    discoverPathRoots: (parent) => invoke<PathRoot[]>("discover_path_roots", { parent: parent ?? null }),
+    previewPathMappings: (rules: PathRule[]) => invoke<PathMappingPreview>("preview_path_mappings", { rules }),
+    savePathMappings: (rules: PathRule[]) => invoke<PathMappingsState>("save_path_mappings", { rules }),
+    planMappedPathWrite: () => invoke<MappedPathWritePlan>("plan_mapped_path_write"),
+    writeMappedPaths: ({ confirm, backup, expectedTracks }) =>
+      invoke<MappedPathWriteReport>("write_mapped_paths", { confirm, backup, expectedTracks }),
     listBackups: () => invoke<Backup[]>("list_backups"),
     backupDirectory: () => invoke<string>("backup_directory"),
     openBackupDirectory: () => invoke<void>("open_backup_directory"),
