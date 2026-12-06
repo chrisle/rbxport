@@ -48,6 +48,8 @@ it.each([0, 1, 2])("reports %i analysis failures without saying reused audio was
     disconnect() {}
   });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const originalPrefs = loadPreferences();
+  savePreferences({ ...originalPrefs, advanced: { ...originalPrefs.advanced, deviceImportMissing: "copy" } });
   mocks.importPlaylist.mockResolvedValueOnce({
     id: "imported", name: "Test Set", renamed: false, tracks: 3, missing: 3, copied: 0,
     analysed: 3 - analysisFailed, analysisFailed, cancelled: false,
@@ -65,6 +67,7 @@ it.each([0, 1, 2])("reports %i analysis failures without saying reused audio was
   } finally {
     act(() => root.unmount());
     host.remove();
+    savePreferences(originalPrefs);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   }

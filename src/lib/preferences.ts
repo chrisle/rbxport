@@ -473,7 +473,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     protectLibrary: true,
     doubleClickToEdit: false,
     duplicateTracks: "ask",
-    deviceImportMissing: "copy",
+    deviceImportMissing: "ask",
     folderDropClash: "copy",
     syncType: "beat",
     syncDoubleHalf: true,

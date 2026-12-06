@@ -219,10 +219,11 @@ describe("sanitisePreferences", () => {
 
 
 
-  it("copies a device playlist's missing tracks by default and keeps each other choice (#198)", () => {
-    expect(DEFAULT_PREFERENCES.advanced.deviceImportMissing).toBe("copy");
-    expect(sanitisePreferences({ advanced: {} }).advanced.deviceImportMissing).toBe("copy");
-    expect(sanitisePreferences({ advanced: { deviceImportMissing: "skip" } }).advanced.deviceImportMissing).toBe("copy");
+  it("asks before copying a device playlist's missing tracks by default and keeps each stored choice (#568)", () => {
+    expect(DEFAULT_PREFERENCES.advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: {} }).advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: { deviceImportMissing: "skip" } }).advanced.deviceImportMissing).toBe("ask");
+    expect(sanitisePreferences({ advanced: { deviceImportMissing: "copy" } }).advanced.deviceImportMissing).toBe("copy");
     for (const choice of ["copy", "ask", "matched", "cancel"] as const) {
       expect(sanitisePreferences({ advanced: { deviceImportMissing: choice } }).advanced.deviceImportMissing).toBe(choice);
     }
