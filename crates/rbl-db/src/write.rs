@@ -88,6 +88,7 @@
 //! recoverable by undo. See [`Unsupported`].
 
 pub mod auto_gain;
+pub mod mapped_paths;
 
 use std::path::{Path, PathBuf};
 
