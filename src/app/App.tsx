@@ -146,6 +146,7 @@ const SyncManager = lazy(() => import("@/views/sync/SyncManager").then(m => ({ d
 const SmartPlaylistEditor = lazy(() => import("@/views/tree/SmartPlaylistEditor").then(m => ({ default: m.SmartPlaylistEditor })));
 const prepareMissingFiles = () => import("@/views/library/MissingFileManager").then(m => ({ default: m.MissingFileManager }));
 const MissingFileManager = lazy(prepareMissingFiles);
+const DuplicatedFileManager = lazy(() => import("@/views/library/DuplicatedFileManager").then(m => ({ default: m.DuplicatedFileManager })));
 
 const SHOW_MAIN_SUPPORT = true;
 
@@ -262,6 +263,8 @@ function AppBody() {
   // configured on a drive that is not connected.
   const [missingLibrary, setMissingLibrary] = useState<LibraryQuestion | null>(null);
   /** File › Display All Missing Files: the Missing File Manager is open. */
+  /** File › Display All Duplicated Files: the Duplicated File Manager is open. */
+  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const { open: missingFilesOpen, show: showMissingFiles, close: closeMissingFiles, ready: missingFilesReady } = useMissingFilesManager(prepareMissingFiles);
   const [summary, setSummary] = useState<LibrarySummary | null>(null);
   // Do not write the empty bootstrap selection over the session while the
@@ -2714,6 +2717,10 @@ function AppBody() {
       void showMissingFiles().catch(() => {});
       return;
     }
+    if (outcome.action === "duplicates") {
+      setDuplicatesOpen(true);
+      return;
+    }
     openPreferences("view");
   }, [
     readOnly, advancedPrefs.protectLibrary, importFromMenu, importFolderFromMenu, importXmlFromMenu, exportXmlFromMenu, refuse,
@@ -3958,6 +3965,14 @@ function AppBody() {
           onFailed={refuse}
           onClose={closeMissingFiles}
           onReady={missingFilesReady}
+        /></Suspense>
+      ) : null}
+      {duplicatesOpen ? (
+        <Suspense fallback={null}><DuplicatedFileManager
+          readOnly={readOnly}
+          onWrote={(said) => { void afterWrite(said); }}
+          onFailed={refuse}
+          onClose={() => setDuplicatesOpen(false)}
         /></Suspense>
       ) : null}
       {analysisSelection !== null ? (

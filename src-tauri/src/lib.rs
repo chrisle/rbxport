@@ -691,6 +691,7 @@ pub fn run() {
             relocate::remove_missing_tracks,
             commands::unanalysed_tracks,
             commands::find_duplicates,
+            commands::merge_duplicates,
             commands::import_files,
             commands::import_folder_playlist,
             commands::relocate_track,

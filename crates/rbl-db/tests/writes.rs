@@ -5928,6 +5928,44 @@ fn undo_of_a_track_removal_refuses_a_playlist_changed_since() {
     assert_eq!(f.track_numbers(&list), [1, 2, 3]);
 }
 
+/// #864: Merge in the Duplicated File Manager removes tracks and their
+/// playlist entries through an edit that Undo and Redo replay exactly, and
+/// that refuses once a playlist has changed since.
+#[test]
+fn track_deletion_undoes_and_redoes_with_playlist_order() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2), track_id(3)]).unwrap();
+    let live = |f: &Fixture, id: &str| -> i64 { f.one("SELECT COUNT(*) FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0", &[&id]) };
+    let before = members_of(&f, &list);
+    let entries = |f: &Fixture| -> i64 { f.one("SELECT COUNT(*) FROM djmdSongPlaylist WHERE rb_local_deleted = 0", &[]) };
+    let all_entries = entries(&f);
+
+    let (_, removal) = f.writer.delete_tracks_with_undo(&[track_id(1), track_id(2), track_id(1), "not-a-track".to_owned()]).unwrap();
+    assert_eq!(removal.tracks(), [track_id(1), track_id(2)]);
+    assert!(removal.memberships() >= 2, "the playlist entries go with the tracks");
+    assert_eq!(entries(&f), all_entries - i64::try_from(removal.memberships()).unwrap());
+    assert_eq!(live(&f, &track_id(1)), 0);
+    assert_eq!(live(&f, &track_id(0)), 1);
+    assert_eq!(f.track_numbers(&list), [1, 2], "the gaps close");
+
+    f.writer.undo_track_deletion(&removal).unwrap();
+    assert_eq!(live(&f, &track_id(1)), 1);
+    assert_eq!(live(&f, &track_id(2)), 1);
+    assert_eq!(members_of(&f, &list), before, "same rows, same order");
+    assert_eq!(entries(&f), all_entries);
+
+    f.writer.redo_track_deletion(&removal).unwrap();
+    assert_eq!(live(&f, &track_id(2)), 0);
+    assert_eq!(f.track_numbers(&list), [1, 2]);
+
+    f.writer.add_tracks(&list, &[track_id(4)]).unwrap();
+    let numbers = f.track_numbers(&list);
+    assert!(matches!(f.writer.undo_track_deletion(&removal), Err(DbError::Conflict(_))));
+    assert_eq!(f.track_numbers(&list), numbers, "nothing written");
+    assert_eq!(live(&f, &track_id(1)), 0, "nothing written");
+}
+
 /// A playlist's live membership rows as (row id, track id, `TrackNo`), in order.
 fn members_of(f: &Fixture, playlist: &str) -> Vec<(String, String, i64)> {
     let mut stmt = f.conn().prepare(

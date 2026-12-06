@@ -433,6 +433,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   mockLogLine("debug", "rbxport_lib::logging", "logging to the browser preview");
   const playlistFixture = options.playlistFixture ?? readPlaylistFixtureFromUrl();
   const all = makeRows(trackCount);
+  /** Copies a Merge took out of the collection. */
+  const mergedAway = new Set<string>();
   // A disposable browser fixture for external file drops. It is opt-in and
   // survives a page reload so the collection view can verify the import.
   const dropFixture = readFlagFromUrl("dropFixture");
@@ -1329,6 +1331,28 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // (#508); a removal of nothing records nothing.
     removeFromTagList: (tracks) => recordTagListRemoval("Remove from Tag List", (t) => !tracks.includes(t)),
     clearTagList: () => recordTagListRemoval("Clear Tag List", () => false),
+    // The mock's collection is fixed, so a merge takes the copies out of the
+    // playlists and out of the duplicate list; undo puts both back.
+    mergeDuplicates: (representative, others) => {
+      if (others.length === 0 || others.includes(representative)) {
+        return Promise.reject(new Error("Choose a representative and at least one other copy."));
+      }
+      const before = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
+      for (const [playlist, members] of membership) {
+        membership.set(playlist, members.filter((t) => !others.includes(t)));
+      }
+      const after = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
+      for (const id of others) mergedAway.add(id);
+      const put = (state: Map<string, string[]>, away: boolean) => {
+        for (const [playlist, members] of state) membership.set(playlist, [...members]);
+        for (const id of others) { if (away) mergedAway.add(id); else mergedAway.delete(id); }
+      };
+      return recordEdit({
+        label: "Merge Duplicate Files",
+        undo: () => put(before, false),
+        redo: () => put(after, true),
+      });
+    },
     removeTracksFromPlaylist: (playlist, tracks) => {
       const before = [...membersOf(playlist)];
       const current = membersOf(playlist).filter((t) => !tracks.includes(t));
@@ -3622,6 +3646,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     findDuplicates: (limit) => {
       const groups = new Map<string, RowDto[]>();
       for (const row of all) {
+        if (mergedAway.has(row.id)) continue;
         const key = `${row.title.toLowerCase()}\u0000${row.artist.toLowerCase()}`;
         groups.set(key, [...(groups.get(key) ?? []), row]);
       }

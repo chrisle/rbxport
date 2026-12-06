@@ -2089,6 +2089,12 @@ export interface Edits {
   removeFromHistory(history: string, tracks: string[]): Promise<number>;
   /** Remove from Collection: the tracks leave the library and every playlist. The files stay. */
   removeFromCollection(tracks: string[]): Promise<number>;
+  /**
+   * Merge in the Duplicated File Manager: `representative` stays, `others`
+   * leave the collection and every playlist as one step of Edit › Undo. The
+   * music files stay on disk.
+   */
+  mergeDuplicates(representative: string, others: string[]): Promise<EditHistoryState>;
   /** A new order, or Renumber Track Order: one step of Edit › Undo (#499). */
   reorderPlaylist(playlist: string, tracks: string[]): Promise<number>;
   /**
