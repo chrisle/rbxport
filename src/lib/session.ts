@@ -16,6 +16,7 @@
  * between runs, a stored width can come from a wider screen, and a hand-edited
  * value can be anything at all; none of those may produce a broken window.
  */
+import { DEFAULT_PALETTE, sanitisePalette, type PaletteState } from "@/lib/palette";
 import { asLayout, type PlayerLayout } from "./layout";
 import { DETAIL_BARS, JUMP_SIZE_ID, JUMP_SIZES, ZOOM_STEPS } from "./player";
 import type { RowDto, SortColumn, TreeNode } from "@/ipc/types";
@@ -47,6 +48,9 @@ export interface Session {
   /** The My Tag window, which shares the information window's place. */
   myTagOpen: boolean;
   subOpen: boolean;
+  /** The Playlist Palette: whether it shows, its bank, and what each bank's slots hold. */
+  paletteOpen: boolean;
+  palette: PaletteState;
   /** Where the sub-browser sits: beside the main browser, or below it (rekordbox's Horizontal Sub Browser). */
   subLayout: SubLayout;
   /** Whether the track filter bar was showing. Its picks are not kept: a
@@ -133,6 +137,8 @@ export const DEFAULT_SESSION: Session = {
   infoOpen: false,
   myTagOpen: false,
   subOpen: false,
+  paletteOpen: false,
+  palette: DEFAULT_PALETTE,
   subLayout: "side",
   filterOpen: false,
   tree: [],
@@ -238,6 +244,8 @@ export function sanitiseSession(value: unknown): Session {
     // One of the two at most: they share a place.
     myTagOpen: raw.myTagOpen === true && raw.infoOpen !== true,
     subOpen: raw.subOpen === true,
+    paletteOpen: raw.paletteOpen === true,
+    palette: sanitisePalette(raw.palette),
     subLayout: raw.subLayout === "below" ? "below" : "side",
     filterOpen: raw.filterOpen === true,
     tree: records<TreeNode>(raw.tree, SEEDED_NODES),

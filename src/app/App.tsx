@@ -61,6 +61,7 @@ import { deviceId, devicePath, renamedDevice } from "@/lib/devices";
 import { DEVICE_ASKS, deviceNodeId, deviceParentFor, devicePlaylistsOf, isDeviceLibraryKind, parseDeviceNodeId } from "@/lib/deviceLibrary";
 import { useDeviceLibraries } from "@/store/useDeviceLibraries";
 import { refusal, resolveMenu } from "@/lib/menu";
+import { assignSlot, clearSlot, setBank, toggleSlotList } from "@/lib/palette";
 import { nextSort, specForNode, type SortState } from "@/lib/viewSpec";
 import {
   DEFAULT_SUB_HEIGHT, DEFAULT_SUB_TREE_WIDTH, DEFAULT_SUB_WIDTH, loadSession, saveSession, SEEDED_NODES, SEEDED_ROWS,
@@ -79,6 +80,7 @@ import { asLayout, deckCount, hidesSecondDeck, isFullDeck, type PlayerLayout } f
 import { errorMessage } from "@/lib/errorMessage";
 import { FIELD_LABEL } from "@/views/info/fieldLabel";
 import { SubBrowser } from "@/views/subbrowser/SubBrowser";
+import { PlaylistPalette } from "@/views/palette/PlaylistPalette";
 import { RightRail } from "@/views/browser/RightRail";
 import { InfoSlot } from "@/views/info/InfoSlot";
 import { MyTagPanel } from "@/views/browser/MyTagPanel";
@@ -253,6 +255,15 @@ function AppBody() {
   const [subLayout, setSubLayout] = useState(restored.subLayout);
   const [subHeight, setSubHeight] = useState(restored.subHeight);
   const subBelow = subLayout === "below";
+  // The Playlist Palette: its slots hold playlist ids only, kept in the session.
+  const [paletteOpen, setPaletteOpen] = useState(restored.paletteOpen);
+  const [palette, setPalette] = useState(restored.palette);
+  const paletteRow = subOpen && subBelow ? 3 : 2;
+  const spanRows = paletteOpen || (subOpen && subBelow);
+  const assignPalette = useCallback((slot: number, id: string) => setPalette((p) => assignSlot(p, p.bank, slot, id)), []);
+  const clearPalette = useCallback((slot: number) => setPalette((p) => clearSlot(p, p.bank, slot)), []);
+  const togglePaletteList = useCallback((slot: number) => setPalette((p) => toggleSlotList(p, p.bank, slot)), []);
+  const switchPaletteBank = useCallback((bank: number) => setPalette((p) => setBank(p, bank)), []);
   // Choosing the below-main orientation also shows the sub-browser, as a
   // toggle for a panel that is not there would otherwise do nothing visible.
   const toggleSubBelow = useCallback(() => {
@@ -3466,6 +3477,8 @@ function AppBody() {
       count: screen.count,
       layout,
       subLayout,
+      paletteOpen,
+      palette,
       subWidth,
       subTreeWidth,
       subHeight,
@@ -3476,7 +3489,7 @@ function AppBody() {
       jumpSize,
       dualControl: dual,
     });
-  }, [sessionReady, treeWidth, selectedNode, treeExpansion, sortState, subSummarySort, infoOpen, myTagOpen, subOpen, filterOpen, tree, screen, layout, subLayout, subWidth, subTreeWidth, subHeight, infoWidth, trafficLight, savedArtworkMode, waveformZoom, jumpSize, dual]);
+  }, [sessionReady, treeWidth, selectedNode, treeExpansion, sortState, subSummarySort, infoOpen, myTagOpen, subOpen, filterOpen, tree, screen, layout, subLayout, paletteOpen, palette, subWidth, subTreeWidth, subHeight, infoWidth, trafficLight, savedArtworkMode, waveformZoom, jumpSize, dual]);
 
   // The last screen, handed to the table until the backend answers. Dropped as
   // soon as the library is up, so a stale row cannot outlive its replacement —
@@ -3734,6 +3747,7 @@ function AppBody() {
         data-mytag={myTagOpen ? "" : undefined}
         data-sub={subOpen ? "" : undefined}
         data-sub-below={subOpen && subBelow ? "" : undefined}
+        data-palette={paletteOpen ? "" : undefined}
       >
         <TreeView
           nodes={treeNodes}
@@ -3905,8 +3919,21 @@ function AppBody() {
             onArtworkMode={setSubArtworkMode}
           />
         ) : null}
+        {paletteOpen ? (
+          <PlaylistPalette
+            nodes={treeNodes}
+            libraryGeneration={libraryGeneration}
+            state={palette}
+            list={subList}
+            row={paletteRow}
+            onAssign={assignPalette}
+            onClear={clearPalette}
+            onToggleList={togglePaletteList}
+            onBank={switchPaletteBank}
+          />
+        ) : null}
         {infoOpen ? (
-          <InfoSlot className={subOpen && subBelow ? styles.belowSpan : undefined} width={infoShown} bounds={infoBoundsNow} onWidthChange={setInfoWidth}>
+          <InfoSlot className={spanRows ? styles.belowSpan : undefined} width={infoShown} bounds={infoBoundsNow} onWidthChange={setInfoWidth}>
           <Suspense fallback={null}><InfoPanel
             // The browser's selection, as rekordbox's Information Window
             // follows it; the deck's track only when nothing is selected —
@@ -3928,7 +3955,7 @@ function AppBody() {
         ) : null}
         {myTagOpen ? (
           <MyTagPanel
-            className={subOpen && subBelow ? styles.belowSpan : undefined}
+            className={spanRows ? styles.belowSpan : undefined}
             selection={infoSelection}
             readOnly={readOnly}
             libraryReady={sessionReady}
@@ -3946,7 +3973,10 @@ function AppBody() {
           onToggleSub={() => setSubOpen((open) => !open)}
           subBelow={subBelow}
           onToggleSubBelow={toggleSubBelow}
+          paletteOpen={paletteOpen}
+          onTogglePalette={() => setPaletteOpen((open) => !open)}
         />
+
       </div>
       <Suspense fallback={null}>
       {updater.open ? (

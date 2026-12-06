@@ -1,0 +1,80 @@
+/* Geometry and colour come from design/tokens; the height is set inline. */
+
+/* Under the main browser, across its tree, gutter and list columns. */
+.palette {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-column: 1 / 4;
+  min-width: 0;
+  min-height: 0;
+  background: var(--c-black);
+  font-family: var(--f-ui);
+  font-size: var(--f-size-ui);
+  color: var(--c-info-form-text);
+}
+.palette[data-row="2"] { grid-row: 2; }
+.palette[data-row="3"] { grid-row: 3; }
+
+.banks {
+  display: flex;
+  gap: var(--s-info-inset);
+  padding: var(--s-info-inset);
+  background: var(--c-panel);
+}
+.bank {
+  border: 0;
+  padding: 0 var(--s-info-inset);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.bank[aria-pressed="true"] { background: var(--c-raised); color: var(--c-icon-on); }
+
+.slots {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--s-tree-gutter-w);
+  min-height: 0;
+}
+.slot {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  background: var(--c-panel);
+}
+.slot[data-over] { outline: 1px solid var(--c-icon-on); outline-offset: -1px; }
+.head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-info-inset);
+  min-width: 0;
+  padding: var(--s-info-inset);
+  background: var(--c-raised);
+}
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.empty { opacity: 0.6; }
+.pick {
+  max-width: 40%;
+  font: inherit;
+  color: inherit;
+  background: var(--c-black);
+  border: 0;
+}
+.action {
+  border: 0;
+  padding: 0 var(--s-info-inset);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.action:disabled { opacity: 0.4; cursor: default; }
+.list { min-width: 0; min-height: 0; display: grid; }

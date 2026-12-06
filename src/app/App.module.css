@@ -184,7 +184,13 @@
     var(--s-mytag-w);
 }
 .belowSpan,
-.body[data-sub-below] > .rightRail { grid-row: 1 / -1; }
+.body[data-sub-below] > .rightRail,
+.body[data-palette] > .rightRail { grid-row: 1 / -1; }
+
+/* The Playlist Palette takes a line of its own under the browser (and under
+   the Horizontal Sub-Browser, when that is showing). */
+.body[data-palette] { grid-template-rows: minmax(0, 1fr) auto; }
+.body[data-palette][data-sub-below] { grid-template-rows: minmax(0, 1fr) auto auto; }
 
 /* With a panel open the browser gives up width to it. The sub-browser sizes
    itself — it clamps its own width to this row the way the tree splitter
