@@ -1,7 +1,7 @@
 /**
  * The icon column at the right edge of the browser.
  *
- * Three outlined boxes: My Tag, Information and Sub-Browser. rekordbox
+ * Outlined boxes: My Tag, Information, Sub-Browser and, beside it, the Horizontal Sub-Browser orientation. rekordbox
  * draws five — Related Tracks and Track Suggestion between My Tag and
  * Information — and those two are left out of this column by request,
  * recorded in TODO.md under "Deliberate divergences": Related Tracks is
@@ -11,7 +11,7 @@
  * Winrig chris-win11 2026-10-17]. The boxes are vertically centered as a
  * group. The wording is german.lang's.
  */
-import { InfoIcon, MyTagIcon, SubBrowseIcon } from "@/components/icons";
+import { InfoIcon, MyTagIcon, SubBrowseBelowIcon, SubBrowseIcon } from "@/components/icons";
 import styles from "./RightRail.module.css";
 import { useTooltip } from "@/store/usePreferences";
 
@@ -24,10 +24,13 @@ export interface RightRailProps {
   onToggleInfo: () => void;
   subOpen: boolean;
   onToggleSub: () => void;
+  /** Whether the sub-browser sits below the main browser (Horizontal Sub-Browser). */
+  subBelow?: boolean;
+  onToggleSubBelow?: () => void;
 }
 
 export function RightRail({
-  className, myTagOpen, onToggleMyTag, infoOpen, onToggleInfo, subOpen, onToggleSub,
+  className, myTagOpen, onToggleMyTag, infoOpen, onToggleInfo, subOpen, onToggleSub, subBelow = false, onToggleSubBelow,
 }: RightRailProps) {
   const tip = useTooltip();
   return (
@@ -63,6 +66,18 @@ export function RightRail({
         >
           <SubBrowseIcon className={styles.icon} />
         </button>
+        {onToggleSubBelow ? (
+          <button
+            type="button"
+            className={styles.button}
+            title={tip("Display the sub-browser below the main browser.")}
+            aria-label="Horizontal Sub-Browser"
+            aria-pressed={subOpen && subBelow}
+            onClick={onToggleSubBelow}
+          >
+            <SubBrowseBelowIcon className={styles.icon} />
+          </button>
+        ) : null}
       </div>
     </div>
   );

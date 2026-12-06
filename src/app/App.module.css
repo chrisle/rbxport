@@ -166,6 +166,26 @@
 .transportSlot > * { height: 100%; }
 .playerGutter { height: var(--s-player-gutter-h); background: var(--c-black); }
 
+/* The Horizontal Sub-Browser: the browser row gains a second line for it, under
+   the tree and list, and the panels at the right edge span both lines. The
+   panel's own column is gone, so these rules follow the data-sub ones. */
+.body[data-sub][data-sub-below] {
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr;
+}
+.body[data-sub][data-sub-below][data-info] {
+  grid-template-columns:
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
+    var(--info-w, min(var(--s-info-w), 33%));
+}
+.body[data-sub][data-sub-below][data-mytag] {
+  grid-template-columns:
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
+    var(--s-mytag-w);
+}
+.belowSpan,
+.body[data-sub-below] > .rightRail { grid-row: 1 / -1; }
+
 /* With a panel open the browser gives up width to it. The sub-browser sizes
    itself — it clamps its own width to this row the way the tree splitter
    does, so its column is `auto` — and the information panel takes the width

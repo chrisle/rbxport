@@ -44,3 +44,20 @@
   inset: 0 -3px;
 }
 .splitter:hover { background: var(--c-raised); }
+
+/* The Horizontal Sub-Browser: under the main browser, across the tree, gutter
+   and list columns, with its splitter on its top edge. Its height is set
+   inline, clamped to the row. */
+.sub[data-layout="below"] {
+  grid-row: 2;
+  grid-column: 1 / 4;
+}
+.sub[data-layout="below"] > .edge {
+  top: -3px;
+  bottom: auto;
+  left: 0;
+  right: 0;
+  width: auto;
+  height: 6px;
+  cursor: row-resize;
+}

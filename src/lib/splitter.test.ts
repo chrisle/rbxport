@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { clampWidth, fit, infoBounds, subBounds, subTreeBounds, TREE_BOUNDS, type SplitterBounds } from "./splitter";
+import { clampWidth, fit, infoBounds, subBounds,
+  subHeightBounds, subTreeBounds, TREE_BOUNDS, type SplitterBounds } from "./splitter";
 
 const wide: SplitterBounds = { ...TREE_BOUNDS, available: 1800 };
 
@@ -105,5 +106,18 @@ describe("infoBounds", () => {
     expect(clampWidth(500, infoBounds(700, 305, true))).toBe(1);
     expect(clampWidth(0, infoBounds(1800, 305, false))).toBe(1);
     expect(clampWidth(160, infoBounds(1800, 305, false))).toBe(160);
+  });
+});
+
+describe("subHeightBounds", () => {
+  it("keeps the main browser its floor above the below-main sub-browser", () => {
+    const bounds = subHeightBounds(900);
+    expect(clampWidth(320, bounds)).toBe(320);
+    expect(900 - clampWidth(99999, bounds)).toBeGreaterThanOrEqual(bounds.minOther);
+    expect(clampWidth(10, bounds)).toBe(bounds.min);
+  });
+
+  it("gives the sub-browser its floor in a row too short for both", () => {
+    expect(clampWidth(320, subHeightBounds(300))).toBe(160);
   });
 });

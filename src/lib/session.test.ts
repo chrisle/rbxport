@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_SESSION,
+  DEFAULT_SUB_HEIGHT,
   DEFAULT_SUB_TREE_WIDTH,
   DEFAULT_SUB_WIDTH,
   DEFAULT_TREE_WIDTH,
@@ -23,6 +24,8 @@ describe("sanitiseSession", () => {
       infoOpen: true,
       myTagOpen: false,
       subOpen: false,
+      subLayout: "below",
+      subHeight: 410,
       filterOpen: true,
       tree: [{ id: "pl-7", name: "Set", kind: "playlist", depth: 1 }],
       rows: [{ id: "100", title: "One" }],
@@ -53,6 +56,16 @@ describe("sanitiseSession", () => {
     const session = sanitiseSession({ treeWidth: 300, subWidth: "wide" });
     expect(session.subWidth).toBe(DEFAULT_SUB_WIDTH);
     expect(session.subTreeWidth).toBe(DEFAULT_SUB_TREE_WIDTH);
+  });
+
+  it("keeps the sub-browser beside the main browser unless below was chosen", () => {
+    expect(DEFAULT_SESSION.subLayout).toBe("side");
+    expect(sanitiseSession({}).subLayout).toBe("side");
+    expect(sanitiseSession({ subLayout: "sideways" }).subLayout).toBe("side");
+    expect(sanitiseSession({ subLayout: "below" }).subLayout).toBe("below");
+    expect(sanitiseSession({}).subHeight).toBe(DEFAULT_SUB_HEIGHT);
+    expect(sanitiseSession({ subHeight: -1 }).subHeight).toBe(DEFAULT_SUB_HEIGHT);
+    expect(sanitiseSession({ subHeight: 400.2 }).subHeight).toBe(400);
   });
 
   it("leaves the information panel at its default unless a usable width was stored", () => {
