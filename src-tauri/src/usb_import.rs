@@ -433,7 +433,7 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
     let manifest = rbl_export::Manifest::load(root).filter(|m| m.db_id == 0 || m.db_id == db_id);
     let rating_tracks = if let Some(manifest) = manifest.as_ref().filter(|_| !history_only) {
         state.read_db(|db| {
-            Ok(match_manifest_sources(db.connection(), db.drive_mapping().as_ref(), &manifest.tracks, &mut tracks))
+            Ok(match_manifest_sources(db.connection(), &db.track_paths(), &manifest.tracks, &mut tracks))
         }).map_err(write_error)?
     } else {
         HashMap::new()
@@ -784,18 +784,14 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         }
         let recordings = store.as_ref().map(|_| history::Recordings::from_catalogs(&catalogs, manifest.as_ref(), db_id));
         let history_tracks = state.read_db(|db| {
-            let mapping = db.drive_mapping();
+            let paths = db.track_paths();
             let mut query = db.connection().prepare("SELECT FolderPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0")?;
             history::match_tracks(&catalogs, &histories, manifest.as_ref(), db_id, |id, source| {
                 let row = query.query_row([id.to_string()], |r| r.get::<_, Option<String>>(0)).optional()?;
                 Ok::<_, rbl_db::DbError>(match source {
                     None => row.is_some(),
                     Some(source) => row.flatten().is_some_and(|path| {
-                        let resolved = mapping.as_ref().map_or(
-                            std::borrow::Cow::Borrowed(path.as_str()),
-                            |map| map.apply(&path),
-                        );
-                        history::matches_manifest_source(&resolved, source)
+                        history::matches_manifest_source(&paths.stored_to_local(&path), source)
                     }),
                 })
             })
@@ -1076,7 +1072,7 @@ fn retain_live(state: &AppState, tracks: &mut HashMap<u32, (String, String)>) ->
 /// A large manifest reuses its lookup instead of preparing SQL per track.
 fn match_manifest_sources(
     connection: &rusqlite::Connection,
-    drive: Option<&rbl_db::DriveMapping>,
+    paths: &rbl_db::TrackPaths,
     manifest_tracks: &[rbl_export::ManifestTrack],
     tracks: &mut HashMap<u32, (String, String)>,
 ) -> HashMap<u32, String> {
@@ -1090,7 +1086,7 @@ fn match_manifest_sources(
         let id = track.library_id.to_string();
         let stored = lookup.query_row([&id], |row| row.get::<_, String>(0)).ok();
         // The manifest records the path as the index resolved it.
-        let matched = stored.is_some_and(|path| drive.map_or(std::borrow::Cow::Borrowed(path.as_str()), |mapping| mapping.apply(&path)) == track.source);
+        let matched = stored.is_some_and(|path| paths.stored_to_local(&path) == track.source);
         if matched {
             rating_tracks.insert(track.export_id, id.clone());
             let analysis = if track.anlz_dir.is_empty() { String::new() } else { format!("{}/ANLZ0000.DAT", track.anlz_dir) };
@@ -1162,17 +1158,17 @@ mod tests {
         })).unwrap();
         let manifest = [track(10, 1, "/new/a.wav"), track(20, 2, "/new/b.wav"),
             track(30, 3, "/new/c.wav"), track(40, 4, "/new/d.wav"), track(50, 5, "/new/e.wav")];
-        let drive = rbl_db::DriveMapping::new("/old/", "/new/").unwrap();
+        let drive = rbl_db::TrackPaths::new(rbl_db::DriveMapping::new("/old/", "/new/"), None, None);
         let device_match = ("6".to_owned(), "device.DAT".to_owned());
         let mut tracks = HashMap::from([(20, device_match.clone())]);
-        let ratings = match_manifest_sources(&db, Some(&drive), &manifest, &mut tracks);
+        let ratings = match_manifest_sources(&db, &drive, &manifest, &mut tracks);
         assert_eq!(ratings, HashMap::from([(10, "1".to_owned()), (20, "2".to_owned())]));
         assert_eq!(tracks, HashMap::from([(10, ("1".to_owned(), "PIONEER/ANLZ/ANLZ0000.DAT".to_owned())), (20, device_match)]));
 
         // An unavailable manifest lookup must not discard OneLibrary matches.
         let missing_table = rusqlite::Connection::open_in_memory().unwrap();
         let before = tracks.clone();
-        let ratings = match_manifest_sources(&missing_table, Some(&drive), &manifest, &mut tracks);
+        let ratings = match_manifest_sources(&missing_table, &drive, &manifest, &mut tracks);
         assert!(ratings.is_empty());
         assert_eq!(tracks, before);
     }

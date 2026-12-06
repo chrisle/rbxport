@@ -25,6 +25,7 @@ pub mod key_tag;
 pub mod locate;
 pub mod my_tag_comment;
 pub mod new_library;
+pub mod path_map;
 pub mod write;
 pub mod xml;
 mod schema;
@@ -67,6 +68,7 @@ pub fn test_mode() -> bool {
 use serde::{Deserialize, Serialize};
 
 pub use schema::{SchemaProbe, SchemaSupport};
+pub use path_map::{PathRule, PathRules};
 pub use track_path::{StoredPath, TrackPaths};
 
 /// rekordbox's stock names for the eight track colours, `djmdColor` ids 1
@@ -709,6 +711,7 @@ impl Library {
     /// machine, read once.
     pub fn track_paths(&self) -> TrackPaths {
         TrackPaths::new(self.drive_mapping(), self.dropbox_folder(), self.own_device_id())
+            .with_rules(path_map::active())
     }
 
     /// This machine's Dropbox folder as rekordbox uses it
@@ -738,6 +741,16 @@ impl Library {
             .optional()?)
     }
 
+    /// The path columns of every live track with its id, in id order.
+    pub fn stored_paths(&self) -> Result<Vec<(String, StoredPath)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT CAST(ID AS TEXT), {} FROM djmdContent WHERE rb_local_deleted = 0 ORDER BY ID",
+            StoredPath::COLUMNS
+        ))?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, StoredPath::from_row_at(row, 1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// The `rb_file_id` of one live track as rekordbox reads it
     /// ([`file_id::parse`]): 0 when the track has none or is not there.
     pub fn file_id(&self, id: &str) -> Result<u64> {
@@ -755,11 +768,11 @@ impl Library {
 
     /// A stored `FolderPath` as rekordbox reads it: through the drive
     /// substitution, if this library has one.
+    ///
+    /// An explicit path mapping ([`path_map`]) that covers the path takes
+    /// the place of the drive substitution, as it does for every reader.
     pub fn real_folder_path(&self, folder_path: &str) -> String {
-        match self.drive_mapping() {
-            Some(m) => m.apply(folder_path).into_owned(),
-            None => folder_path.to_owned(),
-        }
+        TrackPaths::new(self.drive_mapping(), None, None).with_rules(path_map::active()).stored_to_local(folder_path)
     }
 }
 

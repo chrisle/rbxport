@@ -69,6 +69,9 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
+use crate::path_map::PathRules;
 use crate::DriveMapping;
 
 /// `ContentLink` bit rekordbox reads as "shared through Cloud Library Sync"
@@ -140,6 +143,9 @@ pub struct TrackPaths {
     drive: Option<DriveMapping>,
     dropbox: Option<String>,
     own_device: Option<String>,
+    /// Explicit mappings ([`crate::path_map`]): they claim a path before
+    /// the automatic resolution does, and leave every other path to it.
+    rules: Arc<PathRules>,
 }
 
 impl TrackPaths {
@@ -152,7 +158,39 @@ impl TrackPaths {
             drive,
             dropbox: dropbox.filter(|d| !d.is_empty()),
             own_device: own_device.filter(|d| !d.is_empty()),
+            rules: Arc::new(PathRules::default()),
         }
+    }
+
+    /// These resolvers with `rules` applied first.
+    #[must_use]
+    pub fn with_rules(mut self, rules: Arc<PathRules>) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    /// The explicit rules in force.
+    #[must_use]
+    pub fn rules(&self) -> &PathRules {
+        &self.rules
+    }
+
+    /// A stored path as a path on this machine, before any file is looked
+    /// at: the explicit mapping that covers it, else the library's drive
+    /// substitution. [`Self::resolve`] adds the cloud-library handling.
+    #[must_use]
+    pub fn stored_to_local(&self, stored: &str) -> String {
+        if let Some(mapped) = self.rules.translate(stored) {
+            return mapped;
+        }
+        self.drive.as_ref().map_or_else(|| stored.to_owned(), |d| d.apply(stored).into_owned())
+    }
+
+    /// This resolver without explicit rules: what the automatic resolution
+    /// alone gives, for comparing a mapping with what it replaces.
+    #[must_use]
+    pub fn without_rules(&self) -> Self {
+        Self { rules: Arc::new(PathRules::default()), ..self.clone() }
     }
 
     /// The path rekordbox reads and shows for a track: the working path
@@ -178,7 +216,7 @@ impl TrackPaths {
         if self.own_local_copy(row).is_some() {
             return self.resolve(row);
         }
-        self.drive.as_ref().map_or_else(|| row.folder_path.clone(), |d| d.apply(&row.folder_path).into_owned())
+        self.stored_to_local(&row.folder_path)
     }
 
     /// The working path `set_content_data` and
@@ -186,7 +224,10 @@ impl TrackPaths {
     /// looked at.
     fn working_path(&self, row: &StoredPath) -> String {
         if let Some(local) = self.own_local_copy(row) {
-            return local.to_owned();
+            return self.rules.translate(local).unwrap_or_else(|| local.to_owned());
+        }
+        if let Some(mapped) = self.rules.translate(&row.folder_path) {
+            return mapped;
         }
         let path = self.drive.as_ref().map_or(Cow::Borrowed(row.folder_path.as_str()), |d| d.apply(&row.folder_path));
         let cloud_root = self.dropbox.as_ref().map(|d| PathBuf::from(d).join("rekordbox"));
@@ -233,7 +274,7 @@ impl TrackPaths {
                 return format!("{root}{sub}{}", row.folder_path);
             }
         }
-        row.org_folder_path.clone()
+        self.rules.translate(&row.org_folder_path).unwrap_or_else(|| row.org_folder_path.clone())
     }
 
     /// `DatabaseMediator::existAsFileOnCloud` @0x101e6ad9c's path for a
@@ -395,6 +436,40 @@ mod tests {
         assert_eq!(resolver.resolve(&other), "/D/rekordbox/contents_1/a.mp3");
         let plain = StoredPath { folder_path: "/Volumes/Music/b.mp3".into(), ..StoredPath::default() };
         assert_eq!(resolver.location(&plain), "/Volumes/Music 1/b.mp3");
+    }
+
+    fn with_rules(drive: Option<DriveMapping>, rules: &[(&str, &str)]) -> TrackPaths {
+        let rules = rules.iter().map(|(s, t)| crate::PathRule { source: (*s).into(), target: (*t).into() }).collect::<Vec<_>>();
+        TrackPaths::new(drive, Some("/D".into()), Some(OWN.into()))
+            .with_rules(Arc::new(crate::PathRules::new(&rules).unwrap()))
+    }
+
+    #[test]
+    fn an_explicit_rule_claims_its_paths_before_the_automatic_resolution() {
+        let drive = DriveMapping::new("E:/", "/mnt/e/");
+        let resolver = with_rules(drive, &[("E:/Music", "/srv/music")]);
+        let plain = |p: &str| StoredPath { folder_path: p.into(), ..StoredPath::default() };
+        // Covered: the rule, not the drive substitution.
+        assert_eq!(resolver.resolve(&plain("E:/Music/a.mp3")), "/srv/music/a.mp3");
+        assert_eq!(resolver.location(&plain("E:/Music/a.mp3")), "/srv/music/a.mp3");
+        assert_eq!(resolver.stored_to_local("E:/Music/a.mp3"), "/srv/music/a.mp3");
+        // Not covered: the automatic mapping stands.
+        assert_eq!(resolver.resolve(&plain("E:/Other/b.mp3")), "/mnt/e/Other/b.mp3");
+        // Without rules the resolver is the automatic one.
+        assert_eq!(resolver.without_rules().resolve(&plain("E:/Music/a.mp3")), "/mnt/e/Music/a.mp3");
+        assert!(resolver.without_rules().rules().is_empty());
+    }
+
+    #[test]
+    fn an_explicit_rule_maps_the_cloud_working_path_too() {
+        let resolver = with_rules(None, &[("/Volumes/Music", "/mnt/music")]);
+        // This machine's own upload reads OrgFolderPath, which a rule covers.
+        let own = shared("/contents_1/a.mp3", "/Volumes/Music/a.mp3", SERVICE_DROPBOX, OWN);
+        assert_eq!(resolver.resolve(&own), "/mnt/music/a.mp3");
+        assert_eq!(resolver.location(&own), "/mnt/music/a.mp3");
+        // A cloud path no rule covers keeps the Dropbox resolution.
+        let other = shared("/contents_1/a.mp3", "/Volumes/X/a.mp3", SERVICE_DROPBOX, "other");
+        assert_eq!(resolver.resolve(&other), "/D/rekordbox/contents_1/a.mp3");
     }
 
     #[test]

@@ -44,6 +44,7 @@ mod log_window;
 pub mod menu;
 pub mod player;
 pub mod preview;
+mod path_mappings;
 mod preferences;
 mod browse_settings;
 mod protocol;
@@ -84,6 +85,13 @@ use tauri::Manager;
 /// files.
 fn cache_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     use tauri::Manager as _;
+    // The snapshot holds resolved paths. Explicit path mappings
+    // (`path_mappings`) change them, and a snapshot built under other rules
+    // would serve the wrong files, so with rules in force the library is
+    // read and no snapshot is read or written. No rules, no change.
+    if !rbl_db::path_map::active().is_empty() {
+        return None;
+    }
     Some(app.path().app_cache_dir().ok()?.join("library.snapshot"))
 }
 
@@ -96,6 +104,8 @@ fn schema_key(db_version: Option<i64>) -> u32 {
 pub(crate) fn spawn_library_load(app: tauri::AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let started = std::time::Instant::now();
+        // The saved explicit path mappings, before any path is resolved.
+        path_mappings::activate_saved(app.state::<Arc<state::AppState>>().backup_dir());
         if let Ok(location) = rbl_db::detect() {
             if let Err(e) = backups::recover(app.state::<Arc<state::AppState>>().backup_dir(), &location) {
                 report_problem(&app, dto::LibraryProblemDto::Failed { message: e.to_string() });
@@ -695,6 +705,12 @@ pub fn run() {
             commands::import_files,
             commands::import_folder_playlist,
             commands::relocate_track,
+            path_mappings::get_path_mappings,
+            path_mappings::discover_path_roots,
+            path_mappings::preview_path_mappings,
+            path_mappings::save_path_mappings,
+            path_mappings::plan_mapped_path_write,
+            path_mappings::write_mapped_paths,
             relocate::auto_relocate,
             relocate::cancel_auto_relocate,
             relocate::relocation_targets,
