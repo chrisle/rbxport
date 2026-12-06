@@ -54,6 +54,12 @@ const MAIN_WINDOW: &str = "main";
 /// waits for the file to open, which is well under a second on a local disk.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a setter blocks Cocoa Scripting's main thread for one library
+/// write. The write itself takes tens of milliseconds [OBS]; this only bounds
+/// a write that never finishes, so one stuck write answers its own command
+/// with an error instead of leaving every later Apple Event to time out (#1322).
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// An export writes every file on a playlist to a stick. AppleScript gives up
 /// on the reply after two minutes unless the script says otherwise; the
 /// export carries on either way, so this only bounds how long a request can
@@ -195,6 +201,29 @@ impl Bridge {
     }
 }
 
+/// Runs `job` on a thread of its own and waits at most `timeout` for it.
+///
+/// Used by the setters, which block the main thread for the answer. The job
+/// does not borrow a worker of the async runtime, whose other tasks may be
+/// waiting on something the blocked main thread has to do, and a job that
+/// does not finish is left behind with `None` rather than waited on forever.
+pub fn run_bounded<T, F>(timeout: Duration, job: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (sender, outcome) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("script-write".into()).spawn(move || {
+        // The receiver is gone when the wait timed out; nothing to do.
+        let _ = sender.send(job());
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "a script's write could not start a thread");
+        return None;
+    }
+    outcome.recv_timeout(timeout).ok()
+}
+
 /// Manages the bridge and, on macOS, makes the application scriptable.
 /// Called from `setup`, before the event loop hands Cocoa Scripting any
 /// Apple Event.
@@ -261,6 +290,37 @@ mod tests {
         assert!(bridge.refuse_if_protected().is_err());
         *bridge.preferences.write() = Some(json!({ "advanced": { "protectLibrary": false } }));
         assert!(bridge.refuse_if_protected().is_ok());
+    }
+
+    #[test]
+    fn a_finished_write_is_returned() {
+        assert_eq!(run_bounded(Duration::from_secs(5), || 7), Some(7));
+    }
+
+    #[test]
+    fn a_write_that_never_finishes_gives_up_instead_of_blocking_forever() {
+        let (release, held) = mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let answer = run_bounded(Duration::from_millis(50), move || {
+            let _ = held.recv();
+        });
+        assert_eq!(answer, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(release);
+    }
+
+    #[test]
+    fn back_to_back_writes_each_get_their_own_answer_in_order() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for n in 0..50 {
+            let order = Arc::clone(&order);
+            let got = run_bounded(Duration::from_secs(5), move || {
+                order.lock().push(n);
+                n
+            });
+            assert_eq!(got, Some(n));
+        }
+        assert_eq!(*order.lock(), (0..50).collect::<Vec<_>>());
     }
 
     #[test]

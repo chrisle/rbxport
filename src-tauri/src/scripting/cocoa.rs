@@ -39,7 +39,7 @@ use serde_json::{json, Value as Json};
 use tauri::{AppHandle, Manager};
 
 use super::model::{self, ScriptValue, TrackEdit, TrackKey};
-use super::{Bridge, ScriptError, ANSWER_TIMEOUT, EXPORT_TIMEOUT};
+use super::{run_bounded, Bridge, ScriptError, ANSWER_TIMEOUT, EXPORT_TIMEOUT, WRITE_TIMEOUT};
 use crate::state::AppState;
 
 /// The application, for the Objective-C entry points, which are handed
@@ -884,7 +884,7 @@ async fn remove_work(playlist: u64, tracks: Vec<u64>) -> Result<ScriptValue, Scr
 }
 
 /// Makes a library change a key-value setter or container asked for, and
-/// waits for it on the main thread.
+/// waits for it on the main thread, for at most [`WRITE_TIMEOUT`].
 ///
 /// Not suspended, as a command is: Cocoa calls a setter once per object in
 /// `set rating of every track whose …`, and a command suspended inside one
@@ -900,18 +900,18 @@ where
         fail(&e);
         return None;
     }
-    let (sender, outcome) = std::sync::mpsc::channel();
-    tauri::async_runtime::spawn(async move {
-        let _ = sender.send(work.await);
-    });
-    match outcome.recv() {
-        Ok(Ok(value)) => Some(value),
-        Ok(Err(e)) => {
+    // On a thread of its own, and not for ever: the main thread waits here, so
+    // a write that stalled would otherwise take every later Apple Event down
+    // with it (#1322).
+    match run_bounded(WRITE_TIMEOUT, move || tauri::async_runtime::block_on(work)) {
+        Some(Ok(value)) => Some(value),
+        Some(Err(e)) => {
             fail(&e);
             None
         }
-        Err(_) => {
-            fail(&ScriptError::failed("The change did not finish."));
+        None => {
+            tracing::warn!("a script's library change did not finish in time");
+            fail(&ScriptError::failed("The change did not finish in time. It may still complete."));
             None
         }
     }
