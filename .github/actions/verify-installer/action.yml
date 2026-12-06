@@ -85,6 +85,18 @@ runs:
           rm -rf "$unpacked"
         done
 
+    - name: Verify the Homebrew cask inputs
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Reuses the DMGs built and notarized above; nothing is rebuilt. The
+        # cask installs these exact files, so their names must match its URL.
+        node scripts/homebrew-cask.mjs check
+        for dmg in out/*.dmg; do
+          node scripts/homebrew-cask.mjs verify-dmg "$dmg" --version "${RELEASE_VERSION:?}" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        done
+
     - name: Verify Windows signatures
       if: runner.os == 'Windows' && env.HAVE_AZURE == 'true'
       shell: pwsh

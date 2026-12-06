@@ -66,6 +66,12 @@ preserving the source-build hashes) and pushes `chore(nix): seed <version>` to
 `dev`, so the Nix package ships that release. That pin is the only way a Nix
 install updates: the built-in updater is unavailable under Nix (#177).
 
+## Homebrew Cask
+
+The macOS installer step also validates the DMGs for the Homebrew Cask, which
+installs those same signed DMGs. Updating and submitting the cask is described
+in [Homebrew packaging](homebrew.md).
+
 ## Linux AppImage GTK hook
 
 The AppImage's AppRun hook exports `GTK_THEME=Adwaita:light` or
