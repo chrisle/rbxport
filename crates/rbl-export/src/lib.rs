@@ -2457,7 +2457,7 @@ fn export_cancellable_inner(
         // Gathered here rather than re-derived later, so the two databases
         // cannot disagree about a path or a size.
         let mut metadata = track.metadata.clone();
-        if conversion.is_some() { metadata.bit_depth = 16; }
+        if let Some(target) = conversion { metadata.bit_depth = u16::try_from(target.bits).unwrap_or(16); }
         let mut library_id = track.device.as_ref().map_or(track.id, |d| d.master_content_id);
         let mut master_db_id = track.device.as_ref().map_or(db_id, |d| d.master_db_id);
         // Stock export and duplicate detection both prefer the collection's
@@ -2481,7 +2481,7 @@ fn export_cancellable_inner(
             cues: track.cues.clone(),
             year: track.year, release_date: track.release_date.clone(),
             bitrate: if conversion.is_some() { 0 } else { track.bitrate },
-            sample_rate: if conversion.is_some() { 44_100 } else { track.sample_rate },
+            sample_rate: conversion.map_or(track.sample_rate, |target| target.rate),
             export_id,
             library_id,
             master_db_id,
