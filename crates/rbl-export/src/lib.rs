@@ -1782,10 +1782,11 @@ fn export_cancellable_inner(
                 let same_source = old.is_some_and(|old| std::fs::metadata(&track.source_path).is_ok_and(|m| source_stamp(&m) == (old.size, old.modified)))
                     && previous.as_ref().and_then(|m| m.generation.as_ref()).is_none_or(|g| g.inputs.get(&track.source_path.to_string_lossy().into_owned()).is_none_or(|r| incremental::revision(&track.source_path).is_ok_and(|now| now == *r)));
                 let conversion = if let Some(target) = compatibility {
-                    cache.needs_conversion(&track.source_path)?.then_some(target.audio())
+                    let properties = cache.properties(&track.source_path)?;
+                    (!properties.compatible).then(|| properties.target(target.audio()))
                 } else { None };
                 if old.is_some() && !same_source { let _ = cache.properties(&track.source_path)?; }
-                let same_profile = old.is_some_and(|old| old.conversion == conversion.map_or("", rbl_audio::compatibility::Format::profile));
+                let same_profile = old.is_some_and(|old| old.conversion == conversion.map_or_else(String::new, |target| target.profile()));
                 if (same_source || source_contents_unchanged.contains(&track_key(track.id, &track.source_path.to_string_lossy()))) && same_profile { return Ok(None); }
                 // Preparation only determines the profile. Conversion happens
                 // while staging this track, so the cache never holds a whole
@@ -1983,7 +1984,7 @@ fn export_cancellable_inner(
         };
         let preserved = track.device.as_ref().is_some_and(|d| d.preserve);
         if absent { absent_audio.insert(path_key(&place.audio)); }
-        let profile = conversion.map_or("", rbl_audio::compatibility::Format::profile);
+        let profile = conversion.map_or_else(String::new, |target| target.profile());
         let audio_dest = under(destination, &place.audio);
         let moved = stale.get(&key).copied().filter(|_| moved);
         if let Some(old) = moved {
@@ -2519,12 +2520,12 @@ fn export_cancellable_inner(
             tempo_x100: track.bpm_x100,
             duration_sec: track.duration_sec,
             year: track.year,
-            bitrate: conversion.map_or(track.bitrate, rbl_audio::compatibility::Format::bitrate),
-            sample_rate: if conversion.is_some() { rbl_audio::compatibility::RATE } else { track.sample_rate },
+            bitrate: conversion.map_or(track.bitrate, rbl_audio::compatibility::Target::bitrate),
+            sample_rate: conversion.map_or(track.sample_rate, |target| target.rate),
             file_size: u32::try_from(catalog_size).unwrap_or(u32::MAX),
             track_number: track.metadata.track_number,
             disc_number: track.metadata.disc_number,
-            sample_depth: conversion.map_or(track.metadata.bit_depth, |_| 16),
+            sample_depth: conversion.map_or(track.metadata.bit_depth, |target| u16::try_from(target.bits).unwrap_or(16)),
             // The same pair exportLibrary.db gets, as rekordbox writes both.
             master_db_id: u32::try_from(master_db_id).unwrap_or(0),
             master_content_id: u32::try_from(library_id).unwrap_or(0),
@@ -3726,12 +3727,12 @@ fn destination_audio_read_failed(destination: &Path, source: &Path, error: &std:
 // An export-stopping failure leaves the stage unpublished. A per-track
 // failure follows the ordinary copy reporting and cleanup path.
 fn stage_direct_conversion(track: &SourceTrack, destination: &Path, staged_audio: &Path,
-    format: rbl_audio::compatibility::Format, carried: bool,
+    format: rbl_audio::compatibility::Target, carried: bool,
     progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<std::io::Result<u64>> {
-    use rbl_audio::compatibility::{convert_observed_limited_classified, ConversionError};
+    use rbl_audio::compatibility::{convert_to_target_classified, ConversionError};
     // Every conversion was shown to fit before the sync began; the limit is
     // the last guard, so no file past it is ever written to the stick.
-    let converted = convert_observed_limited_classified(&track.source_path, staged_audio, format, fat_limit::limit(destination), progress);
+    let converted = convert_to_target_classified(&track.source_path, staged_audio, format, fat_limit::limit(destination), progress);
     #[cfg(all(test, any(unix, windows)))]
     let converted = converted.and_then(|bytes| {
         inject_copy_error(&track.source_path, CopyFault::Read)
@@ -4192,7 +4193,8 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     fn warm_conversion(cache: &cache::PreparationCache, track: &SourceTrack) -> PathBuf {
-        let warm = || cache.with_converted(&track.source_path, rbl_audio::compatibility::Format::Wav,
+        let warm = || cache.with_converted(&track.source_path,
+            rbl_audio::compatibility::inspect(&track.source_path).unwrap().target(rbl_audio::compatibility::Format::Wav),
             &mut |_, _| {}, &|| false, |path, _, reused| Ok((path.to_owned(), reused))).unwrap();
         let (path, _) = warm();
         assert_eq!(warm(), (path.clone(), true));

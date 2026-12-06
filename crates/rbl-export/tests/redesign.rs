@@ -584,6 +584,7 @@ fn compatibility_profiles_are_independent_and_corrupt_cache_outputs_are_reprepar
     let source = tempfile::tempdir().unwrap(); let cache = rbl_export::cache::PreparationCache::new(source.path().join("cache"));
     let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac");
     for format in [rbl_audio::compatibility::Format::Wav, rbl_audio::compatibility::Format::Aiff, rbl_audio::compatibility::Format::Mp3] {
+        let format = rbl_audio::compatibility::inspect(&input).unwrap().target(format);
         let (path, size, reused) = cache.with_converted(&input, format, &mut |_, _| {}, &|| false,
             |path, size, reused| Ok((path.to_owned(), size, reused))).unwrap();
         assert!(!reused); assert!(size > 0); assert!(!rbl_audio::compatibility::needs_conversion(&path).unwrap());

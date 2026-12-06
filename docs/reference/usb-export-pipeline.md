@@ -692,7 +692,10 @@ In loop order:
 4. **Conversion.** `compatibility` is set and the cache's probe says the
    file needs it. The file is renamed `{stem}-rbx-cdj-{export_id}.{ext}`.
    Preserved device tracks are never converted. Conversion profiles are
-   44.1 kHz stereo PCM16 for WAV/AIFF and 320 kbps MP3.
+   stereo PCM for WAV/AIFF at the source's depth and rate within a 24-bit / 48 kHz
+   ceiling (`Target::new` in `rbl-audio`; the profile name carries the depth
+   and rate, so a changed target is a different cache and manifest key) and
+   320 kbps / 44.1 kHz MP3.
 5. **Analysis directory.** `analysis_directory(audio, root)` is the CDJ
    firmware path hash ([§3](usb-export-db.md#3-audio-files),
    [collisions](usb-export-db.md#analysis-path-collisions)). On a collision
@@ -791,7 +794,7 @@ In loop order:
 
 - `estimate.copy_bytes`: source bytes for `Copy` actions, and for `Convert`
   actions the cached converted size or an estimate from duration (PCM at
-  44.1 kHz stereo 16-bit, or 40 kB/s for MP3, plus container overhead).
+  the target's rate and depth, stereo, or 40 kB/s for MP3, plus container overhead).
 - `asset_bytes`: analysis companions whose recipe changed and artwork whose
   source changed, rounded up to 4 KiB blocks.
 - `database_bytes`: the larger of the current database files and an

@@ -1293,7 +1293,7 @@
   "WAV — larger files": "WAV — 大きなファイル",
   "AIFF — larger files": "AIFF — 大きなファイル",
   "MP3 — 320 kbps": "MP3 — 320 kbps",
-  "WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.": "WAV/AIFF：16ビット/44.1kHz。 MP3: 容量が小さく、損失の多いファイル。",
+  "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.": "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.",
   "Verify all files (slower)": "すべてのファイルを検証します (遅い)",
   "After each sync, compare every file on the USB device with its original instead of checking only what the sync changed.": "同期のたびに、同期で変更されたファイルだけでなく、USBデバイス上のすべてのファイルを元のファイルと照合します。",
   "Import in Sync Manager brings back what is turned on here. SYNC only writes to USB devices and never imports.": "同期マネージャの[インポート]は、ここでオンにした項目を取り込みます。SYNCはUSBデバイスへの書き込みのみで、インポートは行いません。",

@@ -15,7 +15,7 @@ pub(super) struct PreparedAudio {
     pub size: u64,
     pub modified: i64,
     pub absent: bool,
-    pub conversion: Option<rbl_audio::compatibility::Format>,
+    pub conversion: Option<rbl_audio::compatibility::Target>,
     pub expected_absent: bool,
 }
 
@@ -37,7 +37,7 @@ fn converted_audio_path(
     destination: &Path,
     place: &Layout,
     export_id: u32,
-    target: rbl_audio::compatibility::Format,
+    target: rbl_audio::compatibility::Target,
     previous: Option<&ManifestTrack>,
     reservations: &BTreeMap<String, usize>,
     analysis_available: impl Fn(&str) -> Result<bool>,
@@ -322,14 +322,14 @@ pub(super) fn prepare(
         #[cfg(all(test, any(unix, windows)))]
         inject_source_fault(&track.source_path, SourceFaultPoint::Probe)?;
         cache.map_or_else(
-            || rbl_audio::compatibility::needs_conversion(&track.source_path).map_err(super::audio_probe_error),
-            |cache| cache.needs_conversion(&track.source_path),
+            || rbl_audio::compatibility::inspect(&track.source_path).map_err(super::audio_probe_error),
+            |cache| cache.properties(&track.source_path),
         )
     };
     let conversion = match conversion {
-        Some(target) => match probe() {
-            Ok(true) => Some(target),
-            Ok(false) => None,
+        Some(format) => match probe() {
+            Ok(properties) if !properties.compatible => Some(properties.target(format)),
+            Ok(_) => None,
             Err(error) => return failed_source_preparation(destination, track, previous.is_some(), error),
         },
         None => None,
@@ -512,7 +512,7 @@ pub(super) fn inspect(
     // The stick's own copy, still where its row says and not renamed for
     // a conversion or an analysis collision: kept, nothing copied.
     let adopted = !in_place && adopted_path == Some(place.audio.as_str());
-    let profile = conversion.map_or("", rbl_audio::compatibility::Format::profile);
+    let profile = conversion.map_or_else(String::new, |target| target.profile());
     let audio_dest = under(destination, &place.audio);
     let retained_audio = preserved && same_file(&track.source_path, &audio_dest);
     // Looked at, not yet claimed: a track that fails below must leave
@@ -1695,7 +1695,7 @@ mod tests {
         historical.copy_stamp = copy_stamp(&historical_file).unwrap();
         let reservations = BTreeMap::from([(audio_reservation_key(old_audio), 1)]);
         let (resolved, _) = converted_audio_path(
-            root, &crate::layout(&renamed, 2), 2, rbl_audio::compatibility::Format::Wav,
+            root, &crate::layout(&renamed, 2), 2, rbl_audio::compatibility::Target::new(rbl_audio::compatibility::Format::Wav, Some(44_100), Some(24)),
             Some(&historical), &reservations, |_| Ok(true),
         ).unwrap();
         assert_eq!(resolved, historical.audio);
@@ -1744,7 +1744,7 @@ mod tests {
         let legacy_bytes = std::fs::read(&legacy_path).unwrap();
         (entry.size, entry.modified) = source_stamp(&std::fs::metadata(&track.source_path).unwrap());
         entry.source = track.source_path.to_string_lossy().into_owned();
-        entry.conversion = Format::Wav.profile().into();
+        entry.conversion = rbl_audio::compatibility::Target::new(rbl_audio::compatibility::Format::Wav, Some(44_100), Some(24)).profile();
         entry.conversion_source_hash = file_hash_cancellable(&track.source_path, &|| false).unwrap();
         manifest.save(root).unwrap();
 

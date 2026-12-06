@@ -9,7 +9,8 @@ use std::sync::Arc;
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{
-        CodecParameters, DecoderOptions, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE,
+        CodecParameters, DecoderOptions, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32BE,
+        CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE,
         CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE,
         CODEC_TYPE_PCM_S32LE,
     },
@@ -49,20 +50,73 @@ impl Format {
             Self::Mp3 => "mp3",
         }
     }
-    pub fn profile(self) -> &'static str {
-        match self {
-            Self::Wav => "pcm16-44100-stereo-v1",
-            Self::Aiff => "pcm16be-44100-stereo-v1",
-            Self::Mp3 => "mp3-320-44100-stereo-v1",
+}
+
+/// Highest sample rate and bit depth written for maximum CDJ compatibility.
+pub const MAX_RATE: u32 = 48_000;
+pub const MAX_BITS: u32 = 24;
+
+/// The container, sample rate and bit depth a conversion writes. A source
+/// already within the 24-bit / 48 kHz ceiling keeps its resolution; only an
+/// excessive dimension is clamped. MP3 is always 44.1 kHz at 320 kbps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub format: Format,
+    pub rate: u32,
+    pub bits: u32,
+}
+
+impl Target {
+    pub fn new(format: Format, source_rate: Option<u32>, source_bits: Option<u32>) -> Self {
+        if format == Format::Mp3 {
+            return Self { format, rate: RATE, bits: 16 };
+        }
+        let rate = match source_rate {
+            Some(rate @ (44_100 | 48_000)) => rate,
+            Some(rate) if rate > MAX_RATE => MAX_RATE,
+            _ => RATE,
+        };
+        let bits = if source_bits.is_some_and(|bits| bits > 16) { MAX_BITS } else { 16 };
+        Self { format, rate, bits }
+    }
+    pub fn extension(self) -> &'static str { self.format.extension() }
+    /// Cache and manifest key for this exact output.
+    pub fn profile(self) -> String {
+        match self.format {
+            Format::Wav => format!("pcm{}-{}-stereo-v1", self.bits, self.rate),
+            Format::Aiff => format!("pcm{}be-{}-stereo-v1", self.bits, self.rate),
+            Format::Mp3 => "mp3-320-44100-stereo-v1".into(),
         }
     }
+    /// Every profile a conversion can produce, for cache invalidation.
+    pub fn all_profiles() -> Vec<String> {
+        let mut profiles = vec!["mp3-320-44100-stereo-v1".to_owned()];
+        for format in [Format::Wav, Format::Aiff] {
+            for bits in [16, MAX_BITS] {
+                for rate in [RATE, MAX_RATE] {
+                    profiles.push(Self { format, rate, bits }.profile());
+                }
+            }
+        }
+        profiles
+    }
+    /// Nominal stream bitrate in kbps.
     pub fn bitrate(self) -> u32 {
-        match self {
-            Self::Wav | Self::Aiff => 1411,
-            Self::Mp3 => 320,
+        match self.format {
+            Format::Wav | Format::Aiff => self.rate * self.bits * 2 / 1000,
+            Format::Mp3 => 320,
+        }
+    }
+    fn bytes_per_sample(self) -> u64 { u64::from(self.bits / 8) }
+    fn header(self) -> u64 {
+        match self.format {
+            Format::Wav => 44,
+            Format::Aiff => 54,
+            Format::Mp3 => 0,
         }
     }
 }
+
 fn error(e: impl std::fmt::Display) -> AudioError {
     AudioError::Unsupported(e.to_string())
 }
@@ -214,16 +268,27 @@ pub struct AudioProperties {
 }
 
 impl AudioProperties {
+    /// The output a conversion to `format` writes for this source.
+    pub fn target(&self, format: Format) -> Target {
+        Target::new(format, self.sample_rate, self.bit_depth)
+    }
     /// Size of a successful PCM conversion when the input frame count is known.
-    pub fn converted_pcm_bytes(&self, target: Format) -> Option<u64> {
-        let header = match target {
-            Format::Wav => 44,
-            Format::Aiff => 54,
-            Format::Mp3 => return None,
-        };
+    pub fn converted_pcm_bytes(&self, target: Target) -> Option<u64> {
+        if target.format == Format::Mp3 { return None; }
         let rate = u64::from(self.sample_rate.filter(|rate| *rate > 0)?);
-        let frames = self.conversion_frames?.checked_mul(u64::from(RATE))? / rate;
-        frames.checked_mul(4)?.checked_add(header)
+        let frames = self.conversion_frames?.checked_mul(u64::from(target.rate))? / rate;
+        frames.checked_mul(2 * target.bytes_per_sample())?.checked_add(target.header())
+    }
+}
+
+/// Bits per sample of the decoded source. Float PCM carries none in its
+/// parameters but is wider than the 24-bit ceiling.
+fn source_bits(params: &CodecParameters) -> Option<u32> {
+    match params.codec {
+        CODEC_TYPE_PCM_F32LE | CODEC_TYPE_PCM_F32BE | CODEC_TYPE_PCM_F64LE | CODEC_TYPE_PCM_F64BE => {
+            params.bits_per_sample.or(Some(32))
+        }
+        _ => params.bits_per_sample,
     }
 }
 
@@ -267,13 +332,13 @@ pub fn inspect(path: &Path) -> Result<AudioProperties> {
     Ok(AudioProperties { mp4_file_type, compatible: codec_ok
         && rate_ok
         && p.channels.is_some_and(|c| matches!(c.count(), 1 | 2)),
-        sample_rate: p.sample_rate, bit_depth: p.bits_per_sample,
+        sample_rate: p.sample_rate, bit_depth: source_bits(p),
         channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames, mp3_gapless, conversion_frames: conversion_frames(p) })
 }
 
 struct Output {
     file: BufWriter<File>,
-    format: Format,
+    target: Target,
     encoder: Option<mp3lame_encoder::Encoder>,
     bytes: Vec<u8>,
     frames: u64,
@@ -281,7 +346,8 @@ struct Output {
     bytes_written: u64,
 }
 impl Output {
-    fn new(path: &Path, format: Format, byte_limit: Option<u64>) -> ConversionResult<Self> {
+    fn new(path: &Path, target: Target, byte_limit: Option<u64>) -> ConversionResult<Self> {
+        let format = target.format;
         // create_new also prevents accidentally overwriting a source path.
         let mut file = BufWriter::new(File::options().write(true).create_new(true).open(path)?);
         let encoder = if format == Format::Mp3 {
@@ -305,22 +371,17 @@ impl Output {
                     .map_err(error)?,
             )
         } else {
-            let header = match format {
-                Format::Wav => 44,
-                Format::Aiff => 54,
-                Format::Mp3 => 0,
-            };
-            file.write_all(&vec![0; header])?;
+            file.write_all(&vec![0; target.header() as usize])?;
             None
         };
         Ok(Self {
             file,
-            format,
+            target,
             encoder,
             bytes: Vec::with_capacity(16384),
             frames: 0,
             byte_limit,
-            bytes_written: if format == Format::Mp3 { 0 } else if format == Format::Wav { 44 } else { 54 },
+            bytes_written: target.header(),
         })
     }
     fn check_bytes(byte_limit: Option<u64>, bytes_written: u64, additional: usize) -> ConversionResult<()> {
@@ -338,24 +399,26 @@ impl Output {
                 .encode_to_vec(mp3lame_encoder::DualPcm { left, right }, &mut self.bytes)
                 .map_err(error)?;
         } else {
-            let (overhead, message) = match self.format {
+            let (overhead, message) = match self.target.format {
                 Format::Wav => (36, "converted WAV exceeds the 4 GB RIFF limit"),
                 Format::Aiff => (46, "converted AIFF exceeds the 4 GB FORM limit"),
                 Format::Mp3 => (0, "converted PCM exceeds its container limit"),
             };
-            if (self.frames + left.len() as u64) * 4 > u64::from(u32::MAX - overhead) {
+            let width = self.target.bytes_per_sample();
+            if (self.frames + left.len() as u64) * 2 * width > u64::from(u32::MAX - overhead) {
                 return Err(error(message).into());
             }
+            let big = self.target.format == Format::Aiff;
+            let scale = if self.target.bits == 24 { 8_388_608.0 } else { 32_768.0 };
             for (&l, &r) in left.iter().zip(right) {
                 for sample in [l, r] {
-                    let pcm = (sample.clamp(-1.0, 1.0) * 32768.0)
-                        .round()
-                        .clamp(-32768.0, 32767.0) as i16;
-                    let bytes = match self.format {
-                        Format::Aiff => pcm.to_be_bytes(),
-                        Format::Wav | Format::Mp3 => pcm.to_le_bytes(),
-                    };
-                    self.bytes.extend_from_slice(&bytes);
+                    let pcm = (sample.clamp(-1.0, 1.0) * scale).round().clamp(-scale, scale - 1.0) as i32;
+                    let width = width as usize;
+                    if big {
+                        self.bytes.extend_from_slice(&pcm.to_be_bytes()[4 - width..]);
+                    } else {
+                        self.bytes.extend_from_slice(&pcm.to_le_bytes()[..width]);
+                    }
                 }
             }
         }
@@ -387,9 +450,11 @@ impl Output {
                 self.file.write_all(&self.bytes)?;
             }
         } else {
-            let size = u32::try_from(self.frames * 4).map_err(error)?;
+            let width = self.target.bytes_per_sample();
+            let size = u32::try_from(self.frames * 2 * width).map_err(error)?;
+            let (rate, bits) = (self.target.rate, self.target.bits as u16);
             self.file.seek(SeekFrom::Start(0))?;
-            match self.format {
+            match self.target.format {
                 Format::Wav => {
                     self.file.write_all(b"RIFF")?;
                     self.file.write_all(&(size + 36).to_le_bytes())?;
@@ -397,10 +462,10 @@ impl Output {
                     self.file.write_all(&16_u32.to_le_bytes())?;
                     self.file.write_all(&1_u16.to_le_bytes())?;
                     self.file.write_all(&2_u16.to_le_bytes())?;
-                    self.file.write_all(&RATE.to_le_bytes())?;
-                    self.file.write_all(&(RATE * 4).to_le_bytes())?;
-                    self.file.write_all(&4_u16.to_le_bytes())?;
-                    self.file.write_all(&16_u16.to_le_bytes())?;
+                    self.file.write_all(&rate.to_le_bytes())?;
+                    self.file.write_all(&(rate * 2 * width as u32).to_le_bytes())?;
+                    self.file.write_all(&(2 * width as u16).to_le_bytes())?;
+                    self.file.write_all(&bits.to_le_bytes())?;
                     self.file.write_all(b"data")?;
                     self.file.write_all(&size.to_le_bytes())?;
                 }
@@ -412,9 +477,8 @@ impl Output {
                     self.file.write_all(&18_u32.to_be_bytes())?;
                     self.file.write_all(&2_u16.to_be_bytes())?;
                     self.file.write_all(&frames.to_be_bytes())?;
-                    self.file.write_all(&16_u16.to_be_bytes())?;
-                    // 44,100 as an IEEE 754 80-bit extended float.
-                    self.file.write_all(&[0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0])?;
+                    self.file.write_all(&bits.to_be_bytes())?;
+                    self.file.write_all(&extended_rate(rate))?;
                     self.file.write_all(b"SSND")?;
                     self.file.write_all(&(size + 8).to_be_bytes())?;
                     self.file.write_all(&0_u32.to_be_bytes())?;
@@ -467,11 +531,20 @@ pub fn convert_observed_classified(source: &Path, destination: &Path, target: Fo
 /// Convert into a bounded stage and retain source vs destination errors.
 pub fn convert_observed_limited_classified(source: &Path, destination: &Path, target: Format, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
     let (format, _) = open_compatibility(source)?;
+    let params = &format.reader.default_track().ok_or(AudioError::NoTrack)?.codec_params;
+    let target = Target::new(target, params.sample_rate, source_bits(params));
+    convert_probed(format, destination, target, byte_limit, progress)
+}
+
+/// Convert to an exact target, such as the one a cache key or size estimate
+/// was computed for.
+pub fn convert_to_target_classified(source: &Path, destination: &Path, target: Target, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
+    let (format, _) = open_compatibility(source)?;
     convert_probed(format, destination, target, byte_limit, progress)
 }
 
 #[allow(clippy::too_many_lines, reason = "linear streaming decode and resample loop")]
-fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Format, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
+fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Target, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
     let track = format.reader.default_track().ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
     let params = &track.codec_params;
@@ -491,10 +564,11 @@ fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Format, 
         .make(params, &DecoderOptions::default())
         .map_err(error)?;
     let mut output = Output::new(destination, target, byte_limit)?;
-    let mut resampler = if rate == RATE {
+    let out_rate = target.rate;
+    let mut resampler = if rate == out_rate {
         None
     } else {
-        Some(FftFixedIn::<f32>::new(rate as usize, RATE as usize, CHUNK, 2, 2).map_err(error)?)
+        Some(FftFixedIn::<f32>::new(rate as usize, out_rate as usize, CHUNK, 2, 2).map_err(error)?)
     };
     let mut delay = resampler.as_ref().map_or(0, Resampler::output_delay);
     let mut pending = [Vec::<f32>::new(), Vec::<f32>::new()];
@@ -533,7 +607,7 @@ fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Format, 
                     &mut output,
                     &converted,
                     &mut delay,
-                    input_frames * u64::from(RATE) / u64::from(rate),
+                    input_frames * u64::from(out_rate) / u64::from(rate),
                 )?;
                 for channel in &mut pending {
                     channel.drain(..CHUNK);
@@ -550,7 +624,7 @@ fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Format, 
         return Err(error("audio ended before its declared length").into());
     }
     if let Some(resampler) = &mut resampler {
-        let target_frames = input_frames * u64::from(RATE) / u64::from(rate);
+        let target_frames = input_frames * u64::from(out_rate) / u64::from(rate);
         while output.frames < target_frames {
             for channel in &mut pending {
                 channel.resize(CHUNK, 0.0);
@@ -564,6 +638,17 @@ fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Format, 
     }
     output.finish()
 }
+/// A sample rate as an IEEE 754 80-bit extended float (AIFF `COMM`).
+fn extended_rate(rate: u32) -> [u8; 10] {
+    let shift = rate.leading_zeros();
+    let exponent = 16_383 + 31 - u16::try_from(shift).unwrap_or(0);
+    let mantissa = u64::from(rate << shift) << 32;
+    let mut out = [0; 10];
+    out[..2].copy_from_slice(&exponent.to_be_bytes());
+    out[2..].copy_from_slice(&mantissa.to_be_bytes());
+    out
+}
+
 fn emit(
     output: &mut Output,
     samples: &[Vec<f32>],
@@ -670,7 +755,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("input.wav");
         let destination = dir.path().join("staged.wav");
-        let mut generated = Output::new(&source, Format::Wav, None).unwrap();
+        let mut generated = Output::new(&source, Target::new(Format::Wav, Some(RATE), Some(16)), None).unwrap();
         let samples = vec![0.25_f32; 32 * 1024];
         generated.write(&samples, &samples).unwrap();
         generated.finish().unwrap();
@@ -680,7 +765,7 @@ mod tests {
         let unreadable = Box::new(UnreadableAt(io::Cursor::new(bytes)));
         let format = probe(unreadable, &source, crate::aifc::Aifc::default()).unwrap();
         let mut decoded_audio = false;
-        let result = convert_probed(format, &destination, Format::Wav, None, &mut |position_ms, _| {
+        let result = convert_probed(format, &destination, Target::new(Format::Wav, Some(RATE), Some(16)), None, &mut |position_ms, _| {
             decoded_audio |= position_ms > 0;
             true
         });
@@ -715,7 +800,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut output = Output {
             file: BufWriter::new(File::open(file.path()).unwrap()),
-            format: Format::Wav,
+            target: Target::new(Format::Wav, Some(RATE), Some(16)),
             encoder: None,
             bytes: Vec::new(),
             frames: 0,
@@ -738,25 +823,24 @@ mod tests {
     }
 
     #[test]
-    fn flac_to_wav_preserves_stereo_and_duration_at_cd_rate() {
+    fn flac_to_wav_preserves_stereo_and_duration_at_the_ceiling_rate() {
         let dir = tempfile::tempdir().unwrap();
         let source = fixture();
         let before = std::fs::read(&source).unwrap();
         assert!(needs_conversion(&source).unwrap());
         let dest = dir.path().join("converted.wav");
         let size = convert(&source, &dest, Format::Wav).unwrap();
-        assert_eq!(size, 44 + 11025 * 4);
+        // The 24-bit / 96 kHz fixture keeps 24 bits and is clamped to 48 kHz.
+        assert_eq!(size, 44 + 12000 * 6);
         assert!(!needs_conversion(&dest).unwrap());
         let bytes = std::fs::read(&dest).unwrap();
         assert_eq!(&bytes[20..24], &[1, 0, 2, 0]);
-        assert_eq!(&bytes[34..36], &[16, 0]);
+        assert_eq!(&bytes[34..36], &[24, 0]);
         let frames: Vec<_> = bytes[44..]
-            .chunks_exact(4)
+            .chunks_exact(6)
             .map(|b| {
-                (
-                    f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0,
-                    f32::from(i16::from_le_bytes([b[2], b[3]])) / 32768.0,
-                )
+                let s24 = |a: [u8; 3]| (i32::from_le_bytes([0, a[0], a[1], a[2]]) >> 8) as f32 / 8_388_608.0;
+                (s24([b[0], b[1], b[2]]), s24([b[3], b[4], b[5]]))
             })
             .collect();
         // Test the signal, not just its header: no pitch change, channel swap,
@@ -767,7 +851,7 @@ mod tests {
             .skip(100)
             .take(10000)
             .map(|(i, (l, r))| {
-                let t = i as f32 / RATE as f32;
+                let t = i as f32 / MAX_RATE as f32;
                 (l - 0.5 * (std::f32::consts::TAU * 440.0 * t).sin()).abs()
                     + (r - 0.25 * (std::f32::consts::TAU * 880.0 * t).sin()).abs()
             })
@@ -873,20 +957,20 @@ mod tests {
     }
 
     #[test]
-    fn flac_to_aiff_is_big_endian_pcm_at_cd_rate() {
+    fn flac_to_aiff_is_big_endian_pcm_at_the_ceiling_rate() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("converted.aiff");
         let size = convert(&fixture(), &dest, Format::Aiff).unwrap();
-        assert_eq!(size, 54 + 11025 * 4);
+        assert_eq!(size, 54 + 12000 * 6);
         assert!(!needs_conversion(&dest).unwrap());
         let bytes = std::fs::read(&dest).unwrap();
-        assert_eq!(&bytes[..12], b"FORM\0\0\xacrAIFF");
+        assert_eq!(&bytes[..12], b"FORM\0\x01\x19nAIFF");
         assert_eq!(&bytes[12..20], b"COMM\0\0\0\x12");
-        assert_eq!(&bytes[20..28], &[0, 2, 0, 0, 43, 17, 0, 16]);
-        assert_eq!(&bytes[28..38], &[0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&bytes[38..54], b"SSND\0\0\xacL\0\0\0\0\0\0\0\0");
+        assert_eq!(&bytes[20..28], &[0, 2, 0, 0, 46, 224, 0, 24]);
+        assert_eq!(&bytes[28..38], &[0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bytes[38..54], b"SSND\0\x01\x19H\0\0\0\0\0\0\0\0");
         let audio = crate::decode_mono(&dest, None).unwrap();
-        assert_eq!(audio.sample_rate, RATE);
+        assert_eq!(audio.sample_rate, MAX_RATE);
         assert_eq!(audio.source_channels, 2);
         assert!(audio.samples.iter().any(|sample| sample.abs() > 0.1));
     }
@@ -903,5 +987,185 @@ mod tests {
         assert!(convert(&source, &dir.path().join("truncated.wav"), Format::Wav).is_err());
         std::fs::write(&source, b"invalid audio").unwrap();
         assert!(convert(&source, &dir.path().join("out.wav"), Format::Wav).is_err());
+    }
+
+    /// Disposable stereo PCM WAV, 0.1 s of two tones. `float` writes IEEE float.
+    fn pcm_wav(path: &Path, rate: u32, bits: u32, float: bool) -> Vec<u8> {
+        let frames = rate / 10;
+        let width = (bits / 8) as usize;
+        let mut pcm = Vec::new();
+        for n in 0..frames {
+            let t = n as f32 / rate as f32;
+            for v in [0.5 * (std::f32::consts::TAU * 440.0 * t).sin(), 0.25 * (std::f32::consts::TAU * 880.0 * t).sin()] {
+                match (float, bits) {
+                    (true, _) => pcm.extend_from_slice(&v.to_le_bytes()),
+                    (false, 32) => pcm.extend_from_slice(&((v * 2_147_483_647.0) as i32).to_le_bytes()),
+                    (false, _) => {
+                        let scale = (1_i64 << (bits - 1)) as f32 - 1.0;
+                        pcm.extend_from_slice(&((v * scale) as i32).to_le_bytes()[..width]);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        for v in [if float { 3u16 } else { 1 }, 2] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2 * width as u32).to_le_bytes());
+        for v in [2 * width as u16, bits as u16] { out.extend_from_slice(&v.to_le_bytes()); }
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pcm);
+        std::fs::write(path, out).unwrap();
+        pcm
+    }
+
+    #[test]
+    fn target_keeps_resolution_within_the_ceiling_and_clamps_only_the_excess() {
+        let wav = |rate, bits| Target::new(Format::Wav, rate, bits);
+        for (rate, bits) in [(44_100, 16), (44_100, 24), (48_000, 16), (48_000, 24)] {
+            assert_eq!((wav(Some(rate), Some(bits)).rate, wav(Some(rate), Some(bits)).bits), (rate, bits));
+        }
+        let pair = |t: Target| (t.rate, t.bits);
+        assert_eq!(pair(wav(Some(96_000), Some(24))), (48_000, 24));
+        assert_eq!(pair(wav(Some(96_000), Some(16))), (48_000, 16));
+        assert_eq!(pair(wav(Some(88_200), Some(24))), (48_000, 24));
+        assert_eq!(pair(wav(Some(192_000), Some(32))), (48_000, 24));
+        assert_eq!(pair(wav(Some(44_100), Some(32))), (44_100, 24));
+        assert_eq!(pair(wav(Some(48_000), Some(32))), (48_000, 24));
+        assert_eq!(pair(wav(Some(44_100), Some(20))), (44_100, 24));
+        // Unknown depth (lossy sources) and unsupported low rates fall back to CD.
+        assert_eq!(pair(wav(Some(32_000), None)), (44_100, 16));
+        assert_eq!(pair(wav(Some(22_050), Some(8))), (44_100, 16));
+        assert_eq!(pair(Target::new(Format::Aiff, Some(96_000), Some(24))), (48_000, 24));
+        // MP3 output is fixed whatever the source.
+        assert_eq!(pair(Target::new(Format::Mp3, Some(96_000), Some(24))), (44_100, 16));
+        assert_eq!(Target::new(Format::Mp3, Some(48_000), None).profile(), "mp3-320-44100-stereo-v1");
+    }
+
+    #[test]
+    fn target_profiles_name_the_exact_output_and_stay_distinct() {
+        let profiles = Target::all_profiles();
+        let unique: std::collections::BTreeSet<_> = profiles.iter().collect();
+        assert_eq!(unique.len(), profiles.len());
+        // The unchanged 16-bit 44.1 kHz outputs keep their existing keys.
+        assert!(profiles.contains(&"pcm16-44100-stereo-v1".to_owned()));
+        assert!(profiles.contains(&"pcm16be-44100-stereo-v1".to_owned()));
+        assert!(profiles.contains(&"mp3-320-44100-stereo-v1".to_owned()));
+        for (format, rate, bits) in [(Format::Wav, 48_000, 24), (Format::Wav, 44_100, 24), (Format::Aiff, 48_000, 16)] {
+            let profile = Target { format, rate, bits }.profile();
+            assert!(profiles.contains(&profile), "{profile}");
+        }
+        let ceiling = Target::new(Format::Wav, Some(96_000), Some(24));
+        let cd = Target::new(Format::Wav, Some(44_100), Some(16));
+        assert_ne!(ceiling.profile(), cd.profile());
+        assert_eq!(Target { format: Format::Wav, rate: 48_000, bits: 24 }.bitrate(), 2304);
+        assert_eq!(cd.bitrate(), 1411);
+    }
+
+    #[test]
+    fn extended_rate_matches_the_aiff_encoding_of_cd_and_dat_rates() {
+        assert_eq!(extended_rate(44_100), [0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(extended_rate(48_000), [0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn supported_resolutions_inside_the_ceiling_are_preserved_sample_for_sample() {
+        std::env::set_var("RB_LITE_TEST", "1");
+        let dir = tempfile::tempdir().unwrap();
+        for (rate, bits) in [(44_100, 16), (44_100, 24), (48_000, 16), (48_000, 24)] {
+            let source = dir.path().join(format!("src-{rate}-{bits}.wav"));
+            let pcm = pcm_wav(&source, rate, bits, false);
+            for format in [Format::Wav, Format::Aiff] {
+                let dest = dir.path().join(format!("out-{rate}-{bits}.{}", format.extension()));
+                let size = convert(&source, &dest, format).unwrap();
+                let properties = inspect(&dest).unwrap();
+                assert_eq!((properties.sample_rate, properties.bit_depth), (Some(rate), Some(bits)), "{format:?} {rate}/{bits}");
+                assert!(properties.compatible, "{format:?} {rate}/{bits}");
+                let target = Target::new(format, Some(rate), Some(bits));
+                assert_eq!(size, target.header() + pcm.len() as u64);
+                assert_eq!(inspect(&source).unwrap().converted_pcm_bytes(target), Some(size));
+                let bytes = std::fs::read(&dest).unwrap();
+                let width = (bits / 8) as usize;
+                let written = &bytes[target.header() as usize..];
+                if format == Format::Wav {
+                    assert_eq!(written, &pcm[..]);
+                } else {
+                    let swapped: Vec<u8> = pcm.chunks_exact(width).flat_map(|s| s.iter().rev().copied()).collect();
+                    assert_eq!(written, &swapped[..]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sources_above_the_ceiling_are_clamped_one_dimension_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        // (source rate, source bits, float, expected rate, expected bits)
+        for (rate, bits, float, want_rate, want_bits) in [
+            (96_000, 24, false, 48_000, 24),
+            (96_000, 16, false, 48_000, 16),
+            (88_200, 24, false, 48_000, 24),
+            (192_000, 24, false, 48_000, 24),
+            (44_100, 32, false, 44_100, 24),
+            (48_000, 32, false, 48_000, 24),
+            (44_100, 32, true, 44_100, 24),
+            (96_000, 32, false, 48_000, 24),
+            (96_000, 32, true, 48_000, 24),
+        ] {
+            let source = dir.path().join(format!("src-{rate}-{bits}-{float}.wav"));
+            pcm_wav(&source, rate, bits, float);
+            let source_properties = inspect(&source).unwrap();
+            // Float and 32-bit WAV are not copied; 96 kHz integer WAV is (#217).
+            assert_eq!(source_properties.compatible, !float && bits < 32, "{rate}/{bits}/{float}");
+            let dest = dir.path().join(format!("out-{rate}-{bits}-{float}.wav"));
+            let size = convert(&source, &dest, Format::Wav).unwrap();
+            let properties = inspect(&dest).unwrap();
+            assert_eq!((properties.sample_rate, properties.bit_depth), (Some(want_rate), Some(want_bits)), "{rate}/{bits}/{float}");
+            assert!(properties.compatible);
+            let target = source_properties.target(Format::Wav);
+            assert_eq!((target.rate, target.bits), (want_rate, want_bits));
+            assert_eq!(size, source_properties.converted_pcm_bytes(target).unwrap(), "estimate must match the file");
+            assert_eq!(properties.frames, Some(u64::from(want_rate / 10)));
+        }
+    }
+
+    #[test]
+    fn container_conversion_keeps_resolution_within_the_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        // A float WAV is not copied; a 24-bit one that is at 44.1 kHz stays 24/44.1.
+        let aiff = dir.path().join("hi.aiff");
+        let source = dir.path().join("hi.wav");
+        pcm_wav(&source, 96_000, 24, false);
+        convert(&source, &aiff, Format::Aiff).unwrap();
+        let properties = inspect(&aiff).unwrap();
+        assert_eq!((properties.sample_rate, properties.bit_depth), (Some(48_000), Some(24)));
+        let bytes = std::fs::read(&aiff).unwrap();
+        assert_eq!(&bytes[26..28], &[0, 24]);
+        assert_eq!(&bytes[28..38], &[0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+        // The FLAC fixture converts to the same target its probe reports.
+        let flac = inspect(&fixture()).unwrap();
+        let dest = dir.path().join("flac.wav");
+        convert(&fixture(), &dest, Format::Wav).unwrap();
+        let out = inspect(&dest).unwrap();
+        let target = flac.target(Format::Wav);
+        assert_eq!((out.sample_rate, out.bit_depth), (Some(target.rate), Some(target.bits)));
+        assert!(target.rate <= MAX_RATE && target.bits <= MAX_BITS);
+    }
+
+    #[test]
+    fn mp3_and_compatible_pcm_wav_are_never_converted_at_any_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        for (rate, bits) in [(44_100, 16), (44_100, 24), (48_000, 16), (48_000, 24), (96_000, 24), (192_000, 24)] {
+            let source = dir.path().join(format!("keep-{rate}-{bits}.wav"));
+            pcm_wav(&source, rate, bits, false);
+            assert!(!needs_conversion(&source).unwrap(), "{rate}/{bits} WAV stays a plain copy");
+        }
+        let mp3 = dir.path().join("keep.mp3");
+        low_rate_mp3(&mp3, 44_100, mp3lame_encoder::Bitrate::Kbps64);
+        assert!(!needs_conversion(&mp3).unwrap());
     }
 }

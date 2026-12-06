@@ -1284,7 +1284,7 @@
   "WAV — larger files": "WAV: archivos más grandes",
   "AIFF — larger files": "AIFF: archivos más grandes",
   "MP3 — 320 kbps": "MP3: 320 kbps",
-  "WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.": "WAV/AIFF: 16 bits/44,1 kHz. MP3: archivos más pequeños y con pérdida.",
+  "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.": "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.",
   "Verify all files (slower)": "Verificar todos los archivos (más lento)",
   "After each sync, compare every file on the USB device with its original instead of checking only what the sync changed.": "Después de cada sincronización, compara cada archivo del dispositivo USB con su original en lugar de comprobar solo lo que cambió la sincronización.",
   "Import in Sync Manager brings back what is turned on here. SYNC only writes to USB devices and never imports.": "Importar, en Sync Manager, recupera lo que esté activado aquí. SYNC solo escribe en los dispositivos USB y nunca importa.",

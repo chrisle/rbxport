@@ -1160,7 +1160,9 @@ that canonicalises outside the volume.
 
 **Formats.** Compatible MP3 and integer-PCM WAV/AIFF at 44.1 or 48 kHz are
 copied as-is. With Maximum CDJ compatibility on, anything else is converted
-to 16-bit 44.1 kHz stereo WAV/AIFF or 320 kbps CBR MP3 and renamed
+to stereo WAV/AIFF or 320 kbps CBR MP3 (WAV/AIFF keep the source's 16- or
+24-bit depth and 44.1 or 48 kHz rate; a depth above 24 bits becomes 24 and a rate
+above 48 kHz becomes 48 kHz) and renamed
 `{stem}-rbx-cdj-{export_id}.{ext}`. A duplicate produced
 *by* conversion is a `Conflict`, not a silent overwrite. Surround audio is
 refused rather than downmixed; WAV or AIFF past its 32-bit container limit is refused.
