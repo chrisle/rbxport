@@ -1177,6 +1177,8 @@ export interface Backend {
    */
   trackDetails(trackId: string): Promise<TrackDetails>;
   trackPlaylists(trackId: string): Promise<RelatedPlaylist[]>;
+  /** The history sessions that played a track, for the browser header's path list. */
+  trackHistories(trackId: string): Promise<RelatedPlaylist[]>;
 
   /**
    * Several tracks for the information panel's multiple selection: the
@@ -2342,6 +2344,8 @@ export interface RelatedPlaylist {
   name: string;
   /** Parent playlist/folder names, joined by " / "; empty at the root. */
   path: string;
+  /** Absent for a playlist; "history" for a history session. */
+  kind?: "history";
 }
 
 /**

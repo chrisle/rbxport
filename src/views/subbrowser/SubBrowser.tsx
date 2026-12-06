@@ -297,8 +297,9 @@ export const SubBrowser = memo(function SubBrowser({
         aria-valuenow={treeShown}
       />
       <TrackTable
-        onOpenPlaylist={id => {
+        onOpenPlaylist={(id, kind) => {
           const node = id === null ? nodes.find(item => item.kind === "allTracks") ?? nodes.find(item => item.kind === "collection")
+            : kind === "history" ? nodes.find(item => item.id === id && item.kind === "history")
             : nodes.find(item => item.id === id && (item.kind === "playlist" || item.kind === "smartPlaylist"));
           if (!node) return false;
           setSelectedId(node.id);
