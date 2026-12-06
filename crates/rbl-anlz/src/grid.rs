@@ -17,9 +17,8 @@ pub enum Edit {
     /// Move the beat nearest the playhead by milliseconds, holding the start.
     Stretch { by_ms: i32, time_ms: u32 },
     Align { time_ms: u32 },
-    /// Make the beat nearest the playhead beat 1 without moving any beat:
-    /// the grid half of rekordbox's Set 1st Bar, whose index the caller
-    /// stores in the `.EXT` (see `Anlz::first_bar`).
+    /// Select the beat that starts bar 1 without changing the beat grid.
+    /// The caller stores its index in the `.EXT` (see `Anlz::first_bar`).
     FirstBar { time_ms: u32 },
 }
 
@@ -146,11 +145,7 @@ pub fn apply_with_duration(beats: &[Beat], from_ms: Option<u32>, edit: Edit, end
             }
             out
         }
-        Edit::FirstBar { time_ms } => {
-            let mut out = beats.to_vec();
-            if let Some(at) = nearest_index(&out, time_ms) { renumber(&mut out, at, 1); }
-            out
-        }
+        Edit::FirstBar { .. } => beats.to_vec(),
         Edit::Stretch { by_ms, time_ms } => {
             let Some(interval) = stretch_interval(beats, start, time_ms, by_ms) else { return beats.to_vec() };
             let bpm = u16::try_from(rounded(6_000_000.0 / interval)).unwrap_or(MAX_BPM_X100);
@@ -226,10 +221,9 @@ mod tests {
     fn grid() -> Vec<Beat> { (0..9).map(|i| Beat { time_ms: i * 500, beat_number: u16::try_from(i % 4 + 1).unwrap_or(0), tempo_x100: 12000 }).collect() }
     fn times(beats: &[Beat]) -> Vec<u32> { beats.iter().map(|b| b.time_ms).collect() }
     #[test]
-    fn first_bar_renumbers_without_moving_and_follows_inserted_beats() {
+    fn first_bar_preserves_the_grid_and_follows_inserted_beats() {
         let out = apply_with_duration(&grid(), None, Edit::FirstBar { time_ms: 1100 }, 4000);
-        assert_eq!(times(&out), times(&grid()));
-        assert_eq!(out.iter().map(|b| b.beat_number).collect::<Vec<_>>(), [3, 4, 1, 2, 3, 4, 1, 2, 3]);
+        assert_eq!(out, grid());
         // A nudge right lets `fit` add a beat in front: bar 1 stays on its beat.
         let moved = apply_with_duration(&grid(), None, Edit::Nudge(600), 5000);
         assert_eq!(moved[0].time_ms, 100);

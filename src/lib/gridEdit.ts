@@ -125,11 +125,8 @@ export function applyEditFrom(beats: readonly EditableBeat[], fromMs: number | n
       if (edit.kind === "downbeat") renumber(out, nearest(out, edit.timeMs), 1);
       return out;
     }
-    case "firstBar": {
-      const out = clone(beats);
-      renumber(out, nearest(out, edit.timeMs), 1);
-      return out;
-    }
+    case "firstBar":
+      return clone(beats);
     case "stretch": {
       const interval = stretchInterval(beats, start, edit.timeMs, edit.byMs);
       return interval === null ? clone(beats) : respace(beats, start, interval, roundEven(6_000_000 / interval), endMs);
