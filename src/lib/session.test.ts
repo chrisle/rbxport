@@ -13,6 +13,16 @@ import {
 import { JUMP_SIZE_ID } from "./player";
 import { DEFAULT_SORT } from "./viewSpec";
 import { CATALOGUE } from "./columns";
+import { assignSlot, DEFAULT_PALETTE, setBank } from "./palette";
+
+describe("sanitiseSession palette", () => {
+  it("opens with the Playlist Palette closed and empty", () => {
+    const session = sanitiseSession({});
+    expect(session.paletteOpen).toBe(false);
+    expect(session.palette).toEqual(DEFAULT_PALETTE);
+    expect(sanitiseSession({ paletteOpen: "yes", palette: 4 }).palette).toEqual(DEFAULT_PALETTE);
+  });
+});
 
 describe("sanitiseSession", () => {
   it("accepts a session it wrote itself", () => {
@@ -24,6 +34,8 @@ describe("sanitiseSession", () => {
       infoOpen: true,
       myTagOpen: false,
       subOpen: false,
+      paletteOpen: true,
+      palette: assignSlot(setBank(DEFAULT_PALETTE, 1), 1, 2, "pl-7"),
       subLayout: "below",
       subHeight: 410,
       filterOpen: true,

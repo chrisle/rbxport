@@ -32,7 +32,7 @@ import { useTranslation } from "@/i18n";
  * The drag type a playlist or folder carries its id in while it is picked up,
  * so a stick in either browser's tree can tell it from tracks and take it.
  */
-const TREE_NODE_DRAG = "application/x-rbx-tree-node";
+export const TREE_NODE_DRAG = "application/x-rbx-tree-node";
 
 type MoveEdge = "above" | "below" | "into";
 

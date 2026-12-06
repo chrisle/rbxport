@@ -11,7 +11,7 @@
  * Winrig chris-win11 2026-10-17]. The boxes are vertically centered as a
  * group. The wording is german.lang's.
  */
-import { InfoIcon, MyTagIcon, SubBrowseBelowIcon, SubBrowseIcon } from "@/components/icons";
+import { InfoIcon, MyTagIcon, PaletteIcon, SubBrowseBelowIcon, SubBrowseIcon } from "@/components/icons";
 import styles from "./RightRail.module.css";
 import { useTooltip } from "@/store/usePreferences";
 
@@ -27,10 +27,14 @@ export interface RightRailProps {
   /** Whether the sub-browser sits below the main browser (Horizontal Sub-Browser). */
   subBelow?: boolean;
   onToggleSubBelow?: () => void;
+  /** The Playlist Palette under the browser. */
+  paletteOpen?: boolean;
+  onTogglePalette?: () => void;
 }
 
 export function RightRail({
   className, myTagOpen, onToggleMyTag, infoOpen, onToggleInfo, subOpen, onToggleSub, subBelow = false, onToggleSubBelow,
+  paletteOpen = false, onTogglePalette,
 }: RightRailProps) {
   const tip = useTooltip();
   return (
@@ -76,6 +80,18 @@ export function RightRail({
             onClick={onToggleSubBelow}
           >
             <SubBrowseBelowIcon className={styles.icon} />
+          </button>
+        ) : null}
+        {onTogglePalette ? (
+          <button
+            type="button"
+            className={styles.button}
+            title={tip("Display the Playlist Palette.")}
+            aria-label="Playlist Palette"
+            aria-pressed={paletteOpen}
+            onClick={onTogglePalette}
+          >
+            <PaletteIcon className={styles.icon} />
           </button>
         ) : null}
       </div>
