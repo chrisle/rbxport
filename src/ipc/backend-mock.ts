@@ -4021,6 +4021,19 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       // The real command's order the row repeats: path first, name second.
       return wait(result.sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name)));
     },
+    trackHistories: (trackId) => {
+      if (!ready) return notReady();
+      // A session is a leaf of the history tree; the year and month above it
+      // are its path, as the real command's `path` holds them.
+      const sessions: { id: string; name: string; path: string; kind: "history" }[] = [];
+      for (const node of tree) {
+        if (node.kind !== "history" || node.depth < 3) continue;
+        if (seededMembers(node.id).some((i) => all[i]?.id === trackId)) {
+          sessions.push({ id: node.id, name: node.name, path: "2026 / September", kind: "history" });
+        }
+      }
+      return wait(sessions.sort((a, b) => a.path.localeCompare(b.path) || a.name.localeCompare(b.name)));
+    },
     selectionDetails: (trackIds) => {
       if (!ready) return notReady();
       const rows = trackIds.flatMap((id) => all.filter((r) => r.id === id));

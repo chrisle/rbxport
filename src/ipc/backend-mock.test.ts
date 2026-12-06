@@ -80,6 +80,20 @@ describe("related playlists", () => {
       .toEqual(expect.arrayContaining(["Alpha", "Beta"]));
   });
 
+  it("lists the history sessions that played a track, marked as history under their month", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    const sessions = (await backend.trackHistories("100000"));
+    expect(sessions.length).toBeGreaterThan(0);
+    const leaves = (await backend.playlistTree()).filter((node) => node.kind === "history" && node.depth === 3).map((node) => node.id);
+    for (const session of sessions) {
+      expect(session.kind).toBe("history");
+      expect(session.path).toBe("2026 / September");
+      expect(leaves).toContain(session.id);
+    }
+    // The playlist lookup is unchanged: no session leaks into it.
+    expect((await backend.trackPlaylists("100000")).some((p) => p.kind === "history")).toBe(false);
+  });
+
   it("leaves a playlist out once the track has been taken off it", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     const track = "100000";

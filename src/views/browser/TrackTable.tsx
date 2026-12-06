@@ -873,7 +873,7 @@ export interface TrackTableProps {
   /** Opens All Tracks, where Locate looks for a track the open list lacks. */
   onShowCollection?: () => void;
   /** Open a containing collection playlist in this browser. */
-  onOpenPlaylist?: (playlist: string | null) => boolean;
+  onOpenPlaylist?: (playlist: string | null, kind?: "history") => boolean;
   spec: ViewSpec;
   onSortChange: (column: SortColumn, summary?: boolean) => void;
   summarySort?: boolean;
@@ -1569,7 +1569,7 @@ export const TrackTable = memo(function TrackTable({
     if (!answersLocate) return;
     return registerLocateLoaded(locateLoaded);
   }, [answersLocate, locateLoaded]);
-  const [playlistLocate, setPlaylistLocate] = useState<{ playlist: string | null; track: string; generation: number; selection: ReadonlySet<string> } | null>(null);
+  const [playlistLocate, setPlaylistLocate] = useState<{ playlist: string | null; kind?: "history"; track: string; generation: number; selection: ReadonlySet<string> } | null>(null);
   const latestSelection = useRef(selection.ids);
   useLayoutEffect(() => { latestSelection.current = selection.ids; }, [selection.ids]);
   const restorePlaylistTrack = useEventCallback((id: string, current: () => boolean) => locateHere(id, current));
@@ -1577,7 +1577,7 @@ export const TrackTable = memo(function TrackTable({
     if (!playlistLocate) return;
     if ((libraryGeneration ?? 0) !== playlistLocate.generation || latestSelection.current !== playlistLocate.selection) { setPlaylistLocate(null); return; }
     if (playlistLocate.playlist === null ? spec.source.kind !== "collection"
-      : spec.source.kind !== "playlist" || spec.source.id !== playlistLocate.playlist) {
+      : spec.source.kind !== (playlistLocate.kind ?? "playlist") || spec.source.id !== playlistLocate.playlist) {
       setPlaylistLocate(null);
       return;
     }
@@ -2544,8 +2544,8 @@ export const TrackTable = memo(function TrackTable({
             caption={view.loading ? title : `${spec.source.kind === "collection" || spec.source.kind === "tagList" ? translate(title) : title} (${view.count} ${translate("Tracks")})`}
             track={selection.ids.size === 1 && pathSelection !== null && selection.ids.has(pathSelection.id) && !view.loading && pathSelection.source === view.sourceKey && spec.source.kind !== "device" && /^\d+$/.test(pathSelection.id) ? pathSelection.id : null}
             owner={`${libraryGeneration}:${view.sourceKey}`}
-            onChoose={(playlist, track) => {
-              if (onOpenPlaylist(playlist)) setPlaylistLocate({ playlist, track, generation: libraryGeneration ?? 0, selection: selection.ids });
+            onChoose={(playlist, track, kind) => {
+              if (onOpenPlaylist(playlist, kind)) setPlaylistLocate({ playlist, ...(kind ? { kind } : {}), track, generation: libraryGeneration ?? 0, selection: selection.ids });
             }}
           /> : <>{view.loading ? title : `${title} (${view.count} Tracks)`}</>}
         </span>

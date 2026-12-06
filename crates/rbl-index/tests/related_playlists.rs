@@ -52,3 +52,28 @@ fn a_folder_is_not_a_playlist_a_track_is_in() {
     assert_eq!(lib.playlists_containing(0), vec![nested]);
     assert!(lib.playlists_containing(1).is_empty());
 }
+
+#[test]
+fn histories_containing_lists_sessions_that_played_the_track_not_folders() {
+    use rbl_index::testing::add_history;
+    let mut lib = library_from(&tracks());
+    let first = add_history(&mut lib, "Friday", &[0, 1, 0]);
+    let second = add_history(&mut lib, "Saturday", &[1]);
+    // A year folder groups sessions and plays nothing, even if given members.
+    let mut histories = (*lib.histories()).clone();
+    let year = histories.ids.len();
+    histories.ids.push(3000);
+    histories.names.push("2026");
+    histories.parent.push(rbl_index::NO_ID);
+    histories.seq.push(9);
+    histories.attribute.push(1);
+    histories.smart.push("");
+    histories.members.push(vec![0]);
+    histories.parent[second] = year as u32;
+    lib.set_histories(histories);
+
+    // Track 0 was played twice in one session: listed once. Playlists are untouched.
+    assert_eq!(lib.histories_containing(0), vec![first]);
+    assert_eq!(lib.histories_containing(1), vec![first, second]);
+    assert!(lib.playlists_containing(0).is_empty());
+}

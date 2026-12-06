@@ -184,31 +184,67 @@ pub async fn track_playlists(
             .ok_or_else(|| AppError::new(ErrorKind::NotFound, "That track is no longer in the library.").with_detail(format!("track {track}")))?;
         let indices = library.playlists_containing(row);
         let playlists = library.playlists();
-        let mut out: Vec<RelatedPlaylistDto> = indices
-            // An index the id column no longer reaches is no playlist: a
-            // stale row lists nothing rather than a playlist "0".
-            .into_iter()
-            .filter_map(|index| {
-                let id = playlists.ids.get(index).copied()?;
-                let name = playlists.name(index).to_owned();
-                let mut parts = Vec::new();
-                let mut parent = playlists.parent.get(index).copied().unwrap_or(rbl_index::NO_ID);
-                while parent != rbl_index::NO_ID {
-                    let parent_index = parent as usize;
-                    if parent_index >= playlists.len() {
-                        break;
-                    }
-                    parts.push(playlists.name(parent_index).to_owned());
-                    parent = playlists.parent.get(parent_index).copied().unwrap_or(rbl_index::NO_ID);
-                }
-                parts.reverse();
-                Some(RelatedPlaylistDto { id: id.to_string(), name, path: parts.join(" / ") })
-            })
-            .collect();
+        let mut out = related_lists(&playlists, indices, false);
         out.sort_by(|a, b| a.path.cmp(&b.path).then(a.name.cmp(&b.name)));
         Ok(out)
     })
     .await
+}
+
+/// The history sessions that played a track, for the browser header's path
+/// list (rekordbox's "histories" path family). Kept apart from
+/// `track_playlists` so the information panel's Playlists row is unchanged.
+/// Ordered by path (year, month), then session name.
+#[tauri::command]
+pub async fn track_histories(
+    state: State<'_, Arc<AppState>>,
+    track: String,
+) -> AppResult<Vec<RelatedPlaylistDto>> {
+    let state = Arc::clone(&state);
+    blocking("track_histories", move || {
+        let library = state.library()?;
+        let row = library
+            .row_of(&track)
+            .ok_or_else(|| AppError::new(ErrorKind::NotFound, "That track is no longer in the library.").with_detail(format!("track {track}")))?;
+        let histories = library.histories();
+        let mut out = related_lists(&histories, library.histories_containing(row), true);
+        out.sort_by(|a, b| a.path.cmp(&b.path).then(a.name.cmp(&b.name)));
+        Ok(out)
+    })
+    .await
+}
+
+/// Each listed index as an id, name and folder path. A month folder of a
+/// history is stored as its number and shown by its name, as the tree does.
+fn related_lists(lists: &rbl_index::Playlists, indices: Vec<usize>, calendar: bool) -> Vec<RelatedPlaylistDto> {
+    indices
+        .into_iter()
+        // An index the id column no longer reaches is no list: a stale row
+        // lists nothing rather than a playlist "0".
+        .filter_map(|index| {
+            let id = lists.ids.get(index).copied()?;
+            let name = lists.name(index).to_owned();
+            let mut parts = Vec::new();
+            let mut parent = lists.parent.get(index).copied().unwrap_or(rbl_index::NO_ID);
+            while parent != rbl_index::NO_ID {
+                let parent_index = parent as usize;
+                if parent_index >= lists.len() || parts.len() > lists.len() {
+                    break;
+                }
+                parts.push(lists.name(parent_index).to_owned());
+                parent = lists.parent.get(parent_index).copied().unwrap_or(rbl_index::NO_ID);
+            }
+            parts.reverse();
+            if calendar {
+                if let Some(month) = parts.get_mut(1) {
+                    if let Some(named) = crate::commands::month_name(month) {
+                        *month = named.to_owned();
+                    }
+                }
+            }
+            Some(RelatedPlaylistDto { id: id.to_string(), name, path: parts.join(" / ") })
+        })
+        .collect()
 }
 
 /// Several tracks as the information panel shows them: the first one's

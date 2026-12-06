@@ -822,6 +822,7 @@ async function realBackend(): Promise<Backend> {
     colorNames: (source) => invoke<string[]>("color_names", { path: source?.path ?? null, format: source?.format ?? null }),
     trackDetails: (trackId) => invoke<TrackDetails>("track_details", { track: trackId }),
     trackPlaylists: (trackId) => invoke<RelatedPlaylist[]>("track_playlists", { track: trackId }),
+    trackHistories: (trackId) => invoke<RelatedPlaylist[]>("track_histories", { track: trackId }),
     selectionDetails: (trackIds) => invoke<SelectionDetails>("selection_details", { tracks: trackIds }),
     trackLookups: () => invoke<TrackLookups>("track_lookups"),
     selectionMyTags: (trackIds) => invoke<string[]>("selection_my_tags", { tracks: trackIds }),

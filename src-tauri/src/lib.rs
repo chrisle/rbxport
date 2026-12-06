@@ -795,6 +795,7 @@ pub fn run() {
             details::track_details,
             details::selection_details,
             details::track_playlists,
+            details::track_histories,
             details::track_lookups,
             details::set_track_field,
             details::add_artwork,

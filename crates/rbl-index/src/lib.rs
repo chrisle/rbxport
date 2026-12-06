@@ -626,6 +626,21 @@ impl Library {
         out
     }
 
+    /// The history session indices that contain a track.
+    ///
+    /// Folders (a year or a month) are excluded: they group sessions and hold
+    /// no plays of their own. A session that played the track twice is listed
+    /// once.
+    pub fn histories_containing(&self, row: Row) -> Vec<usize> {
+        let histories = self.histories();
+        (0..histories.len())
+            .filter(|&index| {
+                !histories.is_folder(index)
+                    && histories.members.get(index).is_some_and(|members| members.contains(&row))
+            })
+            .collect()
+    }
+
     /// A track's cues, ordered by position.
     ///
     /// A copy, because the table is behind a lock and a track's cues are a

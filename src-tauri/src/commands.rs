@@ -180,7 +180,7 @@ impl ListStyle {
 
 /// A month folder's name as rekordbox shows it: `djmdHistory` stores the
 /// month as its number.
-fn month_name(number: &str) -> Option<&'static str> {
+pub(crate) fn month_name(number: &str) -> Option<&'static str> {
     const MONTHS: [&str; 12] = [
         "January", "February", "March", "April", "May", "June",
         "July", "August", "September", "October", "November", "December",
