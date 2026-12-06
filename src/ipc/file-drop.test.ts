@@ -288,3 +288,70 @@ it("reports native drag errors as readable errors", async () => {
   invoke.mockRejectedValue("The audio file is missing");
   await expect(dragTracksToDesktop(["12"])).rejects.toThrow("The audio file is missing");
 });
+
+/** A drop's data, as WebKitGTK hands it: pathless `File`s and a `text/uri-list`. */
+function pathlessDrop(names: string[], uriList: string) {
+  const files = names.map((name) => new File([], name));
+  return { files, data: { files, getData: (type: string) => (type === "text/uri-list" ? uriList : "") } as unknown as DataTransfer };
+}
+
+it("resolves pathless files from the same drop's uri list without asking the host (#576)", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  const { files, data } = pathlessDrop(
+    ["b.mp3", "é #.mp3"],
+    "# a comment\r\nfile:///home/dj/Music/%C3%A9%20%23.mp3\r\nfile://localhost/home/dj/Music/b.mp3\r\n",
+  );
+  rememberDroppedFileLocations(data);
+  await expect(droppedFilePaths(files)).resolves.toEqual(["/home/dj/Music/b.mp3", "/home/dj/Music/é #.mp3"]);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it("maps a Windows drive uri and a folder from the uri list", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  const { files, data } = pathlessDrop(["a.mp3", "Set"], "file:///C:/Users/dj/a.mp3\nfile:///C:/Users/dj/Set/\n");
+  rememberDroppedFileLocations(data);
+  await expect(droppedFilePaths(files)).resolves.toEqual(["C:\\Users\\dj\\a.mp3", "C:\\Users\\dj\\Set"]);
+});
+
+it("matches a decomposed file name to a precomposed uri", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  const { files, data } = pathlessDrop(["E\u{301}ire.mp3"], "file:///m/%C3%89ire.mp3");
+  rememberDroppedFileLocations(data);
+  await expect(droppedFilePaths(files)).resolves.toEqual(["/m/\u{c9}ire.mp3"]);
+});
+
+it("ignores a uri list that does not account for every dropped file", async () => {
+  for (const list of [
+    "",
+    "file:///m/a.mp3",
+    "file:///m/a.mp3\nfile:///m/c.mp3",
+    "file:///m/a.mp3\nhttps://example.com/b.mp3",
+    "file://nas/share/a.mp3\nfile:///m/b.mp3",
+    "file:///m/a.mp3\nfile:///m/a.mp3",
+    "file:///m/a.mp3\nfile:///m/b%ZZ.mp3",
+  ]) {
+    invoke.mockReset();
+    invoke.mockRejectedValue(new Error(BASE));
+    vi.resetModules();
+    const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+    const { files, data } = pathlessDrop(["a.mp3", "b.mp3"], list);
+    rememberDroppedFileLocations(data);
+    await expect(droppedFilePaths(files), list).rejects.toThrow(BASE);
+    expect(invoke).toHaveBeenCalledWith("dropped_file_paths", { names: ["a.mp3", "b.mp3"] });
+  }
+});
+
+it("does not use a uri list for files the page did not drop with it", async () => {
+  const { droppedFilePaths, rememberDroppedFileLocations } = await import("./client");
+  rememberDroppedFileLocations(pathlessDrop(["a.mp3"], "file:///m/a.mp3").data);
+  invoke.mockRejectedValue(new Error(BASE));
+  await expect(droppedFilePaths([new File([], "a.mp3")])).rejects.toThrow(BASE);
+});
+
+it("remembers nothing for an empty drop or an unreadable data transfer", async () => {
+  const { rememberDroppedFileLocations } = await import("./client");
+  expect(() => rememberDroppedFileLocations(null)).not.toThrow();
+  expect(() => rememberDroppedFileLocations({ files: [] as unknown as FileList, getData: () => "x" })).not.toThrow();
+  const throwing = { files: [new File([], "a.mp3")] as unknown as FileList, getData: () => { throw new Error("denied"); } };
+  expect(() => rememberDroppedFileLocations(throwing)).not.toThrow();
+});
