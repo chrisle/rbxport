@@ -1269,7 +1269,7 @@
   "WAV — larger files": "WAV — 더 큰 파일",
   "AIFF — larger files": "AIFF — 더 큰 파일",
   "MP3 — 320 kbps": "MP3 — 320kbps",
-  "WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.": "WAV/AIFF: 16비트/44.1kHz. MP3: 더 작고 손실이 많은 파일.",
+  "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.": "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.",
   "Verify all files (slower)": "모든 파일 확인(느림)",
   "After each sync, compare every file on the USB device with its original instead of checking only what the sync changed.": "동기화할 때마다 동기화로 변경된 파일만 확인하지 않고 USB 장치의 모든 파일을 원본과 비교합니다.",
   "Import in Sync Manager brings back what is turned on here. SYNC only writes to USB devices and never imports.": "싱크 매니저의 들여오기는 여기에서 켠 항목을 가져옵니다. SYNC는 USB 장치에 쓰기만 하며 가져오지 않습니다.",

@@ -1492,7 +1492,7 @@
   "Volume",
   "Volume Down",
   "WAV — larger files",
-  "WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.",
+  "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.",
   "WIDE",
   "Wait for the current backup to finish before changing its folder.",
   "Wait for the device to finish before changing its playlists.",

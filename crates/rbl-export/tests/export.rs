@@ -822,7 +822,7 @@ fn artwork_and_my_tags_go_to_the_stick_with_the_tracks() {
         SourceMyTag { id: 11, seq: 1, name: "Peak".into(), attribute: 0, parent: 1 },
         SourceMyTag { id: 12, seq: 2, name: "Warm-up".into(), attribute: 0, parent: 1 },
     ];
-    let playlists = vec![SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id: 0, name: "Set".into(), track_indices: vec![0, 1, 2], entries_changed_ms: None }];
+    let playlists = vec![SourcePlaylist { device_id: 0, history_id: 0, device_only: false, parent_id: 0, folder: false, id: 0, name: "Set".into(), track_indices: vec![0, 1, 2], entries_changed_ms: None }];
 
     let mut seen: Vec<(usize, usize)> = Vec::new();
     let mut files: Vec<(usize, usize)> = Vec::new();
@@ -934,7 +934,7 @@ fn a_track_that_cannot_be_read_is_left_out_and_the_rest_is_published() {
     let src = tempfile::tempdir().unwrap();
     let dest = common::stick();
     let mut tracks = vec![track(src.path(), 1, "First", "Artist"), track(src.path(), 2, "Second", "Artist")];
-    let playlists = vec![SourcePlaylist { device_id: 0, device_only: false, parent_id: 0, folder: false, id: 1, name: "Set".into(), track_indices: vec![0, 1], entries_changed_ms: None }];
+    let playlists = vec![SourcePlaylist { device_id: 0, history_id: 0, device_only: false, parent_id: 0, folder: false, id: 1, name: "Set".into(), track_indices: vec![0, 1], entries_changed_ms: None }];
     export(dest.path(), &tracks, &playlists).unwrap();
     // The first track stages a replacement; reading the second fails.
     std::fs::write(&tracks[0].source_path, vec![9; 4096]).unwrap();
@@ -965,11 +965,13 @@ fn compatibility_conversion_reuses_outputs_updates_paths_and_can_be_disabled() {
     let playlists = vec![SourcePlaylist { id: 1, name: "Set".into(), track_indices: vec![0], ..Default::default() }];
     let mut previous_audio = None;
     let mut export_id = None;
-    for (compatibility, ext, bitrate) in [
-        (Some(CompatibilityFormat::Wav), "wav", 1411),
-        (Some(CompatibilityFormat::Aiff), "aiff", 1411),
-        (Some(CompatibilityFormat::Mp3), "mp3", 320),
-        (None, "flac", 0),
+    // The 24-bit / 96 kHz FLAC keeps 24 bits and is clamped to 48 kHz for
+    // WAV/AIFF (#824); MP3 is always 44.1 kHz.
+    for (compatibility, ext, bitrate, rate) in [
+        (Some(CompatibilityFormat::Wav), "wav", 2304, 48_000),
+        (Some(CompatibilityFormat::Aiff), "aiff", 2304, 48_000),
+        (Some(CompatibilityFormat::Mp3), "mp3", 320, 44_100),
+        (None, "flac", 0, 96_000),
     ] {
         let report = export_with_options(dest.path(), &tracks, &playlists, &[],
             &ExportOptions { compatibility, ..Default::default() }, &mut |_| {}).unwrap();
@@ -992,8 +994,17 @@ fn compatibility_conversion_reuses_outputs_updates_paths_and_can_be_disabled() {
         assert_eq!(pdb.u2_at(raw, 0x5a), match ext { "wav" => 11, "aiff" => 12, "mp3" => 1, "flac" => 5, _ => unreachable!() },
             "the CDJ format must describe the exported audio, including conversion");
         assert_eq!(rows[0].file_path, entry.audio);
-        assert_eq!(rows[0].sample_rate, if compatibility.is_some() { 44100 } else { 96000 });
+        assert_eq!(rows[0].sample_rate, rate);
         assert_eq!(rows[0].bitrate, bitrate);
+        // The catalog and the manifest profile describe the actual target.
+        let (depth, profile) = match ext {
+            "wav" => (24, "pcm24-48000-stereo-v1"),
+            "aiff" => (24, "pcm24be-48000-stereo-v1"),
+            "mp3" => (16, "mp3-320-44100-stereo-v1"),
+            _ => (0, ""),
+        };
+        if compatibility.is_some() { assert_eq!(rows[0].sample_depth, depth); }
+        assert_eq!(entry.conversion, profile);
         assert_eq!(u64::from(rows[0].file_size), std::fs::metadata(&audio).unwrap().len());
         assert!(verify(dest.path()).unwrap().is_ok());
         let again = export_with_options(dest.path(), &tracks, &playlists, &[],

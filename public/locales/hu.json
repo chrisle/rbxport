@@ -1279,7 +1279,7 @@
   "WAV — larger files": "WAV – nagyobb fájlok",
   "AIFF — larger files": "AIFF – nagyobb fájlok",
   "MP3 — 320 kbps": "MP3 – 320 kbps",
-  "WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.": "WAV/AIFF: 16 bit / 44,1 kHz. MP3: kisebb, veszteséges fájlok.",
+  "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.": "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.",
   "Verify all files (slower)": "Minden fájl ellenőrzése (lassabb)",
   "After each sync, compare every file on the USB device with its original instead of checking only what the sync changed.": "Minden szinkronizálás után az USB-eszköz összes fájlját összeveti az eredetivel, ahelyett hogy csak a szinkronizálás által módosítottakat ellenőrizné.",
   "Import in Sync Manager brings back what is turned on here. SYNC only writes to USB devices and never imports.": "A Szinkronizáláskezelő Importálás gombja azt hozza vissza, ami itt be van kapcsolva. A SYNC csak USB-eszközökre ír, és soha nem importál.",

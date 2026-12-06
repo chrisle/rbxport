@@ -35,7 +35,7 @@ use crate::{
     cache::PreparationCache, CompatibilityFormat, ExportError, ExportOptions, Result, SourceTrack,
 };
 use rbl_audio::compatibility::{
-    convert_observed_limited_classified, AudioProperties, ConversionError, Format, RATE,
+    convert_to_target_classified, AudioProperties, ConversionError, Format, Target, RATE,
 };
 use rbl_audio::AudioError;
 
@@ -57,7 +57,7 @@ enum Output {
     /// The source file is copied as it is.
     Copy,
     /// The source is converted to this format.
-    Conversion(Format),
+    Conversion(Target),
 }
 
 #[cfg(test)]
@@ -115,14 +115,14 @@ fn mp3_bytes(frames: u64) -> Option<u64> {
 /// unless the decoder produces exactly that many frames. The frame count a
 /// container merely declares (`frames`) is not enforced for AAC, ALAC, MP3,
 /// Vorbis, mu-law or ADPCM, so it says nothing about what is written.
-fn size_of(properties: &AudioProperties, target: Format) -> Size {
+fn size_of(properties: &AudioProperties, target: Target) -> Size {
     let Some(frames) = properties.conversion_frames else {
         return Size::Unknown;
     };
     let Some(rate) = properties.sample_rate.filter(|rate| *rate > 0) else {
         return Size::Unknown;
     };
-    if target != Format::Mp3 {
+    if target.format != Format::Mp3 {
         return properties
             .converted_pcm_bytes(target)
             .map_or(Size::Unknown, Size::Exact);
@@ -172,7 +172,7 @@ fn unreadable(track: &SourceTrack, error: AudioError) -> Result<Measured> {
 /// when it passes the limit.
 fn measure(
     track: &SourceTrack,
-    target: Format,
+    target: Target,
     limit: u64,
     cache: Option<&PreparationCache>,
     cancelled: &dyn Fn() -> bool,
@@ -199,7 +199,7 @@ fn measure(
     let measured = folder
         .path()
         .join(format!("measured.{}", target.extension()));
-    let converted = convert_observed_limited_classified(
+    let converted = convert_to_target_classified(
         &track.source_path,
         &measured,
         target,
@@ -266,7 +266,7 @@ pub(crate) fn refuse_oversize(
     };
     // `None` bytes: over the limit, by how much not known.
     let mut found: Vec<(&SourceTrack, Option<u64>, Output)> = Vec::new();
-    let mut to_measure: Vec<(&SourceTrack, Format)> = Vec::new();
+    let mut to_measure: Vec<(&SourceTrack, Target)> = Vec::new();
     for track in tracks
         .iter()
         .filter(|track| !track.device.as_ref().is_some_and(|device| device.preserve))
@@ -320,7 +320,7 @@ pub(crate) fn refuse_oversize(
             copy(&mut found);
             continue;
         }
-        let target = target.audio();
+        let target = properties.target(target.audio());
         match size_of(&properties, target) {
             Size::Exact(bytes) if bytes > limit => {
                 found.push((track, Some(bytes), Output::Conversion(target)));
@@ -435,9 +435,9 @@ mod tests {
             .unwrap();
     }
 
-    /// A WAV whose `data` chunk claims `data` bytes of 16-bit mono 22.05 kHz
+    /// A WAV whose `data` chunk claims `data` bytes of 32-bit mono 11.025 kHz
     /// PCM, which a player cannot read as it is: converting it to 44.1 kHz
-    /// stereo writes `4 * data + 44` bytes, from a file a quarter that size.
+    /// 24-bit stereo writes `6 * data + 44` bytes, from a file a sixth that size.
     fn mono_wav(path: &Path, data: u32) {
         let mut header = Vec::new();
         header.extend_from_slice(b"RIFF");
@@ -645,9 +645,9 @@ mod tests {
     fn a_conversion_over_the_limit_is_refused_from_a_file_that_is_not() {
         let source = tempfile::tempdir().unwrap();
         let stick = tempfile::tempdir().unwrap();
-        let out = |data: u32| u64::from(data) * 4 + 44;
-        // The two sides of the limit, each from a source of a quarter the size.
-        let (just_under, just_over) = (1_073_741_812_u32, 1_073_741_816_u32);
+        let out = |data: u32| u64::from(data) * 6 + 44;
+        // The two sides of the limit, each from a source a sixth the size.
+        let (just_under, just_over) = (715_827_872_u32, 715_827_876_u32);
         assert!(out(just_under) <= FAT && out(just_over) > FAT);
         let under = source.path().join("under.wav");
         let over = source.path().join("over.wav");
@@ -734,6 +734,14 @@ mod tests {
         file.extend_from_slice(&data.to_le_bytes());
         file.resize(file.len() + data as usize, 0xFF);
         std::fs::write(path, file).unwrap();
+    }
+
+    fn size_for(properties: &AudioProperties, format: Format) -> Size {
+        size_of(properties, properties.target(format))
+    }
+
+    fn target_of(source: &Path, format: Format) -> Target {
+        rbl_audio::compatibility::inspect(source).unwrap().target(format)
     }
 
     /// What converting `source` to `format` really writes.
@@ -869,7 +877,7 @@ mod tests {
                 .unwrap()
                 .with_converted(
                     source,
-                    format.audio(),
+                    target_of(source, format.audio()),
                     &mut |_, _| {},
                     &|| false,
                     |_, _, _| Ok(()),
@@ -1008,7 +1016,7 @@ mod tests {
             !probe.compatible && probe.conversion_frames.is_none(),
             "{probe:?}"
         );
-        assert!(probe.converted_pcm_bytes(Format::Wav).is_none());
+        assert!(probe.converted_pcm_bytes(probe.target(Format::Wav)).is_none());
         for format in [CompatibilityFormat::Wav, CompatibilityFormat::Aiff] {
             assert_boundary(&path, format, &WAYS, false, false);
         }
@@ -1064,7 +1072,7 @@ mod tests {
                 cache
                     .as_ref()
                     .unwrap()
-                    .with_converted(&path, Format::Wav, &mut |_, _| {}, &|| false, |_, _, _| {
+                    .with_converted(&path, target_of(&path, Format::Wav), &mut |_, _| {}, &|| false, |_, _, _| {
                         Ok(())
                     })
                     .unwrap();
@@ -1112,12 +1120,12 @@ mod tests {
             "{probe:?}"
         );
         for format in [Format::Wav, Format::Aiff] {
-            let Size::Exact(bytes) = size_of(&probe, format) else {
+            let Size::Exact(bytes) = size_for(&probe, format) else {
                 panic!("{format:?} is not exact")
             };
             assert_eq!(bytes, converted_size(&flac(), format), "{format:?}");
         }
-        let Size::AtMost(bound) = size_of(&probe, Format::Mp3) else {
+        let Size::AtMost(bound) = size_for(&probe, Format::Mp3) else {
             panic!("MP3 has no bound")
         };
         let real = converted_size(&flac(), Format::Mp3);
@@ -1140,11 +1148,11 @@ mod tests {
             conversion_frames: Some(44_100 * 3600 * hours),
         };
         // 320 kbit/s is 144,000,000 bytes an hour.
-        let Size::AtMost(day) = size_of(&hours(24), Format::Mp3) else {
+        let Size::AtMost(day) = size_for(&hours(24), Format::Mp3) else {
             panic!()
         };
         assert!((3_456_000_000..FAT).contains(&day), "{day}");
-        let Size::AtMost(long) = size_of(&hours(30), Format::Mp3) else {
+        let Size::AtMost(long) = size_for(&hours(30), Format::Mp3) else {
             panic!()
         };
         assert!(long > FAT, "{long}");
@@ -1154,7 +1162,7 @@ mod tests {
             frames: None,
             ..hours(1)
         };
-        assert!(matches!(size_of(&huge, Format::Mp3), Size::Unknown));
+        assert!(matches!(size_for(&huge, Format::Mp3), Size::Unknown));
     }
 
     /// A codec whose length only the decoder knows (AAC, Vorbis, MP3, ...)
@@ -1175,7 +1183,7 @@ mod tests {
         for frames in [Some(48_000 * 600), Some(1), None] {
             for format in [Format::Wav, Format::Aiff, Format::Mp3] {
                 assert!(
-                    matches!(size_of(&declared(frames), format), Size::Unknown),
+                    matches!(size_for(&declared(frames), format), Size::Unknown),
                     "{frames:?} {format:?}"
                 );
             }
@@ -1186,7 +1194,7 @@ mod tests {
             conversion_frames: Some(48_000),
             ..declared(Some(48_000))
         };
-        assert!(matches!(size_of(&firm_no_rate, Format::Wav), Size::Unknown));
+        assert!(matches!(size_for(&firm_no_rate, Format::Wav), Size::Unknown));
     }
 
     /// The firm codecs keep the cheap path: FLAC and PCM are sized from the
@@ -1201,7 +1209,7 @@ mod tests {
         // than this test: only its size can have been used. (Its limit is the
         // real one, so a conversion of 4 GiB less a byte is on the fits side.)
         let under = source.path().join("under.wav");
-        mono_wav(&under, 1_073_741_812);
+        mono_wav(&under, 715_827_872);
         for track in [track(under.clone()), track(flac())] {
             on(FileSystem::Fat, || {
                 for cache in [None, Some(&cache)] {
@@ -1217,8 +1225,8 @@ mod tests {
             });
         }
         assert!(
-            cache.converted_size(&under, Format::Wav).is_none()
-                && cache.converted_size(&flac(), Format::Wav).is_none(),
+            cache.converted_size(&under, target_of(&flac(), Format::Wav)).is_none()
+                && cache.converted_size(&flac(), target_of(&flac(), Format::Wav)).is_none(),
             "a track of enforced length was converted to be checked"
         );
         assert_eq!(std::fs::read_dir(stick.path()).unwrap().count(), 0);
@@ -1272,7 +1280,7 @@ mod tests {
             ] {
                 let real = converted_size(&path, format.audio());
                 // Whatever the container declares is not evidence.
-                assert!(matches!(size_of(&probe, format.audio()), Size::Unknown));
+                assert!(matches!(size_for(&probe, format.audio()), Size::Unknown));
                 // The M4A holds six times what it declares, and the prior
                 // logic would have passed a stick that cannot hold it. The
                 // MP3 reader of this build stops at the Xing count, so the
@@ -1368,11 +1376,11 @@ mod tests {
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = PreparationCache::new(cache_dir.path().into());
         cache
-            .with_converted(&path, Format::Wav, &mut |_, _| {}, &|| false, |_, _, _| {
+            .with_converted(&path, target_of(&path, Format::Wav), &mut |_, _| {}, &|| false, |_, _, _| {
                 Ok(())
             })
             .unwrap();
-        let real = cache.converted_size(&path, Format::Wav).unwrap();
+        let real = cache.converted_size(&path, target_of(&path, Format::Wav)).unwrap();
         assert_eq!(real, converted_size(&path, Format::Wav));
         for entry in std::fs::read_dir(cache_dir.path()).unwrap() {
             let receipt = entry.unwrap().path();
@@ -1385,7 +1393,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cache.converted_size(&path, Format::Wav), None);
+        assert_eq!(cache.converted_size(&path, target_of(&path, Format::Wav)), None);
     }
 
     /// A read that fails for want of the source proves nothing about the

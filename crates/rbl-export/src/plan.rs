@@ -521,7 +521,7 @@ mod tests {
         let estimate = || preview(&destination, std::slice::from_ref(&track), &[], &[], &options).unwrap();
         let cold = estimate();
         assert!(cold.unknown_size, "cold AAC metadata cannot provide a hard capacity requirement");
-        let actual = cache.with_converted(&source, target.audio(), &mut |_, _| {}, &|| false, |_, size, _| Ok(size)).unwrap();
+        let actual = cache.with_converted(&source, rbl_audio::compatibility::inspect(&source).unwrap().target(target.audio()), &mut |_, _| {}, &|| false, |_, size, _| Ok(size)).unwrap();
         let measured = estimate();
         assert!(!measured.unknown_size);
         assert_eq!(measured.estimate.copy_bytes, actual);

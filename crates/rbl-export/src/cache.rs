@@ -30,6 +30,10 @@ struct ProbeReceipt {
 mod tests {
     use super::*;
 
+    fn wav_target(source: &Path) -> rbl_audio::compatibility::Target {
+        rbl_audio::compatibility::inspect(source).unwrap().target(rbl_audio::compatibility::Format::Wav)
+    }
+
     #[test]
     fn cached_output_receipts_round_trip_exactly() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -61,8 +65,8 @@ mod tests {
         std::fs::write(&nongapless, &audio[first_frame..]).unwrap();
         assert_eq!(inspect(&nongapless).unwrap().mp3_gapless, Some(false));
 
-        let seed_v3 = |source: &Path| {
-            let (key, revision) = PreparationCache::key(source, "probe-v3").unwrap();
+        let seed_v5 = |source: &Path| {
+            let (key, revision) = PreparationCache::key(source, "probe-v5").unwrap();
             let mut properties = inspect(source).unwrap();
             properties.mp3_gapless = None;
             let checksum = incremental::digest(&(&revision, &properties)).unwrap();
@@ -72,8 +76,8 @@ mod tests {
             std::fs::write(&path, legacy).unwrap();
             path
         };
-        let old_mp3 = seed_v3(&gapless);
-        let old_flac = seed_v3(&flac);
+        let old_mp3 = seed_v5(&gapless);
+        let old_flac = seed_v5(&flac);
         let legacy_flac = std::fs::read(&old_flac).unwrap();
 
         let cache = PreparationCache::new(cache_root.clone());
@@ -89,7 +93,7 @@ mod tests {
         assert_eq!(reopened.properties(&gapless).unwrap().mp3_gapless, Some(true));
         assert_eq!(reopened.properties(&nongapless).unwrap().mp3_gapless, Some(false));
         assert_eq!(incremental::metrics().probes, 2);
-        let (key, _) = PreparationCache::key(&gapless, "probe-v4").unwrap();
+        let (key, _) = PreparationCache::key(&gapless, "probe-v6").unwrap();
         let refreshed_mp3 = cache_root.join(format!("{key}.probe"));
         assert!(refreshed_mp3.is_file());
         reopened.invalidate(&gapless).unwrap();
@@ -104,8 +108,8 @@ mod tests {
         let cache = PreparationCache::new(dir.path().join("cache"));
         let source = dir.path().join("source.flac");
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac"), &source).unwrap();
-        let first = cache.converted(&source, rbl_audio::compatibility::Format::Mp3, &mut |_, _| {}, &|| false).unwrap();
-        let second = cache.converted(&source, rbl_audio::compatibility::Format::Mp3, &mut |_, _| {}, &|| false).unwrap();
+        let first = cache.converted(&source, rbl_audio::compatibility::Target::new(rbl_audio::compatibility::Format::Mp3, None, None), &mut |_, _| {}, &|| false).unwrap();
+        let second = cache.converted(&source, rbl_audio::compatibility::Target::new(rbl_audio::compatibility::Format::Mp3, None, None), &mut |_, _| {}, &|| false).unwrap();
         assert!(!first.2);
         assert!(second.2, "second conversion should reuse its receipt; source {:?}, output {:?}", incremental::revision(&source), incremental::copy_revision(&first.0));
     }
@@ -144,7 +148,7 @@ mod tests {
         let mut cache = PreparationCache::new(cache_dir.path().to_owned());
         cache.conversion_temp_limit = limit;
         let cache_error = cache.with_converted(
-            &source, rbl_audio::compatibility::Format::Wav,
+            &source, wav_target(&source),
             &mut |_, _| {}, &|| false, |_, _, _| Ok(()),
         ).unwrap_err();
         assert!(matches!(cache_error, ExportError::Io(ref error) if error.kind() == std::io::ErrorKind::StorageFull));
@@ -183,11 +187,12 @@ mod tests {
         let manifest = crate::Manifest::load(destination.path()).unwrap();
         let exported = destination.path().join(manifest.tracks[0].audio.trim_start_matches('/'));
         let exported_size = std::fs::metadata(&exported).unwrap().len();
-        assert_eq!(exported_size, 44 + 11_025 * 4);
+        // 24-bit / 96 kHz fixture: 24 bits kept, rate clamped to 48 kHz.
+        assert_eq!(exported_size, 44 + 12_000 * 6);
         assert!(exported_size > limit);
         assert!(!rbl_audio::compatibility::needs_conversion(&exported).unwrap());
         assert!(crate::verify(destination.path()).unwrap().is_ok());
-        assert_eq!(cache.converted_size(&source, rbl_audio::compatibility::Format::Wav), None);
+        assert_eq!(cache.converted_size(&source, wav_target(&source)), None);
         let mut internal_bytes = 0;
         for entry in std::fs::read_dir(cache_dir.path()).unwrap() {
             let entry = entry.unwrap();
@@ -195,6 +200,35 @@ mod tests {
             internal_bytes += entry.metadata().unwrap().len();
         }
         assert!(internal_bytes <= limit, "internal cache retained {internal_bytes} bytes with a {limit}-byte conversion limit");
+    }
+
+    #[test]
+    fn converted_outputs_are_keyed_by_their_exact_target() {
+        use rbl_audio::compatibility::{inspect, Format, Target};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PreparationCache::new(dir.path().join("cache"));
+        let source = dir.path().join("source.flac");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rbl-audio/tests/fixtures/stereo-96k.flac"), &source).unwrap();
+        let ceiling = wav_target(&source);
+        assert_eq!((ceiling.rate, ceiling.bits), (48_000, 24));
+        let cd = Target { format: Format::Wav, rate: 44_100, bits: 16 };
+        let (high, size, reused) = cache.converted(&source, ceiling, &mut |_, _| {}, &|| false).unwrap();
+        assert!(!reused);
+        // A different target for the same source is a miss, not the old file.
+        assert_eq!(cache.converted_size(&source, cd), None);
+        let (low, low_size, low_reused) = cache.converted(&source, cd, &mut |_, _| {}, &|| false).unwrap();
+        assert!(!low_reused && low != high && low_size < size);
+        assert_eq!(cache.converted_size(&source, ceiling), Some(size));
+        assert_eq!(cache.converted_size(&source, cd), Some(low_size));
+        let (again, _, reused) = cache.converted(&source, ceiling, &mut |_, _| {}, &|| false).unwrap();
+        assert!(reused && again == high);
+        let props = |path: &Path| { let p = inspect(path).unwrap(); (p.sample_rate, p.bit_depth) };
+        assert_eq!(props(&high), (Some(48_000), Some(24)));
+        assert_eq!(props(&low), (Some(44_100), Some(16)));
+        // Invalidation drops every target's receipt for the source.
+        cache.invalidate(&source).unwrap();
+        assert_eq!(cache.converted_size(&source, ceiling), None);
+        assert_eq!(cache.converted_size(&source, cd), None);
     }
 }
 
@@ -307,8 +341,10 @@ impl PreparationCache {
     /// Discard receipts after an explicit content check detects a revision
     /// that file information cannot distinguish. Keep files open consumers use.
     pub fn invalidate(&self, source: &Path) -> Result<()> {
-        for profile in ["original-v1", "probe-v2", "probe-v3", "probe-v4", "source-hash-v1", "pcm16-44100-stereo-v1", "pcm16be-44100-stereo-v1", "mp3-320-44100-stereo-v1"] {
-            let (key, _) = Self::key(source, profile)?;
+        let profiles = ["original-v1", "probe-v2", "probe-v3", "probe-v4", "probe-v5", "probe-v6", "source-hash-v1"].map(str::to_owned).into_iter()
+            .chain(rbl_audio::compatibility::Target::all_profiles());
+        for profile in profiles {
+            let (key, _) = Self::key(source, &profile)?;
             let gate = self.gates.lock().map_err(|e| std::io::Error::other(e.to_string()))?
                 .entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
             let _guard = gate.lock().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -325,8 +361,8 @@ impl PreparationCache {
     }
 
     /// Exact completed output size for selection previews; never encodes.
-    pub fn converted_size(&self, source: &Path, target: rbl_audio::compatibility::Format) -> Option<u64> {
-        let (key, source_revision) = Self::key(source, target.profile()).ok()?;
+    pub fn converted_size(&self, source: &Path, target: rbl_audio::compatibility::Target) -> Option<u64> {
+        let (key, source_revision) = Self::key(source, &target.profile()).ok()?;
         let receipt: Receipt = serde_json::from_slice(&std::fs::read(self.root.join(format!("{key}.json"))).ok()?).ok()?;
         let path = self.root.join(format!("{key}.{}", target.extension()));
         let len = std::fs::metadata(&path).ok()?.len();
@@ -336,7 +372,7 @@ impl PreparationCache {
     pub fn properties(&self, source: &Path) -> Result<rbl_audio::compatibility::AudioProperties> {
         // Old MP3 probes did not record whether their frame count was gapless.
         let mp3 = source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"));
-        let (key, revision) = Self::key(source, if mp3 { "probe-v4" } else { "probe-v3" })?;
+        let (key, revision) = Self::key(source, if mp3 { "probe-v6" } else { "probe-v5" })?;
         let mut probes = self.probes.lock().map_err(|e| std::io::Error::other(e.to_string()))?;
         if let Some(value) = probes.get(&key) { return Ok(value.clone()); }
         let path = self.root.join(format!("{key}.probe"));
@@ -365,7 +401,7 @@ impl PreparationCache {
     /// Hold the cache consumer lock through use of the converted file. This
     /// prevents another stick from evicting it during its destination copy.
     pub fn with_converted<T>(
-        &self, source: &Path, target: rbl_audio::compatibility::Format,
+        &self, source: &Path, target: rbl_audio::compatibility::Target,
         progress: &mut dyn FnMut(u64, Option<u64>), cancelled: &dyn Fn() -> bool,
         consume: impl FnOnce(&Path, u64, bool) -> Result<T>,
     ) -> Result<T> {
@@ -380,11 +416,11 @@ impl PreparationCache {
 
     /// Legacy path-returning API for callers that manage file lifetime.
     fn converted(
-        &self, source: &Path, target: rbl_audio::compatibility::Format,
+        &self, source: &Path, target: rbl_audio::compatibility::Target,
         progress: &mut dyn FnMut(u64, Option<u64>), cancelled: &dyn Fn() -> bool,
     ) -> Result<(PathBuf, u64, bool)> {
-        use rbl_audio::compatibility::{convert_observed_limited_classified, ConversionError};
-        let (key, source_revision) = Self::key(source, target.profile()).map_err(|error| match error {
+        use rbl_audio::compatibility::{convert_to_target_classified, ConversionError};
+        let (key, source_revision) = Self::key(source, &target.profile()).map_err(|error| match error {
             ExportError::Io(error) => ExportError::AudioSourceIo(error),
             error => error,
         })?;
@@ -407,7 +443,7 @@ impl PreparationCache {
         let temp = tempfile::Builder::new().prefix("conversion-").tempdir_in(&self.root)?;
         let prepared = temp.path().join(format!("audio.{}", target.extension()));
         incremental::count(false, true, false);
-        let conversion = convert_observed_limited_classified(source, &prepared, target, Some(self.conversion_temp_limit), &mut |done, total| {
+        let conversion = convert_to_target_classified(source, &prepared, target, Some(self.conversion_temp_limit), &mut |done, total| {
             if cancelled() { return false; }
             progress(done, total);
             true
@@ -429,7 +465,10 @@ impl PreparationCache {
         if incremental::revision_fresh(source).map_err(ExportError::AudioSourceIo)?.as_ref() != Some(&source_revision) {
             return Err(ExportError::Conflict("Source changed during conversion; retry the sync".into()));
         }
-        if rbl_audio::compatibility::needs_conversion(&prepared).map_err(|e| std::io::Error::other(e.to_string()))? {
+        let written = rbl_audio::compatibility::inspect(&prepared).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let resolution_ok = target.format == rbl_audio::compatibility::Format::Mp3
+            || (written.sample_rate, written.bit_depth) == (Some(target.rate), Some(target.bits));
+        if !written.compatible || !resolution_ok {
             return Err(ExportError::Conflict("Converted audio failed its compatibility check".into()));
         }
         let digest = incremental::content_digest(&prepared)?.ok_or_else(|| std::io::Error::other("Converted audio disappeared"))?;

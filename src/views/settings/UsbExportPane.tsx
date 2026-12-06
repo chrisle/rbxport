@@ -69,7 +69,7 @@ export function UsbExportPane() {
             <option value="mp3">{t("MP3 — 320 kbps")}</option>
           </select>
         </div>
-        <p className={styles.description}>{t("WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.")}</p>
+        <p className={styles.description}>{t("WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.")}</p>
       </div>
       <label className={`${layout.summary} ${styles.option}`}>
         <span className={styles.details}>

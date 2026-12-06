@@ -288,8 +288,8 @@ and ALAC, is converted to the selected output format:
 
 | Format | Output |
 | --- | --- |
-| WAV (default) | 16-bit PCM, 44.1 kHz, stereo; resamples and reduces higher-resolution input. |
-| AIFF | 16-bit big-endian PCM, 44.1 kHz, stereo; lossless with the same audio data as WAV. |
+| WAV (default) | PCM stereo at the source's resolution up to 24-bit / 48 kHz (16/44.1, 24/44.1, 16/48, 24/48 are kept); only a depth above 24 bits is reduced to 24, and a rate above 48 kHz is resampled to 48 kHz. Other rates become 44.1 kHz and depths of 16 bits or less stay 16. |
+| AIFF | Big-endian PCM stereo with the same resolution rules as WAV; lossless with the same audio data. |
 | MP3 | 320 kbps CBR, 44.1 kHz, stereo; smaller files with lossy compression. |
 
 Compatible MP3 and integer PCM WAV/AIFF at 44.1 or 48 kHz are copied as-is.

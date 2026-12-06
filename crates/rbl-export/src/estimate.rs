@@ -131,9 +131,9 @@ pub(crate) fn estimate_inspected(
                     Some(cache) => cache.properties(&track.source_path).ok(),
                     None => rbl_audio::compatibility::inspect(&track.source_path).ok(),
                 }?;
-                (!properties.compatible).then_some((target, properties))
+                (!properties.compatible).then(|| (properties.target(target), properties))
             });
-        let profile = conversion.as_ref().map_or("", |(target, _)| target.profile());
+        let profile = conversion.as_ref().map_or_else(String::new, |(target, _)| target.profile());
         let carried = recorded.get(&key).copied();
         // The stick's own copy of a track another writer exported from this
         // library, which the sync keeps as it is (`adopted_paths`).
@@ -175,8 +175,8 @@ pub(crate) fn estimate_inspected(
             result.approximate = true;
             let duration = properties.frames.zip(properties.sample_rate.filter(|rate| *rate > 0))
                 .map_or(u64::from(track.duration_sec), |(frames, rate)| frames.div_ceil(u64::from(rate)));
-            match target {
-                rbl_audio::compatibility::Format::Wav | rbl_audio::compatibility::Format::Aiff => duration.saturating_add(1).saturating_mul(44_100 * 4).saturating_add(4096),
+            match target.format {
+                rbl_audio::compatibility::Format::Wav | rbl_audio::compatibility::Format::Aiff => duration.saturating_add(1).saturating_mul(u64::from(target.rate * target.bits / 8 * 2)).saturating_add(4096),
                 rbl_audio::compatibility::Format::Mp3 => duration.saturating_add(1).saturating_mul(40_000).saturating_add(8192),
             }
         });

@@ -1284,7 +1284,7 @@
   "WAV — larger files": "WAV — 較大的檔案",
   "AIFF — larger files": "AIFF — 較大的檔案",
   "MP3 — 320 kbps": "MP3 — 320 kbps",
-  "WAV/AIFF: 16-bit / 44.1 kHz. MP3: smaller, lossy files.": "WAV/AIFF：16 位元/44.1 kHz。 MP3：較小的有損檔案。",
+  "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.": "WAV/AIFF: up to 24-bit / 48 kHz, lower resolutions kept. MP3: smaller, lossy files.",
   "Verify all files (slower)": "驗證所有文件（較慢）",
   "After each sync, compare every file on the USB device with its original instead of checking only what the sync changed.": "每次同步後，將 USB 裝置上的每個檔案與原始檔案比對，而不是只檢查此次同步變更的檔案。",
   "Import in Sync Manager brings back what is turned on here. SYNC only writes to USB devices and never imports.": "Sync Manager 中的「匯入」會取回此處已開啟的項目。SYNC 只寫入 USB 裝置，從不匯入。",
