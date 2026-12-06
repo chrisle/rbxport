@@ -14,6 +14,8 @@ interface InfoSlotProps {
   /** Called with the width the drag asks for, already clamped to `bounds`. */
   onWidthChange: (width: number) => void;
   children: ReactNode;
+  /** Extra class for the slot, e.g. to span both lines of the browser row. */
+  className?: string | undefined;
 }
 
 /**
@@ -21,7 +23,7 @@ interface InfoSlotProps {
  * left edge: the same convention as the tree and the sub-browser, so the
  * panel can be narrowed when it takes too much of the window (#860).
  */
-export function InfoSlot({ width, bounds, onWidthChange, children }: InfoSlotProps) {
+export function InfoSlot({ width, bounds, onWidthChange, children, className }: InfoSlotProps) {
   const t = useTranslation();
   const from = useRef<{ x: number; width: number } | null>(null);
   const slot = useRef<HTMLDivElement>(null);
@@ -55,7 +57,7 @@ export function InfoSlot({ width, bounds, onWidthChange, children }: InfoSlotPro
   };
 
   return (
-    <div ref={slot} className={styles.slot}>
+    <div ref={slot} className={className ? `${styles.slot} ${className}` : styles.slot}>
       <div
         className={styles.edge}
         onPointerDown={onPointerDown}

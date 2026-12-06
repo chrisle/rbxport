@@ -63,7 +63,7 @@ import { useDeviceLibraries } from "@/store/useDeviceLibraries";
 import { refusal, resolveMenu } from "@/lib/menu";
 import { nextSort, specForNode, type SortState } from "@/lib/viewSpec";
 import {
-  DEFAULT_SUB_TREE_WIDTH, DEFAULT_SUB_WIDTH, loadSession, saveSession, SEEDED_NODES, SEEDED_ROWS,
+  DEFAULT_SUB_HEIGHT, DEFAULT_SUB_TREE_WIDTH, DEFAULT_SUB_WIDTH, loadSession, saveSession, SEEDED_NODES, SEEDED_ROWS,
   type TrafficLightSource,
   type ArtworkMode,
 } from "@/lib/session";
@@ -250,6 +250,15 @@ function AppBody() {
   // window by the panel itself, so these are what was asked for.
   const [subWidth, setSubWidth] = useState(restored.subWidth);
   const [subTreeWidth, setSubTreeWidth] = useState(restored.subTreeWidth);
+  const [subLayout, setSubLayout] = useState(restored.subLayout);
+  const [subHeight, setSubHeight] = useState(restored.subHeight);
+  const subBelow = subLayout === "below";
+  // Choosing the below-main orientation also shows the sub-browser, as a
+  // toggle for a panel that is not there would otherwise do nothing visible.
+  const toggleSubBelow = useCallback(() => {
+    if (!subOpen) { setSubLayout("below"); setSubOpen(true); return; }
+    setSubLayout((layout) => (layout === "below" ? "side" : "below"));
+  }, [subOpen]);
   // The Information panel's width once dragged; null leaves it at its measured default.
   const [infoWidth, setInfoWidth] = useState<number | null>(restored.infoWidth);
   // The Track Filter bar. Its open state is kept across runs, its picks are
@@ -1101,7 +1110,7 @@ function AppBody() {
 
   // What was dragged is what was asked for; what is drawn is what the window
   // allows, so a window that shrinks and grows again gives the width back.
-  const infoBoundsNow = infoBounds(bodyWidth, treeWidth, subOpen);
+  const infoBoundsNow = infoBounds(bodyWidth, treeWidth, subOpen && !subBelow);
   const infoShown = infoWidth === null || bodyWidth <= 0 ? null : clampWidth(infoWidth, infoBoundsNow);
 
   // Re-clamp when the window changes: a width that fitted a wide window can
@@ -2883,6 +2892,7 @@ function AppBody() {
           setTreeWidth(clampWidth(305, bounds()));
           setSubWidth(DEFAULT_SUB_WIDTH);
           setSubTreeWidth(DEFAULT_SUB_TREE_WIDTH);
+          setSubHeight(DEFAULT_SUB_HEIGHT);
           setInfoWidth(null);
         }
       });
@@ -3455,8 +3465,10 @@ function AppBody() {
       rows: screen.rows.slice(0, SEEDED_ROWS),
       count: screen.count,
       layout,
+      subLayout,
       subWidth,
       subTreeWidth,
+      subHeight,
       infoWidth,
       trafficLight,
       artworkMode: savedArtworkMode,
@@ -3464,7 +3476,7 @@ function AppBody() {
       jumpSize,
       dualControl: dual,
     });
-  }, [sessionReady, treeWidth, selectedNode, treeExpansion, sortState, subSummarySort, infoOpen, myTagOpen, subOpen, filterOpen, tree, screen, layout, subWidth, subTreeWidth, infoWidth, trafficLight, savedArtworkMode, waveformZoom, jumpSize, dual]);
+  }, [sessionReady, treeWidth, selectedNode, treeExpansion, sortState, subSummarySort, infoOpen, myTagOpen, subOpen, filterOpen, tree, screen, layout, subLayout, subWidth, subTreeWidth, subHeight, infoWidth, trafficLight, savedArtworkMode, waveformZoom, jumpSize, dual]);
 
   // The last screen, handed to the table until the backend answers. Dropped as
   // soon as the library is up, so a stale row cannot outlive its replacement —
@@ -3721,6 +3733,7 @@ function AppBody() {
         data-info={infoOpen || myTagOpen ? "" : undefined}
         data-mytag={myTagOpen ? "" : undefined}
         data-sub={subOpen ? "" : undefined}
+        data-sub-below={subOpen && subBelow ? "" : undefined}
       >
         <TreeView
           nodes={treeNodes}
@@ -3878,6 +3891,9 @@ function AppBody() {
             libraryGeneration={libraryGeneration}
             width={subWidth}
             treeWidth={subTreeWidth}
+            layout={subLayout}
+            height={subHeight}
+            onHeightChange={setSubHeight}
             onWidthChange={setSubWidth}
             onTreeWidthChange={setSubTreeWidth}
             // Its tree and list take part in everything the main pair does:
@@ -3890,7 +3906,7 @@ function AppBody() {
           />
         ) : null}
         {infoOpen ? (
-          <InfoSlot width={infoShown} bounds={infoBoundsNow} onWidthChange={setInfoWidth}>
+          <InfoSlot className={subOpen && subBelow ? styles.belowSpan : undefined} width={infoShown} bounds={infoBoundsNow} onWidthChange={setInfoWidth}>
           <Suspense fallback={null}><InfoPanel
             // The browser's selection, as rekordbox's Information Window
             // follows it; the deck's track only when nothing is selected —
@@ -3912,6 +3928,7 @@ function AppBody() {
         ) : null}
         {myTagOpen ? (
           <MyTagPanel
+            className={subOpen && subBelow ? styles.belowSpan : undefined}
             selection={infoSelection}
             readOnly={readOnly}
             libraryReady={sessionReady}
@@ -3927,6 +3944,8 @@ function AppBody() {
           onToggleInfo={() => { setInfoOpen((open) => !open); setMyTagOpen(false); }}
           subOpen={subOpen}
           onToggleSub={() => setSubOpen((open) => !open)}
+          subBelow={subBelow}
+          onToggleSubBelow={toggleSubBelow}
         />
       </div>
       <Suspense fallback={null}>

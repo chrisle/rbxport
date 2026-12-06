@@ -66,6 +66,17 @@ export function subBounds(available: number): SplitterBounds {
   };
 }
 
+/**
+ * The Horizontal Sub-Browser's splitter, between the main browser above and
+ * the sub-browser below. `available` is the browser row's height. The same
+ * clamp applies, vertically: the sub-browser keeps room for a header and a few
+ * rows, and the main browser keeps the same floor, so a short window shrinks
+ * the panel rather than the list it sits under.
+ */
+export function subHeightBounds(available: number): SplitterBounds {
+  return { available, min: 160, maxFraction: 0.65, minOther: 200 };
+}
+
 /** The splitter inside the sub-browser, between its tree and its list. */
 export function subTreeBounds(available: number): SplitterBounds {
   return { ...TREE_BOUNDS, available };

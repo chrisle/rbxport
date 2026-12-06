@@ -410,6 +410,13 @@ export const SubBrowseIcon = (props: IconProps) => (
   </svg>
 );
 
+/** The Sub-Browser button's counterpart for the below-main orientation. */
+export const SubBrowseBelowIcon = (props: IconProps) => (
+  <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
+    <rect x="3.5" y="3.5" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1"/> <rect x="3" y="9" width="12" height="5.5" fill="currentColor"/>
+  </svg>
+);
+
 export const SyncIcon = (props: IconProps) => (
   <svg viewBox="0 0 16 16" aria-hidden focusable="false" {...props}>
     <path d="M3.2 6.6A5.2 5.2 0 0 1 12.4 4.6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/> <path d="M12.8 1.6v3.4H9.4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/> <path d="M12.8 9.4A5.2 5.2 0 0 1 3.6 11.4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/> <path d="M3.2 14.4V11h3.4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
