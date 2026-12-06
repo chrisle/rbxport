@@ -15,5 +15,8 @@ Kestra runs RBXport PR validation and releases.
   package before pushing any changes to `dev`. The release flow separately
   smoke-tests the new AppImage and updates the published pin.
 
+- `scripts/publish-apt-repo.sh` is the release flow's final task that publishes
+  the signed APT repository; see [Releases](../../docs/development/releases.md#apt-repository).
+
 The remaining GitHub Actions workflows handle issue labels and event-driven
 support sync.
