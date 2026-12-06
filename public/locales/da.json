@@ -1961,5 +1961,10 @@
   "The write did not complete. Check the library, and use Edit > Undo if anything changed.": "The write did not complete. Check the library, and use Edit > Undo if anything changed.",
   "A mapping for this source folder already exists.": "A mapping for this source folder already exists.",
   "Source folder": "Source folder",
-  "No backup was taken.": "No backup was taken."
+  "No backup was taken.": "No backup was taken.",
+  "Audio file tags": "Audio file tags",
+  "Not written to the file's tags: {files}": "Not written to the file's tags: {files}",
+  "Turning this on modifies your music files. Editing a track's title, artist, album, year, track or disc number, original artist, composer, remixer, lyricist, genre, label or key also rewrites that file's tags, keeping artwork and other tags. Only MP3, AIFF and FLAC files can be written; a read-only or unreadable file stops the edit and nothing is saved, and other formats are reported. Off by default, and Library Protection still blocks every edit.": "Turning this on modifies your music files. Editing a track's title, artist, album, year, track or disc number, original artist, composer, remixer, lyricist, genre, label or key also rewrites that file's tags, keeping artwork and other tags. Only MP3, AIFF and FLAC files can be written; a read-only or unreadable file stops the edit and nothing is saved, and other formats are reported. Off by default, and Library Protection still blocks every edit.",
+  "Write metadata edits to the audio file's tags": "Write metadata edits to the audio file's tags",
+  "and {count} more": "and {count} more"
 }

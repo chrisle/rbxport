@@ -334,6 +334,15 @@ export interface AdvancedPreferences {
   myTagComments: boolean;
   /** Library Protection: refuse every edit, whatever rekordbox is doing. */
   protectLibrary: boolean;
+  /**
+   * Browse › "Write metadata edits to the audio file's tags" (#1238): an
+   * edited title, artist, album, year, track or disc number, original artist,
+   * composer, remixer, lyricist, genre, label or key is also written into the
+   * track's file (MP3, AIFF and FLAC). RBXport's own opt-in, not
+   * rekordbox's; it changes music files, so it is off by default, and off
+   * for every existing user: a preference saved before it existed has none.
+   */
+  writeMetadataTags: boolean;
   /** Edit Library › Double-click to edit; off is a click on a selected row. */
   doubleClickToEdit: boolean;
   /** Adding tracks a playlist already holds: asked each time, or always skipped or added again. */
@@ -471,6 +480,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     relocateUserFolders: false,
     myTagComments: false,
     protectLibrary: true,
+    writeMetadataTags: false,
     doubleClickToEdit: false,
     duplicateTracks: "ask",
     deviceImportMissing: "ask",
@@ -670,6 +680,8 @@ export function sanitisePreferences(value: unknown): Preferences {
       // A stored object predates this switch when the key is absent. Preserve
       // that user's writable library; only a truly empty store gets defaults.
       protectLibrary: bool(advanced.protectLibrary, hasStoredSection ? false : d.advanced.protectLibrary),
+      // Never inherited: anything but a stored `true` is off (#1238).
+      writeMetadataTags: bool(advanced.writeMetadataTags, false),
       doubleClickToEdit: bool(advanced.doubleClickToEdit, d.advanced.doubleClickToEdit),
       myTagComments: bool(advanced.myTagComments, d.advanced.myTagComments),
       duplicateTracks: oneOf(advanced.duplicateTracks, DUPLICATE_TRACKS, d.advanced.duplicateTracks),

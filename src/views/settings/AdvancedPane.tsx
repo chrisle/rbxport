@@ -205,6 +205,17 @@ export function AdvancedPane({ tab, summary }: {
             onChange={(protectLibrary) => { void setLibraryProtection(protectLibrary); }}
           />
         </Section>
+        {/* RBXport's own opt-in (#1238), not on rekordbox's Browse tab. */}
+        <Section title="Audio file tags">
+          <Toggle
+            label={t("Write metadata edits to the audio file's tags")}
+            checked={advanced.writeMetadataTags}
+            onChange={(writeMetadataTags) => set({ writeMetadataTags })}
+          />
+          <Note failed={advanced.writeMetadataTags}>
+            {t("Turning this on modifies your music files. Editing a track's title, artist, album, year, track or disc number, original artist, composer, remixer, lyricist, genre, label or key also rewrites that file's tags, keeping artwork and other tags. Only MP3, AIFF and FLAC files can be written; a read-only or unreadable file stops the edit and nothing is saved, and other formats are reported. Off by default, and Library Protection still blocks every edit.")}
+          </Note>
+        </Section>
         <Section title="Edit Library">
           <Toggle
             label="Double-click to edit"

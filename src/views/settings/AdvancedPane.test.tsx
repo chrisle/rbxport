@@ -154,6 +154,38 @@ it("offers the four same-name folder choices, Import as a copy first and chosen 
   expect(update).toHaveBeenCalledWith("advanced", { folderDropClash: "ask" });
 });
 
+describe("Audio file tags (#1238)", () => {
+  const LABEL = "Write metadata edits to the audio file's tags";
+
+  function mountTags(writeMetadataTags: boolean) {
+    const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, writeMetadataTags } };
+    act(() => root.render(
+      <PreferencesProvider value={{ preferences, update, reset: vi.fn() }}>
+        <AdvancedPane tab="browse" summary={null} />
+      </PreferencesProvider>,
+    ));
+  }
+
+  it("is off by default and says that turning it on modifies music files", () => {
+    mountTags(DEFAULT_PREFERENCES.advanced.writeMetadataTags);
+    expect(switchLabelled(LABEL)?.checked).toBe(false);
+    expect(host.textContent).toContain("Turning this on modifies your music files.");
+    expect(host.textContent).toContain("Only MP3, AIFF and FLAC files can be written");
+  });
+
+  it("stores the choice only when the switch is flipped", () => {
+    mountTags(false);
+    expect(update).not.toHaveBeenCalled();
+    act(() => switchLabelled(LABEL)?.click());
+    expect(update).toHaveBeenCalledWith("advanced", { writeMetadataTags: true });
+  });
+
+  it("shows the switch on when the setting is stored on", () => {
+    mountTags(true);
+    expect(switchLabelled(LABEL)?.checked).toBe(true);
+  });
+});
+
 describe("My Tag", () => {
   const LABEL = 'Add "My Tag" to the "Comments"';
 

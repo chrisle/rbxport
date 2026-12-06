@@ -104,6 +104,25 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { myTagComments: true } }).advanced.myTagComments).toBe(true);
   });
 
+  it("leaves audio-file tag writing off for fresh and existing users until it is switched on (#1238)", () => {
+    expect(DEFAULT_PREFERENCES.advanced.writeMetadataTags).toBe(false);
+    // Nothing stored: a fresh user.
+    expect(sanitisePreferences({}).advanced.writeMetadataTags).toBe(false);
+    // Preferences saved by a version without the setting: the section is
+    // there, the key is not, and the user stays off after the upgrade.
+    const upgraded = sanitisePreferences({ advanced: { protectLibrary: false, myTagComments: true, doubleClickToEdit: true } });
+    expect(upgraded.advanced.writeMetadataTags).toBe(false);
+    expect(upgraded.advanced.myTagComments).toBe(true);
+    // Anything but a stored true is off.
+    for (const stored of ["yes", 1, null, "true", {}]) {
+      expect(sanitisePreferences({ advanced: { writeMetadataTags: stored } }).advanced.writeMetadataTags).toBe(false);
+    }
+    expect(sanitisePreferences({ advanced: { writeMetadataTags: true } }).advanced.writeMetadataTags).toBe(true);
+    // And it survives a save and load.
+    const on = sanitisePreferences({ advanced: { writeMetadataTags: true } });
+    expect(sanitisePreferences({ ...on }).advanced.writeMetadataTags).toBe(true);
+  });
+
   it("analyses the key unless Analyze key is switched off", () => {
     expect(DEFAULT_PREFERENCES.analysis.detectKey).toBe(true);
     expect(sanitisePreferences({ analysis: { detectKey: "no" } }).analysis.detectKey).toBe(true);

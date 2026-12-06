@@ -2064,6 +2064,18 @@ export interface EditHistoryState {
   canRedo: boolean;
   undoLabel: string | null;
   redoLabel: string | null;
+  /** Only an edit made with "Write metadata edits to the audio file's tags" on. */
+  tagWrite?: TagWriteReport;
+}
+
+/** What an edit did with the audio files' tags (#1238). */
+export interface TagWriteReport {
+  /** Files that now hold the edit. */
+  written: number;
+  /** Files that already held it, and were left alone. */
+  unchanged: number;
+  /** Files whose tag was not written, though the library was edited. */
+  skipped: { name: string; reason: string }[];
 }
 
 export interface CreatedPlaylist {
@@ -2154,8 +2166,16 @@ export interface Edits {
    * and the panel's BPM box is locked anyway, so the refusal only guards
    * other callers.
    */
-  /** `writeKeyTag`: an edited key also goes into each track's file. */
-  setTrackField(tracks: readonly string[], field: TrackField, value: string, options?: { writeKeyTag?: boolean }): Promise<EditHistoryState>;
+  /**
+   * `writeKeyTag`: an edited key also goes into each track's file.
+   * `writeMetadataTags` (#1238): the edit also goes into each track's file's
+   * tags. The result's `tagWrite` says what happened to the files; a file that
+   * could not be written refuses the whole edit instead.
+   */
+  setTrackField(
+    tracks: readonly string[], field: TrackField, value: string,
+    options?: { writeKeyTag?: boolean; writeMetadataTags?: boolean },
+  ): Promise<EditHistoryState>;
   /**
    * Sets the My Tags on a track to exactly these ids. `comments` (Add "My
    * Tag" to the "Comments" on, #605) rewrites its comment in the same step.

@@ -14,6 +14,7 @@ import { useBackupProgress } from "@/store/useBackupProgress";
 import { useExportProgress } from "@/store/useExportProgress";
 import { isExportActive } from "@/lib/exportProgress";
 import { reportStartupPaint } from "@/lib/startup";
+import { tagWriteNotice, tagWriteOptions } from "@/lib/tagWrite";
 import { useShowWindowWhenReady } from "@/lib/windowReady";
 import { waveformKindOf } from "@/canvas";
 import { useAutoJoinLink } from "@/store/useAutoJoinLink";
@@ -1155,13 +1156,16 @@ function AppBody() {
       }
       const backend = await getBackend();
       try {
-        await edit(backend);
-        report(what);
+        const result = await edit(backend);
+        // An edit the files could not all take says so, rather than "saved".
+        const unwritten = tagWriteNotice(result, t);
+        if (unwritten) refuse(`${t(what)}${unwritten}`);
+        else report(what);
       } catch (e) {
         refuse(e instanceof Error ? e.message : "That could not be saved.");
       }
     },
-    [report, refuse, advancedPrefs.protectLibrary],
+    [report, refuse, advancedPrefs.protectLibrary, t],
   );
 
   /** Shows an edit at once, so the interface does not wait on the reload. */
@@ -1221,10 +1225,10 @@ function AppBody() {
       // belong to the information panel and arrive with the re-read.
       if (ROW_FIELDS.has(field)) showPending(id, { [field]: value });
       void runEdit(`${FIELD_LABEL[field]} saved.`, (b) =>
-        b.edits.setTrackField([id], field, value, { writeKeyTag: field === "key" && analysisPrefs.writeKeyTag }),
+        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, analysis: analysisPrefs }, field)),
       );
     },
-    [runEdit, showPending, refuseLoose, analysisPrefs.writeKeyTag],
+    [runEdit, showPending, refuseLoose, analysisPrefs, advancedPrefs],
   );
 
   // Tracks a playlist already holds: left out, added again, or asked about

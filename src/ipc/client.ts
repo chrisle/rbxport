@@ -815,7 +815,11 @@ async function realBackend(): Promise<Backend> {
       gridLock: (track, on) => invoke<GridState>("grid_lock", { track, on }),
       convertMemoryCuesToHot: (track) => invoke<number>("convert_memory_cues_to_hot", { track }),
       setTrackField: (tracks, field, value, options) =>
-        invoke<EditHistoryState>("set_track_field", { tracks, field, value, writeKeyTag: options?.writeKeyTag ?? false }),
+        invoke<EditHistoryState>("set_track_field", {
+          tracks, field, value,
+          writeKeyTag: options?.writeKeyTag ?? false,
+          writeMetadataTags: options?.writeMetadataTags ?? false,
+        }),
       addArtwork: (tracks, image) => invoke<EditHistoryState>("add_artwork", { tracks, image }),
       addPlaylistArtwork: (playlist, image) => invoke<number>("add_playlist_artwork", { playlist, image }),
       setMyTags: (track, tags, comments) => invoke<EditHistoryState>("set_my_tags", { track, tags, comments: comments ?? false }),

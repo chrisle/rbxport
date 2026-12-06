@@ -806,7 +806,7 @@ fn library_history_names_and_reverses_each_supported_edit() {
     assert_eq!(run(details::track_details(s.state(), track.clone())).unwrap().rating, 4);
 
     let field = run(details::set_track_field(
-        s.handle(), s.state(), vec![track.clone()], "title".into(), "Seven".into(), None,
+        s.handle(), s.state(), vec![track.clone()], "title".into(), "Seven".into(), None, None,
     )).unwrap();
     assert_eq!(field.undo_label.as_deref(), Some("Track Edit"));
     run(commands::undo_edit(s.handle(), s.state())).unwrap();
@@ -1194,7 +1194,7 @@ fn reload_tag_over_a_selection_is_one_undo_and_one_redo() {
     let s = shell();
     let tracks = import_wavs(&s, &["Reload 503 A", "Reload 503 B"]);
     let (a, b) = (tracks[0].1.clone(), tracks[1].1.clone());
-    run(details::set_track_field(s.handle(), s.state(), vec![a.clone()], "title".into(), "Typed by hand".into(), None)).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![a.clone()], "title".into(), "Typed by hand".into(), None, None)).unwrap();
     run(commands::set_track_rating(s.handle(), s.state(), vec![b.clone()], 4)).unwrap();
     let before = (tag_row(&s, &a), tag_row(&s, &b));
     assert_eq!(before.0.0, "Typed by hand");
@@ -1271,7 +1271,7 @@ fn reload_tag_undo_and_redo_refuse_a_track_changed_since() {
 
     // Redo the other way round: both titles typed over, reload again,
     // undo, then a newer change to the first track.
-    run(details::set_track_field(s.handle(), s.state(), vec![a.clone()], "title".into(), "Typed A".into(), None)).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![a.clone()], "title".into(), "Typed A".into(), None, None)).unwrap();
     run(commands::reload_tags(s.handle(), s.state(), vec![a.clone(), b.clone()])).unwrap();
     run(commands::undo_edit(s.handle(), s.state())).unwrap();
     assert_eq!((tag_row(&s, &a).0.as_str(), tag_row(&s, &b).0.as_str()), ("Typed A", "Newer title"));
@@ -1758,7 +1758,7 @@ fn library_backups_are_manual_only() {
     run(commands::set_track_comment(s.handle(), s.state(), vec![track_id(0)], "x".into())).unwrap();
     run(commands::create_playlist(s.handle(), s.state(), "Later".into(), ROOT.into(), None)).unwrap();
     run(cues::add_cue(s.handle(), s.state(), track_id(0), CueKind::Memory, 1_000)).unwrap();
-    run(details::set_track_field(s.handle(), s.state(), vec![track_id(0)], "title".into(), "T".into(), None)).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![track_id(0)], "title".into(), "T".into(), None, None)).unwrap();
     assert!(!backups.exists(), "edits must not back up automatically");
 
     let path = run(commands::back_up_library(s.state())).unwrap();
@@ -2158,10 +2158,10 @@ fn the_information_panel_reads_the_record_and_writes_a_field_the_rows_follow() {
     assert_eq!(record.rating, 0);
     assert_eq!(record.duration_sec, 300);
 
-    run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "title".into(), "Nine".into(), None)).unwrap();
-    run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "artist".into(), "Somebody".into(), None))
+    run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "title".into(), "Nine".into(), None, None)).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "artist".into(), "Somebody".into(), None, None))
         .unwrap();
-    run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "year".into(), "2019".into(), None)).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "year".into(), "2019".into(), None, None)).unwrap();
     run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 2)).unwrap();
 
     let record = run(details::track_details(s.state(), track.clone())).unwrap();
@@ -2176,10 +2176,10 @@ fn the_information_panel_reads_the_record_and_writes_a_field_the_rows_follow() {
     assert_eq!(s.rows(view)[0].id, track, "the one track with an artist sorts first");
 
     // A field the writer does not take is refused before anything is opened.
-    let err = run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "bitrate".into(), "320".into(), None))
+    let err = run(details::set_track_field(s.handle(), s.state(), vec![track.clone()], "bitrate".into(), "320".into(), None, None))
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::ReadOnly);
-    let err = run(details::set_track_field(s.handle(), s.state(), vec![track], "year".into(), "soon".into(), None)).unwrap_err();
+    let err = run(details::set_track_field(s.handle(), s.state(), vec![track], "year".into(), "soon".into(), None, None)).unwrap_err();
     assert_eq!(err.kind, ErrorKind::ReadOnly);
 }
 
@@ -2198,7 +2198,7 @@ fn the_information_panel_reads_and_writes_a_multiple_selection() {
     assert!(!selection.mixed.iter().any(|f| f == "genre"), "{:?}", selection.mixed);
     assert!(!selection.mixed.iter().any(|f| f == "artwork"), "none has artwork");
 
-    let edit = run(details::set_track_field(s.handle(), s.state(), tracks.clone(), "genre".into(), "Techno".into(), None))
+    let edit = run(details::set_track_field(s.handle(), s.state(), tracks.clone(), "genre".into(), "Techno".into(), None, None))
         .unwrap();
     assert_eq!(edit.undo_label.as_deref(), Some("Track Edit"));
     run(commands::set_track_rating(s.handle(), s.state(), tracks.clone(), 5)).unwrap();
@@ -2221,7 +2221,7 @@ fn the_information_panel_reads_and_writes_a_multiple_selection() {
 
     // rekordbox greys the Track Title box for several tracks; the command
     // refuses a title for more than one.
-    let err = run(details::set_track_field(s.handle(), s.state(), tracks, "title".into(), "Same".into(), None))
+    let err = run(details::set_track_field(s.handle(), s.state(), tracks, "title".into(), "Same".into(), None, None))
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::ReadOnly);
 }
@@ -2236,7 +2236,7 @@ fn an_edit_over_a_selection_with_a_removed_track_writes_the_rest_as_one_step() {
     let tracks = vec![track_id(2), track_id(3), track_id(4)];
     run(commands::remove_from_collection(s.handle(), s.state(), vec![track_id(3)])).unwrap();
 
-    run(details::set_track_field(s.handle(), s.state(), tracks.clone(), "genre".into(), "Techno".into(), None))
+    run(details::set_track_field(s.handle(), s.state(), tracks.clone(), "genre".into(), "Techno".into(), None, None))
         .unwrap();
     for track in [track_id(2), track_id(4)] {
         let record = run(details::track_details(s.state(), track.clone())).unwrap();
@@ -2737,23 +2737,23 @@ fn an_edited_key_goes_into_the_files_tag_only_with_the_preference_on() {
     let id = report.tracks[0].id.clone();
     s.state().write(|w| { w.ensure_detected_key("Am")?; w.ensure_detected_key("Fm") }).unwrap();
 
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Am".into(), None)).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Am".into(), None, None)).unwrap();
     assert_eq!(std::fs::read(&audio).unwrap(), mp3, "off, the default: the file is not touched");
 
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), None)).unwrap();
     assert_eq!(rbl_db::key_tag::read_key(&audio).unwrap().as_deref(), Some("Fm"));
     assert!(std::fs::read(&audio).unwrap().ends_with(&mp3), "the audio is as it was");
 
     // The box typed into but left as it was: the panel still sends it.
     let tagged = file_identity(&audio);
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), None)).unwrap();
     assert_eq!(file_identity(&audio), tagged, "an unchanged key leaves the file alone");
 
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), String::new(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), String::new(), Some(true), None)).unwrap();
     assert_eq!(rbl_db::key_tag::read_key(&audio).unwrap().unwrap_or_default(), "", "a cleared key empties the tag's");
 
     let cleared = file_identity(&audio);
-    run(details::set_track_field(s.handle(), s.state(), vec![id], "key".into(), String::new(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id], "key".into(), String::new(), Some(true), None)).unwrap();
     assert_eq!(file_identity(&audio), cleared, "clearing a key the track does not have leaves the file alone");
 }
 
@@ -2771,7 +2771,7 @@ fn a_key_edited_over_several_tracks_is_tagged_only_into_the_files_it_changed() {
     };
     let (holding_id, other_id) = (import(&holding), import(&other));
     s.state().write(|w| w.ensure_detected_key("Am")).unwrap();
-    run(details::set_track_field(s.handle(), s.state(), vec![holding_id.clone()], "key".into(), "Am".into(), None))
+    run(details::set_track_field(s.handle(), s.state(), vec![holding_id.clone()], "key".into(), "Am".into(), None, None))
         .unwrap();
     assert_eq!(std::fs::read(&holding).unwrap(), holding_bytes);
     let before = file_identity(&holding);
@@ -2783,6 +2783,7 @@ fn a_key_edited_over_several_tracks_is_tagged_only_into_the_files_it_changed() {
         "key".into(),
         "Am".into(),
         Some(true),
+        None,
     ))
     .unwrap();
 
@@ -2833,10 +2834,10 @@ fn undo_and_redo_of_a_key_edit_restore_the_files_tag_with_the_library() {
     let (audio, original, id) = tagged_mp3(&s, "issue-507 Tagged.mp3", Some("Am"));
     s.state().write(|w| { w.ensure_detected_key("Am")?; w.ensure_detected_key("Fm")?; w.ensure_detected_key("Gm") }).unwrap();
     let imported = key_of(&s, &id);
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Gm".into(), None)).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Gm".into(), None, None)).unwrap();
     assert_eq!(std::fs::read(&audio).unwrap(), original, "a library-only edit");
 
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), None)).unwrap();
     assert_eq!((key_of(&s, &id), file_key(&audio)), ("Fm".into(), Some("Fm".into())));
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Track Edit"));
 
@@ -2866,7 +2867,7 @@ fn undo_of_a_key_written_into_a_file_without_one_takes_the_key_out_again() {
     s.state().write(|w| w.ensure_detected_key("Dbm")).unwrap();
     assert_eq!(key_of(&s, &id), "");
 
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Dbm".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Dbm".into(), Some(true), None)).unwrap();
     assert_eq!(file_key(&audio), Some("Dbm".into()));
 
     run(commands::undo_edit(s.handle(), s.state())).unwrap();
@@ -2889,7 +2890,7 @@ fn a_key_edit_that_wrote_no_file_undoes_in_the_library_only() {
     s.state().write(|w| w.ensure_detected_key("Am")).unwrap();
     let before = file_identity(&audio);
 
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Am".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Am".into(), Some(true), None)).unwrap();
     run(commands::undo_edit(s.handle(), s.state())).unwrap();
     assert_eq!(key_of(&s, &id), "");
     run(commands::redo_edit(s.handle(), s.state())).unwrap();
@@ -2906,7 +2907,7 @@ fn undo_of_a_key_edit_is_refused_when_the_files_tag_changed_since() {
     let (audio, _, id) = tagged_mp3(&s, "issue-507 Retagged.mp3", Some("Am"));
     s.state().write(|w| w.ensure_detected_key("Fm")).unwrap();
     run(commands::set_track_rating(s.handle(), s.state(), vec![id.clone()], 3)).unwrap();
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), None)).unwrap();
 
     rbl_db::key_tag::write_key(&audio, "Gm").unwrap();
     let retagged = file_identity(&audio);
@@ -2933,7 +2934,7 @@ fn redo_of_a_key_edit_is_refused_when_the_library_key_changed_since() {
     let s = shell();
     let (audio, _, id) = tagged_mp3(&s, "issue-507 Library.mp3", Some("Am"));
     s.state().write(|w| { w.ensure_detected_key("Fm")?; w.ensure_detected_key("Gm") }).unwrap();
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), None)).unwrap();
     run(commands::undo_edit(s.handle(), s.state())).unwrap();
     let undone = file_identity(&audio);
 
@@ -2967,6 +2968,7 @@ fn a_failed_tag_write_undoes_nothing_and_keeps_the_entry() {
         "key".into(),
         "Fm".into(),
         Some(true),
+        None,
     ))
     .unwrap();
     assert_eq!((file_key(&first), file_key(&locked)), (Some("Fm".into()), Some("Fm".into())));
@@ -2999,7 +3001,7 @@ fn undo_of_a_key_edit_whose_file_is_gone_is_refused() {
     let s = shell();
     let (audio, _, id) = tagged_mp3(&s, "issue-507 Gone.mp3", Some("Am"));
     s.state().write(|w| w.ensure_detected_key("Fm")).unwrap();
-    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), None)).unwrap();
     std::fs::remove_file(&audio).unwrap();
 
     let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
@@ -4765,4 +4767,248 @@ fn r1_option_is_captured_by_usb_export_commands_and_defaults_off() {
     assert!(report.verified);
     assert!(!file.exists());
     assert!(rbl_export::verify(stick.path()).unwrap().is_ok());
+}
+
+
+// ------------------------------------------------- #1238: metadata edits to tags
+
+use rbl_db::tag_fields::{read_fields, TagField};
+
+/// An MP3 with a DJ's tag (a title, artwork, other apps' frames), imported:
+/// the file, its bytes and the track's id.
+fn dj_mp3(s: &Shell, name: &str) -> (PathBuf, Vec<u8>, String) {
+    use lofty::config::WriteOptions;
+    use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::prelude::TagExt;
+    let (audio, _) = write_key_mp3(s, name);
+    let mut tag = Id3v2Tag::new();
+    let text = |id: &str, value: &str| {
+        Frame::Text(TextInformationFrame::new(FrameId::Valid(id.to_owned().into()), lofty::TextEncoding::UTF8, value.into()))
+    };
+    tag.insert(text("TIT2", "Before"));
+    tag.insert(text("TRCK", "3/12"));
+    tag.insert(text("TCOM", "Unrelated Composer"));
+    tag.insert_user_text("SERATO_PLAYCOUNT".into(), "3".into());
+    tag.insert_picture(Picture::new_unchecked(PictureType::CoverFront, Some(MimeType::Jpeg), None, vec![7; 600]));
+    tag.save_to_path(&audio, WriteOptions::default()).unwrap();
+    let id = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap().tracks[0].id.clone();
+    let bytes = std::fs::read(&audio).unwrap();
+    (audio, bytes, id)
+}
+
+fn edit_field(s: &Shell, ids: &[&str], field: &str, value: &str, write_tags: Option<bool>) -> rbxport_lib::AppResult<rbxport_lib::dto::EditHistoryDto> {
+    run(details::set_track_field(
+        s.handle(), s.state(), ids.iter().map(|id| (*id).to_owned()).collect(), field.into(), value.into(), None, write_tags,
+    ))
+}
+
+fn details_of(s: &Shell, id: &str) -> rbxport_lib::details::TrackDetailsDto {
+    run(details::track_details(s.state(), id.to_owned())).unwrap()
+}
+
+fn set_read_only(path: &Path, on: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(on);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// The default, and an old frontend that never sends the setting: the
+/// library changes and the file is not opened.
+#[test]
+fn a_metadata_edit_changes_only_the_library_unless_the_setting_is_on() {
+    let s = shell();
+    let (audio, bytes, id) = dj_mp3(&s, "issue-1238 Off.mp3");
+    let identity = file_identity(&audio);
+
+    for write_tags in [None, Some(false)] {
+        let edit = edit_field(&s, &[&id], "title", &format!("Library only {write_tags:?}"), write_tags).unwrap();
+        assert!(edit.tag_write.is_none(), "nothing is reported about files that were not in question");
+    }
+    edit_field(&s, &[&id], "genre", "Techno", None).unwrap();
+
+    assert_eq!(details_of(&s, &id).genre, "Techno");
+    assert_eq!(file_identity(&audio), identity);
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes);
+}
+
+/// With the setting on, each supported field reaches the file, keeps what the
+/// tag held besides, and is what a reloaded library and a re-read file both say.
+#[test]
+fn an_enabled_metadata_edit_writes_each_supported_field_and_survives_a_reload() {
+    let s = shell();
+    let (audio, before, id) = dj_mp3(&s, "issue-1238 On.mp3");
+    let edits = [
+        ("title", "After", TagField::Title, "After"),
+        ("artist", "New Artist", TagField::Artist, "New Artist"),
+        ("album", "New Album", TagField::Album, "New Album"),
+        ("year", "2021", TagField::Year, "2021"),
+        ("trackNumber", "5", TagField::TrackNumber, "5/12"),
+        ("discNumber", "2", TagField::DiscNumber, "2"),
+        ("genre", "Techno", TagField::Genre, "Techno"),
+        ("label", "New Label", TagField::Label, "New Label"),
+        ("composer", "New Composer", TagField::Composer, "New Composer"),
+        ("remixer", "A Remixer", TagField::Remixer, "A Remixer"),
+        ("originalArtist", "Original", TagField::OriginalArtist, "Original"),
+        ("lyricist", "A Lyricist", TagField::Lyricist, "A Lyricist"),
+    ];
+    for (field, value, ..) in edits {
+        let edit = edit_field(&s, &[&id], field, value, Some(true)).unwrap();
+        let report = edit.tag_write.expect("an enabled edit says what it did with the files");
+        assert_eq!((report.written, report.skipped.len()), (1, 0), "{field}");
+    }
+
+    run(commands::reload_library(s.handle(), s.state())).unwrap();
+    let held = details_of(&s, &id);
+    assert_eq!((held.title.as_str(), held.artist.as_str(), held.album.as_str()), ("After", "New Artist", "New Album"));
+    assert_eq!((held.year, held.track_number, held.disc_number), (2021, 5, 2));
+    for (_, _, field, expected) in edits {
+        assert_eq!(read_fields(&audio, &[field]).unwrap()[0].1.as_deref(), Some(expected), "{field:?}");
+    }
+    // The tag held more than the fields: it still does, and the audio is as it was.
+    let after = std::fs::read(&audio).unwrap();
+    assert!(after.ends_with(&before[before.len() - 40 * 417..]), "the audio is as it was");
+    let tag = lofty::mpeg::MpegFile::read_from(
+        &mut std::fs::File::open(&audio).unwrap(),
+        lofty::config::ParseOptions::new().read_properties(false),
+    )
+    .unwrap();
+    use lofty::file::AudioFile;
+    let tag = tag.id3v2().unwrap();
+    assert_eq!(tag.into_iter().filter(|f| f.id_str() == "APIC").count(), 1, "the artwork stays");
+    assert!(tag.into_iter().any(|f| f.id_str() == "TXXX"), "another app's frame stays");
+}
+
+/// A format the writer has no tag code for is edited in the library and
+/// reported, not claimed; a writable file in the same selection is written.
+#[test]
+fn an_unsupported_format_is_edited_in_the_library_and_reported_not_written() {
+    let s = shell();
+    let (audio, _, mp3_id) = dj_mp3(&s, "issue-1238 Mixed.mp3");
+    let wav = import_wavs(&s, &["issue-1238 Unsupported"]).remove(0);
+    let wav_bytes = std::fs::read(&wav.0).unwrap();
+
+    let edit = edit_field(&s, &[&mp3_id, &wav.1], "genre", "House", Some(true)).unwrap();
+
+    let report = edit.tag_write.unwrap();
+    assert_eq!(report.written, 1);
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped[0].name, "issue-1238 Unsupported.wav");
+    assert!(report.skipped[0].reason.contains("only the library"), "{}", report.skipped[0].reason);
+    assert_eq!(std::fs::read(&wav.0).unwrap(), wav_bytes, "the WAV is not touched");
+    assert_eq!(read_fields(&audio, &[TagField::Genre]).unwrap()[0].1.as_deref(), Some("House"));
+    assert_eq!((details_of(&s, &mp3_id).genre, details_of(&s, &wav.1).genre), ("House".into(), "House".into()));
+
+    // One step undoes the library and the file.
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(read_fields(&audio, &[TagField::Genre]).unwrap()[0].1, None);
+    assert_eq!(details_of(&s, &mp3_id).genre, "");
+    assert_eq!(details_of(&s, &wav.1).genre, "");
+}
+
+/// A read-only file stops an enabled edit: it is refused with the file named,
+/// the library keeps its value, the file its bytes, and nothing is left to Undo.
+#[test]
+fn a_read_only_file_refuses_an_enabled_edit_and_changes_neither_side() {
+    let s = shell();
+    let (audio, bytes, id) = dj_mp3(&s, "issue-1238 Locked.mp3");
+    let title = details_of(&s, &id).title;
+    set_read_only(&audio, true);
+
+    let error = edit_field(&s, &[&id], "title", "Never saved", Some(true)).unwrap_err();
+
+    set_read_only(&audio, false);
+    assert!(error.message.contains("issue-1238 Locked.mp3") && error.message.contains("read-only"), "{}", error.message);
+    assert!(error.message.contains("Nothing was changed"), "{}", error.message);
+    assert_eq!(details_of(&s, &id).title, title, "the library does not claim a save the file did not get");
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes);
+    assert!(!commands::current_history(&s.state()).can_undo, "a refused edit is not in the history");
+
+    // The same file with the setting off is a library edit, as before.
+    set_read_only(&audio, true);
+    edit_field(&s, &[&id], "title", "Library only", None).unwrap();
+    set_read_only(&audio, false);
+    assert_eq!(details_of(&s, &id).title, "Library only");
+}
+
+/// Several tracks, the second unwritable: the first file is put back and the
+/// library keeps every track's value.
+#[test]
+fn a_failing_file_in_a_multi_track_edit_puts_back_the_files_written_and_the_library() {
+    let s = shell();
+    let (first, _, first_id) = dj_mp3(&s, "issue-1238 First.mp3");
+    let (second, _, second_id) = dj_mp3(&s, "issue-1238 Second.mp3");
+    set_read_only(&second, true);
+
+    let error = edit_field(&s, &[&first_id, &second_id], "genre", "Garage", Some(true)).unwrap_err();
+
+    set_read_only(&second, false);
+    assert!(error.message.contains("issue-1238 Second.mp3"), "{}", error.message);
+    assert_eq!(read_fields(&first, &[TagField::Genre]).unwrap()[0].1, None, "the file written first was put back");
+    assert_eq!(read_fields(&first, &[TagField::Title]).unwrap()[0].1.as_deref(), Some("Before"));
+    for id in [&first_id, &second_id] {
+        assert_eq!(details_of(&s, id).genre, "", "the library was put back too");
+    }
+    assert!(!commands::current_history(&s.state()).can_undo);
+}
+
+/// Undo and Redo step the file with the library, and refuse, changing
+/// neither, a file another program has written since.
+#[test]
+fn undo_and_redo_of_an_enabled_edit_step_the_file_with_the_library() {
+    let s = shell();
+    let (audio, _, id) = dj_mp3(&s, "issue-1238 Undo.mp3");
+    edit_field(&s, &[&id], "trackNumber", "9", Some(true)).unwrap();
+    assert_eq!(read_fields(&audio, &[TagField::TrackNumber]).unwrap()[0].1.as_deref(), Some("9/12"));
+
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(read_fields(&audio, &[TagField::TrackNumber]).unwrap()[0].1.as_deref(), Some("3/12"), "the total and number as they were");
+    assert_eq!(details_of(&s, &id).track_number, 3, "and the library's, as the import read it");
+
+    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(read_fields(&audio, &[TagField::TrackNumber]).unwrap()[0].1.as_deref(), Some("9/12"));
+    assert_eq!(details_of(&s, &id).track_number, 9);
+
+    // Another program retags the file; Undo then refuses and changes neither.
+    rbl_db::tag_fields::write_fields(&audio, &[(TagField::TrackNumber, "4")]).unwrap();
+    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    assert!(error.message.contains("has changed since"), "{}", error.message);
+    assert_eq!(read_fields(&audio, &[TagField::TrackNumber]).unwrap()[0].1.as_deref(), Some("4/12"));
+    assert_eq!(details_of(&s, &id).track_number, 9);
+}
+
+/// A library the write is refused for (here, replaced under the app, as a
+/// restore or another program's database does; rekordbox running and an
+/// unfinished restore refuse at the same point) opens no file.
+#[test]
+fn a_refused_library_write_opens_no_file() {
+    let s = shell();
+    let (audio, bytes, id) = dj_mp3(&s, "issue-1238 Refused.mp3");
+    let swapped = s._dir.path().join("swapped-master.db");
+    std::fs::copy(&s.location.master_db, &swapped).unwrap();
+    std::fs::rename(&swapped, &s.location.master_db).unwrap();
+    let identity = file_identity(&audio);
+
+    let error = edit_field(&s, &[&id], "title", "Refused", Some(true)).unwrap_err();
+
+    assert_eq!(error.kind, ErrorKind::ReadOnly, "{}", error.message);
+    assert_eq!(file_identity(&audio), identity);
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes);
+}
+
+/// The key is a tag field too: with the setting on it is written once, by
+/// the one path, even with the key's own setting on as well.
+#[test]
+fn an_enabled_key_edit_is_written_once_whatever_the_key_setting() {
+    let s = shell();
+    let (audio, _, id) = dj_mp3(&s, "issue-1238 Key.mp3");
+    s.state().write(|w| w.ensure_detected_key("Fm")).unwrap();
+
+    let edit = run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), Some(true))).unwrap();
+
+    assert_eq!(edit.tag_write.unwrap().written, 1);
+    assert_eq!(rbl_db::key_tag::read_key(&audio).unwrap().as_deref(), Some("Fm"));
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(rbl_db::key_tag::read_key(&audio).unwrap(), None);
 }
