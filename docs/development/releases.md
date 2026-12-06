@@ -72,6 +72,52 @@ The macOS installer step also validates the DMGs for the Homebrew Cask, which
 installs those same signed DMGs. Updating and submitting the cask is described
 in [Homebrew packaging](homebrew.md).
 
+## APT repository
+
+`scripts/publish-apt-repo.sh` republishes the release `.deb` as a signed APT
+repository under `apt/` in the download bucket (user steps:
+[APT](../user/apt.md)). Add it as the last task in the Kestra release flow, after feed verification
+and the Nix pin update. A failure in that task leaves the feed and announcement
+available. See the release-owner steps below.
+
+- Layout: `pool/main/r/rbxport/rbxport_<version>_<arch>.deb`,
+  `dists/stable/main/binary-<arch>/Packages(.gz)`, and `dists/stable/Release`,
+  `InRelease` and `Release.gpg`; the public key is `apt/rbxport.asc`.
+- `scripts/apt-repo.mjs` does the work: `add` copies the `.deb` into the pool
+  (an existing version with different bytes is refused), `build` keeps the five
+  newest versions per architecture and regenerates the indexes, and `sign`
+  writes `InRelease` and `Release.gpg` with `gpg`. `Date` comes from the
+  release commit time (`SOURCE_DATE_EPOCH`), so the same pool gives
+  byte-identical metadata.
+- The script downloads the existing pool first. It uploads pool files, then
+  `Packages`, then the signed `Release` files, and deletes pool files beyond the
+  retention window last. It verifies `InRelease` and `Release.gpg` against the
+  exported public key before uploading and, when `CDN_BASE_URL` is set,
+  re-fetches the published `InRelease` and the new pool file.
+- Inputs are environment variables documented at the top of the script:
+  `RELEASE_VERSION`, `BUCKET`, `ENDPOINT`, the `AWS_*` credentials used for the
+  feed, optional `DEB` (default `out/rbxport-<version>-linux-x86_64.deb`),
+  `APT_SIGNING_KEY` and optional `APT_SIGNING_PASSPHRASE`. The key is imported
+  into a temporary `GNUPGHOME` removed on exit and never appears in arguments or
+  output. Without `APT_SIGNING_KEY` the script warns and publishes nothing.
+- The runner needs `gpg`, `dpkg-deb`, `aws` and `node`.
+
+`scripts/apt-repo.test.mjs` covers the metadata, reproducibility, retention and
+signing arguments, and runs the real `apt-get`/`apt-cache` against a disposable
+signed `file:` repository to check install, upgrade, older-version pinning and
+refusal of unsigned or tampered indexes. It uses only generated fixtures and
+skips the signed APT case when `dpkg-deb`, `apt-get`, or `gpg` is missing.
+
+Release-owner steps before the first publication (not done by automation):
+create a dedicated signing key offline; store its armored secret as
+`APT_SIGNING_KEY` (and `APT_SIGNING_PASSPHRASE` if protected) in Kestra's
+protected secrets; publish the key fingerprint; add a final task to
+`projects.rbxport.release` that runs the script with the release's version,
+`.deb`, bucket and credentials and the two secrets; make sure the worker has
+the tools above; and confirm `apt/` is served at `download.rbxport.com`.
+Rotating the key means publishing the new public key and re-running a release;
+users replace `/etc/apt/keyrings/rbxport.asc`.
+
 ## Linux AppImage GTK hook
 
 The AppImage's AppRun hook exports `GTK_THEME=Adwaita:light` or
