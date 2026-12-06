@@ -1,0 +1,65 @@
+/* RBXport's own layout: rekordbox's Duplicated File Manager columns and
+   per-row controls are not documented ([UNKNOWN], see the component). */
+.dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  width: 640px;
+  height: 520px;
+  max-width: min(1024px, 100vw);
+  max-height: min(768px, 100vh);
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: 0 14px 14px;
+  border: 1px solid var(--c-context-menu-border);
+  background: var(--c-missing-manager);
+  color: var(--c-text);
+  font: inherit;
+  font-size: var(--f-size-ui);
+}
+.dialog::backdrop { background: var(--c-modal-scrim); }
+.title {
+  margin: 0;
+  padding: 8px 0;
+  font-size: var(--f-size-ui);
+  font-weight: 400;
+  color: var(--c-text-dim);
+}
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--c-raised);
+}
+.empty { margin: 12px; color: var(--c-text-dim); }
+.group { border-bottom: 1px solid var(--c-raised); }
+.groupHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  background: var(--c-raised);
+}
+.groupName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row {
+  display: grid;
+  grid-template-columns: 20px 20px minmax(0, 1fr) 48px 56px;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  height: var(--s-menu-row-h);
+}
+.row[data-missing="true"] .path { color: var(--c-text-dim); }
+.path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.length { text-align: right; font-variant-numeric: tabular-nums; }
+.flag { color: var(--c-text-dim); }
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 10px;
+}
+.count { color: var(--c-text-dim); }

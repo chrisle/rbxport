@@ -146,6 +146,10 @@ pub(crate) enum LibraryEdit {
     /// One Remove from Tag List, Clear Tag List or Remove from History
     /// (#508): the rows taken off the list and its order before and after.
     ListRemoval(rbl_db::write::ListRemoval),
+    /// One Merge in the Duplicated File Manager (#864): the tracks left out
+    /// of the collection with their playlist entries, put back in one step.
+    /// The files on disk are not part of it.
+    DeleteTracks(rbl_db::write::TrackDeletion),
 }
 
 impl LibraryEdit {
@@ -171,6 +175,7 @@ impl LibraryEdit {
             Self::PlaylistEdit(edit) => edit.is_empty(),
             Self::Relocate(edit) => edit.is_empty(),
             Self::ListRemoval(edit) => edit.is_empty(),
+            Self::DeleteTracks(edit) => edit.is_empty(),
         }
     }
 }

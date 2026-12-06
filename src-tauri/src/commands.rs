@@ -881,7 +881,7 @@ fn touched_by(edit: &LibraryEdit) -> Touched {
         // undo is uncommon and guarantees every view and sort follows it.
         // The index's My Tag list (filters, panel) is read in a full load.
         LibraryEdit::Track(_) | LibraryEdit::KeyEdit { .. } | LibraryEdit::TrackTags { .. } | LibraryEdit::Relocate(_)
-        | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_) => Touched::Tracks,
+        | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_) | LibraryEdit::DeleteTracks(_) => Touched::Tracks,
         LibraryEdit::Cues(revision) => Touched::Cues(revision.content().to_owned()),
         LibraryEdit::ListRemoval(removal) => match removal.list() {
             rbl_db::write::RemovalList::TagList => Touched::TagList,
@@ -911,7 +911,7 @@ fn check_history(writer: &rbl_db::write::Writer, edit: &LibraryEdit, undo: bool)
         | LibraryEdit::ReplacePlaylist(_) | LibraryEdit::SortPlaylists(_) | LibraryEdit::RemovePlaylistTracks(_)
         | LibraryEdit::AddPlaylistTracks { .. } | LibraryEdit::ReorderPlaylist(_)
         // Checked in the one transaction that writes it (#508).
-        | LibraryEdit::ListRemoval(_)
+        | LibraryEdit::ListRemoval(_) | LibraryEdit::DeleteTracks(_)
         // Checked in the transaction that writes it.
         | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_)
         // Every playlist of a replacement is checked in the one transaction
@@ -949,6 +949,7 @@ fn apply_history(writer: &mut rbl_db::write::Writer, edit: &LibraryEdit, undo: b
             writer.redo_membership_replacements(values)
         }.map(|_| ()),
         LibraryEdit::SortPlaylists(value) => if undo { writer.undo_sort(value) } else { writer.redo_sort(value) }.map(|_| ()),
+        LibraryEdit::DeleteTracks(value) => if undo { writer.undo_track_deletion(value) } else { writer.redo_track_deletion(value) }.map(|_| ()),
         LibraryEdit::RemovePlaylistTracks(value) => if undo { writer.undo_track_removal(value) } else { writer.redo_track_removal(value) }.map(|_| ()),
         LibraryEdit::AddPlaylistTracks { addition, .. } => if undo { writer.undo_track_addition(addition) } else { writer.redo_track_addition(addition) }.map(|_| ()),
         LibraryEdit::ReorderPlaylist(value) => if undo { writer.undo_reorder(value) } else { writer.redo_reorder(value) }.map(|_| ()),
@@ -4340,6 +4341,10 @@ pub async fn create_playlist_with_result<R: tauri::Runtime>(
 #[path = "playlist_creation_tests.rs"]
 mod playlist_creation_tests;
 
+#[cfg(test)]
+#[path = "duplicates_tests.rs"]
+mod duplicates_tests;
+
 /// An intelligent playlist's rule, for the editor. Refused when the rule
 /// nests groups, which the editor cannot show without losing them.
 #[tauri::command]
@@ -4858,6 +4863,58 @@ pub async fn find_duplicates(state: State<'_, Arc<AppState>>, limit: u32) -> App
             })
             .collect();
         Ok(DuplicatesDto { groups: u32::try_from(found.len()).unwrap_or(u32::MAX), extra, shown })
+    })
+    .await
+}
+
+/// Merge in the Duplicated File Manager (#864): `representative` stays and
+/// `others` leave the collection and every playlist they were in, as Remove
+/// from Collection does, but as one step of Edit › Undo. Every track named
+/// must share the representative's folded title and artist, so a stale list
+/// cannot take out a track that is no longer one of its copies. The music
+/// files are never touched.
+///
+/// [OBS rekordbox v7 FAQ, "Merge Duplicate Files"] one selected file stays;
+/// the others are deleted from the library; the files stay on disk.
+/// [UNKNOWN] what rekordbox does to the removed tracks' playlist, history
+/// and order entries; here they leave their playlists and the lists close up.
+#[tauri::command]
+pub async fn merge_duplicates<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    representative: String,
+    others: Vec<String>,
+) -> AppResult<EditHistoryDto> {
+    let library = state.library()?;
+    let ids = others.clone();
+    let head = representative.clone();
+    blocking("merge_duplicates_check", move || {
+        let key = |id: &str| -> AppResult<(String, String)> {
+            let row = library
+                .row_of(id)
+                .ok_or_else(|| AppError::new(ErrorKind::NotFound, "A track in the list is no longer in the library."))?;
+            let index = row as usize;
+            let title = library.title_folded.get(index);
+            if title.trim().is_empty() {
+                return Err(AppError::new(ErrorKind::Malformed, "A track without a title is not merged."));
+            }
+            let artist = library.artists.folded(library.artist.get(index).copied().unwrap_or(rbl_index::NO_ID));
+            Ok((title.to_owned(), artist.to_owned()))
+        };
+        if ids.is_empty() || ids.contains(&head) {
+            return Err(AppError::new(ErrorKind::Malformed, "Choose a representative and at least one other copy."));
+        }
+        let wanted = key(&head)?;
+        for id in &ids {
+            if key(id)? != wanted {
+                return Err(AppError::new(ErrorKind::Malformed, "Those tracks no longer share a title and artist."));
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    recorded_edit(app, state, "merge_duplicates", Touched::Tracks, "Merge Duplicate Files", move |w| {
+        w.delete_tracks_with_undo(&others).map(|(_, edit)| LibraryEdit::DeleteTracks(edit))
     })
     .await
 }

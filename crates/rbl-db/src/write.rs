@@ -671,6 +671,37 @@ impl PlaylistTrackRemoval {
     }
 }
 
+/// The tracks one Merge in the Duplicated File Manager soft-deleted, the
+/// playlist memberships that went with them, and each affected playlist's
+/// live rows with their `TrackNo` before. Undo brings exactly these rows back
+/// and gives every row the number it had; Redo takes them off again. The
+/// files on disk are never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrackDeletion {
+    tracks: Vec<String>,
+    memberships: Vec<String>,
+    playlists: Vec<(String, Vec<(String, i64)>)>,
+}
+
+impl TrackDeletion {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    /// The tracks the edit removed.
+    #[must_use]
+    pub fn tracks(&self) -> &[String] {
+        &self.tracks
+    }
+
+    /// How many playlist entries went with the tracks.
+    #[must_use]
+    pub fn memberships(&self) -> usize {
+        self.memberships.len()
+    }
+}
+
 /// The list a [`ListRemoval`] took rows off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemovalList {
@@ -6193,6 +6224,130 @@ impl Writer {
             params![usn, stamp, content],
         )?;
         set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok(Changed { rows, usn })
+    }
+
+    /// [`Writer::delete_tracks`], keeping the rows it soft-deleted and each
+    /// affected playlist's numbering, so the removal can be undone. Tracks
+    /// that are not live are left out of the edit.
+    pub fn delete_tracks_with_undo(&mut self, contents: &[String]) -> Result<(Changed, TrackDeletion)> {
+        let conn = self.library.connection();
+        let mut live = Vec::new();
+        let mut memberships = Vec::new();
+        let mut affected = std::collections::BTreeSet::new();
+        for content in contents {
+            let found: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+                params![content],
+                |r| r.get(0),
+            )?;
+            if found == 0 || live.contains(content) {
+                continue;
+            }
+            live.push(content.clone());
+            let mut stmt = conn.prepare(
+                "SELECT ID, PlaylistID FROM djmdSongPlaylist WHERE ContentID = ?1 AND rb_local_deleted = 0",
+            )?;
+            let rows = stmt
+                .query_map(params![content], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, playlist) in rows {
+                memberships.push(id);
+                affected.insert(playlist);
+            }
+        }
+        let mut playlists = Vec::new();
+        for playlist in affected {
+            let numbered = numbered_members(conn, &playlist)?;
+            playlists.push((playlist, numbered));
+        }
+        let edit = TrackDeletion { tracks: live.clone(), memberships, playlists };
+        let changed = self.delete_tracks(&live)?;
+        Ok((changed, edit))
+    }
+
+    pub fn undo_track_deletion(&mut self, edit: &TrackDeletion) -> Result<Changed> {
+        self.set_track_deletion(edit, false)
+    }
+
+    pub fn redo_track_deletion(&mut self, edit: &TrackDeletion) -> Result<Changed> {
+        self.set_track_deletion(edit, true)
+    }
+
+    fn set_track_deletion(&mut self, edit: &TrackDeletion, deleted: bool) -> Result<Changed> {
+        if edit.is_empty() {
+            return Err(DbError::WriteRefused("empty track-deletion history".to_owned()));
+        }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Every track must be where the history left it, and every affected
+        // playlist must hold what the history left in it, in that order, or
+        // a membership added or moved since would be lost or numbered twice.
+        for content in &edit.tracks {
+            let state: Option<i64> = tx
+                .query_row("SELECT rb_local_deleted FROM djmdContent WHERE ID = ?1", params![content], |r| r.get(0))
+                .optional()?;
+            if state != Some(i64::from(!deleted)) {
+                return Err(DbError::Conflict("the library's tracks have changed since".to_owned()));
+            }
+        }
+        for (playlist, before) in &edit.playlists {
+            let expected: Vec<&String> = before
+                .iter()
+                .map(|(id, _)| id)
+                .filter(|id| deleted || !edit.memberships.contains(id))
+                .collect();
+            if !live_members(&tx, playlist)?.iter().eq(expected) {
+                return Err(DbError::Conflict("the playlist's tracks have changed since".to_owned()));
+            }
+        }
+        let mut rows = 0;
+        let mut usn = next_usn(&tx)?;
+        let mut next = usn;
+        let take = |next: &mut i64| -> Result<i64> {
+            let used = *next;
+            *next = used.checked_add(1).ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?;
+            Ok(used)
+        };
+        for membership in &edit.memberships {
+            let used = take(&mut next)?;
+            rows += tx.execute(
+                "UPDATE djmdSongPlaylist SET rb_local_deleted = ?1, rb_local_usn = ?2,
+                    updated_at = ?3 WHERE ID = ?4 AND rb_local_deleted = ?5",
+                params![i64::from(deleted), used, stamp, membership, i64::from(!deleted)],
+            )?;
+        }
+        if deleted {
+            for (playlist, _) in &edit.playlists {
+                renumber_from(&tx, playlist, &stamp, &mut next)?;
+            }
+        } else {
+            for (_, before) in &edit.playlists {
+                for (membership, track_no) in before {
+                    let used = take(&mut next)?;
+                    rows += tx.execute(
+                        "UPDATE djmdSongPlaylist SET TrackNo = ?1, rb_local_usn = ?2, updated_at = ?3
+                         WHERE ID = ?4 AND rb_local_deleted = 0",
+                        params![track_no, used, stamp, membership],
+                    )?;
+                }
+            }
+        }
+        for content in &edit.tracks {
+            let used = take(&mut next)?;
+            rows += tx.execute(
+                "UPDATE djmdContent SET rb_local_deleted = ?1, rb_local_usn = ?2, updated_at = ?3
+                 WHERE ID = ?4 AND rb_local_deleted = ?5",
+                params![i64::from(deleted), used, stamp, content, i64::from(!deleted)],
+            )?;
+        }
+        if next > usn {
+            usn = next - 1;
+            set_counter(&tx, usn)?;
+        }
         tx.commit()?;
         Ok(Changed { rows, usn })
     }
