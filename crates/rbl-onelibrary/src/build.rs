@@ -29,6 +29,13 @@ pub const DB_VERSION: &str = "10000";
 /// readability without accepting tables or columns the rebuild cannot preserve.
 pub const ALSO_READABLE_DB_VERSIONS: &[&str] = &["1000"];
 
+/// `property.dbVersion` rekordbox 7.3.0 (build 0379) writes alongside its two
+/// extra `property` columns; a sync restores it for that layout.
+pub const DB_VERSION_7_3: &str = "1000";
+
+/// The rekordbox 7.3 `property` table: [`SCHEMA`]'s plus `appName`/`appVersion`.
+const PROPERTY_7_3: &str = "CREATE TABLE property(deviceName varchar, dbVersion varchar, numberOfContents integer, createdDate varchar, backGroundColorType integer, myTagMasterDBID integer, appName varchar, appVersion varchar)";
+
 /// The schema, verbatim from a real export. Twenty-two tables, several of
 /// which stay empty but must exist.
 pub(crate) const SCHEMA: &[&str] = &[
@@ -213,6 +220,9 @@ pub struct Builder {
     /// Carried from the settings into `property` when the database is
     /// finished; never interpreted here.
     background_color_type: i64,
+    /// The rekordbox 7.3 `property` columns and values to restore, if the
+    /// source database had them.
+    property_7_3: Option<crate::settings::PropertyMetadata73>,
 }
 
 impl Builder {
@@ -244,6 +254,10 @@ impl Builder {
         conn.execute_batch("BEGIN IMMEDIATE")?;
 
         for statement in SCHEMA {
+            let statement = match settings.property_7_3 {
+                Some(_) if statement.starts_with("CREATE TABLE property(") => PROPERTY_7_3,
+                _ => statement,
+            };
             conn.execute(statement, [])?;
         }
         for (id, kind, name) in MENU_ITEMS {
@@ -284,7 +298,7 @@ impl Builder {
             )?;
         }
 
-        Ok(Self { conn, staged, target: path.to_owned(), tracks: 0, background_color_type: settings.background_color_type })
+        Ok(Self { conn, staged, target: path.to_owned(), tracks: 0, background_color_type: settings.background_color_type, property_7_3: settings.property_7_3.clone() })
     }
 
     /// Adds a lookup row and returns its id, reusing one that already matches.
@@ -503,13 +517,23 @@ impl Builder {
     /// `my_tag_master_db_id` is the number `exportExt.pdb` carries for the
     /// tags; the two files agree on it.
     pub fn finish(self, device_name: &str, created: &str, my_tag_master_db_id: u32) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO property
-                (deviceName, dbVersion, numberOfContents, createdDate,
-                 backGroundColorType, myTagMasterDBID)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![device_name, DB_VERSION, self.tracks, created, self.background_color_type, my_tag_master_db_id],
-        )?;
+        match &self.property_7_3 {
+            None => self.conn.execute(
+                "INSERT INTO property
+                    (deviceName, dbVersion, numberOfContents, createdDate,
+                     backGroundColorType, myTagMasterDBID)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![device_name, DB_VERSION, self.tracks, created, self.background_color_type, my_tag_master_db_id],
+            )?,
+            Some(meta) => self.conn.execute(
+                "INSERT INTO property
+                    (deviceName, dbVersion, numberOfContents, createdDate,
+                     backGroundColorType, myTagMasterDBID, appName, appVersion)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![device_name, DB_VERSION_7_3, self.tracks, created, self.background_color_type, my_tag_master_db_id,
+                    meta.app_name, meta.app_version],
+            )?,
+        };
         // A stick must not be left with pages only in the WAL: a device that
         // does not replay it would read a database missing everything written.
         self.conn.execute_batch("COMMIT")?;
