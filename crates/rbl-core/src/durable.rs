@@ -350,7 +350,7 @@ fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
 fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
-    file.sync_all()
+    flush(file)
 }
 
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

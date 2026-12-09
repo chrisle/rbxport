@@ -848,7 +848,7 @@ mod tests {
         let file = fs::File::create(&path).unwrap();
         // Written, not holed: it holds every byte.
         io::Write::write_all(&mut &file, &vec![7_u8; 2 << 20]).unwrap();
-        file.sync_all().unwrap();
+        rbl_core::durable::flush(&file).unwrap();
         // Refused on Unix (every block held) and on Windows (no sparse attribute).
         assert!((HOST.confirm)(&file, 2 << 20).is_err(), "a stand-in that holds its length must be refused");
     }
