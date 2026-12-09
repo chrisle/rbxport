@@ -36,7 +36,7 @@ fn export_issue217_controlled_mp3_fixtures() {
     let state = AppState::with_backups(root.join("backups"));
     let db = Db::open(location.clone(), OpenMode::ReadOnly).unwrap();
     let (library, _) = rbl_index::load(&db).unwrap();
-    state.set_library(library, false, db.schema().db_version, 0, location);
+    state.set_library_from_db(library, false, 0, &db).unwrap();
     drop(db);
     let app = tauri::test::mock_app();
     app.manage(Arc::new(state));
