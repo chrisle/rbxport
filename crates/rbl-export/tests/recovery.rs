@@ -796,18 +796,20 @@ fn a_journal_listing_decomposed_names_follows_recovery() {
     let nfc = audio.strip_prefix(rig.root()).unwrap().to_str().unwrap().nfc().collect::<String>();
     let nfd = nfc.nfd().collect::<String>();
     assert!(nfc.contains('ä'), "{nfc}");
+    assert_ne!(nfc, nfd);
     let entries = serde_json::json!([
         {"path": nfd, "present": true, "had_target": true},
         {"path": CATALOG, "present": true, "had_target": true},
     ]);
     let image = vec![9_u8; (BIG + 4096) as usize];
-    journal(rig.root(), entries, &[(&nfd, &image), (CATALOG, &rig.bad)], &[]);
+    // The journal records the listed spelling, while the image was written in NFC.
+    journal(rig.root(), entries, &[(&nfc, &image), (CATALOG, &rig.bad)], &[]);
     rig.assert_gate_matches_recovery("decomposed names, bad staged catalog", true);
     rig.assert_refused_by_sync("decomposed names, bad staged catalog");
 
     let rig = Rig::shaped(Shape { analysis: &["DAT"], audio: 5 << 20, r1: false });
     let entries = serde_json::json!([{"path": nfd, "present": true, "had_target": true}, {"path": CATALOG, "present": true, "had_target": true}]);
-    journal(rig.root(), entries, &[(&nfd, &image), (CATALOG, &rig.good)], &[]);
+    journal(rig.root(), entries, &[(&nfc, &image), (CATALOG, &rig.good)], &[]);
     rig.assert_gate_matches_recovery("decomposed names, good staged catalog", false);
 }
 
