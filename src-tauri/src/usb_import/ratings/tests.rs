@@ -226,12 +226,16 @@ fn a_sync_without_import_changes_neither_the_library_nor_the_device_edit() {
 
 /// A player's settings file: 104-byte header, a 40-byte body, CRC-16/XMODEM.
 fn my_setting(body_byte: u8) -> Vec<u8> {
+    settings_bytes(body_byte, 104)
+}
+
+fn settings_bytes(body_byte: u8, checksum_start: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; 104];
     bytes[0] = 96;
     bytes[100] = 40;
     bytes.extend([body_byte; 40]);
     let mut crc = 0u16;
-    for byte in &bytes[104..] {
+    for byte in &bytes[checksum_start..] {
         crc ^= u16::from(*byte) << 8;
         for _ in 0..8 { crc = if crc & 0x8000 == 0 { crc << 1 } else { (crc << 1) ^ 0x1021 }; }
     }
@@ -499,13 +503,21 @@ fn an_unreadable_track_is_named_and_the_other_ratings_still_come_back() {
 fn a_successful_import_still_stores_ratings_and_every_settings_file() {
     let fixture = Fixture::new();
     fixture.device_edits();
-    std::fs::write(fixture.usb.join("PIONEER/MYSETTING.DAT"), my_setting(7)).unwrap();
-    std::fs::write(fixture.usb.join("PIONEER/MYSETTING2.DAT"), my_setting(8)).unwrap();
+    let inputs = [
+        ("MYSETTING.DAT", my_setting(7)),
+        ("MYSETTING2.DAT", my_setting(8)),
+        // Mixer settings include the header in the checksum.
+        ("DJMMYSETTING.DAT", settings_bytes(9, 0)),
+    ];
+    for (name, bytes) in &inputs {
+        std::fs::write(fixture.usb.join("PIONEER").join(name), bytes).unwrap();
+    }
     let report = fixture.import_choices(false, false, true).unwrap();
-    // The fixture's own DJMMYSETTING.DAT comes with them.
     assert_eq!((report.ratings, report.settings), (2, 3));
     assert_eq!((fixture.desktop(0).0, fixture.desktop(1).0, fixture.desktop(2).0), (5, 5, 2));
-    assert_eq!(std::fs::read(fixture.stash().join("MYSETTING2.DAT")).unwrap(), my_setting(8));
+    for (name, bytes) in inputs {
+        assert_eq!(std::fs::read(fixture.stash().join(name)).unwrap(), bytes, "{name}");
+    }
 }
 
 /// Runs an import whose history step fails once `act` has run: the stick's

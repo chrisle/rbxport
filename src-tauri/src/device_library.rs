@@ -4726,7 +4726,7 @@ mod tests {
         let other = state.device_view(other.view_id).unwrap();
         assert_eq!(other.rows[0].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(4));
         let first = &view.rows[0];
-        assert_eq!(!first.cues.len(), 0);
+        assert!(!first.cues.is_empty());
         for (index, row) in view.rows.iter().take(65).enumerate() {
             assert_eq!(row.cues.len(), first.cues.len(), "{format:?}, occurrence {index}");
             assert!(Arc::ptr_eq(&row.cues, &first.cues), "one allocation per exact device ID");
