@@ -1012,13 +1012,31 @@ fn compatibility_conversion_reuses_outputs_updates_paths_and_can_be_disabled() {
         assert_eq!((again.reused, again.bytes_copied, again.analysis_files), (1, 0, 0));
         if compatibility.is_some() {
             let valid = std::fs::read(&audio).unwrap();
-            let mut changed = valid.clone();
-            *changed.last_mut().unwrap() ^= 1;
-            std::fs::write(&audio, changed).unwrap();
+            let original_audio = rbl_audio::decode_mono(&audio, None).unwrap();
+            let mut changed = valid;
+            let tail = changed.len() - 64;
+            changed[tail..].fill(0xa5);
+            std::fs::write(&audio, &changed).unwrap();
             let repaired = export_with_options(dest.path(), &tracks, &playlists, &[],
                 &ExportOptions { compatibility, ..Default::default() }, &mut |_| {}).unwrap();
             assert_eq!(repaired.reused, 0, "edited USB audio must not be reused");
-            assert_eq!(std::fs::read(&audio).unwrap(), valid);
+            let repaired_manifest = rbl_export::Manifest::load(dest.path()).unwrap();
+            let repaired_entry = &repaired_manifest.tracks[0];
+            assert_eq!(repaired_entry.export_id, entry.export_id);
+            assert_eq!(repaired_entry.conversion, profile);
+            let repaired_path = dest.path().join(repaired_entry.audio.trim_start_matches('/'));
+            assert!(std::fs::read(&repaired_path).unwrap() != changed, "repair must publish fresh audio");
+            assert!(verify(dest.path()).unwrap().is_ok());
+            let repaired_audio = rbl_audio::decode_mono(&repaired_path, None).unwrap();
+            assert_eq!(repaired_audio.sample_rate, original_audio.sample_rate);
+            assert_eq!(repaired_audio.source_channels, original_audio.source_channels);
+            assert_eq!(repaired_audio.samples.len(), original_audio.samples.len());
+            // Floating-point resampling can change the lowest PCM bits between runs.
+            let max_error = repaired_audio.samples.iter().zip(&original_audio.samples)
+                .map(|(new, old)| (new - old).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_error < 0.000_01, "{ext} repair changed samples by {max_error}");
+            previous_audio = Some(repaired_path);
         }
         assert_eq!(std::fs::read(&source).unwrap(), original);
     }
