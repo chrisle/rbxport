@@ -480,6 +480,7 @@ impl ReadyAudio {
     clippy::too_many_arguments,
     reason = "existing read decision inputs, shared by preview and execution"
 )]
+#[allow(clippy::too_many_lines, reason = "the per-track plan keeps its validation and publication decisions together")]
 pub(super) fn inspect(
     destination: &Path,
     track: &SourceTrack,
@@ -512,7 +513,7 @@ pub(super) fn inspect(
     // The stick's own copy, still where its row says and not renamed for
     // a conversion or an analysis collision: kept, nothing copied.
     let adopted = !in_place && adopted_path == Some(place.audio.as_str());
-    let profile = conversion.map_or_else(String::new, |target| target.profile());
+    let profile = conversion.map_or_else(String::new, rbl_audio::compatibility::Target::profile);
     let audio_dest = under(destination, &place.audio);
     let retained_audio = preserved && same_file(&track.source_path, &audio_dest);
     // Looked at, not yet claimed: a track that fails below must leave
@@ -1288,7 +1289,7 @@ mod tests {
             }
             let report = result.unwrap();
             assert!(report.verified);
-            assert!(report.failed.is_empty());
+            assert_eq!(report.failed, [] as [std::string::String; 0]);
             assert_eq!((report.kept_existing, report.bytes_copied, report.converted), (1, 0, 0));
             assert!(report.warnings.iter().any(|warning| warning.track_id == 1 && warning.reason == "update-failed"));
             let after = crate::snapshot::Snapshot::read(root).unwrap();

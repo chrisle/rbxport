@@ -729,7 +729,7 @@ mod tests {
         // Analysis and export read the row's folder_path directly.
         assert_eq!(library.folder_path.get(library.row_of(&a).unwrap() as usize), local_a);
         // Drag-out resolves through the library and requires the file.
-        assert_eq!(crate::file_drag::track_paths(&w.state(), &[a.clone()]).unwrap(), [std::path::PathBuf::from(&local_a)]);
+        assert_eq!(crate::file_drag::track_paths(&w.state(), std::slice::from_ref(&a)).unwrap(), [std::path::PathBuf::from(&local_a)]);
         // Missing-file checks: found where the mapping points, missing where not.
         assert!(!crate::relocate::is_missing(library.audio_path_of(&a).unwrap()));
         assert!(crate::relocate::is_missing(library.audio_path_of(&gone).unwrap()));

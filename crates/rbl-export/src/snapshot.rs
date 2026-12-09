@@ -1406,18 +1406,18 @@ mod first_sync_rewrite_tests {
     const DB: u64 = 42;
     const CONTENT: u64 = 3;
 
-    fn check_rewrite(legacy: TrackInput) -> Result<()> {
+    fn check_rewrite(legacy: &TrackInput) -> Result<()> {
         check_rewrite_at(legacy, None)
     }
 
-    fn check_rewrite_at(legacy: TrackInput, destination: Option<&Path>) -> Result<()> {
+    fn check_rewrite_at(legacy: &TrackInput, destination: Option<&Path>) -> Result<()> {
         let (before, rewritten) = rewrite_fixture(legacy);
         before.check_baseline_except_at(None, DB, &rewritten, destination)
     }
 
-    fn rewrite_fixture(legacy: TrackInput) -> (Snapshot, Rewritten) {
+    fn rewrite_fixture(legacy: &TrackInput) -> (Snapshot, Rewritten) {
         let mut builder = FileBuilder::new(4096);
-        builder.add_table(0, &[track_row(&legacy)]);
+        builder.add_table(0, &[track_row(legacy)]);
         let bytes = builder.finish();
         let pdb = Pdb::parse(&bytes).unwrap();
         let decoded = pdb.track_rows(pdb.table(PageType::Tracks).unwrap());
@@ -1460,7 +1460,7 @@ mod first_sync_rewrite_tests {
 
     #[test]
     fn first_sync_rewrite_refuses_a_device_id_shared_by_distinct_recordings() {
-        let result = check_rewrite(TrackInput {
+        let result = check_rewrite(&TrackInput {
             id: DEVICE,
             master_db_id: 76,
             master_content_id: 85,
@@ -1493,7 +1493,7 @@ mod first_sync_rewrite_tests {
     fn first_sync_rewrite_refuses_a_master_conflict_even_with_the_same_audio_path() {
         let mut track = same_recording();
         track.master_content_id = 85;
-        let result = check_rewrite(track);
+        let result = check_rewrite(&track);
         assert!(
             matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("conflicting master IDs")),
             "{result:?}"
@@ -1509,7 +1509,7 @@ mod first_sync_rewrite_tests {
         std::fs::write(contents.join("separate.mp3"), b"another file").unwrap();
         let mut track = same_recording();
         track.file_path = "/Contents/separate.mp3".into();
-        let result = check_rewrite_at(track, Some(root.path()));
+        let result = check_rewrite_at(&track, Some(root.path()));
         assert!(
             matches!(&result, Err(ExportError::Conflict(detail)) if detail.contains("different audio paths")),
             "{result:?}"
@@ -1518,12 +1518,12 @@ mod first_sync_rewrite_tests {
 
     #[test]
     fn first_sync_rewrite_allows_metadata_update_of_the_same_recording() {
-        check_rewrite(same_recording()).unwrap();
+        check_rewrite(&same_recording()).unwrap();
 
         let mut track = same_recording();
         track.master_content_id = 0;
         track.file_path = "Contents/selected.mp3".into();
-        check_rewrite(track).unwrap();
+        check_rewrite(&track).unwrap();
     }
 
     #[test]
@@ -1535,7 +1535,7 @@ mod first_sync_rewrite_tests {
         std::fs::hard_link(contents.join("selected.mp3"), contents.join("alias.mp3")).unwrap();
         let mut track = same_recording();
         track.file_path = "/Contents/alias.mp3".into();
-        check_rewrite_at(track, Some(root.path())).unwrap();
+        check_rewrite_at(&track, Some(root.path())).unwrap();
     }
 
     #[test]
@@ -1546,7 +1546,7 @@ mod first_sync_rewrite_tests {
         std::fs::write(contents.join("selected.mp3"), b"one file").unwrap();
         let mut track = same_recording();
         track.file_path = "/Contents/missing.mp3".into();
-        let (before, rewritten) = rewrite_fixture(track);
+        let (before, rewritten) = rewrite_fixture(&track);
         before.check_baseline_except_at(None, DB, &rewritten, Some(root.path())).unwrap();
         before.check_baseline_except(None, DB, &rewritten).unwrap();
         assert!(matches!(

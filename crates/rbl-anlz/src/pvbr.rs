@@ -43,12 +43,12 @@ fn header(raw: [u8; 4]) -> Option<(Shape, u64, u32, usize)> {
     let samples = if version == 3 { 1152 } else { 576 };
     let size =
         u64::from(samples / 8) * u64::from(kbps) * 1000 / u64::from(hz) + u64::from((c >> 1) & 1);
-    let side = match (version == 3, d >> 6 == 3) {
+    let side_info = match (version == 3, d >> 6 == 3) {
         (true, false) => 32,
         (true, true) | (false, false) => 17,
         _ => 9,
     };
-    (size >= 4).then_some((Shape { version, rate }, size, samples, side))
+    (size >= 4).then_some((Shape { version, rate }, size, samples, side_info))
 }
 
 fn read_at<R: Read + Seek>(reader: &mut R, at: u64, bytes: &mut [u8]) -> Option<()> {
@@ -111,7 +111,7 @@ pub fn from_reader<R: Read + Seek>(reader: &mut R) -> Option<Section> {
         frame_at(reader, third_at, end)
             .is_some_and(|(third, _, _, _)| shape == second && shape == third)
     })?;
-    let (shape, _, samples, side) = frame_at(reader, first, end)?;
+    let (shape, _, samples, side_info) = frame_at(reader, first, end)?;
     let mut starts = Vec::new();
     let mut at = first;
     while at < end {
@@ -129,7 +129,7 @@ pub fn from_reader<R: Read + Seek>(reader: &mut R) -> Option<Section> {
     // Xing/Info and VBRI take the known-frame branch in Desktop, where its
     // independently supplied sample scalar may remain zero.
     let mut marker = [0; 4];
-    let xing = read_at(reader, first + 4 + u64::try_from(side).ok()?, &mut marker).is_some()
+    let xing = read_at(reader, first + 4 + u64::try_from(side_info).ok()?, &mut marker).is_some()
         && (&marker == b"Xing" || &marker == b"Info");
     let vbri = read_at(reader, first + 36, &mut marker).is_some() && &marker == b"VBRI";
     let scalar = if xing || vbri {

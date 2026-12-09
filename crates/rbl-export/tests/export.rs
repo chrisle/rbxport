@@ -1062,8 +1062,7 @@ fn tone_mp3(path: &std::path::Path, rate: u32, brate: mp3lame_encoder::Bitrate) 
     b.set_quality(Quality::Good).unwrap();
     let mut enc = b.build().unwrap();
     let tone: Vec<f32> = (0..rate).map(|n| (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin() * 0.5).collect();
-    let mut out = Vec::new();
-    out.reserve(mp3lame_encoder::max_required_buffer_size(tone.len()));
+    let mut out = Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(tone.len()));
     enc.encode_to_vec(MonoPcm(&tone), &mut out).unwrap();
     enc.flush_to_vec::<FlushNoGap>(&mut out).unwrap();
     std::fs::write(path, out).unwrap();

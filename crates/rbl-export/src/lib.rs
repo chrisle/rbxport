@@ -1786,7 +1786,7 @@ fn export_cancellable_inner(
                     (!properties.compatible).then(|| properties.target(target.audio()))
                 } else { None };
                 if old.is_some() && !same_source { let _ = cache.properties(&track.source_path)?; }
-                let same_profile = old.is_some_and(|old| old.conversion == conversion.map_or_else(String::new, |target| target.profile()));
+                let same_profile = old.is_some_and(|old| old.conversion == conversion.map_or_else(String::new, rbl_audio::compatibility::Target::profile));
                 if (same_source || source_contents_unchanged.contains(&track_key(track.id, &track.source_path.to_string_lossy()))) && same_profile { return Ok(None); }
                 // Preparation only determines the profile. Conversion happens
                 // while staging this track, so the cache never holds a whole
@@ -1984,7 +1984,7 @@ fn export_cancellable_inner(
         };
         let preserved = track.device.as_ref().is_some_and(|d| d.preserve);
         if absent { absent_audio.insert(path_key(&place.audio)); }
-        let profile = conversion.map_or_else(String::new, |target| target.profile());
+        let profile = conversion.map_or_else(String::new, rbl_audio::compatibility::Target::profile);
         let audio_dest = under(destination, &place.audio);
         let moved = stale.get(&key).copied().filter(|_| moved);
         if let Some(old) = moved {
@@ -2027,89 +2027,86 @@ fn export_cancellable_inner(
             if let Some(parent) = audio_dest.parent() {
                 std::fs::create_dir_all(parent).map_err(context(format!("Could not create the folder for '{}'", track.title)))?;
             }
-            let written = match conversion {
-                Some(target) => {
-                    report.converted += 1;
-                    let write_direct = |progress: &mut dyn FnMut(&ExportProgress)| {
-                        stage_direct_conversion(track, destination, &audio_dest, target, carried.is_some(), &mut |done, total| {
-                            progress(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
-                            !cancelled()
-                        })
-                    };
-                    if let Some(cache) = cache.filter(|_| !track.cache_bypass) {
-                        let shared_progress = std::cell::RefCell::new(&mut *progress);
-                        let fat_refusal = std::cell::Cell::new(None);
-                        let prepared = cache.with_converted(&track.source_path, target, &mut |done, total| {
-                            (*shared_progress.borrow_mut())(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
-                        }, cancelled, |path, size, _| {
-                            // Shown to fit before the sync began; a conversion
-                            // remade since stops the sync before it is copied.
-                            let size = std::fs::metadata(path).map_or(size, |meta| meta.len());
-                            if let Err(error) = fat_limit::refuse_converted(destination, &track.title, size) {
-                                fat_refusal.set(Some(error));
-                                return Ok(Err(CopyIoError::Destination(std::io::Error::other("over the destination's file size limit"))));
-                            }
-                            Ok(copy_data_observed(path, &audio_dest, false, &mut |done, total| {
-                                (*shared_progress.borrow_mut())(&ExportProgress { stage: "copying", done: 0, total: 0, title: track.title.clone(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, tracks_done: index, tracks_total: tracks.len() });
-                                !cancelled()
-                            }))
-                        });
-                        // A file the stick cannot hold stops the sync; it is
-                        // never a track to leave out.
-                        if let Some(refusal) = fat_refusal.take() { return Err(refusal); }
-                        // Cache preparation can read the original from this stick.
-                        // Reading the prepared cache file is a separate operation.
-                        let copied = match prepared {
-                            Ok(Ok((bytes, hash))) => {
-                                copied_hash.set(Some(hash));
-                                Ok(bytes)
-                            }
-                            Ok(Err(CopyIoError::Destination(error))) if is_usb_media_io(&error) => return Err(error.into()),
-                            Ok(Err(CopyIoError::Destination(error))) if is_device_gone(&error) => return Err(ExportError::DeviceGone),
-                            Err(ExportError::AudioSourceIo(error)) if destination_audio_read_failed(destination, &track.source_path, &error) => {
-                                return Err(prepared_audio::source_io_error(error, true));
-                            }
-                            Ok(Err(CopyIoError::Source(error))) | Err(ExportError::Io(error)) => Err(ExportError::AudioSourceIo(error)),
-                            Ok(Err(error)) => Err(error.into_io().into()),
-                            Err(error) => Err(error),
-                        };
-                        match copied {
-                            Ok(bytes) => Ok(bytes),
-                            Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
-                            Err(ExportError::Io(error) | ExportError::AudioSourceIo(error)) if !audio_dest.exists() && matches!(error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::AlreadyExists) => {
-                                // An unwritable/full internal cache or a single
-                                // conversion above its 2 GiB cap uses the
-                                // destination stage instead.
-                                write_direct(progress)?
-                            }
-                            Err(error @ ExportError::AudioSourceIo(_)) if carried.is_some() => return Err(ExportError::naming_source(error, track)),
-                            Err(ExportError::Io(error) | ExportError::AudioSourceIo(error)) if error.kind() == std::io::ErrorKind::StorageFull => Err(error),
-                            Err(e) => Err(std::io::Error::other(e.to_string())),
-                        }
-                    } else {
-                        write_direct(progress)?
-                    }
-                },
-                None => {
-                    let copied = copy_data_observed(&track.source_path, &audio_dest, false, &mut |done, total| {
-                        progress(&ExportProgress { stage: "copying", done: 0, total: 0, title: track.title.clone(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, tracks_done: index, tracks_total: tracks.len() });
+            let written = if let Some(target) = conversion {
+                report.converted += 1;
+                let write_direct = |progress: &mut dyn FnMut(&ExportProgress)| {
+                    stage_direct_conversion(track, destination, &audio_dest, target, carried.is_some(), &mut |done, total| {
+                        progress(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
                         !cancelled()
+                    })
+                };
+                if let Some(cache) = cache.filter(|_| !track.cache_bypass) {
+                    let shared_progress = std::cell::RefCell::new(&mut *progress);
+                    let fat_refusal = std::cell::Cell::new(None);
+                    let prepared = cache.with_converted(&track.source_path, target, &mut |done, total| {
+                        (*shared_progress.borrow_mut())(&ExportProgress { stage: "converting", done: usize::try_from(done).unwrap_or(usize::MAX), total: total.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::from(track.duration_sec) * 1000), title: track.title.clone(), unit: "milliseconds", reused: report.reused, converted: report.converted, tracks_done: index, tracks_total: tracks.len(), ..Default::default() });
+                    }, cancelled, |path, size, _| {
+                        // Shown to fit before the sync began; a conversion
+                        // remade since stops the sync before it is copied.
+                        let size = std::fs::metadata(path).map_or(size, |meta| meta.len());
+                        if let Err(error) = fat_limit::refuse_converted(destination, &track.title, size) {
+                            fat_refusal.set(Some(error));
+                            return Ok(Err(CopyIoError::Destination(std::io::Error::other("over the destination's file size limit"))));
+                        }
+                        Ok(copy_data_observed(path, &audio_dest, false, &mut |done, total| {
+                            (*shared_progress.borrow_mut())(&ExportProgress { stage: "copying", done: 0, total: 0, title: track.title.clone(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, tracks_done: index, tracks_total: tracks.len() });
+                            !cancelled()
+                        }))
                     });
-                    match copied {
-                        Ok((bytes, hash)) => {
+                    // A file the stick cannot hold stops the sync; it is
+                    // never a track to leave out.
+                    if let Some(refusal) = fat_refusal.take() { return Err(refusal); }
+                    // Cache preparation can read the original from this stick.
+                    // Reading the prepared cache file is a separate operation.
+                    let copied = match prepared {
+                        Ok(Ok((bytes, hash))) => {
                             copied_hash.set(Some(hash));
                             Ok(bytes)
                         }
-                        Err(_) if cancelled() => return Err(ExportError::Cancelled),
-                        Err(CopyIoError::Destination(error)) if is_usb_media_io(&error) => return Err(error.into()),
-                        Err(CopyIoError::Destination(error)) if is_device_gone(&error) => return Err(ExportError::DeviceGone),
-                        Err(CopyIoError::Source(error)) if destination_audio_read_failed(destination, &track.source_path, &error) => {
+                        Ok(Err(CopyIoError::Destination(error))) if is_usb_media_io(&error) => return Err(error.into()),
+                        Ok(Err(CopyIoError::Destination(error))) if is_device_gone(&error) => return Err(ExportError::DeviceGone),
+                        Err(ExportError::AudioSourceIo(error)) if destination_audio_read_failed(destination, &track.source_path, &error) => {
                             return Err(prepared_audio::source_io_error(error, true));
                         }
-                        Err(CopyIoError::Source(error)) if carried.is_some()
-                            || error.kind() == std::io::ErrorKind::StorageFull => return Err(ExportError::unreadable_source(track, error)),
-                        Err(error) => Err(error.into_io()),
+                        Ok(Err(CopyIoError::Source(error))) | Err(ExportError::Io(error)) => Err(ExportError::AudioSourceIo(error)),
+                        Ok(Err(error)) => Err(error.into_io().into()),
+                        Err(error) => Err(error),
+                    };
+                    match copied {
+                        Ok(bytes) => Ok(bytes),
+                        Err(ExportError::Cancelled) => return Err(ExportError::Cancelled),
+                        Err(ExportError::Io(error) | ExportError::AudioSourceIo(error)) if !audio_dest.exists() && matches!(error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::AlreadyExists) => {
+                            // An unwritable/full internal cache or a single
+                            // conversion above its 2 GiB cap uses the
+                            // destination stage instead.
+                            write_direct(progress)?
+                        }
+                        Err(error @ ExportError::AudioSourceIo(_)) if carried.is_some() => return Err(ExportError::naming_source(error, track)),
+                        Err(ExportError::Io(error) | ExportError::AudioSourceIo(error)) if error.kind() == std::io::ErrorKind::StorageFull => Err(error),
+                        Err(e) => Err(std::io::Error::other(e.to_string())),
                     }
+                } else {
+                    write_direct(progress)?
+                }
+            } else {
+                let copied = copy_data_observed(&track.source_path, &audio_dest, false, &mut |done, total| {
+                    progress(&ExportProgress { stage: "copying", done: 0, total: 0, title: track.title.clone(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, tracks_done: index, tracks_total: tracks.len() });
+                    !cancelled()
+                });
+                match copied {
+                    Ok((bytes, hash)) => {
+                        copied_hash.set(Some(hash));
+                        Ok(bytes)
+                    }
+                    Err(_) if cancelled() => return Err(ExportError::Cancelled),
+                    Err(CopyIoError::Destination(error)) if is_usb_media_io(&error) => return Err(error.into()),
+                    Err(CopyIoError::Destination(error)) if is_device_gone(&error) => return Err(ExportError::DeviceGone),
+                    Err(CopyIoError::Source(error)) if destination_audio_read_failed(destination, &track.source_path, &error) => {
+                        return Err(prepared_audio::source_io_error(error, true));
+                    }
+                    Err(CopyIoError::Source(error)) if carried.is_some()
+                        || error.kind() == std::io::ErrorKind::StorageFull => return Err(ExportError::unreadable_source(track, error)),
+                    Err(error) => Err(error.into_io()),
                 }
             };
             match written {
@@ -2445,7 +2442,7 @@ fn export_cancellable_inner(
             } else {
                 artwork_path(artwork_id, "a", false).replacen("/PIONEER/", &format!("/{root_name}/"), 1)
             },
-            conversion: if track.source_unavailable { carried.map_or_else(|| profile.to_owned(), |old| old.conversion.clone()) } else { profile.to_owned() },
+            conversion: if track.source_unavailable { carried.map_or_else(|| profile.clone(), |old| old.conversion.clone()) } else { profile.clone() },
             conversion_source_hash: if track.source_unavailable { carried.map_or(source_hash, |old| old.conversion_source_hash) } else { source_hash },
             audio_hash,
             in_place: in_place && !absent,
@@ -2949,7 +2946,7 @@ fn export_cancellable_inner(
                 g.databases = incremental::databases(destination)?;
                 if let (Some(epoch), Some(rewrite)) = (&g.history_epoch, history_rewrite) {
                     let image = history_witness::CatalogImage::from_signatures(root_name, &g.databases);
-                    g.history_ordinal_rewrite = rewrite.seal(image, epoch, &g.structure);
+                    g.history_ordinal_rewrite = rewrite.seal(image.as_ref(), epoch, &g.structure);
                 }
             }
             let bytes = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
@@ -5495,6 +5492,7 @@ mod tests {
         WriterCommits,
     }
 
+    #[allow(clippy::too_many_lines, reason = "the fixture exercises the complete publication sequence")]
     fn check_one_library_wal_during_export(change: WalChange) {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
@@ -5775,7 +5773,7 @@ mod tests {
         assert!(basename.len() > super::FILE_NAME_MAX);
         for placement in &placements {
             assert!(placement.audio.starts_with("/Contents/Ànne _ & "));
-            assert!(placement.file_name.ends_with(".mp3"));
+            assert!(Path::new(&placement.file_name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3")));
             assert!(placement.file_name.encode_utf16().count() <= 255);
         }
 

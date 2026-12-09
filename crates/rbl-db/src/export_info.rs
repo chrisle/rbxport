@@ -692,14 +692,14 @@ mod tests {
         .unwrap();
         let changes = playlist_entries_changed(&conn, &[3_498_738_517, 5, 6, 7, 8, 9]).unwrap();
         assert!(changes.invalid_storage.is_empty());
-        let changed = changes.latest;
+        let timestamps = changes.latest;
         let at = |stamp: &str| rbl_core::time::parse_millis(stamp).unwrap();
-        assert_eq!(changed.get(&3_498_738_517), Some(&1_791_846_371_399), "the record's Timestamp");
-        assert_eq!(changed.get(&5), Some(&at("2026-10-12 23:40:00.000 +00:00")), "a removal in the middle moves it");
-        assert_eq!(changed.get(&6), Some(&at("2026-10-12 23:41:00.000 +00:00")), "so does removing the newest entry");
-        assert_eq!(changed.get(&7), Some(&(1_791_846_371_399 - 2 * 3_600_000)), "an older row's local offset");
-        assert!(!changed.contains_key(&8), "a time with no offset is not guessed at");
-        assert!(!changed.contains_key(&9), "no entries");
+        assert_eq!(timestamps.get(&3_498_738_517), Some(&1_791_846_371_399), "the record's Timestamp");
+        assert_eq!(timestamps.get(&5), Some(&at("2026-10-12 23:40:00.000 +00:00")), "a removal in the middle moves it");
+        assert_eq!(timestamps.get(&6), Some(&at("2026-10-12 23:41:00.000 +00:00")), "so does removing the newest entry");
+        assert_eq!(timestamps.get(&7), Some(&(1_791_846_371_399 - 2 * 3_600_000)), "an older row's local offset");
+        assert!(!timestamps.contains_key(&8), "a time with no offset is not guessed at");
+        assert!(!timestamps.contains_key(&9), "no entries");
     }
 
     #[test]
@@ -728,10 +728,10 @@ mod tests {
         .unwrap();
         let changes = playlist_entries_changed(&conn, &[1, 2, 3, 4, 6, 7]).unwrap();
         assert_eq!(changes.invalid_storage, [1, 2, 4, 6].into());
-        let changed = changes.latest;
-        assert_eq!(changed.len(), 2);
-        assert_eq!(changed.get(&3), Some(&1_791_846_371_399));
-        assert_eq!(changed.get(&4), Some(&1_791_847_083_154));
+        let timestamps = changes.latest;
+        assert_eq!(timestamps.len(), 2);
+        assert_eq!(timestamps.get(&3), Some(&1_791_846_371_399));
+        assert_eq!(timestamps.get(&4), Some(&1_791_847_083_154));
     }
 
     /// #834: an entry whose `rb_local_deleted` is stored as a fraction, text
@@ -756,11 +756,11 @@ mod tests {
         .unwrap();
         let changes = playlist_entries_changed(&conn, &[1, 2, 3, 4]).unwrap();
         let at = |stamp: &str| rbl_core::time::parse_millis(stamp).unwrap();
-        let changed = changes.latest;
-        assert_eq!(changed.get(&1), Some(&at("2026-10-12 23:05:00.000 +00:00")), "the odd flag is a removal");
-        assert_eq!(changed.get(&2), Some(&at("2026-10-12 23:06:00.000 +00:00")));
-        assert_eq!(changed.get(&3), Some(&at("2026-10-12 23:07:00.000 +00:00")));
-        assert_eq!(changed.get(&4), Some(&at("2026-10-12 23:00:00.000 +00:00")), "NULL stays live");
+        let timestamps = changes.latest;
+        assert_eq!(timestamps.get(&1), Some(&at("2026-10-12 23:05:00.000 +00:00")), "the odd flag is a removal");
+        assert_eq!(timestamps.get(&2), Some(&at("2026-10-12 23:06:00.000 +00:00")));
+        assert_eq!(timestamps.get(&3), Some(&at("2026-10-12 23:07:00.000 +00:00")));
+        assert_eq!(timestamps.get(&4), Some(&at("2026-10-12 23:00:00.000 +00:00")), "NULL stays live");
     }
 
     #[test]

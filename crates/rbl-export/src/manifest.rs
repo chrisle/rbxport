@@ -243,6 +243,7 @@ pub fn hash(bytes: &[u8]) -> u64 {
     h
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "Serde skip predicates borrow the field")]
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }

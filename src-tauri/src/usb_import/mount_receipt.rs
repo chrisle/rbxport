@@ -926,11 +926,13 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, reason = "disposable mount fixtures fail immediately on setup errors")]
 mod tests {
     use super::*;
     use rbl_export::snapshot::HistoryPlay;
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "the fixture compares each recovery outcome")]
     fn recovery_distinguishes_a_rolled_back_import_from_a_committed_one() {
         let temp = tempfile::tempdir().unwrap();
         let location = rbl_db::fixture::build(
@@ -1204,6 +1206,9 @@ mod tests {
     /// ordered plays (and a same name for an extension), never by name alone.
     #[test]
     fn unverified_lineage_refuses_only_on_ordered_row_evidence() {
+        const A: &str = "00000000-0000-4000-8000-00000000000a";
+        const D: &str = "00000000-0000-4000-8000-00000000000d";
+
         let temp = tempfile::tempdir().unwrap();
         let location = rbl_db::fixture::build(
             temp.path(),
@@ -1256,8 +1261,6 @@ mod tests {
                 "SELECT COALESCE(DJPlayCount, 0) FROM djmdContent WHERE ID=?1", [&ids[index]], |row| row.get(0),
             ).unwrap()
         };
-        const A: &str = "00000000-0000-4000-8000-00000000000a";
-        const D: &str = "00000000-0000-4000-8000-00000000000d";
 
         // Stick A imported "HISTORY 001" (tracks 1,2) with an older build.
         earlier(&mut writer, "HISTORY 001 (USB 00000a)", A, &[1, 2], false);
@@ -1297,6 +1300,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one fixture follows receipts through the remount sequence")]
     fn remount_reuses_live_and_deleted_receipts() {
         let temp = tempfile::tempdir().unwrap();
         let location = rbl_db::fixture::build(

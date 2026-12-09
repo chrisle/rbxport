@@ -332,7 +332,7 @@ mod schema_guard_tests {
     #[test]
     fn schema_guard_accepts_rekordbox_7_3_property_columns() {
         let db = extended();
-        assert!(db.schema_differences().unwrap().is_empty());
+        assert_eq!(db.schema_differences().unwrap(), [] as [std::string::String; 0]);
         assert_eq!(db.property_layout().unwrap(), PropertyLayout::Extended);
         assert_eq!(reference().property_layout().unwrap(), PropertyLayout::Canonical);
     }
@@ -359,10 +359,10 @@ mod schema_guard_tests {
     #[test]
     fn schema_guard_accepts_known_layout_with_sqlite_internal_statistics() {
         let db = reference();
-        assert!(db.schema_differences().unwrap().is_empty());
+        assert_eq!(db.schema_differences().unwrap(), [] as [std::string::String; 0]);
         db.conn.execute_batch("CREATE INDEX artist_by_name ON artist(name); ANALYZE;").unwrap();
         assert!(db.schema_of("sqlite_stat1").unwrap().is_some());
-        assert!(db.schema_differences().unwrap().is_empty());
+        assert_eq!(db.schema_differences().unwrap(), [] as [std::string::String; 0]);
         assert!(!db.tables().unwrap().iter().any(|table| table == "sqlite_stat1"));
     }
 }

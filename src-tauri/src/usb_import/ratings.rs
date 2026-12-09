@@ -101,7 +101,7 @@ pub(super) fn plan(state: &AppState, root: &Path, manifest: Option<&Manifest>, m
 
 /// Writes the planned ratings in one transaction and returns what puts
 /// them back, for the caller to use if a later step of the import fails.
-pub(super) fn apply(state: &AppState, plan: Plan, report: &mut ImportReport) -> AppResult<Vec<RatingRestore>> {
+pub(super) fn apply(state: &AppState, plan: &Plan, report: &mut ImportReport) -> AppResult<Vec<RatingRestore>> {
     let mut restores = Vec::new();
     if !plan.edits.is_empty() {
         let usns = state.write(|writer| writer.set_ratings(&plan.edits)).map_err(write_error)?;

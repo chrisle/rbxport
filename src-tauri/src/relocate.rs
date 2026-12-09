@@ -1100,7 +1100,7 @@ fn moved_like(path: &str, file_name: &str, from: &str, to: &str, exists: impl Fn
 /// pointed somewhere, not Windows' backslashes. The index compares stored
 /// paths as text, so a path looked up for "already in the collection" has to
 /// be in that form too. A path without a drive letter is left as it is.
-fn stored_form(path: PathBuf) -> PathBuf {
+fn stored_form(path: &Path) -> PathBuf {
     PathBuf::from(rbl_db::write::rekordbox_folder_path(&path.to_string_lossy()))
 }
 
@@ -1135,7 +1135,7 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
                 }
                 let name = file_name(path)?;
                 // perf-ok: a `stat` or two per track, under `blocking`.
-                let moved = stored_form(moved_like(path, &name, &from, &to, Path::is_file)?);
+                let moved = stored_form(&moved_like(path, &name, &from, &to, Path::is_file)?);
                 library.row_for_path(&moved).is_none().then(|| (id.clone(), moved))
             })
             .collect();
@@ -1170,7 +1170,7 @@ mod tests {
     /// letter is left alone on every host.
     #[test]
     fn a_looked_up_path_takes_the_stored_windows_form() {
-        let stored = |path: &str| stored_form(PathBuf::from(path));
+        let stored = |path: &str| stored_form(Path::new(path));
         assert_eq!(stored("d:\\Music\\Set\\a.wav"), PathBuf::from("D:/Music/Set/a.wav"));
         assert_eq!(stored("C:/Users/dj/a.wav"), PathBuf::from("C:/Users/dj/a.wav"));
         assert_eq!(stored("/Volumes/X/a.wav"), PathBuf::from("/Volumes/X/a.wav"));
@@ -1268,7 +1268,7 @@ mod tests {
     /// A `FILE_NAME_INFO` as `GetFileInformationByHandleEx` fills it.
     fn name_info(name: &str) -> Vec<u8> {
         let units: Vec<u16> = name.encode_utf16().collect();
-        let mut buf = ((units.len() * 2) as u32).to_ne_bytes().to_vec();
+        let mut buf = u32::try_from(units.len() * 2).unwrap().to_ne_bytes().to_vec();
         for unit in units {
             buf.extend_from_slice(&unit.to_ne_bytes());
         }
@@ -1411,7 +1411,7 @@ mod tests {
         let roots = [dir.path().to_path_buf()];
         let plan = plan(&[wanted("1", "a.mp3")], &roots, &mut walks, no_id, untaken);
         assert!(plan.cancelled);
-        assert!(plan.moves.is_empty());
+        assert_eq!(plan.moves.len(), 0);
         assert_eq!(plan.unresolved, 0);
     }
 

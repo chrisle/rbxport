@@ -2498,7 +2498,7 @@ mod tests {
     fn an_unreadable_catalog_is_not_an_empty_device() {
         let blank = tempfile::tempdir().unwrap();
         let list = || tauri::async_runtime::block_on(device_libraries(blank.path().to_string_lossy().into_owned()));
-        assert!(list().unwrap().is_empty());
+        assert_eq!(list().unwrap().len(), 0);
         assert!(std::fs::read_dir(blank.path()).unwrap().next().is_none());
 
         let dir = blank.path().join("PIONEER/rekordbox");
@@ -2741,7 +2741,7 @@ mod tests {
         damage(dest.path(), Format::OneLibrary);
         let stick = StickTracks::read(dest.path(), Format::DeviceLibrary).unwrap();
         assert_eq!(stick.library.tracks.len(), 3);
-        assert!(stick.masters_by_path.is_empty());
+        assert_eq!(stick.masters_by_path.len(), 0);
     }
 
     #[test]
@@ -3556,7 +3556,7 @@ mod tests {
             let (entries, copies, carried) = copy_missing(&plan, &plan.copies(), music.path()).unwrap();
             let proofs = device_analysis_proofs(&plan, &carried);
             let second = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, proofs)).unwrap();
-            assert!(copies.files().is_empty());
+            assert_eq!(copies.files().len(), 0);
             assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &second.added, &second.reused, &carried, Some(&plan.owner)), (0, 0));
             let db = rbl_db::Library::open(rig.location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
             let (path, cue): (Option<String>, Option<i64>) = db.connection().query_row(
@@ -3593,7 +3593,7 @@ mod tests {
         assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &first.added, &first.reused, &carried, Some(&plan.owner)), (1, 1));
 
         let (entries, copies, carried) = copy_missing(&plan, &plan.copies(), music.path()).unwrap();
-        assert!(copies.files().is_empty());
+        assert_eq!(copies.files().len(), 0);
         let retry = state.write(|w| write_device_playlist(w, state.backup_dir(), &plan.name, &entries, HashMap::new())).unwrap();
         std::fs::remove_file(&source_dat).unwrap();
         assert_eq!(carry_imported_analysis(&state, rig.stick.path(), &retry.added, &retry.reused, &carried, Some(&plan.owner)), (0, 1));
@@ -3624,9 +3624,9 @@ mod tests {
         let (_, pending) = copy_candidates(&plan, &files, music.path()).unwrap();
         assert_eq!(pending_bytes(&pending), 0);
         let (_, reused, _) = copy_missing(&plan, &files, music.path()).unwrap();
-        assert!(reused.files().is_empty());
+        assert_eq!(reused.files().len(), 0);
         assert!(copy_missing(&plan, &files, no_room.path()).is_err());
-        assert!(contents_under(no_room.path()).is_empty());
+        assert_eq!(contents_under(no_room.path()).len(), 0);
     }
 
     #[test]
@@ -4483,7 +4483,7 @@ mod tests {
         let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
         let mut damaged = device_row(mount, track, 0);
         damaged.cues = device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).into();
-        assert!(row_dto(&damaged).hot_cues.is_empty());
+        assert_eq!(row_dto(&damaged).hot_cues.len(), 0);
         let one_cues = one_library_cues(mount);
         let mut still_in_database = device_row(mount, track, 0);
         still_in_database.cues = device_cues(mount, track, Format::OneLibrary, &one_cues, &mut remaining).into();
@@ -4535,7 +4535,7 @@ mod tests {
             row.cues = cues.into();
             let dto = row_dto(&row);
             if format == Format::DeviceLibrary {
-                assert!(dto.hot_cues.is_empty());
+                assert_eq!(dto.hot_cues.len(), 0);
             } else {
                 assert_eq!(dto.hot_cues[0].0, 'A');
                 assert_eq!(dto.memory_cues, [3_000]);
@@ -4617,13 +4617,13 @@ mod tests {
         std::fs::write(&ext, &damaged).unwrap();
         assert!(rbl_anlz::parse(&damaged).is_err());
         let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
-        assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty());
+        assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).len(), 0);
         // As does a declared file length that is not the file's.
         let mut resized = good.clone();
         resized.extend_from_slice(&[0; 4]);
         std::fs::write(&ext, &resized).unwrap();
         let mut remaining = MAX_BROWSER_EXT_VIEW_BYTES;
-        assert!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).is_empty());
+        assert_eq!(device_cues(mount, track, Format::DeviceLibrary, &HashMap::new(), &mut remaining).len(), 0);
     }
 
     #[test]
@@ -4641,7 +4641,7 @@ mod tests {
             // The header's file length is made to match the longer file, so only
             // the unframed remainder is wrong.
             let mut bytes = good_ext.clone();
-            bytes.extend(std::iter::repeat(0xAB).take(stray));
+            bytes.extend(std::iter::repeat_n(0xAB, stray));
             let declared = u32::try_from(bytes.len()).unwrap();
             bytes[8..12].copy_from_slice(&declared.to_be_bytes());
             assert!(rbl_anlz::parse(&bytes).is_err(), "{stray}: the reference parser refuses it");
@@ -4655,7 +4655,7 @@ mod tests {
         std::fs::remove_file(&ext).unwrap();
         for stray in 1..=11_usize {
             let mut bytes = good_dat.clone();
-            bytes.extend(std::iter::repeat(0xAB).take(stray));
+            bytes.extend(std::iter::repeat_n(0xAB, stray));
             let declared = u32::try_from(bytes.len()).unwrap();
             bytes[8..12].copy_from_slice(&declared.to_be_bytes());
             assert!(rbl_anlz::parse(&bytes).is_err());
@@ -4726,7 +4726,7 @@ mod tests {
         let other = state.device_view(other.view_id).unwrap();
         assert_eq!(other.rows[0].cues.iter().find(|cue| cue.is_memory()).unwrap().memory_colour, Some(4));
         let first = &view.rows[0];
-        assert!(!first.cues.is_empty());
+        assert_eq!(!first.cues.len(), 0);
         for (index, row) in view.rows.iter().take(65).enumerate() {
             assert_eq!(row.cues.len(), first.cues.len(), "{format:?}, occurrence {index}");
             assert!(Arc::ptr_eq(&row.cues, &first.cues), "one allocation per exact device ID");
@@ -4809,7 +4809,7 @@ mod tests {
         // Only cue sections count against the view budget, so give every
         // companion a 4 MiB legacy cue list (ignored beside PCO2) after export.
         let mut padded = 0;
-        for relative in files_under(stick.path()).into_iter().filter(|file| file.ends_with(".EXT")) {
+        for relative in files_under(stick.path()).into_iter().filter(|file| Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("EXT"))) {
             let path = stick.path().join(relative);
             let mut rich = rbl_anlz::parse(&std::fs::read(&path).unwrap()).unwrap();
             rich.sections.push(rbl_anlz::Section::new(b"PCOB", Vec::new(), vec![0; 4 * 1024 * 1024]));

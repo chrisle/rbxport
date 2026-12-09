@@ -1004,6 +1004,7 @@ pub fn all(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "disposable read-error fixtures fail immediately on setup errors")]
 mod read_error_tests {
     use super::*;
 

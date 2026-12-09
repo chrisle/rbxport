@@ -1130,7 +1130,7 @@ fn selected_analysis_locked(db: &rusqlite::Connection, tracks: &[String]) -> Res
 
 /// Whether any selected live master row is NOT analysis-locked. Rekordbox
 /// enables Analyze Track and Analysis Lock On only then [OBS static:
-/// ListViewer::isActiveCommand 0x1003dc540, RowDataTrack::isAnalysisEnabled
+/// `ListViewer::isActiveCommand` 0x1003dc540, `RowDataTrack::isAnalysisEnabled`
 /// 0x100ce3f00]. The other row gates in that routine are [UNKNOWN].
 fn selected_analysis_unlocked(db: &rusqlite::Connection, tracks: &[String]) -> Result<bool, rbl_db::DbError> {
     selected_analysis_state(db, tracks, false)
@@ -1227,7 +1227,7 @@ mod tests {
     fn native_menu_unlocked_metadata_is_the_complement_over_live_rows() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE djmdContent(ID TEXT, Analysed INTEGER, rb_local_deleted INTEGER); INSERT INTO djmdContent VALUES('1',105,0),('2',233,0),('3',0,1),('4',128,0),('5',NULL,0);").unwrap();
-        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ids = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
         // Empty, all-locked, deleted-only and unknown selections have no unlocked row.
         for sel in [ids(&[]), ids(&["2"]), ids(&["2", "4"]), ids(&["3"]), ids(&["999"])] {
             assert!(!super::selected_analysis_unlocked(&db, &sel).unwrap(), "{sel:?}");
@@ -1353,7 +1353,7 @@ mod tests {
             assert_eq!(database_locked(&f.location, &track).unwrap(), on);
             // The browser's lock icon reads the index, which the write refreshed.
             let row = state.library().unwrap().row_of(&track).unwrap() as usize;
-            let dto = crate::state::rows_to_dto(&state.library().unwrap(), &[row as u32], 0);
+            let dto = crate::state::rows_to_dto(&state.library().unwrap(), &[u32::try_from(row).unwrap()], 0);
             assert_eq!(dto[0].analysis_locked, on);
             assert_eq!(dto[0].analysed, state.library().unwrap().analysed_mark(row));
         }

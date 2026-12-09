@@ -144,11 +144,9 @@ fn write_flac(path: &Path, mono: &[f32]) {
         frame.push(n as u8);
         frame.extend_from_slice(&((block.len() - 1) as u16).to_be_bytes());
         frame.push(crc8(&frame));
+        let subframe = [vec![0x02], block.iter().flat_map(|sample| sample.to_be_bytes()).collect()].concat();
         for _ in 0..2 {
-            frame.push(0x02); // verbatim subframe, no wasted bits
-            for v in block {
-                frame.extend_from_slice(&v.to_be_bytes());
-            }
+            frame.extend_from_slice(&subframe);
         }
         frame.extend_from_slice(&crc16(&frame).to_be_bytes());
         f.extend_from_slice(&frame);

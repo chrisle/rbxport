@@ -859,6 +859,7 @@ impl Worker {
         queued < RING_BLOCKS || (self.since_seek < SEEK_HEADROOM_BLOCKS && queued < RING_SLOTS)
     }
 
+    #[allow(clippy::large_types_passed_by_value, reason = "the ring producer takes ownership of the audio block")]
     fn queue(&mut self, block: Block) -> bool {
         let pushed = self.producer.push(block).is_ok();
         if pushed {

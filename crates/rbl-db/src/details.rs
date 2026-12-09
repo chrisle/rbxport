@@ -748,7 +748,7 @@ mod tests {
             LegacyTrackCue { kind: 0, in_ms: 0, out_ms: None, mpeg_words: [u32::MAX, 0, 3, 4] },
             LegacyTrackCue { kind: 4, in_ms: 500, out_ms: Some(750), mpeg_words: [11, 22, 33, 44] },
         ]);
-        assert!(legacy_track_cues(&conn, 73).unwrap().is_empty());
+        assert_eq!(legacy_track_cues(&conn, 73).unwrap().len(), 0);
     }
 
     fn open() -> (tempfile::TempDir, Library) {

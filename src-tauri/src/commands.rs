@@ -5660,6 +5660,7 @@ pub async fn filter_values(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::panic, reason = "fixture pattern failures identify the missing result")]
 mod tests {
     use super::{device_dtos, expand_import_paths, read_analysis};
 
@@ -5702,13 +5703,13 @@ mod tests {
         library.folder_path.push(&local_audio.to_string_lossy());
         library.artwork_path.push(REMOTE);
 
-        let streaming = super::source_track(&library, share.path(), 0, &Default::default());
+        let streaming = super::source_track(&library, share.path(), 0, &rbl_db::export_info::TrackExtras::default());
         assert_eq!(streaming.source_path, std::path::Path::new(SPOTIFY));
         assert_eq!(streaming.artwork, None);
         let inputs = rbl_export::incremental::inputs(std::slice::from_ref(&streaming)).unwrap();
         assert_eq!(inputs.get(SPOTIFY), Some(&None));
         assert_eq!(inputs.len(), 1);
-        let local = super::source_track(&library, share.path(), 1, &Default::default());
+        let local = super::source_track(&library, share.path(), 1, &rbl_db::export_info::TrackExtras::default());
         let playlist = rbl_export::SourcePlaylist {
             id: 1,
             name: "Set".into(),
@@ -5763,7 +5764,7 @@ mod tests {
                 SourcePlaylist { id: 8, name: "Play".into(), parent_id: 7, track_indices: vec![0, 0, 2, usize::MAX], ..Default::default() },
                 SourcePlaylist { id: 9, name: "Play".into(), track_indices: vec![0, 1], ..Default::default() },
             ],
-            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, histories: Vec::new(), invalid_playlist_timestamps: Default::default(), color_names: Vec::new(),
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, histories: Vec::new(), invalid_playlist_timestamps: std::collections::BTreeSet::new(), color_names: Vec::new(),
         };
         let files = super::missing_export_files(&selection, |path| {
             checked.set(checked.get() + 1);
@@ -5787,7 +5788,7 @@ mod tests {
                 SourcePlaylist { id: 8, parent_id: 7, name: "Play".into(), track_indices: vec![0], ..Default::default() },
                 SourcePlaylist { id: 9, parent_id: 99, name: "Other".into(), track_indices: vec![0], ..Default::default() },
             ],
-            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, histories: Vec::new(), invalid_playlist_timestamps: Default::default(), color_names: Vec::new(),
+            my_tags: Vec::new(), sync: rbl_export::SyncSource::default(), keep_unlisted: false, histories: Vec::new(), invalid_playlist_timestamps: std::collections::BTreeSet::new(), color_names: Vec::new(),
         };
         let files = super::missing_export_files(&selection, |_| false);
         assert_eq!(files[0].title, "Untitled track");
@@ -5925,13 +5926,13 @@ mod tests {
         let conflict: crate::AppResult<super::ExportSelection> = Err(crate::error::AppError::internal("a library row does not read"));
         let refused = super::estimate_stick_plan(&conflict, stick.path(), false, None, |_| panic!("a refused drive is not inspected"));
         restore(&stick);
-        let (stage, error) = refused.err().expect("a refused drive has no plan");
+        let (stage, error) = refused.err().unwrap();
         assert_eq!(stage, "stick");
         assert_eq!(error.to_string(), rbl_devices::access_denied_message());
         // On an open drive the selection failure is still the reported cause.
         let open = tempfile::tempdir().unwrap();
-        let (stage, error) = super::estimate_stick_plan(&conflict, open.path(), false, None, |_| unreachable!()).err().unwrap();
-        assert_eq!(stage, "selection");
+        let (step, error) = super::estimate_stick_plan(&conflict, open.path(), false, None, |_| unreachable!()).err().unwrap();
+        assert_eq!(step, "selection");
         assert!(error.to_string().contains("a library row does not read"));
     }
 
@@ -6764,7 +6765,7 @@ mod tests {
         }
         let a = rbl_db::fixture::playlist_id(0);
         let selection = super::playlist_export_selection(&state, &library, &location.share_root, stick, &captured(stick), &a, false).unwrap();
-        assert!(selection.histories.is_empty());
+        assert_eq!(selection.histories.len(), 0);
         assert!(selection.playlists.iter().all(|p| p.id != 0));
         // A bare number is still a library playlist id, never a history's.
         assert!(super::playlist_export_selection(&state, &library, &location.share_root, stick, &captured(stick), &rbl_db::fixture::history_id(0), false).is_err());
@@ -6814,7 +6815,7 @@ mod tests {
     }
 
     /// The manifest's sessions' history ids, sorted, and the stick's playlist
-    /// names in the Device Library and in OneLibrary, each sorted, after
+    /// names in the Device Library and in `OneLibrary`, each sorted, after
     /// checking the stick verifies.
     fn session_rows(stick: &std::path::Path) -> (Vec<u64>, Vec<String>, Vec<String>) {
         assert!(rbl_export::verify(stick).unwrap().is_ok());
@@ -7135,7 +7136,7 @@ mod tests {
 
         let foreign = rbl_export::SyncSource { db_id: selection.sync.db_id + 1, ..Default::default() };
         for (path, _) in &old_record {
-            std::fs::write(path, rbl_export::sync_record::render(&foreign, &[], 0, &Default::default())).unwrap();
+            std::fs::write(path, rbl_export::sync_record::render(&foreign, &[], 0, &std::collections::BTreeMap::new())).unwrap();
         }
         assert!(!has_loose(&preview(false)), "foreign evidence must not adopt the loose track");
 
@@ -7162,16 +7163,16 @@ mod tests {
 
         // A selection that cannot be built: every stick gets its message.
         let missing = super::ExportSelection::from_playlists(&state, &library, share, &["999999999".to_owned()], false);
-        let (stage, error) = super::estimate_stick_plan(&missing, stick, false, None, |s| Ok(Cow::Borrowed(s))).err().unwrap();
-        assert_eq!(stage, "selection");
+        let (step, error) = super::estimate_stick_plan(&missing, stick, false, None, |s| Ok(Cow::Borrowed(s))).err().unwrap();
+        assert_eq!(step, "selection");
         assert!(error.to_string().contains("That playlist is not in the library."), "{error}");
 
         // A stick that cannot be inspected keeps the detail, not just the summary.
         let selection = super::ExportSelection::from_playlists(&state, &library, share, &[rbl_db::fixture::playlist_id(0)], false);
-        let (stage, error) = super::estimate_stick_plan(&selection, stick, false, None, |_| {
+        let (step, error) = super::estimate_stick_plan(&selection, stick, false, None, |_| {
             Err(super::AppError::internal("stick record unreadable"))
         }).err().unwrap();
-        assert_eq!(stage, "stick");
+        assert_eq!(step, "stick");
         assert!(error.to_string().contains("Something went wrong inside rbxport."), "{error}");
         assert!(error.to_string().contains("stick record unreadable"), "{error}");
 

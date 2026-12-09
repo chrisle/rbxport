@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use rbl_deck::{NullSink, Sink, StreamWish};
 use rbxport_lib::dto::LimiterDto;
 use rbxport_lib::player::Player;
-use tauri::{Listener, Manager};
+use tauri::Listener;
 
 type Opened = Arc<Mutex<Vec<(Arc<NullSink>, Option<String>)>>>;
 

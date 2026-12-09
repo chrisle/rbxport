@@ -623,7 +623,7 @@ mod tests {
         let good = sync("DBID=\"42\" AutomaticSync=\"1\"");
         vec![
             ("sync in a comment", format!("<!-- <Sync DBID=\"42\"> -->{}", sync("AutomaticSync=\"1\""))),
-            ("sync in CDATA", format!("<Root><![CDATA[<Sync DBID=\"42\">]]></Root>")),
+            ("sync in CDATA", "<Root><![CDATA[<Sync DBID=\"42\">]]></Root>".to_string()),
             ("sync in a processing instruction", format!("<?pi <Sync DBID=\"42\"> ?>{}", sync("AutomaticSync=\"1\""))),
             ("sync in the declaration", "<?xml version=\"1.0\" note=\"<Sync DBID='42'>\"?><Sync/>".into()),
             ("sync in an attribute value", "<Sync AutomaticSync=\"<Sync DBID='42'>\"/>".into()),
@@ -821,7 +821,11 @@ mod tests {
     }
 
     fn tag_with(count: usize) -> String {
-        let attributes: String = (0..count).map(|i| format!(" a{i}=\"v\"")).collect();
+        let mut attributes = String::new();
+        for i in 0..count {
+            use std::fmt::Write as _;
+            write!(attributes, " a{i}=\"v\"").unwrap();
+        }
         format!("<Sync DBID=\"42\"{attributes}/>")
     }
 
@@ -861,7 +865,7 @@ mod tests {
         })).unwrap();
         let pad = |len: u64| {
             let mut text = mine.clone().into_bytes();
-            text.resize(len as usize, b' ');
+            text.resize(usize::try_from(len).unwrap(), b' ');
             text
         };
         std::fs::write(dir.join("playlists3.sync"), pad(MAX_RECEIPT_BYTES)).unwrap();
@@ -875,7 +879,11 @@ mod tests {
         assert_eq!(read_for_owner(root.path(), 42).map(|r| r.db_id), Some(42));
         assert!(manifest.superseded_by(root.path(), 42));
         // A tag over the attribute bound is likewise no receipt.
-        let extra: String = (0..MAX_ATTRIBUTES).map(|i| format!(" w{i}=\"1\"")).collect();
+        let mut extra = String::new();
+        for i in 0..MAX_ATTRIBUTES {
+            use std::fmt::Write as _;
+            write!(extra, " w{i}=\"1\"").unwrap();
+        }
         let wide = mine.replace("<Sync ", &format!("<Sync{extra} "));
         std::fs::write(dir.join("playlists3.sync"), &wide).unwrap();
         std::fs::remove_file(dir.join("playlists3Plus.sync")).unwrap();

@@ -481,8 +481,8 @@ mod tests {
     #[test]
     fn a_legacy_cue_read_is_a_load_request_with_its_track_captured() {
         let request = Message::new(3, kind::LEGACY_CUES, vec![Argument::Number(1), Argument::Number(77)]);
-        let stage = LoadStage::of(&request, &[]).expect("legacy cue read is a load request");
-        assert_eq!(stage.track, Some(77));
+        let stage = LoadStage::of(&request, &[]);
+        assert_eq!(stage.map(|stage| stage.track), Some(Some(77)));
     }
 
     #[test]

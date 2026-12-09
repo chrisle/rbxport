@@ -107,7 +107,7 @@ fn the_menu_rebuilds_with_translated_labels() {
         ("View".to_owned(), "Ansicht".to_owned()),
         ("Help".to_owned(), "Hilfe".to_owned()),
     ]);
-    rbxport_lib::menu::set_menu_labels(app.handle().clone(), labels, false)
+    rbxport_lib::menu::set_menu_labels(app.handle().clone(), labels, Vec::new())
         .expect("translated menu installs");
 
     let menu = app.menu().expect("installed menu");
@@ -163,12 +163,14 @@ fn preset_switches_keep_menu_actions_and_dynamic_history() {
     }
     let app = tauri::test::mock_app();
     let handle = app.handle().clone();
-    rbxport_lib::menu::set_menu_labels(handle.clone(), HashMap::new(), false).unwrap();
+    rbxport_lib::menu::set_menu_labels(handle.clone(), HashMap::new(), Vec::new()).unwrap();
     native_keys(false, "Import");
     rbxport_lib::menu::set_history_menu(handle.clone(), Some("Rename Playlist".into()), None).unwrap();
     rbxport_lib::menu::set_menu_enabled(handle.clone(), HashMap::from([("reload-tag".into(), false)])).unwrap();
+    let released = ["import", "layout-one", "layout-two", "layout-simple", "layout-browser"]
+        .map(str::to_owned).to_vec();
     for performance1 in [true, false, true] {
-        rbxport_lib::menu::set_menu_labels(handle.clone(), HashMap::new(), performance1).unwrap();
+        rbxport_lib::menu::set_menu_labels(handle.clone(), HashMap::new(), if performance1 { released.clone() } else { Vec::new() }).unwrap();
         native_keys(performance1, "Import");
         assert_eq!(item(&handle, "undo").text().unwrap(), "Undo Rename Playlist");
         assert!(!item(&handle, "reload-tag").is_enabled().unwrap());
@@ -178,11 +180,11 @@ fn preset_switches_keep_menu_actions_and_dynamic_history() {
         }
     }
     let translated = HashMap::from([("Import".into(), "Importieren".into())]);
-    rbxport_lib::menu::set_menu_labels(handle.clone(), translated.clone(), true).unwrap();
+    rbxport_lib::menu::set_menu_labels(handle.clone(), translated.clone(), released).unwrap();
     native_keys(true, "Importieren");
     assert_eq!(item(&handle, "undo").text().unwrap(), "Undo Rename Playlist");
     assert_eq!(item(&handle, "import").text().unwrap(), "Importieren");
-    rbxport_lib::menu::set_menu_labels(handle.clone(), translated, false).unwrap();
+    rbxport_lib::menu::set_menu_labels(handle.clone(), translated, Vec::new()).unwrap();
     native_keys(false, "Importieren");
     assert_eq!(item(&handle, "undo").text().unwrap(), "Undo Rename Playlist");
     assert_eq!(item(&handle, "import").text().unwrap(), "Importieren");

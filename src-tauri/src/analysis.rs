@@ -986,6 +986,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "the fixture checks the analysis write and registration together")]
     fn analysing_a_fixture_track_writes_its_files_and_registers_them() {
         use rbl_db::fixture::{self, track_id, Shape};
         use rbl_db::{Library as Db, OpenMode};

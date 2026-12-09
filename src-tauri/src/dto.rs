@@ -438,6 +438,7 @@ pub struct ImportedTrackDto {
 /// A volume an export could be written to.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools, reason = "independent device capabilities and status flags cross IPC")]
 pub struct DeviceDto {
     pub name: String,
     /// Where it is mounted; this is what an export is written to.

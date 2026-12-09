@@ -562,8 +562,7 @@ impl Vfs {
     /// The names from the root down to `index`, decomposed.
     fn path_of(nodes: &[Node], mut index: usize) -> Vec<String> {
         let mut parts = Vec::new();
-        loop {
-            let Some(node) = nodes.get(index) else { break };
+        while let Some(node) = nodes.get(index) {
             if index == node.parent { break; }
             parts.push(key(&node.name));
             index = node.parent;

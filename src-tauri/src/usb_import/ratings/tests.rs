@@ -312,6 +312,7 @@ fn a_history_failure_after_the_ratings_were_written_puts_them_back() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     // The stick is the same at the first look and gone at the second.
+    #[allow(clippy::unnecessary_wraps, reason = "the injected volume probe returns Option")]
     fn flickering(_: &std::path::Path) -> Option<String> {
         Some(if CALLS.fetch_add(1, Ordering::SeqCst) % 2 == 0 { "first" } else { "second" }.into())
     }
@@ -337,6 +338,7 @@ thread_local! {
 
 /// The stick looks the same at the first probe and another disk at the
 /// second, which fails the history step after the ratings and settings were written.
+#[allow(clippy::unnecessary_wraps, reason = "the injected volume probe returns Option")]
 fn flickering(_: &std::path::Path) -> Option<String> {
     let n = PROBES.with(|probes| { probes.set(probes.get() + 1); probes.get() });
     Some(if n % 2 == 1 { "first" } else { "second" }.into())
@@ -515,6 +517,7 @@ fn failing_after_writes(fixture: &Fixture, cues: bool, settings: bool, probe: fn
         .unwrap_err()
 }
 
+#[allow(clippy::unnecessary_wraps, reason = "the injected volume probe returns Option")]
 fn flicker(calls: &std::sync::atomic::AtomicUsize) -> Option<String> {
     Some(if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 == 0 { "first" } else { "second" }.into())
 }

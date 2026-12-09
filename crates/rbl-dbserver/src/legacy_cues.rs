@@ -146,10 +146,8 @@ mod tests {
                 mpeg_words: [0; 4],
             }],
         );
-        let Argument::Blob(records) = &response.arguments[3] else {
-            panic!("expected cue records");
-        };
-        assert_eq!(&records[..4], &0x0004_0100_u32.to_le_bytes());
+        assert!(matches!(&response.arguments[3], Argument::Blob(records)
+            if records.starts_with(&0x0004_0100_u32.to_le_bytes())));
         assert_eq!(response.arguments[5], Argument::Number(0));
         assert_eq!(response.arguments[6], Argument::Number(1));
     }

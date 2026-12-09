@@ -119,11 +119,11 @@ impl OrdinalRewrite {
 
     pub(crate) fn seal(
         mut self,
-        image: Option<CatalogImage>,
+        image: Option<&CatalogImage>,
         epoch: &str,
         structure: &str,
     ) -> Option<Self> {
-        if image.as_ref() != Some(&self.after) {
+        if image != Some(&self.after) {
             return None;
         }
         self.seal = self.digest(epoch, structure)?;

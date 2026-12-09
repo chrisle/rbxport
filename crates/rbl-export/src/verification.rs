@@ -380,6 +380,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "disposable read-error fixtures fail immediately on setup errors")]
 mod read_error_tests {
     #[test]
     fn the_track_record_read_back_reports_an_unreadable_flag_as_a_read_and_writes_nothing() {

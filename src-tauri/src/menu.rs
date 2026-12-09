@@ -244,6 +244,7 @@ fn menu_key_accelerator<'a>(id: &str, key: &'a str, released: &[String]) -> Opti
     (!released.iter().any(|item| item == id)).then_some(key)
 }
 
+#[allow(clippy::too_many_lines, reason = "the native menu declarations retain their visible order")]
 fn build_with_labels<R: Runtime>(
     app: &AppHandle<R>,
     labels: &Labels,
@@ -726,16 +727,16 @@ pub fn set_menu_labels<R: Runtime>(
     let _guard = menu_update_lock()
         .lock()
         .map_err(|error| error.to_string())?;
-    apply_menu_labels(app, labels, released)
+    apply_menu_labels(&app, labels, released)
 }
 
 fn apply_menu_labels<R: Runtime>(
-    app: AppHandle<R>,
+    app: &AppHandle<R>,
     labels: Labels,
     released: Vec<String>,
 ) -> Result<(), String> {
     if let Ok(mut saved) = saved_released().write() {
-        *saved = released.clone();
+        saved.clone_from(&released);
     }
     let effective = released_for_menu(
         released,
@@ -743,7 +744,7 @@ fn apply_menu_labels<R: Runtime>(
     );
     // muda 0.19.3 leaves the native macOS key equivalent installed when
     // set_accelerator(None) is called. Construct fresh items on every update.
-    let menu = build_with_labels(&app, &labels, &effective).map_err(|error| error.to_string())?;
+    let menu = build_with_labels(app, &labels, &effective).map_err(|error| error.to_string())?;
     let enabled = saved_enabled()
         .read()
         .map(|saved| saved.clone())
@@ -757,6 +758,7 @@ fn apply_menu_labels<R: Runtime>(
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value, reason = "Tauri injects the AppHandle by value")]
 pub fn set_keyboard_capture<R: Runtime>(app: AppHandle<R>, active: bool) -> Result<(), String> {
     let _guard = menu_update_lock()
         .lock()
@@ -772,7 +774,7 @@ pub fn set_keyboard_capture<R: Runtime>(app: AppHandle<R>, active: bool) -> Resu
         .read()
         .map(|saved| saved.clone())
         .unwrap_or_default();
-    apply_menu_labels(app, labels, released)
+    apply_menu_labels(&app, labels, released)
 }
 
 /// Handles a menu click.

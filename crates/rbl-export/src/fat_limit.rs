@@ -76,7 +76,7 @@ pub(crate) fn limit(destination: &Path) -> Option<u64> {
     if let Some(file_system) = FILE_SYSTEM.with(|injected| injected.borrow().clone()) {
         return file_system
             .max_file_bytes()
-            .map(|fat| LIMIT.with(|smaller| smaller.get()).unwrap_or(fat));
+            .map(|fat| LIMIT.with(std::cell::Cell::get).unwrap_or(fat));
     }
     rbl_core::file_system::max_file_bytes(destination)
 }
@@ -668,7 +668,7 @@ mod tests {
             );
             // The same conversion is not refused on a file system that holds it.
             on(FileSystem::Other("exfat".into()), || {
-                refuse_oversize(stick.path(), &[track(over.clone())], wav, None, &|| false).unwrap()
+                refuse_oversize(stick.path(), &[track(over.clone())], wav, None, &|| false).unwrap();
             });
 
             // Through the sync itself, which refuses before it touches the stick.
@@ -1578,7 +1578,7 @@ mod tests {
             // Judged ahead of recovery: the sync reports the same refusal.
             let (result, stages, _) = sync(stick.path(), &[good.clone(), bad.clone()]);
             assert_eq!(result.unwrap_err().to_string(), message);
-            assert!(stages.is_empty());
+            assert_eq!(stages, [] as [std::string::String; 0]);
         });
         assert_eq!(tree(stick.path()), before);
         on(FileSystem::Other("exfat".into()), || {
@@ -1643,7 +1643,7 @@ mod tests {
             assert!(refused(&error), "{error}");
         });
         on(FileSystem::Other("exfat".into()), || {
-            refuse_converted(stick.path(), "Mix", FAT + 1).unwrap()
+            refuse_converted(stick.path(), "Mix", FAT + 1).unwrap();
         });
     }
 }

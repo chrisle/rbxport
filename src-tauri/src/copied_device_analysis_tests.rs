@@ -530,6 +530,6 @@ fn first_copy_legacy_cues_without_pco2_preserves_explicit_authority() {
             before,
             "source bytes unchanged"
         );
-        assert!(files_under(&rig.dir.path().join("backups/analysis-journal")).is_empty());
+        assert_eq!(files_under(&rig.dir.path().join("backups/analysis-journal")).len(), 0);
     }
 }

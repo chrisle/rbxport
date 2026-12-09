@@ -50,7 +50,7 @@ pub fn export_xml(lib: &Library) -> String {
 /// The same indexed tracks and playlists, with current keys for rows still in
 /// the database. The export keeps the stored spelling in either snapshot.
 #[must_use]
-pub fn export_xml_with_keys(lib: &Library, keys: &HashMap<u64, String>) -> String {
+pub fn export_xml_with_keys<S: std::hash::BuildHasher>(lib: &Library, keys: &HashMap<u64, String, S>) -> String {
     let mut out = String::with_capacity(lib.len() * 400);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DJ_PLAYLISTS Version=\"1.0.0\">\n");
     out.push_str("  <PRODUCT Name=\"rbxport\" Version=\"");
@@ -66,7 +66,7 @@ pub fn export_xml_with_keys(lib: &Library, keys: &HashMap<u64, String>) -> Strin
     out
 }
 
-fn push_track(out: &mut String, lib: &Library, row: Row, keys: &HashMap<u64, String>) {
+fn push_track<S: std::hash::BuildHasher>(out: &mut String, lib: &Library, row: Row, keys: &HashMap<u64, String, S>) {
     let i = row as usize;
     let id = lib.ids.get(i).copied().unwrap_or(0);
     let key = keys.get(&id).map_or_else(|| lib.key_name(row), String::as_str);

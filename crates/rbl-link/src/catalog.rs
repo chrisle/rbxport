@@ -3395,6 +3395,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "the same catalog is observed through each retry")]
     fn nested_playlist_colour_previews_retry_empty_and_incomplete_tags_at_the_same_path() {
         use rbl_dbserver::net::Handler;
         use rbl_dbserver::{kind, setup_request, Argument, Message};

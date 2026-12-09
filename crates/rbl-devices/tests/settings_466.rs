@@ -22,7 +22,9 @@ fn shown(categories: &[rbl_onelibrary::settings::MenuSlot]) -> Vec<i64> {
 }
 
 /// Both catalogs of the stick, as a player reads them: visible categories in order, and the column.
-fn both(stick: &std::path::Path) -> ((Vec<i64>, Option<i64>), (Vec<i64>, Option<i64>)) {
+type BrowseSettings = (Vec<i64>, Option<i64>);
+
+fn both(stick: &std::path::Path) -> (BrowseSettings, BrowseSettings) {
     let library = StickSettings::read(&stick.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
     let bytes = std::fs::read(stick.join("PIONEER/rekordbox/export.pdb")).unwrap();
     let menus = rbl_export::read_device_menus(&bytes).unwrap().expect("export.pdb menus");
@@ -63,8 +65,7 @@ fn a_device_settings_edit_is_kept_by_a_sync_made_with_other_defaults() {
     assert_ne!(after_edit.0.1, Some(COMMENTS));
 
     // The app's defaults then differ (reference rows, no column, then a stored column).
-    let mut other = StickSettings::default();
-    other.sub_column = Some(COMMENTS);
+    let other = StickSettings { sub_column: Some(COMMENTS), ..StickSettings::default() };
     for defaults in [Some(&StickSettings::default()), Some(&other), None] {
         rbl_export::export_with(stick.path(), &tracks, &[], defaults).unwrap();
         assert_eq!(both(stick.path()), after_edit, "a later sync leaves the edited order and column");

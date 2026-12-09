@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(overlaps.len(), 1);
         assert_eq!(overlaps[0].broad.source, "E:/");
         assert_eq!(overlaps[0].narrow.source, "E:/Music");
-        assert!(rules(&[("E:/A", "/a"), ("E:/B", "/b")]).overlaps().is_empty());
+        assert_eq!(rules(&[("E:/A", "/a"), ("E:/B", "/b")]).overlaps().len(), 0);
     }
 
     #[test]
@@ -607,7 +607,7 @@ mod tests {
         assert!(none.is_empty());
         assert_eq!(none.translate("E:/Music/a.flac"), None);
         assert!(none.matching("E:/Music/a.flac").is_none());
-        assert!(none.overlaps().is_empty());
+        assert_eq!(none.overlaps().len(), 0);
     }
 
     fn stored<'a>(paths: &'a [&'a str], found: &'a [&str]) -> Vec<(&'a str, bool)> {
@@ -658,8 +658,8 @@ mod tests {
         let roots = discover_roots(stored(&paths, &["E:/Music/a.mp3", "E:/Music/b.mp3"]));
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].source, "E:/Other");
-        assert!(discover_roots(stored(&paths, &paths)).is_empty());
-        assert!(discover_roots([("relative/a.mp3", false)]).is_empty());
+        assert_eq!(discover_roots(stored(&paths, &paths)).len(), 0);
+        assert_eq!(discover_roots([("relative/a.mp3", false)]).len(), 0);
     }
 
     #[test]
@@ -675,7 +675,7 @@ mod tests {
         let kids = child_roots("E:/Music", stored(&paths, &[]));
         let names: Vec<_> = kids.iter().map(|r| (r.source.as_str(), r.tracks)).collect();
         assert_eq!(names, [("E:/Music/Techno", 2), ("E:/Music/House", 1)]);
-        assert!(child_roots("E:/Nowhere", stored(&paths, &[])).is_empty());
+        assert_eq!(child_roots("E:/Nowhere", stored(&paths, &[])).len(), 0);
     }
 
     #[test]

@@ -487,7 +487,7 @@ impl AppState {
         {
             let inner = self.inner.read();
             if inner.library_file != Some(file)
-                || !inner.location.as_ref().is_some_and(|location| location.master_db == snapshot.master_db)
+                || inner.location.as_ref().is_none_or(|location| location.master_db != snapshot.master_db)
             {
                 return Err(changed());
             }
@@ -1504,8 +1504,8 @@ mod edit_refresh_tests {
     #[test]
     fn a_cached_writer_refuses_to_edit_a_replaced_library_until_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let location = rbl_db::fixture::build(&dir.path().join("active"), Default::default()).unwrap();
-        let incoming = rbl_db::fixture::build(&dir.path().join("incoming"), Default::default()).unwrap();
+        let location = rbl_db::fixture::build(&dir.path().join("active"), rbl_db::fixture::Shape::default()).unwrap();
+        let incoming = rbl_db::fixture::build(&dir.path().join("incoming"), rbl_db::fixture::Shape::default()).unwrap();
         let state = AppState::with_backups(dir.path().join("backups"));
         let load = || {
             let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();

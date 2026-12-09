@@ -893,7 +893,9 @@ fn sync_sessions(root: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylis
 
 /// The stick's playlist names and their entry counts, in the Device Library
 /// and in OneLibrary.
-fn both_catalogs(root: &Path) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+type CatalogTracks = Vec<(String, usize)>;
+
+fn both_catalogs(root: &Path) -> (CatalogTracks, CatalogTracks) {
     let s = rbl_export::snapshot::Snapshot::read(root).unwrap();
     let read = |library: &Option<rbl_export::snapshot::Library>| {
         let mut rows: Vec<(String, usize)> = library.as_ref().unwrap().playlists.iter().filter(|p| !p.folder).map(|p| (p.name.clone(), p.tracks.len())).collect();

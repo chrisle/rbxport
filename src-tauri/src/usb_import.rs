@@ -40,7 +40,7 @@ fn marker_has_owner_content(marker: &mut std::fs::File) -> std::io::Result<bool>
 }
 
 /// Removes one abandoned staging directory. Another import can finish and
-/// delete its own stage at any step here, so each step may report NotFound.
+/// delete its own stage at any step here, so each step may report `NotFound`.
 fn recover_stage(path: &Path, root: &Path) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(path)?.file_type().is_dir() || path.canonicalize()?.parent() != Some(root) { return Ok(()); }
     let marker_path = path.join(STAGE_MARKER);
@@ -231,12 +231,14 @@ pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Stat
 }
 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
+#[cfg(test)]
 fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool) -> AppResult<ImportReport> {
     import_with_volume_probe(state, editor, root, cues, history, settings, ratings, rbl_devices::persistent_volume_id)
 }
 
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
 #[allow(clippy::too_many_arguments, reason = "regression fixtures inject volume identity")]
+#[cfg(test)]
 fn import_with_volume_probe(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool, volume_probe: fn(&Path) -> Option<String>) -> AppResult<ImportReport> {
     let volume = rbl_core::durable::VolumeIdentity::capture(root).map_err(err)?;
     import_reserved(state, editor, root, &volume, cues, history, settings, ratings, volume_probe)
@@ -711,7 +713,7 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         // All tracks passed preflight. Store the settings and ratings, which
         // a failure below puts back, before the first cue write.
         store_settings(&settings_stash(state.backup_dir()), &std::mem::take(&mut settings_files), undo, &mut report)?;
-        if let Some(plan) = rating_plan.take() { undo.ratings = ratings::apply(state, plan, &mut report)?; }
+        if let Some(plan) = rating_plan.take() { undo.ratings = ratings::apply(state, &plan, &mut report)?; }
         // All tracks passed preflight before the first write. Reload only a
         // bounded batch of staged output, sharing its database writer (#794).
         let mut pending: Vec<PendingCues> = Vec::new();
@@ -746,7 +748,7 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
     }
     // Without a cue import nothing preflights first: store them now.
     store_settings(&settings_stash(state.backup_dir()), &std::mem::take(&mut settings_files), undo, &mut report)?;
-    if let Some(plan) = rating_plan.take() { undo.ratings = ratings::apply(state, plan, &mut report)?; }
+    if let Some(plan) = rating_plan.take() { undo.ratings = ratings::apply(state, &plan, &mut report)?; }
     if history {
         use rusqlite::OptionalExtension;
         let volume = rbl_devices::volume_id(root);
@@ -1169,7 +1171,7 @@ mod tests {
         let missing_table = rusqlite::Connection::open_in_memory().unwrap();
         let before = tracks.clone();
         let ratings = match_manifest_sources(&missing_table, &drive, &manifest, &mut tracks);
-        assert!(ratings.is_empty());
+        assert_eq!(ratings.len(), 0);
         assert_eq!(tracks, before);
     }
 
@@ -1309,7 +1311,7 @@ mod tests {
     fn staged_analysis_beyond_512_mib_in_total_still_imports_every_track() {
         const SECTION_BYTES: usize = 56 << 20;
         const TRACKS: usize = 5;
-        assert!(SECTION_BYTES < MAX_IMPORT_ANLZ_BYTES as usize);
+        assert!(u64::try_from(SECTION_BYTES).unwrap() < MAX_IMPORT_ANLZ_BYTES);
         let dir = tempfile::tempdir().unwrap();
         let (state, location, usb, _) = library_and_stick(dir.path());
         let mut targets = Vec::new();
@@ -1326,7 +1328,7 @@ mod tests {
             for (path, extended) in [(target.clone(), false), (target.with_extension("EXT"), true)] {
                 let mut anlz = rbl_anlz::write::AnlzBuilder::new();
                 anlz.path("/original.mp3").cue_lists(extended)
-                    .raw(rbl_core::FourCc::new(b"PXXX"), Vec::new(), vec![index as u8 + 1; SECTION_BYTES]);
+                    .raw(rbl_core::FourCc::new(b"PXXX"), Vec::new(), vec![u8::try_from(index).unwrap() + 1; SECTION_BYTES]);
                 std::fs::write(path, anlz.finish()).unwrap();
             }
             targets.push(target);
@@ -1339,9 +1341,9 @@ mod tests {
         for (index, target) in targets.iter().enumerate() {
             for path in [target.clone(), target.with_extension("EXT")] {
                 let anlz = rbl_anlz::Anlz::read(&path).unwrap();
-                let kept = anlz.sections.iter().find(|s| s.tag.0 == *b"PXXX").expect("kept section");
-                assert!(kept.payload.len() == SECTION_BYTES && kept.payload.iter().all(|b| *b == index as u8 + 1), "{path:?} lost bytes");
-                assert!(anlz.sections.iter().any(|s| s.is_cue_list()), "{path:?} took no USB cues");
+                let kept = anlz.sections.iter().find(|s| s.tag.0 == *b"PXXX").unwrap();
+                assert!(kept.payload.len() == SECTION_BYTES && kept.payload.iter().all(|b| *b == u8::try_from(index).unwrap() + 1), "{path:?} lost bytes");
+                assert!(anlz.sections.iter().any(rbl_anlz::Section::is_cue_list), "{path:?} took no USB cues");
             }
         }
         assert!(!std::fs::read_dir(state.backup_dir()).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(STAGE_PREFIX)));
@@ -2249,7 +2251,7 @@ mod tests {
     fn stock_history_import_counts_once_across_a_repeat_a_rename_and_a_reused_number() {
         let dir = tempfile::tempdir().unwrap();
         let (state, usb) = history_import_fixture(dir.path());
-        assert!(!rbl_export::Manifest::load(&usb).is_some_and(|manifest| manifest.generation.is_some()));
+        assert!(rbl_export::Manifest::load(&usb).is_none_or(|manifest| manifest.generation.is_none()));
         let one = write_history_sessions(&state, &usb, &[(7, "Stock set", &[1, 2, 1])]);
         let original = std::fs::read(&one).unwrap();
         let run = stock_run(&state, &usb);
@@ -2270,7 +2272,7 @@ mod tests {
         write_history_sessions(&state, &usb, &[(7, "Renamed set", &[1, 2, 1])]);
         let renamed = run();
         assert_eq!((renamed.histories, renamed.skipped, renamed.warnings.len()), (0, 0, 0));
-        assert!(imported_history_rows(&state, "Renamed set").is_empty());
+        assert_eq!(imported_history_rows(&state, "Renamed set").len(), 0);
         assert_eq!(imported_history_rows(&state, "Stock set"), imported);
         assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
 
@@ -2279,7 +2281,7 @@ mod tests {
         write_history_sessions(&state, &usb, &[(7, "Next night", &[3, 3])]);
         let reused = run();
         assert_eq!((reused.histories, reused.skipped, reused.warnings.len()), (0, 2, 1));
-        assert!(imported_history_rows(&state, "Next night").is_empty());
+        assert_eq!(imported_history_rows(&state, "Next night").len(), 0);
         assert_eq!(imported_history_rows(&state, "Stock set"), imported);
         assert_eq!(collection_play_counts(&state), bumped([2, 1, 0]));
         assert_eq!(history_play_total(&state), 3);
@@ -2513,7 +2515,21 @@ mod tests {
         assert_eq!(before.len(), 2);
         assert!(before.iter().all(|play| play.1 == contents[0]));
 
-        if !matches!(case, SparseHistoryRewrite::External) {
+        if matches!(case, SparseHistoryRewrite::External) {
+            edit("BEGIN; DELETE FROM history_content; DELETE FROM history; COMMIT;");
+            let compact_session = format!(
+                "BEGIN;
+                 INSERT INTO history VALUES (7, 1, 'Sparse', 0, NULL);
+                 INSERT INTO history_content VALUES (7,{a},1),(7,{b},2),(7,{a},3);
+                 COMMIT;"
+            );
+            edit(&compact_session);
+            make_b_available(true);
+            let replay = run();
+            assert_eq!(replay.histories, 0, "an unwitnessed rewrite must not backfill");
+            assert_eq!(imported_history_rows(&state, "Sparse"), before);
+            assert_eq!(contents.each_ref().map(|id| play_count(id)), [count_a + 2, count_b]);
+        } else {
             use rbl_export::history_witness::{CatalogImage, OrdinalRewrite};
             let rewritten = export();
             assert!(rewritten.verified && !rewritten.up_to_date);
@@ -2560,20 +2576,6 @@ mod tests {
             assert_eq!(run().histories, 0);
             assert_eq!(imported_history_rows(&state, "Sparse"), rows);
             assert_eq!(contents.each_ref().map(|id| play_count(id)), [count_a + 2, count_b + 1]);
-        } else {
-            edit("BEGIN; DELETE FROM history_content; DELETE FROM history; COMMIT;");
-            let compact_session = format!(
-                "BEGIN;
-                 INSERT INTO history VALUES (7, 1, 'Sparse', 0, NULL);
-                 INSERT INTO history_content VALUES (7,{a},1),(7,{b},2),(7,{a},3);
-                 COMMIT;"
-            );
-            edit(&compact_session);
-            make_b_available(true);
-            let replay = run();
-            assert_eq!(replay.histories, 0, "an unwitnessed rewrite must not backfill");
-            assert_eq!(imported_history_rows(&state, "Sparse"), before);
-            assert_eq!(contents.each_ref().map(|id| play_count(id)), [count_a + 2, count_b]);
         }
     }
 
@@ -2774,7 +2776,7 @@ mod tests {
         let repeat = import(&state, &editor, &usb, false, true, false, false).unwrap();
         assert_eq!((repeat.histories, repeat.skipped), (0, 3));
         assert_eq!(repeat.warnings, report.warnings);
-        assert!(imported_history_rows(&state, "History 002").is_empty());
+        assert_eq!(imported_history_rows(&state, "History 002").len(), 0);
         assert_eq!(imported_history_rows(&state, "Independent"), independent);
         assert_eq!(std::fs::read(one).unwrap(), usb_before);
     }
@@ -2896,8 +2898,8 @@ mod tests {
         assert_eq!((report.histories, report.skipped), (0, 1));
         assert_eq!(state.writer_opens(), opens);
         assert!(report.warnings[0].contains("disagreeing track associations"));
-        assert!(report.ambiguous_history_order.is_empty());
-        assert!(imported_history_rows(&state, "%").is_empty());
+        assert_eq!(report.ambiguous_history_order.len(), 0);
+        assert_eq!(imported_history_rows(&state, "%").len(), 0);
         assert_eq!((std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap()), before);
 
         // The same raw IDs really are mirrored when both source catalogs
@@ -2907,7 +2909,7 @@ mod tests {
         let corrected = (std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap());
         let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
         assert_eq!((report.histories, report.skipped), (1, 0));
-        assert!(report.warnings.is_empty());
+        assert_eq!(report.warnings.len(), 0);
         let imported = imported_history_rows(&state, "Same name");
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].1, rbl_db::fixture::track_id(0));
@@ -2946,7 +2948,7 @@ mod tests {
         let changed = std::fs::read(&legacy).unwrap();
         let report = import(&state, &editor, &usb, false, true, false, false).unwrap();
         assert_eq!((report.histories, report.skipped), (0, 1));
-        assert!(imported_history_rows(&state, "Changed catalog path").is_empty());
+        assert_eq!(imported_history_rows(&state, "Changed catalog path").len(), 0);
         assert_eq!(std::fs::read(legacy).unwrap(), changed);
     }
 
@@ -3289,7 +3291,7 @@ mod tests {
         let id = rbl_db::fixture::track_id(0);
         let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
         std::fs::create_dir(&usb).unwrap();
-        assert!(library_trees(&usb).unwrap().is_empty());
+        assert_eq!(library_trees(&usb).unwrap().len(), 0);
         for (name, cue_ms, grid_ms) in [("PIONEER", 2000, 250_u32), (".PIONEER", 3000, 750)] {
             let catalog = usb.join(name).join("rekordbox/exportLibrary.db");
             let analysis = format!("/{name}/USBANLZ/P000/00000001/ANLZ0000.DAT");
@@ -3353,12 +3355,12 @@ mod tests {
         let (state, location, usb, _) = library_and_stick_with_first_analysis_directory(dir.path(), catalog_name);
         let local = local_analysis_for(&state, &location, 1).remove(0);
         let analysis_root = usb.join("PIONEER/USBANLZ");
-        if catalog_name != disk_name {
+        if catalog_name == disk_name {
+            eprintln!("USB cue/grid exact-path control: this temp filesystem folds both test case pairs");
+        } else {
             std::fs::rename(analysis_root.join(catalog_name), analysis_root.join(disk_name)).unwrap();
             assert!(!analysis_root.join(catalog_name).exists(), "the exact catalog directory must miss");
             eprintln!("USB cue/grid spelling-miss fixture: catalog {catalog_name:?}, on disk {disk_name:?}");
-        } else {
-            eprintln!("USB cue/grid exact-path control: this temp filesystem folds both test case pairs");
         }
         let dat = analysis_root.join(disk_name).join("00000001/ANLZ0000.DAT");
         let ext = dat.with_extension("EXT");
@@ -3368,7 +3370,7 @@ mod tests {
 
         let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
         assert_eq!(report.tracks, 1, "{catalog_name:?} -> {disk_name:?}: {report:?}");
-        assert!(report.warnings.is_empty());
+        assert_eq!(report.warnings.len(), 0);
         assert_eq!(rbl_anlz::Anlz::read(&local).unwrap().beat_grid().unwrap()[0].time_ms, 250);
         let id = rbl_db::fixture::track_id(0);
         let cues: u32 = state.read_db(|db| Ok(db.connection().query_row(

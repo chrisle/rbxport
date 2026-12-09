@@ -492,7 +492,7 @@ fn is_fat_mount_root(root: &Path) -> bool {
 /// are ignored; with no NUL the whole buffer is used.
 #[cfg(target_os = "macos")]
 fn mount_path_bytes(raw: &[std::ffi::c_char]) -> Vec<u8> {
-    raw.iter().map(|c| *c as u8).take_while(|b| *b != 0).collect()
+    raw.iter().map(|c| u8::from_ne_bytes(c.to_ne_bytes())).take_while(|b| *b != 0).collect()
 }
 
 /// An ephemeral grouping key for an already-open file. Not a durable receipt:
@@ -2217,7 +2217,12 @@ mod tests {
     fn assert_every_bound_operation_refuses(root: &Path, identity: &VolumeIdentity) {
         assert!(Publication::new_bound(root, ".journal", Some(identity)).is_err());
         assert!(Publication::recover_bound(root, ".journal", Some(identity)).is_err());
-        assert!(Publication::recover_with_bound(root, ".journal", Some(identity), |_| panic!("repair must not run")).is_err());
+        let repair_called = std::cell::Cell::new(false);
+        assert!(Publication::recover_with_bound(root, ".journal", Some(identity), |_| {
+            repair_called.set(true);
+            Ok(false)
+        }).is_err());
+        assert!(!repair_called.get());
         assert!(Publication::rollback_pending_bound(root, ".journal", Some(identity)).is_err());
         assert!(Publication::finalize_pending_bound(root, ".journal", Some(identity)).is_err());
         assert!(Publication::set_aside_bound(root, ".journal", &root.join("keep"), Some(identity)).is_err());
@@ -2235,7 +2240,7 @@ mod tests {
         // Nothing recreated the mount path, its lock file or a staging folder.
         assert!(!usb.exists());
         assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
-        assert!(tree(&parent.path().join("unplugged")).is_empty());
+        assert_eq!(tree(&parent.path().join("unplugged")), []);
     }
 
     #[test]
@@ -3783,12 +3788,12 @@ mod tests {
         fn raw(bytes: &[u8], len: usize) -> Vec<c_char> {
             let mut v = vec![0_u8; len];
             v[..bytes.len()].copy_from_slice(bytes);
-            v.into_iter().map(|b| b as c_char).collect()
+            v.into_iter().map(|b| c_char::from_ne_bytes([b])).collect()
         }
         // ASCII is unchanged, and an empty buffer or leading NUL gives nothing.
         assert_eq!(mount_path_bytes(&raw(b"/Volumes/DJ\0tail", 32)), b"/Volumes/DJ");
         assert_eq!(mount_path_bytes(&[]), b"");
-        assert_eq!(mount_path_bytes(&[0, b'a' as c_char]), b"");
+        assert_eq!(mount_path_bytes(&[0, c_char::from_ne_bytes(*b"a")]), b"");
         // No NUL: the whole buffer.
         assert_eq!(mount_path_bytes(&raw(b"/Volumes/X", 10)), b"/Volumes/X");
         // Every high byte survives, including 0x80 and 0xff.

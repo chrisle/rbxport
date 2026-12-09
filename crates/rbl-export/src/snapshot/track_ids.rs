@@ -842,8 +842,9 @@ mod tests {
     /// evidence of two recordings whatever the owners say.
     #[test]
     fn respelled_paths_of_identical_rows_never_split() {
+        type Respelling = (&'static str, fn(&mut Track, &mut Track));
         let empty = tempfile::tempdir().unwrap();
-        let respell: [(&str, fn(&mut Track, &mut Track)); 8] = [
+        let respell: [Respelling; 8] = [
             ("audio case", |a, b| b.path = a.path.to_uppercase()),
             ("audio slashes", |a, b| b.path = format!("//{}", a.path.replace('/', "//"))),
             ("audio backslash", |a, b| b.path = a.path.replace('/', "\\")),

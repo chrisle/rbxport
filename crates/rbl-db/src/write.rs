@@ -352,6 +352,7 @@ pub fn analysis_data_path(conn: &Connection, content: &str) -> Result<String> {
 }
 
 /// Admission for a play-history write bound to a specific USB receipt.
+#[derive(Clone, Copy)]
 pub enum UsbHistoryWrite {
     Create,
     Existing,
@@ -5576,24 +5577,21 @@ impl Writer {
         let ids: Vec<_> = tracks.iter().map(|_| (self.rng.uuid4(), self.rng.uuid4())).collect();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<String> = tx.query_row("SELECT ID FROM djmdHistory WHERE UUID=?1 AND rb_local_deleted=0", [source_uuid], |r| r.get(0)).optional()?;
-        let session = match existing {
-            Some(id) => id,
-            None => {
-                // The desktop's exact import receipt survives a soft delete.
-                let deleted: bool = tx.query_row(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM djmdHistory WHERE UUID=?1 AND Attribute=0 AND rb_local_deleted=1
-                     )",
-                    [source_uuid], |row| row.get(0),
-                )?;
-                if deleted { return Ok(0); }
-                // A name match cannot distinguish a desktop history from one
-                // an older import reused without creating a receipt.
-                if find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
-                    return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
-                }
-                insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
+        let session = if let Some(id) = existing { id } else {
+            // The desktop's exact import receipt survives a soft delete.
+            let deleted: bool = tx.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM djmdHistory WHERE UUID=?1 AND Attribute=0 AND rb_local_deleted=1
+                 )",
+                [source_uuid], |row| row.get(0),
+            )?;
+            if deleted { return Ok(0); }
+            // A name match cannot distinguish a desktop history from one
+            // an older import reused without creating a receipt.
+            if find_history_node(&tx, name, ROOT, 0, true)?.is_some() {
+                return Err(DbError::Conflict("A desktop history with this name has no matching USB import receipt.".into()));
             }
+            insert_history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?
         };
         let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?
             .query_map([&session], |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
@@ -6988,14 +6986,14 @@ impl ImportPath {
             if self.aliases.contains(&alias) {
                 continue;
             }
-            let resolved = resolver.stored_to_local(&alias);
-            if resolved.starts_with("/contents_") {
+            let local_path = resolver.stored_to_local(&alias);
+            if local_path.starts_with("/contents_") {
                 continue;
             }
             let Some(source) = *source_identity.get_or_insert_with(|| identity(Path::new(&self.raw))) else {
                 return;
             };
-            if identity(Path::new(&resolved)) == Some(source) {
+            if identity(Path::new(&local_path)) == Some(source) {
                 if alias == precomposed {
                     self.folder.clone_from(&alias);
                 }
@@ -8842,7 +8840,7 @@ mod import_path_tests {
         for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
             conn.execute("INSERT INTO djmdContent (ID, FolderPath, ServiceID) VALUES ('cloud', ?1, 1)", [alternate])?;
             let mut path = ImportPath::from_native(native, None, false)?;
-            path.add_unicode_aliases(None, Default::default(), |_| Some((7, 8)));
+            path.add_unicode_aliases(None, std::sync::Arc::default(), |_| Some((7, 8)));
             assert_eq!(path.raw, native);
             assert_eq!(path.folder, NFC);
             assert_eq!(path.existing_id(&conn)?, None);
@@ -8891,13 +8889,13 @@ mod import_path_tests {
     #[test]
     fn unicode_aliases_require_matching_volume_and_file_identity() -> Result<(), Box<dyn std::error::Error>> {
         let mut missing = ImportPath::from_native(NFD, None, false)?;
-        missing.add_unicode_aliases(None, Default::default(), |path| (path == Path::new(NFD)).then_some((7, 8)));
+        missing.add_unicode_aliases(None, std::sync::Arc::default(), |path| (path == Path::new(NFD)).then_some((7, 8)));
         assert_eq!(missing.folder, NFD);
         assert_eq!(missing.aliases, [NFD]);
 
         for (native, alternate) in [(NFD, NFC), (NFC, NFD)] {
             let mut distinct = ImportPath::from_native(native, None, false)?;
-            distinct.add_unicode_aliases(None, Default::default(), |path| {
+            distinct.add_unicode_aliases(None, std::sync::Arc::default(), |path| {
                 if path == Path::new(alternate) { Some((9, 8)) } else { Some((7, 8)) }
             });
             assert_eq!(distinct.folder, native);
@@ -8913,7 +8911,7 @@ mod import_path_tests {
         let resolved = "/fixture/Vole\u{301}/Français.wav";
 
         let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
-        path.add_unicode_aliases(Some(&mapping), Default::default(), |candidate| {
+        path.add_unicode_aliases(Some(&mapping), std::sync::Arc::default(), |candidate| {
             (candidate == Path::new(NFD) || candidate == Path::new(resolved)).then_some((7, 8))
         });
         assert_eq!(path.raw, NFD);
@@ -8944,7 +8942,7 @@ mod import_path_tests {
         let mapped_alias = "/contents_42/Français.wav";
         assert_eq!(mapping.apply(NFC), mapped_alias);
         let mut path = ImportPath::from_native(NFD, Some(&mapping), false)?;
-        path.add_unicode_aliases(Some(&mapping), Default::default(), |candidate| {
+        path.add_unicode_aliases(Some(&mapping), std::sync::Arc::default(), |candidate| {
             (candidate == Path::new(NFD) || candidate == Path::new(mapped_alias)).then_some((7, 8))
         });
 
@@ -8969,7 +8967,7 @@ mod import_path_tests {
             let paths = [PathBuf::from(native), PathBuf::from(alternate)];
             let plans = [native, alternate].map(|spelling| {
                 let mut plan = ImportPath::from_native(spelling, None, false)?;
-                plan.add_unicode_aliases(None, Default::default(), |_| Some((7, 8)));
+                plan.add_unicode_aliases(None, std::sync::Arc::default(), |_| Some((7, 8)));
                 Ok(plan)
             });
             let tags = vec![Ok(TrackTags::default()), Ok(TrackTags::default())];
@@ -9044,7 +9042,7 @@ mod embedded_artwork_tests {
             std::fs::write(&path, &audio).unwrap();
             let mut tag = Tag::new(TagType::Id3v2);
             tag.push_picture(Picture::new_unchecked(
-                PictureType::CoverFront, Some(MimeType::Jpeg), None, bytes.to_vec(),
+                PictureType::CoverFront, Some(MimeType::Jpeg), None, (*bytes).clone(),
             ));
             tag.save_to_path(&path, WriteOptions::default()).unwrap();
             path
@@ -9067,8 +9065,8 @@ mod embedded_artwork_tests {
     fn deferred_cover_refuses_changed_rows_and_another_library() {
         let dir = tempfile::tempdir().unwrap();
         let (tracks, _) = artwork_tracks(dir.path());
-        let location = crate::fixture::build(&dir.path().join("library"), Default::default()).unwrap();
-        let foreign = crate::fixture::build(&dir.path().join("other"), Default::default()).unwrap();
+        let location = crate::fixture::build(&dir.path().join("library"), crate::fixture::Shape::default()).unwrap();
+        let foreign = crate::fixture::build(&dir.path().join("other"), crate::fixture::Shape::default()).unwrap();
         let backups = dir.path().join("backups");
         let mut cache = crate::WriteKeyCache::default();
         let mut other_cache = crate::WriteKeyCache::default();
@@ -9103,7 +9101,7 @@ mod embedded_artwork_tests {
     fn check_imported_covers(deferred: bool) {
         let dir = tempfile::tempdir().unwrap();
         let (tracks, covers) = artwork_tracks(dir.path());
-        let location = crate::fixture::build(&dir.path().join("library"), Default::default()).unwrap();
+        let location = crate::fixture::build(&dir.path().join("library"), crate::fixture::Shape::default()).unwrap();
         let share = location.share_root.clone();
         let backups = dir.path().join("backups");
         let mut cache = crate::WriteKeyCache::default();
@@ -9177,6 +9175,7 @@ mod embedded_artwork_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "fixture setup failures identify the failing operation")]
 mod guard_scan_tests {
     use std::cell::Cell;
 
@@ -9190,7 +9189,7 @@ mod guard_scan_tests {
         location
     }
 
-    fn refused<T>(result: Result<T, DbError>) -> bool {
+    fn refused<T>(result: &Result<T, DbError>) -> bool {
         matches!(result, Err(DbError::WriteRefused(_)))
     }
 
@@ -9206,7 +9205,7 @@ mod guard_scan_tests {
         // Slow USB / file work between the open and the first write, during
         // which rekordbox launches.
         rekordbox_running.set(true);
-        assert!(refused(writer.prepare_with(&probe)), "the first prepare sees it");
+        assert!(refused(&writer.prepare_with(&probe)), "the first prepare sees it");
         // Quitting it again lets the same writer through: nothing is latched.
         rekordbox_running.set(false);
         writer.prepare_with(&probe).expect("clear again");
@@ -9238,7 +9237,7 @@ mod guard_scan_tests {
             real.clone(), dir.path().join("backups"), false, &|| false,
         ).expect("open");
         drop(first);
-        assert!(refused(Writer::open_counting(
+        assert!(refused(&Writer::open_counting(
             real, dir.path().join("backups"), false, &running,
         )));
         assert_eq!(scans.get(), 1);
@@ -9260,7 +9259,7 @@ mod guard_scan_tests {
         writer.disable_automatic_backups();
         assert_eq!(scans.get(), 0);
         // prepare has never honoured unsafe writes: it still refuses.
-        assert!(refused(writer.prepare_with(&running)));
+        assert!(refused(&writer.prepare_with(&running)));
         assert_eq!(scans.get(), 1);
     }
 
@@ -9278,7 +9277,7 @@ mod guard_scan_tests {
         assert_eq!(scans.get(), 0);
         drop(fixture_writer);
         real.is_real_install = true;
-        assert!(refused(Library::open_guarded(
+        assert!(refused(&Library::open_guarded(
             real, OpenMode::ReadWrite, None, None, true, false, &running,
         )));
         assert_eq!(scans.get(), 0, "test mode refuses without scanning");

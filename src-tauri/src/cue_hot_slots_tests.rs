@@ -380,7 +380,7 @@ fn clearing_a_duplicate_imported_hot_slot_is_atomic_and_undoable() {
     assert_eq!(fixture.writer.cue_rows(&track).unwrap(), before);
 
     let (_, revision) = apply_recorded(&mut fixture.writer, clear(expected.clone())).unwrap();
-    assert!(slot(&fixture.writer).is_empty());
+    assert_eq!(slot(&fixture.writer).len(), 0);
     let after = fixture.writer.cue_rows(&track).unwrap();
     assert_eq!(after.iter().zip(&before).filter(|(row, old)| row != old).count(), 2);
     assert_eq!(fixture.writer.cue_rows(&other).unwrap(), other_before);
