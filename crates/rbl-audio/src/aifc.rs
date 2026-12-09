@@ -207,6 +207,19 @@ mod tests {
 
     #[test]
     fn source_failure_stages_do_not_log_paths_or_change_errors() {
+        const ISOLATED: &str = "RBXPORT_TEST_AIFC_LOG_ISOLATED";
+        // Tracing's callsite cache is shared across test threads. Capture in
+        // a process running just this test so unrelated audio opens cannot
+        // race the scoped subscriber's registration.
+        if std::env::var_os(ISOLATED).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "aifc::tests::source_failure_stages_do_not_log_paths_or_change_errors"])
+                .env(ISOLATED, "1")
+                .output().unwrap();
+            let output = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && output.contains("1 passed"), "{output}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("private-name-missing.aif");
         let original = File::open(&missing).err().unwrap();
