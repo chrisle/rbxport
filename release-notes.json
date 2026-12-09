@@ -1,37 +1,5 @@
 [
   {
-    "version": "1.12.0",
-    "date": "2026-12-09",
-    "changes": [
-      "(New) Keep favorite playlists within reach in the Playlist Palette and switch between banks as you work. You can also open the Sub-Browser below the main browser.",
-      "(New) Find tracks with matching titles and artists in the Duplicated File Manager. Choose which entry to keep and merge the selected duplicates in one undoable step. Your audio files stay on disk.",
-      "(New) Map music folders from another computer to folders on this one so tracks play and export from their current locations. Preview the matches and save the new paths to the library if you choose.",
-      "(New) Turn on tag writing in Preferences to save supported Info panel edits to MP3, AIFF, and FLAC files. Undo and Redo update the library and file tags together.",
-      "(New) Rename track colors in Preferences or from the Color column. New USB libraries start with your collection’s color names. Thanks @bradwood.",
-      "(New) Set the first bar from the GRID panel to count bars from any beat you choose. The deck highlights that beat, and grid edits preserve first bars set in rekordbox. Thanks @tibuprophen.",
-      "(New) Export a History session or all playlists to USB, or export playlists to files from a folder or the Playlists heading.",
-      "(New) Drag My Tags to reorder them or move them between categories, and see which tracks are analysis-locked in the browser’s status column.",
-      "(New) Hold a Pitch Bend shortcut to temporarily speed up or slow down a deck.",
-      "(Fixed) USB sync protects verified copies if a sync is interrupted or a source file can’t be read. It names the unreadable track and flags files that exceed FAT32’s size limit before writing to the drive.",
-      "(Fixed) USB sync supports OneLibrary drives prepared by rekordbox 7.3 and recognizes drives that rekordbox synced again from the same library.",
-      "(Fixed) On macOS, importing or relocating tracks with accented filenames saves paths in the format rekordbox expects. Import recognizes equivalent spellings of the same filename to avoid duplicate tracks. Thanks @andrea-campa.",
-      "(Fixed) Maximum CDJ Compatibility copies MP3 and 16- or 24-bit PCM WAV files as-is and preserves up to 24-bit / 48 kHz when converting to WAV or AIFF.",
-      "(Fixed) Reimporting USB histories avoids counting the same plays twice and keeps deleted sessions deleted.",
-      "(Fixed) USB imports handle larger sets of analysis data, preserve more saved cues and beat grids, and roll back rating and settings changes if an import fails.",
-      "(Fixed) Decks stay loaded when you seek to the end of a track, can recover after losing the audio output device, and pause Deck B when you switch to a layout that hides it.",
-      "(Fixed) AAC tracks in M4A files start and end at the right times, and detail waveforms stay aligned with the audio when you edit the beat grid.",
-      "(Fixed) LINK players can read legacy cues and show color waveform previews when analysis becomes available.",
-      "(Fixed) File drops from other apps work in more cases on macOS and Linux. Dropping files into the open Collection track list imports them.",
-      "(Fixed) Sort Items uses the focused browser, and new playlists and folders are selected where you create them.",
-      "(Fixed) A stalled AppleScript library edit returns an error so later commands can still run.",
-      "(Improved) On Windows, Auto Relocate can find missing tracks moved within the same NTFS drive. You can also cancel an Auto Relocate search and keep the matches it has already found.",
-      "(Improved) USB sync shows which drives it can’t read or estimate and frees space by removing artwork that no remaining tracks use.",
-      "(Improved) New installations ask before copying tracks missing from the collection when you import a USB playlist.",
-      "(Improved) Jump to a selected track’s History sessions from the browser header, and clear searches with the X inside the search field.",
-      "(Improved) The included local Homebrew cask installs the signed and notarized macOS disk image for 1.11.0. The release tooling can publish the 64-bit x86 Debian and Ubuntu package to a signed APT repository once signing and hosting are configured."
-    ]
-  },
-  {
     "version": "1.11.0",
     "date": "2026-11-27",
     "changes": [
