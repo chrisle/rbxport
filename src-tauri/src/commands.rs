@@ -1499,6 +1499,30 @@ pub async fn sync_devices<R: tauri::Runtime>(
     verify_all: Option<bool>,
     xdj_r1_support: Option<bool>,
 ) -> AppResult<Vec<SyncDeviceReportDto>> {
+    sync_devices_with_mounts(
+        app, state, playlists, destinations, defaults, automatic, eject_after_sync,
+        delete_unlisted_music, compatibility_format, verify_all, xdj_r1_support,
+        || rbl_devices::list().into_iter().map(|device| device.mount_point).collect(),
+    ).await
+}
+
+/// Runs the sync command with a mount enumerator supplied by the caller.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments, reason = "preserves the Sync Manager command fields and adds the mount enumerator")]
+pub async fn sync_devices_with_mounts<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    playlists: Vec<String>,
+    destinations: Vec<String>,
+    defaults: Option<crate::device_settings::StickDefaultsDto>,
+    automatic: Option<bool>,
+    eject_after_sync: Option<bool>,
+    delete_unlisted_music: Option<bool>,
+    compatibility_format: Option<rbl_export::CompatibilityFormat>,
+    verify_all: Option<bool>,
+    xdj_r1_support: Option<bool>,
+    external_mounts: impl FnOnce() -> std::collections::HashSet<std::path::PathBuf> + Send + 'static,
+) -> AppResult<Vec<SyncDeviceReportDto>> {
     let library = state.library()?;
     let share = state.share_root();
     let state = Arc::clone(&state);
@@ -1510,9 +1534,7 @@ pub async fn sync_devices<R: tauri::Runtime>(
             }
             unique.push(destination);
         }
-        let volumes = capture_sync_destinations(&destinations, || {
-            rbl_devices::list().into_iter().map(|device| device.mount_point).collect()
-        });
+        let volumes = capture_sync_destinations(&destinations, external_mounts);
         let reservations: Vec<_> = destinations.iter().zip(volumes).map(|(path, volume)| {
             let path = std::path::Path::new(path);
             reserve_export(&app, path, Some(volume?)).map(|mut ticket| {

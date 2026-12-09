@@ -3534,7 +3534,8 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
 
     // A sync of playlist 1 to the same stick keeps the loose track beside
     // the playlist's, and the record still says which is which.
-    let reports = run(commands::sync_devices(
+    let mount = stick.path().to_path_buf();
+    let reports = run(commands::sync_devices_with_mounts(
         s.handle(),
         s.state(),
         vec![playlist_id(1)],
@@ -3546,6 +3547,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         None,
         None,
         None,
+        move || [mount].into_iter().collect(),
     ))
     .unwrap();
     let synced = reports[0].report.as_ref().expect("written");
@@ -3592,10 +3594,12 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
                 None,
             )).unwrap()
         } else {
-            run(commands::sync_devices(
+            let mount = stick.path().to_path_buf();
+            run(commands::sync_devices_with_mounts(
                 s.handle(), s.state(), vec![playlist_id(1)], vec![stick.path().display().to_string()],
                 None, None, None, Some(true), None, None,
                 None,
+                move || [mount].into_iter().collect(),
             )).unwrap().remove(0).report.unwrap()
         };
         assert_eq!((cleaned.tracks, cleaned.playlists, cleaned.removed), (1, 1, 1));
@@ -3628,9 +3632,10 @@ fn a_stick_pulled_during_a_sync_is_reported_as_disconnected() {
             let _ = std::fs::remove_dir_all(&pulled);
         }
     });
-    let reports = run(commands::sync_devices(
+    let reports = run(commands::sync_devices_with_mounts(
         s.handle(), s.state(), vec![playlist_id(1)], vec![mount.display().to_string()], None, None, None, None, None, None,
         None,
+        move || [mount].into_iter().collect(),
     ))
     .unwrap();
     let error = reports[0].error.as_deref().expect("the sync failed");
@@ -3674,7 +3679,8 @@ fn a_sync_writes_the_same_playlists_to_every_stick_and_each_stick_remembers_them
 
     // Two sticks and one that was pulled: the two are written, the third
     // reports its error, and the run says which is which as it goes.
-    let reports = run(commands::sync_devices(
+    let offered = [stick_a.path().to_path_buf(), stick_b.path().to_path_buf()];
+    let reports = run(commands::sync_devices_with_mounts(
         s.handle(),
         s.state(),
         vec![playlist_id(1)],
@@ -3690,6 +3696,7 @@ fn a_sync_writes_the_same_playlists_to_every_stick_and_each_stick_remembers_them
         None,
         None,
         None,
+        move || offered.into_iter().collect(),
     ))
     .unwrap();
     assert_eq!(reports.len(), 3);
