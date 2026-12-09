@@ -286,9 +286,10 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn refusal_matches_the_page_text_and_omits_names() {
-        let error = dropped_file_paths(vec!["private-name.mp3".into()]).unwrap_err();
-        assert_eq!(error, "This platform did not provide the dropped files' locations.");
-        assert!(!error.contains("private-name"));
+        assert_eq!(
+            dropped_file_paths(vec!["private-name.mp3".into()]),
+            Err("This platform did not provide the dropped files' locations.".to_owned()),
+        );
     }
 
     #[test]
