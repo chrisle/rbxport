@@ -1450,14 +1450,29 @@ fn two_decks_summed(h: &Harness) -> Vec<f32> {
     h.wait_for_load(2);
     h.engine.play(Deck::A);
     h.engine.play(Deck::B);
-    // Past the fade in, input smoothing, and the 250 ms limiter release.
+    // Past the fade in, input smoothing, and the 250 ms limiter release, on
+    // both decks: B decodes on its own thread and can trail A.
     h.play_until(Deck::A, u64::from(RATE));
+    h.play_until(Deck::B, u64::from(RATE));
+    for deck in [Deck::A, Deck::B] {
+        assert!(h.position(deck) >= u64::from(RATE), "{deck:?} never played a second");
+    }
     // Measure the overlap, excluding the initial input-gain smoothing ramp.
     h.engine.master().reduction_db();
+    // Pull at the device's pace. Draining faster than real time asks both
+    // decoders to outrun the clock, and on a loaded machine one of them
+    // underruns to silence, so the sum no longer reaches the rail.
+    let block = 512;
+    let period = Duration::from_micros(block as u64 * 1_000_000 / u64::from(RATE));
     let mut out = Vec::new();
+    let mut next = Instant::now();
     for _ in 0..40 {
-        out.extend(h.sink.pull(512));
-        std::thread::sleep(Duration::from_millis(2));
+        let now = Instant::now();
+        if now < next {
+            std::thread::sleep(next - now);
+        }
+        out.extend(h.sink.pull(block));
+        next += period;
     }
     out
 }
