@@ -4,7 +4,7 @@ const player = (page: Page) => page.getByRole("region", { name: "Preview player"
 
 /**
  * How far across the deck's overview the waveform has been drawn: the
- * rightmost canvas column with anything in it, as a fraction of the width.
+ * rightmost canvas column above the silence line, as a fraction of the width.
  * Zero before the deck has a waveform at all.
  */
 function drawnTo(page: Page): Promise<number> {
@@ -14,8 +14,9 @@ function drawnTo(page: Page): Promise<number> {
     if (!canvas || !context || canvas.width === 0 || canvas.height === 0) return 0;
     const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
     for (let x = width - 1; x >= 0; x--) {
+      let painted = 0;
       for (let y = 0; y < height; y++) {
-        if ((data[(y * width + x) * 4 + 3] ?? 0) > 0) return (x + 1) / width;
+        if ((data[(y * width + x) * 4 + 3] ?? 0) > 0 && ++painted > 2) return (x + 1) / width;
       }
     }
     return 0;

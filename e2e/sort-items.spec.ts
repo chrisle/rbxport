@@ -51,6 +51,7 @@ test("the Playlists heading offers Sort Items, and an empty folder does not", as
   menu = await menuOf(page, item(page, "CURRENT"), "Folder");
   await menu.getByRole("menuitem", { name: "Create New Folder", exact: true }).click();
   await expect(page.getByRole("contentinfo")).toContainText("Created New folder.");
+  await page.getByRole("textbox", { name: "Rename New folder" }).press("Enter");
   menu = await menuOf(page, item(page, "New folder"), "Folder");
   await expect(menu.getByRole("menuitem", { name: "Delete Folder", exact: true })).toBeVisible();
   await expect(menu.getByRole("menuitem", { name: "Sort Items", exact: true })).toHaveCount(0);

@@ -7,8 +7,8 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
  * as rekordbox's Devices tree imports one. A name the top level already has
  * is numbered " (1)", " (2)"…, with rekordbox's note. The mock's stick
  * tracks 1-4 and 6 were exported from the collection; track 5 was not, and
- * what happens to it is Preferences › Advanced's choice: copied in (the
- * default), asked about with rekordbox's question, left out, or the import
+ * what happens to it is Preferences › Advanced's choice: copied in,
+ * asked about by default, left out, or the import
  * cancelled.
  */
 
@@ -77,8 +77,8 @@ test("Import Playlist puts a stick's playlist at the end of the collection's top
   await expect(inCollection(page, "Melodic Vox (1)")).toHaveCount(1);
 });
 
-test("a track the collection does not have is copied in by default, and the note says so", async ({ page }) => {
-  await openStick(page);
+test("a missing track is copied when the copy preference is set", async ({ page }) => {
+  await openStick(page, "copy");
   await importPlaylist(page, "NP3-TEST-MP3");
   await expect(page.getByRole("contentinfo")).toContainText(
     "Imported NP3-TEST-MP3. Copied 1 music file to PioneerDJ/Imported from Device.",
@@ -113,8 +113,8 @@ test("Cancel when any track is missing imports nothing", async ({ page }) => {
   await expect(collectionNodes(page)).toHaveCount(before);
 });
 
-test("Ask each import asks rekordbox's question: Cancel imports nothing, OK copies", async ({ page }) => {
-  await openStick(page, "ask");
+test("the default asks before copying: Cancel imports nothing, OK copies", async ({ page }) => {
+  await openStick(page);
   await source(page, "Playlists").click();
   const before = await collectionNodes(page).count();
   await importPlaylist(page, "NP3-TEST-MP3");

@@ -107,7 +107,7 @@ for (const dropped of [false,true]) {
       const accepted = await target(page).evaluate(async element => {
         (window as unknown as {nativeDragOwner:NativeFixture}).nativeDragOwner.finish(0);
         for(let i=0;i<8;i++) await Promise.resolve();
-        // The drop runs in the earlier timer's microtask, before the 100ms
+        // The drop runs in the earlier timer's microtask, before the grace-period
         // cleanup, without a host round trip consuming the handoff window.
         await new Promise(resolve => setTimeout(resolve, 30));
         const transfer = new DataTransfer();
@@ -121,7 +121,9 @@ for (const dropped of [false,true]) {
     } else {
       await page.evaluate(() => (window as unknown as {nativeDragOwner:NativeFixture}).nativeDragOwner.finish(0));
     }
-    await page.waitForTimeout(150);
+    if (!dropped) {
+      await page.keyboard.press("Shift");
+    }
     expect(await drop(target(page))).toBe(false);
   });
 }

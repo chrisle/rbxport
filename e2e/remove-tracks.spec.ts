@@ -29,6 +29,10 @@ const rows = (page: Page) => page.getByRole("row").filter({ has: page.getByRole(
 const selected = (page: Page) => rows(page).and(page.locator("[data-selected]"));
 const status = (page: Page) => page.getByRole("contentinfo");
 const asked = (page: Page) => page.evaluate(() => (window as unknown as Page$).__confirmed ?? []);
+async function withImmediateShortcut(page: Page, prompt: string) {
+  const mac = await page.evaluate(() => /Mac|iPhone|iPad/.test(`${navigator.platform} ${navigator.userAgent}`));
+  return `${prompt}\nPress ${mac ? "Command" : "Ctrl"} + Delete to remove immediately`;
+}
 const answerCancel = (page: Page) => page.evaluate(() => {
   (window as unknown as Page$).__confirmAnswer = false;
 });
@@ -88,7 +92,7 @@ test("Backspace removes every selected track from the playlist, after rekordbox'
   await page.keyboard.press("Backspace");
   await expect(status(page)).toContainText("Removed 2 tracks.");
   await expect(rows(page)).toHaveCount(before - 2);
-  expect(await asked(page)).toEqual([PLAYLIST_PROMPT]);
+  expect(await asked(page)).toEqual([await withImmediateShortcut(page, PLAYLIST_PROMPT)]);
 });
 
 test("Cancel on the playlist question removes nothing", async ({ page }) => {
@@ -97,7 +101,7 @@ test("Cancel on the playlist question removes nothing", async ({ page }) => {
   await selectFirstTwo(page);
   await answerCancel(page);
   await page.keyboard.press("Delete");
-  await expect.poll(() => asked(page)).toEqual([PLAYLIST_PROMPT]);
+  await expect.poll(() => asked(page)).toEqual([await withImmediateShortcut(page, PLAYLIST_PROMPT)]);
   await page.waitForTimeout(500);
   await expect(rows(page)).toHaveCount(before);
   await expect(status(page).filter({ hasText: "Removed" })).toHaveCount(0);
@@ -155,7 +159,7 @@ test("Delete in a history asks first, and Cancel keeps every play", async ({ pag
 
   await answerCancel(page);
   await page.keyboard.press("Delete");
-  await expect.poll(() => asked(page)).toEqual([HISTORY_PROMPT]);
+  await expect.poll(() => asked(page)).toEqual([await withImmediateShortcut(page, HISTORY_PROMPT)]);
   await page.waitForTimeout(500);
   await expect(rows(page)).toHaveCount(before);
   await expect(status(page).filter({ hasText: "Removed" })).toHaveCount(0);
@@ -180,7 +184,7 @@ test("Delete in the Tag List asks first, and Cancel keeps every track", async ({
 
   await answerCancel(page);
   await page.keyboard.press("Backspace");
-  await expect.poll(() => asked(page)).toEqual([TAG_LIST_PROMPT]);
+  await expect.poll(() => asked(page)).toEqual([await withImmediateShortcut(page, TAG_LIST_PROMPT)]);
   await page.waitForTimeout(500);
   await expect(page.getByTestId("browser-title")).toHaveText("Tag List (3 Tracks)");
   await expect(status(page).filter({ hasText: "Removed" })).toHaveCount(0);

@@ -15,7 +15,10 @@ async function open(page: Page) {
 }
 
 function item(page: Page, name: string): Locator {
-  return page.getByRole("treeitem").filter({ hasText: name }).first();
+  const tree = page.getByRole("treeitem");
+  return name === "New playlist" || name === "New folder"
+    ? page.getByRole("treeitem", { name, exact: true }).first()
+    : tree.filter({ hasText: name }).first();
 }
 
 /** The indent the tree draws for a node, which is how deep it is. */
@@ -30,6 +33,10 @@ async function chooseFromTreeMenu(page: Page, node: Locator, entry: string) {
   await expect(menu).toBeVisible();
   await menu.getByRole("menuitem", { name: entry, exact: true }).click();
   await expect(menu).toBeHidden();
+  if (entry === "Create New Playlist" || entry === "Create New Folder") {
+    const name = entry === "Create New Playlist" ? "New playlist" : "New folder";
+    await page.getByRole("textbox", { name: `Rename ${name}` }).press("Enter");
+  }
 }
 
 const rows = (page: Page) => page.getByRole("row").filter({ has: page.getByRole("gridcell") });
@@ -273,7 +280,7 @@ test("deleting a playlist takes it out of the tree and the view moves off it", a
 
   await chooseFromTreeMenu(page, made, "Delete Playlist");
   await expect(page.getByRole("contentinfo")).toContainText("Deleted New playlist.");
-  await expect(page.getByRole("treeitem").filter({ hasText: "New playlist" })).toHaveCount(0);
+  await expect(item(page, "New playlist")).toHaveCount(0);
   // The selection does not stay on a list that no longer exists.
   await expect(page.getByTestId("browser-title")).not.toContainText("New playlist");
   await expect(page.getByTestId("browser-title")).toContainText("Tracks)");
@@ -283,9 +290,10 @@ test("deleting a playlist takes it out of the tree and the view moves off it", a
   await page.evaluate(() => (window as unknown as { __menu?: (id: string) => void }).__menu?.("undo"));
   await expect(page.getByRole("contentinfo")).toContainText("Edit undone.");
   await expect(item(page, "New playlist")).toBeVisible();
+  await collection(page).click();
   await page.evaluate(() => (window as unknown as { __menu?: (id: string) => void }).__menu?.("redo"));
   await expect(page.getByRole("contentinfo")).toContainText("Edit redone.");
-  await expect(page.getByRole("treeitem").filter({ hasText: "New playlist" })).toHaveCount(0);
+  await expect(item(page, "New playlist")).toHaveCount(0);
 
   // A playlist that was there from the start goes the same way.
   await chooseFromTreeMenu(page, item(page, "Drum and Bass"), "Delete Playlist");
@@ -301,7 +309,7 @@ test("Create New Playlist is one Undo and one Redo (#500)", async ({ page }) => 
   const menu = (id: string) => page.evaluate((m) => (window as unknown as { __menu?: (id: string) => void }).__menu?.(m), id);
   await menu("undo");
   await expect(page.getByRole("contentinfo")).toContainText("Edit undone.");
-  await expect(page.getByRole("treeitem").filter({ hasText: "New playlist" })).toHaveCount(0);
+  await expect(item(page, "New playlist")).toHaveCount(0);
   await menu("redo");
   await expect(page.getByRole("contentinfo")).toContainText("Edit redone.");
   await expect(item(page, "New playlist")).toBeVisible();
@@ -316,7 +324,7 @@ test("a folder's menu deletes the folder", async ({ page }) => {
   const menu = page.getByRole("menu", { name: "Folder" });
   await expect(menu.getByRole("menuitem", { name: "Delete Folder" })).toBeVisible();
   await menu.getByRole("menuitem", { name: "Delete Folder" }).click();
-  await expect(page.getByRole("treeitem").filter({ hasText: "New folder" })).toHaveCount(0);
+  await expect(item(page, "New folder")).toHaveCount(0);
 });
 
 test("with the library protected, the tree menu will not create or delete", async ({ page }) => {
@@ -357,6 +365,13 @@ test("a rating set after a playlist edit stays set once the reload lands", async
   await expect(page.getByRole("contentinfo")).toContainText("Created New playlist.");
   await chooseFromTreeMenu(page, item(page, "CURRENT"), "Create New Folder");
   await expect(page.getByRole("contentinfo")).toContainText("Created New folder.");
+
+  await collection(page).click();
+  await expect(page.getByTestId("browser-title")).toContainText("(2000 Tracks)");
+  if (await page.getByRole("columnheader", { name: /^Rating/ }).count() === 0) {
+    await page.getByRole("columnheader", { name: "Track Title" }).click({ button: "right" });
+    await page.getByRole("menu", { name: "Columns" }).getByRole("menuitemcheckbox", { name: "Rating", exact: true }).click();
+  }
 
   // A star the row does not already have: clicking the set one clears it.
   const stars = rows(page).nth(3).locator('[data-col="rating"] [role="radiogroup"]');

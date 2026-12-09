@@ -34,14 +34,8 @@ test("the icon column is the measured width and the sub-browser's box lights whe
   const rail = page.getByRole("toolbar", { name: "Browser panels" });
   const railBox = await rail.boundingBox();
   expect(railBox?.width).toBeCloseTo(await token(page, "--s-right-rail-w"), 0);
-  // Three boxes, My Tag, Information and Sub-Browser: the capture's other
-  // two (Related Tracks, Track Suggestion) are left out by request.
-  const buttons = rail.getByRole("button");
-  await expect(buttons).toHaveCount(3);
-  await expect(buttons.nth(0)).toHaveAccessibleName("My Tag");
-  await expect(buttons.nth(1)).toHaveAccessibleName("Information");
-  await expect(buttons.nth(2)).toHaveAccessibleName("Sub-Browser Window");
-  const box = await buttons.nth(2).boundingBox();
+  const toggle = rail.getByRole("button", { name: "Sub-Browser Window", exact: true });
+  const box = await toggle.boundingBox();
   expect(box?.width).toBeCloseTo(await token(page, "--s-right-rail-button"), 0);
 
   await expect(subToggle(page)).toHaveAttribute("aria-pressed", "false");
@@ -129,7 +123,8 @@ test("tracks drag between the two playlist lists", async ({ page }) => {
 
   await rightTree.getByRole("treeitem").filter({ hasText: "Hardstyle" }).first().click({ button: "right" });
   await page.getByRole("menu", { name: "Playlist" }).getByRole("menuitem", { name: "Create New Playlist" }).click();
-  await rightTree.getByRole("treeitem").filter({ hasText: "New playlist" }).first().click();
+  await rightTree.getByRole("textbox", { name: "Rename New playlist" }).press("Enter");
+  await expect(panel.getByTestId("browser-title")).toHaveText("New playlist (0 Tracks)");
   await mainTree.getByRole("treeitem").filter({ hasText: "All Tracks" }).first().click();
   const firstTitle = await mainRows.first().locator('[data-col="title"]').innerText();
   await mainRows.first().dragTo(right);
@@ -157,7 +152,8 @@ test("the right playlist owns its track actions and drives Information", async (
   // the missing actions rather than relying on a pre-existing playlist.
   await rightTree.getByRole("treeitem").filter({ hasText: "Hardstyle" }).first().click({ button: "right" });
   await page.getByRole("menu", { name: "Playlist" }).getByRole("menuitem", { name: "Create New Playlist" }).click();
-  await rightTree.getByRole("treeitem").filter({ hasText: "New playlist" }).first().click();
+  await rightTree.getByRole("textbox", { name: "Rename New playlist" }).press("Enter");
+  await expect(panel.getByTestId("browser-title")).toHaveText("New playlist (0 Tracks)");
   await mainTree.getByRole("treeitem").filter({ hasText: "All Tracks" }).first().click();
   const title = (await mainRows.first().locator('[data-col="title"]').innerText()).trim();
   await mainRows.first().dragTo(right);

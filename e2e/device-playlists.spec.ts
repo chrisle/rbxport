@@ -216,6 +216,6 @@ test("conflicting device roots explain why playlists cannot be listed (#631)", a
   await expect(page.getByTestId("browser-title")).toContainText("Tracks)");
   await page.getByRole("tablist", { name: "Library sources" }).getByRole("tab", { name: "Devices" }).click();
   await page.getByRole("button", { name: "Expand TEST" }).click();
-  await expect(page.getByRole("alert")).toContainText("Both PIONEER and .PIONEER contain libraries. Reconcile them before syncing.");
+  await expect(page.getByTestId("body").getByRole("alert")).toContainText("Both PIONEER and .PIONEER contain libraries. Reconcile them before syncing.");
   await expect(kind(page, "deviceLibrary")).toHaveCount(0);
 });

@@ -13,7 +13,7 @@ for (const mac of [true, false]) {
         import { getBackend as menuFixture } from "/src/ipc/client.ts";
         const menuBackend = await menuFixture();
         window.__menuPresets = [];
-        menuBackend.setMenuLabels = async (_labels, performance1) => { window.__menuPresets.push(performance1); };
+        menuBackend.setMenuLabels = async (_labels, released) => { window.__menuPresets.push(released); };
       ` + await response.text() });
     });
     await page.goto("/");
@@ -36,14 +36,14 @@ for (const mac of [true, false]) {
     await expect(b.locator('[class*="elapsed"]')).not.toHaveText("00:00.0");
     await page.keyboard.press(`${modifier}+o`);
     await expect(b.locator('[class*="elapsed"]')).toHaveText("00:00.0");
-    await expect.poll(() => page.evaluate(() => (window as unknown as { __menuPresets: boolean[] }).__menuPresets.at(-1))).toBe(true);
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __menuPresets: string[][] }).__menuPresets.at(-1))).toEqual(expect.arrayContaining(["import", "layout-one", "layout-two", "layout-simple", "layout-browser"]));
     await page.evaluate(() => {
       const preferences = JSON.parse(localStorage.getItem("rbl.preferences")!);
       preferences.keyboard.preset = "export";
       localStorage.setItem("rbl.preferences", JSON.stringify(preferences));
       window.dispatchEvent(new StorageEvent("storage", { key: "rbl.preferences" }));
     });
-    await expect.poll(() => page.evaluate(() => (window as unknown as { __menuPresets: boolean[] }).__menuPresets.at(-1))).toBe(false);
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __menuPresets: string[][] }).__menuPresets.at(-1))).toEqual([]);
     if (!mac) {
       await page.keyboard.press("Control+7");
       await expect(b).toHaveCount(0);
