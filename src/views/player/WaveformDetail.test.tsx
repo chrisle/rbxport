@@ -746,7 +746,7 @@ describe("a waveform being drawn by an analysis", () => {
 
 it.each(["empty", "rejected", "valid"] as const)("waveform remount recovery: %s first read", async (first) => {
   const bytes = new Uint8Array([90, 50, 20, 80, 40, 10]);
-  const read = vi.fn().mockResolvedValue(bytes);
+  const read = vi.fn<() => Promise<Uint8Array>>().mockResolvedValue(bytes);
   if (first === "empty") read.mockResolvedValueOnce(new Uint8Array());
   else if (first === "rejected") read.mockRejectedValueOnce(new Error("temporary read failure"));
   __setBackend({
@@ -887,7 +887,7 @@ describe("explicit deck load waveform reads", () => {
 
   it.each(["empty", "rejected", "positive"] as const)("retries %s only when explicitly loaded again", async first => {
     const bytes = new Uint8Array([90, 50, 20, 80, 40, 10]);
-    const read = vi.fn().mockResolvedValue(bytes);
+    const read = vi.fn<() => Promise<Uint8Array>>().mockResolvedValue(bytes);
     if (first === "empty") read.mockResolvedValueOnce(new Uint8Array());
     else if (first === "rejected") read.mockRejectedValueOnce(new Error("companion unavailable"));
     __setBackend({
@@ -950,7 +950,7 @@ it.each([false, true])("two visible views share one bounded retry (still missing
   const old = deferred<Uint8Array>();
   const fresh = deferred<Uint8Array>();
   const bytes = new Uint8Array([90, 50, 20, 80, 40, 10]);
-  const read = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise).mockResolvedValue(new Uint8Array());
+  const read = vi.fn<() => Promise<Uint8Array>>().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise).mockResolvedValue(new Uint8Array());
   __setBackend({
     trackWaveform: (_id: string, kind: string) => kind === "bandsDetail" ? read() : Promise.resolve(new Uint8Array()),
     onAnalysisChanged: () => () => {},

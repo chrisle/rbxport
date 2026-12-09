@@ -217,7 +217,8 @@ describe("sanitisePreferences", () => {
     // with `;` and splits it back, so such a name becomes two entries
     // [hypothesis]. rbxport stores a JSON array and is not subject to that.
     const folders = ["/Volumes/a;b/Music", "/Volumes/c"];
-    const out = sanitisePreferences(JSON.parse(JSON.stringify({ advanced: { relocateFolders: folders } })));
+    const saved = JSON.stringify({ advanced: { relocateFolders: folders } });
+    const out = sanitisePreferences(JSON.parse(saved));
     expect(out.advanced.relocateFolders).toEqual(folders);
   });
 

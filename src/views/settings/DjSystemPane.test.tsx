@@ -8,8 +8,8 @@ import { PreferencesProvider } from "@/store/usePreferences";
 import { DjSystemPane } from "./DjSystemPane";
 
 vi.mock("@/ipc/client", () => ({
-  getBackend: async () => ({
-    referenceStickSettings: async () => ({ categories: [], sorts: [] }),
+  getBackend: () => Promise.resolve({
+    referenceStickSettings: () => Promise.resolve({ categories: [], sorts: [] }),
   }),
 }));
 
@@ -19,11 +19,14 @@ it("directs users to Devices to change an existing USB on every browse defaults 
   const root = createRoot(host);
   try {
     for (const [tab, title] of [["category", "Category"], ["sort", "Sort"], ["column", "Column"]] as const) {
-      await act(async () => root.render(
-        <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: vi.fn(), reset: vi.fn() }}>
-          <DjSystemPane tab={tab} />
-        </PreferencesProvider>,
-      ));
+      await act(async () => {
+        root.render(
+          <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: vi.fn(), reset: vi.fn() }}>
+            <DjSystemPane tab={tab} />
+          </PreferencesProvider>,
+        );
+        await Promise.resolve();
+      });
       expect(host.querySelector("section")?.getAttribute("aria-label")).toBe(title);
       expect(host.querySelector("section")?.textContent).toContain(
         "These settings are defaults for new USB libraries. To change an existing USB, select it under Devices and open the same tab.",

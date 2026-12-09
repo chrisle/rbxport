@@ -200,8 +200,8 @@ it.each([["deviceLibrary", 1], ["oneLibrary", 2]] as const)(
       durationSec: 4, rating: 0, analysed: 1, dateAdded: "", releaseDate: "", artworkHue: 0,
       hasArtwork: false, hotCues: [["A", 3_950, null]], memoryCues: [4_250], deviceSource: source,
     };
-    const openView = vi.fn(async () => ({ viewId: 42, len: 1, gen: 1 }));
-    const fetchRows = vi.fn(async () => [row]);
+    const openView = vi.fn(() => Promise.resolve({ viewId: 42, len: 1, gen: 1 }));
+    const fetchRows = vi.fn(() => Promise.resolve([row]));
     __setBackend({ ...createMockBackend({ trackCount: 1, latencyMs: 0 }), openView, fetchRows, trackWaveform: read });
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1200);

@@ -43,15 +43,9 @@ export default defineConfig(({ mode }) => ({
         debugProtection: false,
         selfDefending: false,
         disableConsoleOutput: false,
-        stringArray: true,
-        // Keep shuffled string tables, but avoid per-chunk startup rotation
-        // loops and their duplicated code as stage feedback adds lazy chunks.
-        stringArrayRotate: false,
-        stringArrayIndexShift: false,
-        // Use the shared string accessor directly instead of per-scope wrappers.
-        stringArrayWrappersCount: 0,
-        stringArrayThreshold: 0.5,
-        stringArrayEncoding: [],
+        // Keep identifier obfuscation while allowing gzip to compress
+        // repeated literals directly across the growing application chunks.
+        stringArray: false,
       });
       return {
         code: obfuscated.getObfuscatedCode(),

@@ -190,7 +190,7 @@ export function App() {
 function AppBody() {
   const t = useTranslation();
   const prefs = usePreferencesStore();
-  const releasedMenus = releasedMenuIds(prefs.preferences.keyboard);
+  const releasedMenus = useMemo(() => releasedMenuIds(prefs.preferences.keyboard), [prefs.preferences.keyboard]);
   const releasedMenusKey = releasedMenus.join(",");
   const menuReady = useNativeMenu(t, releasedMenusKey);
   useShowWindowWhenReady(menuReady);
@@ -2888,7 +2888,7 @@ function AppBody() {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [platform, runMenu, keyOverrides, releasedMenusKey]);
+  }, [platform, runMenu, keyOverrides, releasedMenus]);
 
   // The Preferences window asking for what only this window holds.
   useEffect(() => {
