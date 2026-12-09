@@ -169,9 +169,11 @@ fn malformed_or_unsupported_legacy_menus_refuse_without_publication() {
 }
 
 #[test]
-fn legacy_menu_fallback_does_not_take_background_or_color_ownership() {
+fn legacy_upgrade_preserves_device_colors_and_keeps_separate_backgrounds() {
     let root = tempfile::tempdir().unwrap();
-    rbl_export::create_library(root.path(), Some(&settings()), &[], None).unwrap();
+    let mut device = settings();
+    device.colors[0].name = "Device color".into();
+    rbl_export::create_library(root.path(), Some(&device), &[], None).unwrap();
     let path = root.path().join("PIONEER/rekordbox/export.pdb");
     let mut bytes = std::fs::read(&path).unwrap();
     let background = {
@@ -188,7 +190,7 @@ fn legacy_menu_fallback_does_not_take_background_or_color_ownership() {
     assert_menus(root.path(), &settings());
     let written = StickSettings::read(&one).unwrap();
     assert_eq!(written.background_color_type, 2);
-    assert_eq!(written.colors[0].name, "Caller color");
+    assert_eq!(written.colors[0].name, "Device color");
     let bytes = std::fs::read(path).unwrap();
     assert_eq!(rbl_pdb::Pdb::parse(&bytes).unwrap().property().unwrap().background_color, 7);
 }
