@@ -679,6 +679,42 @@ impl Drop for Unmounted {
     }
 }
 
+/// Exercises the real filesystem lookup, without the unit tests' FAT override.
+#[test]
+fn a_mounted_fat32_image_refuses_an_oversized_source_before_writing() {
+    let volume = Volume::image("MS-DOS FAT32").expect("mount disposable FAT32 image");
+    let mount = &volume.mount;
+    assert_eq!(mounted_type(mount), "msdos");
+
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("long-mix.mp3");
+    let oversized = u64::from(u32::MAX) + 1;
+    std::fs::File::create(&path).unwrap().set_len(oversized).unwrap();
+    let tracks = [SourceTrack {
+        id: 1,
+        title: "Long Mix".into(),
+        source_path: path,
+        ..Default::default()
+    }];
+    let entries = || {
+        std::fs::read_dir(mount).unwrap().map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    let mut progress = Vec::new();
+    let error = rbl_export::export_cancellable(
+        mount, &tracks, &[], &[], &ExportOptions::default(),
+        &mut |event| progress.push(event.stage.to_owned()),
+        &|| false,
+    ).unwrap_err();
+
+    assert!(matches!(&error, rbl_export::ExportError::Conflict(message)
+        if message.contains("FAT32 stick holds no file of 4294967296 bytes")
+            && message.contains("'Long Mix'")), "{error}");
+    assert!(progress.is_empty(), "reported progress before refusing: {progress:?}");
+    assert_eq!(entries(), before, "wrote to the FAT32 image before refusing");
+}
+
 /// The guard's positive control on real volume mounts, in the order a
 /// replaced stick goes through. The image the identity was captured on is
 /// detached, which leaves its mount path a plain folder on the boot volume;
