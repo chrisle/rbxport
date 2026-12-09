@@ -57,6 +57,7 @@ fn sequence(
 /// `directories` are relative to the stage; the stage itself is the empty
 /// path. Returns whether every barrier was issued here; `Ok(false)` leaves
 /// them all to the serial path.
+#[cfg_attr(not(target_os = "macos"), allow(clippy::unnecessary_wraps, reason = "the shared staged-sync callback must propagate macOS I/O errors"))]
 pub(super) fn flush(
     publication: &super::Publication,
     files: &[PathBuf],
