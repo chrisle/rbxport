@@ -39,8 +39,10 @@ for (const focus of ["tree", "list"] as const) {
     await expect(page.getByRole("contentinfo")).toContainText("Sorted CURRENT.");
     await expect.poll(() => children(sub)).toEqual(sorted);
     await native(page, "undo");
+    await expect(page.getByRole("contentinfo")).toContainText("Edit undone.");
     await expect.poll(() => children(sub)).toEqual(original);
     await native(page, "redo");
+    await expect(page.getByRole("contentinfo")).toContainText("Edit redone.");
     await expect.poll(() => children(sub)).toEqual(sorted);
     // Main still holds an ordinary playlist; sorting it is inapplicable.
     await main.getByRole("treeitem").filter({ hasText: "Hardstyle" }).first().click();

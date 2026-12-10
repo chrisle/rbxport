@@ -2796,15 +2796,22 @@ function AppBody() {
     };
   }, []);
 
-  // Native menu clicks.
+  // Native menu clicks. Subscribe once with a stable callback: re-subscribing
+  // whenever runMenu changed (every edit-history update) left a gap between
+  // unsubscribing and the async resubscribe in which a click was dropped.
+  const onMenuItem = useEventCallback(runMenu);
   useEffect(() => {
     let stop: (() => void) | undefined;
+    let cancelled = false;
     void (async () => {
       const backend = await getBackend();
-      stop = backend.onMenu(runMenu);
+      if (!cancelled) stop = backend.onMenu(onMenuItem);
     })();
-    return () => stop?.();
-  }, [runMenu]);
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  }, [onMenuItem]);
 
   // The keyboard: the shell's own shortcuts, and the menu accelerators the
   // webview keeps from the native menu on Windows.
