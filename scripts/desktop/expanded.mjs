@@ -258,6 +258,10 @@ export async function expanded(c) {
       await collection();
       await until(() => app().count(allTracksTree), 'writable All Tracks tree row');
       await context(`${tree}[data-kind="collection"]`, undefined, 'Create New Playlist');
+      // The new playlist opens for naming; Enter keeps its default name.
+      const naming = `input[aria-label="Rename ${newPlaylist}"]`;
+      await until(() => state(`!!document.querySelector(${JSON.stringify(naming)})`), 'new playlist naming field');
+      await pressField(naming, 'Enter');
       await waitText(tree, newPlaylist);
       const snapshot = database();
       playlist = snapshot.playlists.find(entry => entry.name === newPlaylist);
@@ -290,9 +294,9 @@ export async function expanded(c) {
     assert.deepEqual(await state('({width:innerWidth,height:innerHeight})'),{width:1200,height:800});
   });
   await scenario('playlist creation rename undo and redo persist in SQLCipher',async()=> {
+    // A new playlist opens in the tree for naming (61aef15d), so it is named
+    // in that field rather than from its Rename menu.
     await context('[role="treeitem"][data-kind="collection"]',undefined,'Create New Playlist');
-    await waitText(tree,'New playlist');
-    await context(tree,'New playlist','Rename Playlist');
     const input='input[aria-label="Rename New playlist"]';
     await app().fill(input,name); await pressField(input,'Enter');
     await waitText(tree,name);
