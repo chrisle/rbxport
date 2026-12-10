@@ -40,7 +40,10 @@ let failure;
 let binarySha;
 let ownsLock = false;
 const lockFile=path.join(tmpdir(),`rbx-desktop-${process.getuid()}.lock`);
-const env = { ...process.env, RB_LITE_TEST: '1', RBXPORT_TEST: '1', RBXPORT_STATE_DIR: path.join(root, 'state'),
+// The app accepts writes to the fixture only inside its own temp directory.
+// Without TMPDIR, Node falls back to /tmp and Rust to the per-user
+// /var/folders directory, so hand the app the directory the fixture is in.
+const env = { ...process.env, TMPDIR: tmpdir(), RB_LITE_TEST: '1', RBXPORT_TEST: '1', RBXPORT_STATE_DIR: path.join(root, 'state'),
   RBXPORT_LOG_DIR: path.join(out, 'logs'), RBXPORT_OPTIONS: path.join(library, 'options.json'),
   MACOSX_DEPLOYMENT_TARGET:'11.0', RBXPORT_TEST_FIXTURE: library, RBXPORT_TEST_DATA_STORE: randomUUID(), RB_LITE_FAKE_VOLUMES: destination };
 // The native drag checks read AppKit's result from the app log.
