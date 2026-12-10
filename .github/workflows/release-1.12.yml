@@ -1,0 +1,85 @@
+name: Publish RBXport 1.12.0
+
+on:
+  push:
+    branches: [release/manual-1.12.0]
+
+permissions:
+  actions: read
+  contents: write
+  issues: write
+
+concurrency:
+  group: rbxport-release-1.12.0
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - host: [self-hosted, macos, arm64]
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            slug: darwin-aarch64
+            platform: Mac ARM
+          - host: [self-hosted, macos, arm64]
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            slug: darwin-x86_64
+            platform: Mac Intel
+    uses: ./.github/workflows/build-installer.yml
+    secrets: inherit
+    with:
+      host: ${{ toJSON(matrix.host) }}
+      target: ${{ matrix.target }}
+      bundles: ${{ matrix.bundles }}
+      slug: ${{ matrix.slug }}
+      source_ref: cbca3116a7c9b08695f6bf2929f2bf0c6cd8cc2e
+      release_tag: v1.12.0
+      preview: false
+
+  build-other:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: [self-hosted, windows, x64]
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            slug: windows-x86_64
+            platform: Windows
+          - host: [self-hosted, linux, x64]
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+            slug: linux-x86_64
+            platform: Linux
+    uses: ./.github/workflows/build-installer.yml
+    secrets: inherit
+    with:
+      host: ${{ toJSON(matrix.host) }}
+      target: ${{ matrix.target }}
+      bundles: ${{ matrix.bundles }}
+      slug: ${{ matrix.slug }}
+      source_ref: cbca3116a7c9b08695f6bf2929f2bf0c6cd8cc2e
+      release_tag: v1.12.0
+      preview: false
+
+  publish:
+    name: Publish release
+    needs: [build-macos, build-other]
+    uses: ./.github/workflows/release-publish.yml
+    secrets: inherit
+    with:
+      source_ref: cbca3116a7c9b08695f6bf2929f2bf0c6cd8cc2e
+      release_tag: v1.12.0
+
+  store-submit:
+    name: Submit Microsoft Store update
+    needs: [build-other, publish]
+    uses: ./.github/workflows/release-store.yml
+    secrets: inherit
