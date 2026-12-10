@@ -393,12 +393,21 @@ export async function expanded(c) {
     await until(()=>state(`document.querySelector('footer')?.textContent.toLowerCase().includes('missing') || document.querySelector('footer')?.textContent.toLowerCase().includes('could not be found')`),'missing audio explanation');
     assert.equal(await state(`document.querySelector('${deck} [data-testid="player-title"]')?.textContent.trim()`),'Fixture Track 0');
   });
+  async function openAnalysisSettings() {
+    const isOpen = () => state(`!!document.querySelector('dialog[open][aria-labelledby="analysis-title"]')`);
+    // Native Analyze becomes available after the backend reads the selected
+    // track's lock status. Reissue the request while that check is pending.
+    await until(async () => {
+      if (await isOpen()) return true;
+      await app().request({menu:'analyze-track'});
+      return isOpen();
+    }, 'Analysis Setting');
+  }
   await scenario('cancelling desktop analysis settings leaves the library unchanged',async()=> {
     await app().fill('input[aria-label="Search within this track list"]','Écho café');
     await waitText(title,'(1 Tracks)');
     await app().click('[role="gridcell"][data-col="title"]',{text:'Écho café 你好'});
-    const before=database();await app().request({menu:'analyze-track'});
-    await waitText('dialog','Analysis Setting');await namedButton('Cancel');
+    const before=database();await openAnalysisSettings();await namedButton('Cancel');
     await until(()=>state(`!document.querySelector('dialog[open]')`),'analysis settings closes');
     assert.deepEqual(database(),before);
   });
@@ -407,8 +416,7 @@ export async function expanded(c) {
     const oldFile=before?path.join(library,'share',before.replace(/^\//,'')):null;
     const oldTime=oldFile && existsSync(oldFile)?statSync(oldFile).mtimeMs:0;
     await app().click('[role="gridcell"][data-col="title"]',{text:'Écho café 你好'});
-    await app().request({menu:'analyze-track'});
-    await waitText('dialog','Analysis Setting');
+    await openAnalysisSettings();
     await namedButton('OK');
     await until(()=>Boolean(database().tracks.find(t=>t.title==='Écho café 你好').analysis),'analysis saved',120000);
     const analysed=database().tracks.find(t=>t.title==='Écho café 你好');
