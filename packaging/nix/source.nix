@@ -105,6 +105,14 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   preBuild = ''
+    # nixpkgs' cargo setup hook (cargoUseSystemLibs, a preConfigureHook)
+    # exports LIBSQLITE3_SYS_USE_PKG_CONFIG=1, which sends libsqlite3-sys to
+    # pkg-config and, when no system SQLCipher is found, leaves the linker
+    # with a bare `-lsqlcipher`. This app needs the SQLCipher amalgamation
+    # that rusqlite's bundled-sqlcipher feature compiles (the codec setup in
+    # crates/rbl-db/src/cipher.rs), so turn that off before cargo runs.
+    export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
+
     pnpm build
   '';
 
