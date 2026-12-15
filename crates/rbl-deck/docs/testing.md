@@ -14,6 +14,8 @@ or the committed generated MP3 fixture and do not require AlphaTheta Emulator.
 | `tests/rubberband.rs` | Default-feature stretch/key behavior. |
 | Module unit tests | Decoder alignment, scrub/filter DSP, smoothing, metering, and other local contracts. |
 | `tests/fixtures/` | Generated MP3 used for PCM timeline comparison after seeks. |
+| `tests/ogg_playback.rs` | Ogg Vorbis/Opus timeline, seek PCM/position and end-of-track checks; audio generated at runtime with `ffmpeg` (`libvorbis`/`libopus`). |
+| `tests/codec_grid_matrix.rs` | Deck and analysis beat alignment across PCM, FLAC, MP3, M4A and Ogg Vorbis/Opus. |
 
 ## Run checks
 

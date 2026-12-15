@@ -14,7 +14,7 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_MP3, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_VORBIS};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
@@ -94,6 +94,18 @@ pub struct Streamer {
     finished: bool,
     /// Converts symphonia's own buffer to interleaved `f32`, reused per packet.
     interleaved: Option<SampleBuffer<f32>>,
+    /// Vorbis needs one packet of overlap before it produces output; after a
+    /// seek its first decoded packet is silent for that packet's duration so
+    /// the playhead and the following packets stay on the file's timeline.
+    vorbis: VorbisState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VorbisState {
+    NotVorbis,
+    Ready,
+    /// The next successful decode is the first packet after a seek.
+    Warmup,
 }
 
 impl Streamer {
@@ -166,8 +178,7 @@ impl Streamer {
         let trim = scale_frames(timeline.skip, source_rate, device_rate);
         let lead = i64::try_from(head).unwrap_or(i64::MAX).saturating_sub(i64::try_from(trim).unwrap_or(i64::MAX));
 
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
+        let decoder = rbl_audio::codec::make_decoder(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| DeckError::Decode(e.to_string()))?;
 
         let resampler = if source_rate == device_rate {
@@ -185,6 +196,11 @@ impl Streamer {
             )
         };
 
+        let vorbis = if track.codec_params.codec == CODEC_TYPE_VORBIS {
+            VorbisState::Ready
+        } else {
+            VorbisState::NotVorbis
+        };
         Ok(Self {
             format,
             decoder,
@@ -207,6 +223,7 @@ impl Streamer {
             drained: false,
             finished: false,
             interleaved: None,
+            vorbis,
         })
     }
 
@@ -259,7 +276,14 @@ impl Streamer {
         // frame, past whatever is trimmed from its front.
         let silence = self.head.saturating_sub(track_frame);
         let frame = track_frame.saturating_sub(self.head).saturating_add(self.trim);
-        let seconds = frame as f64 / f64::from(self.device_rate.max(1));
+        let mut seconds = frame as f64 / f64::from(self.device_rate.max(1));
+        if self.vorbis != VorbisState::NotVorbis {
+            // Vorbis's largest block produces 4096 frames; seek two maximum
+            // blocks earlier so the packet after reset can store its overlap
+            // before the requested frame rather than at it.
+            let pre_roll = 8192.0 / f64::from(self.source_rate.max(1));
+            seconds = (seconds - pre_roll).max(0.0);
+        }
         // MPEG needs an accurate packet timestamp. Coarse seeking can put
         // audio a packet ahead while reporting the requested timestamp: the
         // subsequent discard cannot repair that estimate. Compare PCM with
@@ -298,6 +322,11 @@ impl Streamer {
             self.position = self.total_frames;
             self.skip = 0;
             self.silence = 0;
+            self.vorbis = if self.vorbis == VorbisState::NotVorbis {
+                VorbisState::NotVorbis
+            } else {
+                VorbisState::Ready
+            };
             return Ok(self.position());
         };
         self.drained = false;
@@ -305,6 +334,11 @@ impl Streamer {
         self.position = scale_frames(landed.actual_ts, self.source_rate, self.device_rate);
         self.skip = frame.saturating_sub(self.position);
         self.silence = silence;
+        self.vorbis = if self.vorbis == VorbisState::NotVorbis {
+            VorbisState::NotVorbis
+        } else {
+            VorbisState::Warmup
+        };
         // The position it reports is where it will actually resume, which is
         // where it was asked to go once the overshoot has been discarded.
         Ok(track_frame.max(self.position()))
@@ -459,6 +493,7 @@ impl Streamer {
             if packet.track_id() != self.track_id {
                 continue;
             }
+            let packet_dur = usize::try_from(packet.dur).unwrap_or(0);
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 // One damaged packet should not end the track, nor move what
@@ -483,6 +518,15 @@ impl Streamer {
             };
 
             let spec = *decoded.spec();
+            if self.vorbis == VorbisState::Warmup {
+                self.vorbis = VorbisState::Ready;
+                if decoded.frames() == 0 && packet_dur > 0 {
+                    for channel in &mut self.pending {
+                        channel.resize(channel.len() + packet_dur, 0.0);
+                    }
+                    return Ok(true);
+                }
+            }
             let channels = spec.channels.count().max(1);
             let buffer = self
                 .interleaved

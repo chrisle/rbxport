@@ -13,7 +13,9 @@
 )]
 
 pub mod aifc;
+pub mod codec;
 pub mod compatibility;
+mod ogg;
 
 use std::path::Path;
 
@@ -155,7 +157,7 @@ impl Timeline {
 /// - anything else, ALAC included, is as decoded. ALAC carries no priming of
 ///   its own, and no evidence says its edit list is used the same way.
 pub fn timeline(path: &Path, codec: symphonia::core::codecs::CodecType, sample_rate: u32) -> Timeline {
-    use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_MP3};
+    use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_MP3, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS};
     if codec == CODEC_TYPE_MP3 {
         let lead = std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file));
         return Timeline { silence: lead.max(0).unsigned_abs(), skip: lead.min(0).unsigned_abs(), ..Timeline::default() };
@@ -164,6 +166,11 @@ pub fn timeline(path: &Path, codec: symphonia::core::codecs::CodecType, sample_r
         let timing = std::fs::File::open(path).ok().and_then(|mut file| rbl_core::mp4::aac_timing(&mut file, sample_rate));
         if let Some(t) = timing {
             return Timeline { silence: t.silence, skip: t.skip, end: t.end, cut_at_end: t.cut_at_end };
+        }
+    }
+    if matches!(codec, CODEC_TYPE_OPUS | CODEC_TYPE_VORBIS) {
+        if let Some(t) = ogg::timing(path, codec, sample_rate) {
+            return t;
         }
     }
     Timeline::default()
@@ -191,8 +198,7 @@ impl MonoStream {
             .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
             .ok_or(AudioError::NoTrack)?;
         let track_id = track.id;
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
+        let decoder = codec::make_decoder(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| AudioError::Unsupported(e.to_string()))?;
         let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
         let source_channels = track
@@ -359,8 +365,7 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
         .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
         .ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+    let mut decoder = codec::make_decoder(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Unsupported(e.to_string()))?;
 
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
