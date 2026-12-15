@@ -252,6 +252,36 @@ impl TrackPaths {
         self.own_device.as_deref() == Some(row.device_id.as_str())
     }
 
+    /// [OBS 7.2.11 arm64] `set_cloud_track_cache` checks for this machine
+    /// in ExtInfo.ClsInfo.Download when sync is on demand. Keep this test
+    /// identical in the startup index and the transactional recheck.
+    #[must_use]
+    pub fn downloaded_here(&self, ext: &[u8]) -> bool {
+        let Some(device) = self.device_id() else { return false };
+        let Ok(info) = serde_json::from_slice::<serde_json::Value>(ext) else { return false };
+        info.pointer("/ClsInfo/Download").and_then(serde_json::Value::as_array)
+            .is_some_and(|copies| copies.iter().any(|copy| copy["DeviceId"].as_str() == Some(device)))
+    }
+
+    /// A remote-only track cannot authorize a missing-file edit. [ASSUME]
+    /// With no provider root, require ownership or a recorded local download.
+    #[must_use]
+    pub fn expects_local_file(&self, row: &StoredPath, downloaded_here: bool) -> bool {
+        if row.content_link & CLOUD_SHARED == 0 {
+            return row.device_id.is_empty() || self.is_own_device(row);
+        }
+        self.is_own_device(row) || downloaded_here
+            || (!self.is_on_demand() && self.service_root(row.service_id).is_some())
+    }
+
+    /// Use the current row even if the scan took place before a download
+    /// was removed. Ordinary local tracks need no JSON parsing.
+    #[must_use]
+    pub fn expects_local_file_now(&self, row: &StoredPath, ext: &[u8]) -> bool {
+        self.expects_local_file(row, false)
+            || (row.content_link & CLOUD_SHARED != 0 && self.downloaded_here(ext))
+    }
+
     #[must_use]
     pub fn device_id(&self) -> Option<&str> {
         self.own_device.as_deref()
@@ -478,6 +508,22 @@ mod tests {
 
     fn paths(dropbox: Option<&str>) -> TrackPaths {
         TrackPaths::new(None, dropbox.map(str::to_owned), Some(OWN.to_owned()))
+    }
+
+    #[test]
+    fn on_demand_foreign_track_requires_a_current_local_download() {
+        let row = shared("/contents_1/file.mp3", "", SERVICE_DROPBOX, "other-device");
+        let provider = paths(Some("/provider"));
+        assert!(provider.expects_local_file_now(&row, b"{}"));
+        let on_demand = provider.with_on_demand(true);
+        assert!(on_demand.expects_local_file_now(
+            &row, br#"{"ClsInfo":{"Download":[{"DeviceId":"own-device"}]}}"#,
+        ));
+        assert!(!on_demand.expects_local_file_now(
+            &row, br#"{"ClsInfo":{"Download":[{"DeviceId":"another-device"}]}}"#,
+        ));
+        assert!(!on_demand.expects_local_file_now(&row, b"{}"));
+        assert!(!on_demand.expects_local_file_now(&row, b"unreadable"));
     }
 
     #[test]

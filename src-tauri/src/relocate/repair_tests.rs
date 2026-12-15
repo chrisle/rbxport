@@ -139,6 +139,37 @@ fn auto_does_not_assign_two_spellings_of_one_file_or_extend_a_scan() {
 }
 
 #[test]
+fn auto_rejected_alias_does_not_promote_its_folder_for_the_next_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let preferred = root.join("preferred");
+    let other = root.join("other");
+    let registered = root.join("track002.mp3");
+    touch(&registered);
+    let app = fixture_app(root, 3, false, |_| {});
+    let scan = page(&app);
+    assert_eq!(scan.total, 2);
+
+    // Only the second root has the first name, but another collection
+    // track owns that file. Its parent must not override root priority.
+    let correct = preferred.join("track001.mp3");
+    let wrong = other.join("track001.mp3");
+    touch(&correct);
+    touch(&wrong);
+    fs::write(&wrong, b"different recording").unwrap();
+    fs::hard_link(&registered, other.join("track000.mp3")).unwrap();
+    let report = auto(&app, &[&preferred, &other], scan.snapshot);
+    assert_eq!((report.relocated, report.in_collection_total), (1, 1));
+    assert_eq!(page(&app).tracks[0].id, track_id(0));
+    assert_eq!(
+        link_of(&app, &track_id(1)).0,
+        Some(rbl_db::write::rekordbox_folder_path(
+            &correct.to_string_lossy()
+        ))
+    );
+}
+
+#[test]
 fn local_cloud_repair_resolves_after_reload_and_undo_restores_missing() {
     let dir = tempfile::tempdir().unwrap();
     let app = fixture_app(dir.path(), 1, false, |db| {
@@ -323,4 +354,59 @@ fn duplicate_report_limits_displayed_paths_without_losing_the_total() {
     assert!(report.in_collection[999].ends_with("999.mp3"));
     assert_eq!(report.relocated, 0);
     assert_eq!(state.writer_opens(), 0);
+}
+
+#[test]
+fn a_destination_lost_after_planning_cannot_authorize_a_lower_priority_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = fixture_app(root, 2, false, |_| {});
+    let library = app.state::<Arc<AppState>>().library().unwrap();
+    let priority = root.join("priority");
+    let other = root.join("other");
+    let a = other.join("track000.mp3");
+    touch(&a);
+    touch(&other.join("track001.mp3"));
+    touch(&priority.join("track001.mp3"));
+    let wanted = (0..2)
+        .map(|i| Wanted {
+            id: track_id(i),
+            path: root.join(format!("track{i:03}.mp3")).display().to_string(),
+            name: format!("track{i:03}.mp3"),
+            file_id: 0,
+        })
+        .collect::<Vec<_>>();
+    let mut walks = Walks::new();
+    let pending = plan(
+        &wanted,
+        &[priority.clone(), other.clone()],
+        &mut walks,
+        |_| None,
+        |_| false,
+    );
+    assert_eq!(pending.moves[1].1, other.join("track001.mp3"));
+    fs::remove_file(a).unwrap();
+    let state = app.state::<Arc<AppState>>();
+    let report = finish(
+        app.handle(),
+        &state,
+        &library,
+        None,
+        pending,
+        batch_result(&mut walks, 2),
+    )
+    .unwrap();
+    assert_eq!(report.relocated, 0);
+    let remaining = page(&app);
+    assert_eq!(remaining.total, 2);
+    assert_eq!(
+        auto(&app, &[&priority, &other], remaining.snapshot).relocated,
+        1
+    );
+    assert_eq!(
+        link_of(&app, &track_id(1)).0,
+        Some(rbl_db::write::rekordbox_folder_path(
+            &priority.join("track001.mp3").to_string_lossy()
+        ))
+    );
 }

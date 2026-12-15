@@ -79,7 +79,11 @@ fn file_state(path: &Path) -> FileState {
     if !raw.starts_with('/') && drive.is_none() && !unc {
         return FileState::Unknown;
     }
-    if !cfg!(windows) && (drive.is_some() || unc) {
+    // A POSIX path on Windows is relative to the current drive. A miss
+    // there says nothing about the original volume on the other machine.
+    if (!cfg!(windows) && (drive.is_some() || unc))
+        || (cfg!(windows) && raw.starts_with('/') && !unc)
+    {
         return FileState::Offline;
     }
     // perf-ok: stat only, never open the media or hydrate a cloud placeholder.
@@ -89,7 +93,9 @@ fn file_state(path: &Path) -> FileState {
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             // [ASSUME] A missing /Volumes/<name> or drive root is a
             // disconnected volume. Such a track can still be moved.
-            let volume = raw.strip_prefix("/Volumes/").and_then(|tail| tail.split('/').next());
+            let volume = raw.get(.."/Volumes/".len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case("/Volumes/"))
+                .and_then(|prefix| raw[prefix.len()..].split('/').next());
             if volume.is_some_and(|name| !Path::new("/Volumes").join(name).is_dir())
                 || drive.is_some_and(|letter| !Path::new(&windows_volume_root(letter)).is_dir())
                 || unc
@@ -430,7 +436,7 @@ pub(crate) fn chosen(
         if let Some(scan) = &held {
             let Some(old) = scan.library.row_of_id(id) else { return };
             if !scan.members.contains(&old)
-                || scan.library.folder_path.get(old as usize) != library.folder_path.get(row as usize)
+                || !scan.library.same_location_as(old, library, row)
             {
                 return;
             }
@@ -782,6 +788,9 @@ pub struct Wanted {
 pub struct Plan {
     /// Track id and the file it is to point at, in the order searched.
     pub moves: Vec<(String, PathBuf)>,
+    /// A match under the previous hit's folder is only valid if the
+    /// previous hit actually survived revalidation in the transaction.
+    requires: HashMap<String, String>,
     /// Files found that already belong to a track.
     pub in_collection: Vec<PathBuf>,
     /// Tracks for which no file was found.
@@ -798,15 +807,29 @@ struct Claims {
 
 impl Claims {
     fn reserve(&mut self, path: &Path) -> bool {
-        self.keys.insert(rbl_db::write::relocation_path_key(path))
-            && rbl_db::write::relocation_identity(path).is_none_or(|id| self.files.insert(id))
+        let new = self.keys.insert(rbl_db::write::relocation_path_key(path));
+        let fresh = rbl_db::write::relocation_identity(path).is_none_or(|id| self.files.insert(id));
+        new && fresh
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.keys.contains(&rbl_db::write::relocation_path_key(path))
+            || rbl_db::write::relocation_identity(path).is_some_and(|id| self.files.contains(&id))
     }
 }
 
-/// Fast spelling check before using an Auto hit as the next search root.
-/// The transaction checks ownership again, including physical aliases.
-fn collection(library: &Library) -> HashSet<String> {
-    (0..library.len()).map(|at| rbl_db::write::relocation_path_key(Path::new(library.folder_path.get(at)))).collect()
+/// Reject aliases before promoting their folders. Otherwise an owned
+/// hard link in a lower-priority root can redirect the next track.
+fn collection(library: &Library, run: &Run) -> Claims {
+    let mut owned = Claims::default();
+    for row in (0..library.len()).filter_map(|i| u32::try_from(i).ok()) {
+        if run.flag.load(Ordering::Relaxed) { break; }
+        let path = library.effective_path(row);
+        if !path.is_empty() {
+            owned.reserve(Path::new(path.as_ref()));
+        }
+    }
+    owned
 }
 
 fn plan(
@@ -828,8 +851,13 @@ fn plan(
             break;
         }
         walks.start_track(at, Path::new(&track.path));
+        let mut depends_on_last = false;
         let found = by_id(track).or_else(|| {
-            last.iter().chain(roots).find_map(|root| walks.find(root, &track.name))
+            if let Some(hit) = last.as_ref().and_then(|root| walks.find(root, &track.name)) {
+                depends_on_last = true;
+                return Some(hit);
+            }
+            roots.iter().find_map(|root| walks.find(root, &track.name))
         });
         if walks.cancelled() {
             out.cancelled = true;
@@ -840,11 +868,20 @@ fn plan(
             out.unresolved += 1;
             continue;
         };
-        if taken(&found) || !claimed.reserve(&found) {
+        let owned = taken(&found);
+        if walks.cancelled() {
+            walks.examined -= 1;
+            out.cancelled = true;
+            break;
+        }
+        if owned || !claimed.reserve(&found) {
             if listed.insert(found.clone()) {
                 out.in_collection.push(found);
             }
             continue;
+        }
+        if let Some((previous, _)) = out.moves.last().filter(|_| depends_on_last) {
+            out.requires.insert(track.id.clone(), previous.clone());
         }
         if last.as_deref() != found.parent() {
             if let Some(previous) = last.take() {
@@ -879,7 +916,11 @@ fn finish<R: tauri::Runtime>(
     plan.moves.retain(|(id, _)| library.row_of(id).is_some_and(|row| row_missing(library, row)));
     if !plan.moves.is_empty() {
         let (generation, relocation) = state.write_history_then(
-            |writer| writer.relocate_missing_checked(&plan.moves, |id, stored, effective| {
+            |writer| writer.relocate_missing_checked(&plan.moves, |id, stored, effective, previous| {
+                if plan.requires.get(id).is_some_and(|required| Some(required.as_str()) != previous) {
+                    report.unresolved += 1;
+                    return false;
+                }
                 library.row_of(id).is_some_and(|row| library.matches_location(row, stored, effective))
             }),
             |db, (_, edit)| {
@@ -980,7 +1021,7 @@ pub async fn auto_relocate<R: tauri::Runtime>(
         let owned = std::cell::OnceCell::new();
         let mut plan = plan(&wanted, &roots, &mut walks,
             |track| by_file_id(&track.path, track.file_id, playable),
-            |path| owned.get_or_init(|| collection(&library)).contains(&rbl_db::write::relocation_path_key(path)),
+            |path| owned.get_or_init(|| collection(&library, &run)).contains(path),
         );
         plan.cancelled |= walks.cancelled();
         let report = batch_result(&mut walks, total);
@@ -1013,8 +1054,9 @@ pub async fn remove_missing_tracks<R: tauri::Runtime>(
             .map_err(|err| rbl_db::DbError::Conflict(err.message))?;
         let ids: Vec<_> = rows.iter().filter_map(|&row| library.ids.get(row as usize).map(u64::to_string)).collect();
         let paths = writer.library().track_paths();
-        let (_, edit) = writer.delete_tracks_with_undo_if(&ids, |id, stored| {
+        let (_, edit) = writer.delete_tracks_with_undo_if(&ids, |id, stored, ext| {
             let Some(row) = library.row_of(id) else { return Ok(false) };
+            if !paths.expects_local_file_now(stored, ext) { return Ok(false); }
             let path = paths.resolve(stored);
             if !library.matches_location(row, stored, &path) { return Ok(false); }
             match file_state(Path::new(&path)) {

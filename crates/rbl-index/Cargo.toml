@@ -13,7 +13,6 @@ workspace = true
 rbl-core = { path = "../rbl-core" }
 rbl-db = { path = "../rbl-db" }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 memchr = "2"

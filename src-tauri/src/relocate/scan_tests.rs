@@ -283,6 +283,86 @@ fn current_database_link_wins_over_a_stale_index() {
 }
 
 #[test]
+fn losing_a_local_download_after_the_scan_blocks_delete_and_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture_app(dir.path(), 1, false, |db| {
+        db.connection()
+            .execute("UPDATE djmdProperty SET DeviceID='mine'", [])
+            .unwrap();
+        db.connection()
+            .execute(
+                "UPDATE djmdContent SET DeviceID='foreign', ContentLink=4194304, ServiceID=2,
+             FolderPath='/contents_1/cloud.mp3', OrgFolderPath='', ExtInfo=?1",
+                [r#"{"ClsInfo":{"Download":[{"DeviceId":"mine"}]}}"#],
+            )
+            .unwrap();
+    });
+    let state = app.state::<Arc<AppState>>();
+    let page = first_page(&app);
+    assert_eq!(page.total, 1);
+    // A download disappears from the provider without changing the link.
+    // The held index still considers the track a local download.
+    let db = Db::open(state.location().unwrap(), OpenMode::ReadWrite).unwrap();
+    db.connection()
+        .execute("UPDATE djmdContent SET ExtInfo='{}'", [])
+        .unwrap();
+    drop(db);
+    let replacement = dir.path().join("picked.mp3");
+    fs::write(&replacement, b"song").unwrap();
+    let report = run(relocate_one(
+        app.handle().clone(),
+        Arc::clone(&state),
+        track_id(0),
+        replacement.display().to_string(),
+        Some(page.snapshot.clone()),
+    ))
+    .unwrap();
+    assert_eq!(report.relocated, 0);
+    assert!(
+        report.unsupported.is_empty(),
+        "remote-only row skipped before provider handling"
+    );
+    assert_eq!(remove(&app, None, &page.snapshot).unwrap(), 0);
+    assert_eq!(members(&app), [(track_id(0), 1)]);
+    assert!(!current_history(&state).can_undo);
+}
+
+#[test]
+fn a_reload_cannot_substitute_a_new_service_link_under_the_same_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("missing.mp3");
+    let app = fixture_app(dir.path(), 1, false, |db| {
+        db.connection()
+            .execute("UPDATE djmdProperty SET DeviceID='mine'", [])
+            .unwrap();
+        db.connection()
+            .execute(
+                "UPDATE djmdContent SET DeviceID='mine', ContentLink=4194304, ServiceID=3,
+             FolderPath='/contents_1/old.mp3', OrgFolderPath=?1",
+                [original.display().to_string()],
+            )
+            .unwrap();
+    });
+    let state = app.state::<Arc<AppState>>();
+    let page = first_page(&app);
+    assert_eq!(page.total, 1);
+    let db = Db::open(state.location().unwrap(), OpenMode::ReadWrite).unwrap();
+    db.connection()
+        .execute(
+            "UPDATE djmdContent SET FolderPath='/contents_1/new.mp3'",
+            [],
+        )
+        .unwrap();
+    let (index, _) = rbl_index::load(&db).unwrap();
+    assert_eq!(index.effective_path(0), page.tracks[0].path);
+    state.set_library_from_db(index, false, 0, &db).unwrap();
+    drop(db);
+    assert_eq!(remove(&app, None, &page.snapshot).unwrap(), 0);
+    assert_eq!(members(&app), [(track_id(0), 1)]);
+    assert!(!current_history(&state).can_undo);
+}
+
+#[test]
 fn protected_scan_uses_regular_files_and_local_metadata_without_opening_a_writer() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -353,8 +433,17 @@ fn protected_scan_uses_regular_files_and_local_metadata_without_opening_a_writer
 fn unknown_access_and_offline_volumes_never_authorize_delete() {
     let dir = tempfile::tempdir().unwrap();
     let app = fixture_app(dir.path(), 2, false, |db| {
-        db.connection().execute("UPDATE djmdContent SET FolderPath='/Volumes/absent-fixture-volume/a.mp3' WHERE ID=?1", [track_id(1)]).unwrap();
+        db.connection().execute("UPDATE djmdContent SET FolderPath='/volumes/absent-fixture-volume/a.mp3' WHERE ID=?1", [track_id(1)]).unwrap();
     });
+    assert_eq!(
+        file_state(Path::new("/Volumes/absent-fixture-volume/a.mp3")),
+        FileState::Offline
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        file_state(Path::new("/Users/dj/music/song.mp3")),
+        FileState::Offline
+    );
     let page = first_page(&app);
     assert_eq!(page.total, 2);
     let refused = remove(&app, None, &page.snapshot).unwrap_err();

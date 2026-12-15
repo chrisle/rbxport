@@ -6900,7 +6900,7 @@ fn relocation_rejects_a_changed_still_missing_source_inside_the_transaction() {
         .unwrap();
     let (_, run) = f
         .writer
-        .relocate_missing_checked(&[(track_id(0), file)], |id, stored, effective| {
+        .relocate_missing_checked(&[(track_id(0), file)], |id, stored, effective, _| {
             assert_eq!(id, track_id(0));
             assert_eq!(effective, "/gone/different.mp3");
             *stored == before

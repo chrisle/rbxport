@@ -527,6 +527,13 @@ impl Library {
         self.cloud_paths.get(at).map(|(_, stored)| stored)
     }
 
+    /// Re-resolving a shared link can mask a changed provider location
+    /// when both versions use the same local original.
+    pub fn same_location_as(&self, row: Row, other: &Self, other_row: Row) -> bool {
+        self.folder_path.get(row as usize) == other.folder_path.get(other_row as usize)
+            && self.cloud_row(row) == other.cloud_row(other_row)
+    }
+
     /// Check a newly read link against the indexed one before a destructive
     /// edit. A shared link can change even when its original path stays put.
     pub fn matches_location(&self, row: Row, stored: &rbl_db::StoredPath, resolved: &str) -> bool {
@@ -554,12 +561,7 @@ impl Library {
         let Some(stored) = self.cloud_row(row) else {
             return self.other_device.binary_search(&row).is_err();
         };
-        if self.track_paths.is_own_device(stored) || self.downloaded_here.binary_search(&row).is_ok() {
-            return true;
-        }
-        // [ASSUME] A provider-relative path with no provider root or
-        // recorded local download is not evidence of a lost local file.
-        !self.track_paths.is_on_demand() && self.track_paths.service_root(stored.service_id).is_some()
+        self.track_paths.expects_local_file(stored, self.downloaded_here.binary_search(&row).is_ok())
     }
 
     /// Looks again for the file of every cloud-shared track, as rekordbox

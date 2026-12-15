@@ -625,7 +625,7 @@ impl Writer {
         &mut self,
         moves: &[(String, PathBuf)],
     ) -> Result<(Changed, TrackRelocation)> {
-        self.relocate_batch(moves, false, |_, _, _| true)
+        self.relocate_batch(moves, false, |_, _, _, _| true)
     }
 
     /// Recheck source and destination while holding the transaction. A
@@ -634,15 +634,17 @@ impl Writer {
         &mut self,
         moves: &[(String, PathBuf)],
     ) -> Result<(Changed, TrackRelocation)> {
-        self.relocate_missing_checked(moves, |_, _, _| true)
+        self.relocate_missing_checked(moves, |_, _, _, _| true)
     }
 
     /// Compare each current source with the caller's scan snapshot inside
     /// the write transaction, including the device and provider fields.
+    /// The final argument identifies the last accepted track so a match
+    /// that relied on a rejected folder can be left for another search.
     pub fn relocate_missing_checked(
         &mut self,
         moves: &[(String, PathBuf)],
-        include: impl FnMut(&str, &StoredPath, &str) -> bool,
+        include: impl FnMut(&str, &StoredPath, &str, Option<&str>) -> bool,
     ) -> Result<(Changed, TrackRelocation)> {
         self.relocate_batch(moves, true, include)
     }
@@ -651,7 +653,7 @@ impl Writer {
         &mut self,
         moves: &[(String, PathBuf)],
         missing_only: bool,
-        mut include: impl FnMut(&str, &StoredPath, &str) -> bool,
+        mut include: impl FnMut(&str, &StoredPath, &str, Option<&str>) -> bool,
     ) -> Result<(Changed, TrackRelocation)> {
         if moves.is_empty() {
             return Ok((Changed::default(), TrackRelocation::default()));
@@ -685,8 +687,19 @@ impl Writer {
                 continue;
             };
             let source = before.stored();
+            if missing_only {
+                let ext = match &before.ext_info {
+                    Value::Text(data) => data.as_bytes(),
+                    Value::Blob(data) => data.as_slice(),
+                    _ => &[],
+                };
+                if !paths.expects_local_file_now(&source, ext) {
+                    continue;
+                }
+            }
             let old_path = paths.resolve(&source);
-            if !include(content, &source, &old_path)
+            let previous = relocation.links.last().map(|link| link.content.as_str());
+            if !include(content, &source, &old_path, previous)
                 || (missing_only && (!path.is_file() || Path::new(&old_path).is_file()))
             {
                 continue;

@@ -194,7 +194,7 @@ fn push_file_path(lib: &mut Library, row_index: Row, r: &rusqlite::Row<'_>) -> r
         // checks the local device against ExtInfo.ClsInfo.Download in
         // on-demand mode. Keep the result even if the mode later changes.
         if !track_paths.is_own_device(&stored)
-            && downloaded_here(&text_or_default(r, 36)?, track_paths.device_id())
+            && track_paths.downloaded_here(text_or_default(r, 36)?.as_bytes())
         {
             lib.downloaded_here.push(row_index);
         }
@@ -203,13 +203,6 @@ fn push_file_path(lib: &mut Library, row_index: Row, r: &rusqlite::Row<'_>) -> r
         lib.other_device.push(row_index);
     }
     Ok(())
-}
-
-fn downloaded_here(ext: &str, device: Option<&str>) -> bool {
-    let Some(device) = device else { return false };
-    let Ok(info) = serde_json::from_str::<serde_json::Value>(ext) else { return false };
-    info.pointer("/ClsInfo/Download").and_then(serde_json::Value::as_array)
-        .is_some_and(|copies| copies.iter().any(|copy| copy["DeviceId"].as_str() == Some(device)))
 }
 
 /// The path columns of a `load` row: `FolderPath`, then the four selected

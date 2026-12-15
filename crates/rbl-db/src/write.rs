@@ -6047,16 +6047,18 @@ impl Writer {
     /// affected playlist's numbering, so the removal can be undone. Tracks
     /// that are not live are left out of the edit.
     pub fn delete_tracks_with_undo(&mut self, contents: &[String]) -> Result<(Changed, TrackDeletion)> {
-        self.delete_tracks_with_undo_if(contents, |_, _| Ok(true))
+        self.delete_tracks_with_undo_if(contents, |_, _, _| Ok(true))
     }
 
     /// Verify each live link, capture the memberships and their numbering,
     /// and delete in one transaction. A missing-file scan is not sufficient
     /// authorization if the row was repaired while the dialog was open.
+    /// Pass the live `ExtInfo` bytes too, since a download can disappear
+    /// without changing either path.
     pub fn delete_tracks_with_undo_if(
         &mut self,
         contents: &[String],
-        mut include: impl FnMut(&str, &crate::StoredPath) -> Result<bool>,
+        mut include: impl FnMut(&str, &crate::StoredPath, &[u8]) -> Result<bool>,
     ) -> Result<(Changed, TrackDeletion)> {
         self.prepare()?;
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -6064,13 +6066,19 @@ impl Writer {
         let mut live = Vec::new();
         {
             let mut lookup = tx.prepare(&format!(
-                "SELECT {} FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+                "SELECT {}, ExtInfo FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
                 crate::StoredPath::COLUMNS,
             ))?;
             for id in contents {
                 if !seen.insert(id) { continue; }
-                let Some(stored) = lookup.query_row([id], crate::StoredPath::from_row).optional()? else { continue };
-                if include(id, &stored)? { live.push(id.clone()); }
+                let mut rows = lookup.query([id])?;
+                let Some(row) = rows.next()? else { continue };
+                let stored = crate::StoredPath::from_row(row)?;
+                let ext = match row.get_ref(5)? {
+                    rusqlite::types::ValueRef::Text(data) | rusqlite::types::ValueRef::Blob(data) => data,
+                    _ => &[],
+                };
+                if include(id, &stored, ext)? { live.push(id.clone()); }
             }
         }
         let mut edit = TrackDeletion::default();

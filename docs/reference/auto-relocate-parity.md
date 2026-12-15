@@ -39,6 +39,11 @@ Music, Movies or Videos, and Desktop, in that order. Search ends on the first
 match, including when that match is already in the collection. There is
 no audio fingerprint or artist comparison.
 
+RBXport checks ownership before giving a match’s parent folder priority.
+A hard link to a file already in the collection cannot redirect the next
+search. If a match fails during the write, any later match that depended
+on that folder stays unresolved for another run.
+
 RBXport resumes each configured directory walk where it stopped, retaining
 only requested names. It includes hidden entries and follows directory links
 with cycle detection. The old shared two-million-entry cutoff is gone.
@@ -67,6 +72,8 @@ entries. The batch found count excludes the initial pick.
   bits are retained. [ASSUME] Windows uses the same direction.
 - [OBS] Cloud sharing uses a separate bit, `0x400000`. Configured local
   roots, sync settings and device ownership govern local transitions.
+  Both repair and removal recheck the provider link and the device's
+  download record inside the transaction.
   A verified local original can be repaired while preserving an unavailable
   service's remote link. Other devices' originals are preserved. Desktop
   Google Drive files may trigger one reminder per run. The notice uses
