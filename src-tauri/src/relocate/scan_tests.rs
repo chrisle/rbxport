@@ -353,6 +353,10 @@ fn a_reload_cannot_substitute_a_new_service_link_under_the_same_original() {
             [],
         )
         .unwrap();
+    // Reopen as the normal library loader does. A standalone fixture
+    // writer has no opened_file identity and would start a new session.
+    drop(db);
+    let db = Db::open(state.location().unwrap(), OpenMode::ReadOnly).unwrap();
     let (index, _) = rbl_index::load(&db).unwrap();
     assert_eq!(index.effective_path(0), page.tracks[0].path);
     state.set_library_from_db(index, false, 0, &db).unwrap();

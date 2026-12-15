@@ -410,3 +410,65 @@ fn a_destination_lost_after_planning_cannot_authorize_a_lower_priority_match() {
         ))
     );
 }
+
+#[test]
+fn a_rejected_middle_match_cannot_hide_the_previous_folders_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = fixture_app(root, 3, false, |_| {});
+    let state = app.state::<Arc<AppState>>();
+    let library = state.library().unwrap();
+    let priority = root.join("priority");
+    let accepted = root.join("accepted");
+    let rejected = root.join("rejected");
+    let middle = rejected.join("track001.mp3");
+    touch(&accepted.join("track000.mp3"));
+    touch(&middle);
+    touch(&accepted.join("track002.mp3"));
+    touch(&priority.join("track002.mp3"));
+    let wanted = (0..3)
+        .map(|i| Wanted {
+            id: track_id(i),
+            path: root.join(format!("track{i:03}.mp3")).display().to_string(),
+            name: format!("track{i:03}.mp3"),
+            file_id: 0,
+        })
+        .collect::<Vec<_>>();
+    let mut walks = Walks::new();
+    let pending = plan(
+        &wanted,
+        &[priority.clone(), accepted, rejected],
+        &mut walks,
+        |_| None,
+        |_| false,
+    );
+    assert_eq!(pending.moves[2].1, priority.join("track002.mp3"));
+    fs::remove_file(middle).unwrap();
+    let report = finish(
+        app.handle(),
+        &state,
+        &library,
+        None,
+        pending,
+        batch_result(&mut walks, 3),
+    )
+    .unwrap();
+    assert_eq!(report.relocated, 1);
+    assert_eq!(page(&app).total, 2);
+}
+
+#[test]
+fn cancellation_before_file_checks_keeps_the_unsearched_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = fixture_app(dir.path(), 2, false, |_| {});
+    let state = app.state::<Arc<AppState>>();
+    let library = state.library().unwrap();
+    let snapshot = page(&app).snapshot;
+    let active = Run::start();
+    let mut walks = Walks::reporting(app.handle().clone(), &active, 2);
+    cancel_auto_relocate(&active.id);
+    let (rows, total) = search_rows(&state, &library, None, Some(&snapshot), &mut walks).unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(batch_result(&mut walks, total).unsearched, 2);
+    assert_eq!(state.writer_opens(), 0);
+}

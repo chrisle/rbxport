@@ -427,6 +427,16 @@ pub async fn begin_browser_relocation(
 pub(crate) fn chosen(
     state: &AppState, library: &Arc<Library>, tracks: Option<&[String]>, snapshot: Option<&str>,
 ) -> AppResult<Vec<u32>> {
+    let mut rows = selection(state, library, tracks, snapshot)?;
+    rows.retain(|&row| row_missing(library, row));
+    Ok(rows)
+}
+
+// Resolve the frozen IDs without touching the filesystem. The batch
+// commands must be able to stop between potentially slow file checks.
+fn selection(
+    state: &AppState, library: &Arc<Library>, tracks: Option<&[String]>, snapshot: Option<&str>,
+) -> AppResult<Vec<u32>> {
     let held = snapshot.map(|token| held_scan(state, library, token)).transpose()?;
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
@@ -441,7 +451,7 @@ pub(crate) fn chosen(
                 return;
             }
         }
-        if row_missing(library, row) { selected.push(row); }
+        selected.push(row);
     };
     if let Some(ids) = tracks {
         for id in ids.iter().filter_map(|id| id.parse().ok()) { add(id); }
@@ -452,6 +462,24 @@ pub(crate) fn chosen(
         }
     }
     Ok(selected)
+}
+
+fn search_rows(
+    state: &AppState, library: &Arc<Library>, tracks: Option<&[String]>, snapshot: Option<&str>,
+    walks: &mut Walks,
+) -> AppResult<(Vec<u32>, usize)> {
+    let rows = selection(state, library, tracks, snapshot)?;
+    let mut pending = rows.len();
+    let mut missing = Vec::with_capacity(pending);
+    for row in rows {
+        if walks.cancelled() { break; }
+        let path = library.effective_path(row);
+        walks.start_track(0, Path::new(path.as_ref()));
+        if library.expects_local_file(row) && is_missing(&path) { missing.push(row); }
+        pending -= 1;
+    }
+    let total = missing.len() + pending;
+    Ok((missing, total))
 }
 
 /// Outcome of a picker, location or Auto repair.
@@ -783,14 +811,31 @@ pub struct Wanted {
     pub file_id: u64,
 }
 
+/// A miss in the previous folder matters too. If that folder changes
+/// during the write, a configured root may no longer be the first hit.
+#[derive(Debug, PartialEq, Eq)]
+struct Priority {
+    folder: PathBuf,
+    hit: bool,
+}
+
+impl Priority {
+    fn valid(&self, previous: Option<&Path>) -> bool {
+        match previous {
+            Some(folder) => self.folder == folder,
+            // With no earlier successful move, a configured-root fallback
+            // is still valid. A hit relying on folder priority is not.
+            None => !self.hit,
+        }
+    }
+}
+
 /// What a search decided, before anything is written.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Track id and the file it is to point at, in the order searched.
     pub moves: Vec<(String, PathBuf)>,
-    /// A match under the previous hit's folder is only valid if the
-    /// previous hit actually survived revalidation in the transaction.
-    requires: HashMap<String, String>,
+    requires: HashMap<String, Priority>,
     /// Files found that already belong to a track.
     pub in_collection: Vec<PathBuf>,
     /// Tracks for which no file was found.
@@ -851,11 +896,12 @@ fn plan(
             break;
         }
         walks.start_track(at, Path::new(&track.path));
-        let mut depends_on_last = false;
+        let mut priority = None;
         let found = by_id(track).or_else(|| {
-            if let Some(hit) = last.as_ref().and_then(|root| walks.find(root, &track.name)) {
-                depends_on_last = true;
-                return Some(hit);
+            if let Some(folder) = &last {
+                let hit = walks.find(folder, &track.name);
+                priority = Some(Priority { folder: folder.clone(), hit: hit.is_some() });
+                if hit.is_some() { return hit; }
             }
             roots.iter().find_map(|root| walks.find(root, &track.name))
         });
@@ -880,8 +926,8 @@ fn plan(
             }
             continue;
         }
-        if let Some((previous, _)) = out.moves.last().filter(|_| depends_on_last) {
-            out.requires.insert(track.id.clone(), previous.clone());
+        if let Some(required) = priority {
+            out.requires.insert(track.id.clone(), required);
         }
         if last.as_deref() != found.parent() {
             if let Some(previous) = last.take() {
@@ -915,9 +961,12 @@ fn finish<R: tauri::Runtime>(
     check_editable(state)?;
     plan.moves.retain(|(id, _)| library.row_of(id).is_some_and(|row| row_missing(library, row)));
     if !plan.moves.is_empty() {
+        let folders: HashMap<_, _> = plan.moves.iter()
+            .filter_map(|(id, path)| Some((id.as_str(), path.parent()?))).collect();
         let (generation, relocation) = state.write_history_then(
             |writer| writer.relocate_missing_checked(&plan.moves, |id, stored, effective, previous| {
-                if plan.requires.get(id).is_some_and(|required| Some(required.as_str()) != previous) {
+                let last = previous.and_then(|key| folders.get(key).copied());
+                if plan.requires.get(id).is_some_and(|required| !required.valid(last)) {
                     report.unresolved += 1;
                     return false;
                 }
@@ -1005,8 +1054,7 @@ pub async fn auto_relocate<R: tauri::Runtime>(
     blocking("auto_relocate", move || {
         let run = Run::start();
         let mut walks = Walks::reporting(app.clone(), &run, tracks.as_ref().map_or(0, Vec::len));
-        let rows = chosen(&state, &library, tracks.as_deref(), snapshot.as_deref())?;
-        let total = rows.len();
+        let (rows, total) = search_rows(&state, &library, tracks.as_deref(), snapshot.as_deref(), &mut walks)?;
         let mut wanted = Vec::with_capacity(total);
         for row in rows {
             if walks.cancelled() { break; }
@@ -1190,8 +1238,7 @@ pub async fn relocate_by_location<R: tauri::Runtime>(
     blocking("relocate_by_location", move || {
         let run = Run::start();
         let mut walks = Walks::reporting(app.clone(), &run, tracks.len());
-        let rows = chosen(&state, &library, Some(&tracks), snapshot.as_deref())?;
-        let total = rows.len();
+        let (rows, total) = search_rows(&state, &library, Some(&tracks), snapshot.as_deref(), &mut walks)?;
         let mut plan = Plan::default();
         let mut claims = Claims::default();
         for (at, row) in rows.into_iter().enumerate() {
