@@ -14,7 +14,7 @@ use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_MP3, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_VORBIS};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
@@ -94,6 +94,18 @@ pub struct Streamer {
     finished: bool,
     /// Converts symphonia's own buffer to interleaved `f32`, reused per packet.
     interleaved: Option<SampleBuffer<f32>>,
+    /// Vorbis needs one packet of overlap before it produces output; after a
+    /// seek its first decoded packet is silent for that packet's duration so
+    /// the playhead and the following packets stay on the file's timeline.
+    vorbis: VorbisState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VorbisState {
+    NotVorbis,
+    Ready,
+    /// The next successful decode is the first packet after a seek.
+    Warmup,
 }
 
 impl Streamer {
@@ -129,7 +141,7 @@ impl Streamer {
             .format(
                 &hint,
                 stream,
-                &FormatOptions::default(),
+                &FormatOptions { enable_gapless: true, ..Default::default() },
                 &MetadataOptions::default(),
             )
             .map_err(|e| {
@@ -151,8 +163,8 @@ impl Streamer {
         };
         let source_rate = track.codec_params.sample_rate.unwrap_or(device_rate).max(1);
         // Cues, beats and waveforms are times on the file's own timeline, so
-        // the deck plays on it: an MP3 whose tag frame rekordbox plays as
-        // silence starts that much later here too, and an AAC `.m4a` starts
+        // the deck plays on it: an MP3 starts after its declared gapless trim
+        // and ends before its declared padding, and an AAC `.m4a` starts
         // after its declared priming and ends at its declared length.
         let timeline = rbl_audio::timeline(path, track.codec_params.codec, source_rate);
         // Length in device-rate frames, which is what the playhead counts. A
@@ -166,8 +178,7 @@ impl Streamer {
         let trim = scale_frames(timeline.skip, source_rate, device_rate);
         let lead = i64::try_from(head).unwrap_or(i64::MAX).saturating_sub(i64::try_from(trim).unwrap_or(i64::MAX));
 
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
+        let decoder = rbl_audio::codec::make_decoder(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| DeckError::Decode(e.to_string()))?;
 
         let resampler = if source_rate == device_rate {
@@ -185,6 +196,11 @@ impl Streamer {
             )
         };
 
+        let vorbis = if track.codec_params.codec == CODEC_TYPE_VORBIS {
+            VorbisState::Ready
+        } else {
+            VorbisState::NotVorbis
+        };
         Ok(Self {
             format,
             decoder,
@@ -207,6 +223,7 @@ impl Streamer {
             drained: false,
             finished: false,
             interleaved: None,
+            vorbis,
         })
     }
 
@@ -259,7 +276,14 @@ impl Streamer {
         // frame, past whatever is trimmed from its front.
         let silence = self.head.saturating_sub(track_frame);
         let frame = track_frame.saturating_sub(self.head).saturating_add(self.trim);
-        let seconds = frame as f64 / f64::from(self.device_rate.max(1));
+        let mut seconds = frame as f64 / f64::from(self.device_rate.max(1));
+        if self.vorbis != VorbisState::NotVorbis {
+            // Vorbis's largest block produces 4096 frames; seek two maximum
+            // blocks earlier so the packet after reset can store its overlap
+            // before the requested frame rather than at it.
+            let pre_roll = 8192.0 / f64::from(self.source_rate.max(1));
+            seconds = (seconds - pre_roll).max(0.0);
+        }
         // MPEG needs an accurate packet timestamp. Coarse seeking can put
         // audio a packet ahead while reporting the requested timestamp: the
         // subsequent discard cannot repair that estimate. Compare PCM with
@@ -271,12 +295,20 @@ impl Streamer {
         // the discard below only moves forward. So an overshoot is stepped
         // back from, and a format that still overshoots after that pays for
         // the accurate seek rather than being played from the wrong place.
-        let landed = match self.seek_landing(seconds, frame) {
-            Ok(landed) => Some(landed),
-            // A known end distinguishes an ordinary end seek from an
-            // unexpectedly short read while seeking inside the file.
-            Err(error) if self.total_frames > 0 && frame >= self.total_frames && past_the_end(&error) => None,
-            Err(error) => return Err(DeckError::Decode(error.to_string())),
+        // A seek at or past the declared end is the end of the track. An MP3
+        // with gapless padding still has raw packets past its valid length,
+        // so the demuxer may answer such a seek instead of failing.
+        let past_end = self.total_frames > 0 && frame >= self.total_frames;
+        let landed = if past_end {
+            None
+        } else {
+            match self.seek_landing(seconds, frame) {
+                Ok(landed) => Some(landed),
+                // A known end distinguishes an ordinary end seek from an
+                // unexpectedly short read while seeking inside the file.
+                Err(error) if self.total_frames > 0 && frame >= self.total_frames && past_the_end(&error) => None,
+                Err(error) => return Err(DeckError::Decode(error.to_string())),
+            }
         };
 
         self.decoder.reset();
@@ -298,6 +330,11 @@ impl Streamer {
             self.position = self.total_frames;
             self.skip = 0;
             self.silence = 0;
+            self.vorbis = if self.vorbis == VorbisState::NotVorbis {
+                VorbisState::NotVorbis
+            } else {
+                VorbisState::Ready
+            };
             return Ok(self.position());
         };
         self.drained = false;
@@ -305,6 +342,11 @@ impl Streamer {
         self.position = scale_frames(landed.actual_ts, self.source_rate, self.device_rate);
         self.skip = frame.saturating_sub(self.position);
         self.silence = silence;
+        self.vorbis = if self.vorbis == VorbisState::NotVorbis {
+            VorbisState::NotVorbis
+        } else {
+            VorbisState::Warmup
+        };
         // The position it reports is where it will actually resume, which is
         // where it was asked to go once the overshoot has been discarded.
         Ok(track_frame.max(self.position()))
@@ -459,6 +501,7 @@ impl Streamer {
             if packet.track_id() != self.track_id {
                 continue;
             }
+            let packet_dur = usize::try_from(packet.dur).unwrap_or(0);
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 // One damaged packet should not end the track, nor move what
@@ -483,6 +526,15 @@ impl Streamer {
             };
 
             let spec = *decoded.spec();
+            if self.vorbis == VorbisState::Warmup {
+                self.vorbis = VorbisState::Ready;
+                if decoded.frames() == 0 && packet_dur > 0 {
+                    for channel in &mut self.pending {
+                        channel.resize(channel.len() + packet_dur, 0.0);
+                    }
+                    return Ok(true);
+                }
+            }
             let channels = spec.channels.count().max(1);
             let buffer = self
                 .interleaved
@@ -849,7 +901,7 @@ mod tests {
     }
 
     /// A LAME MP3 of a second of tone whose Info frame is in the audio's own
-    /// channel mode: rekordbox's timeline starts a frame before symphonia's.
+    /// channel mode.
     fn lame_mp3(dir: &Path) -> std::path::PathBuf {
         let wav = dir.join("tone.wav");
         tone(&wav, 44_100, 1.0);
@@ -858,12 +910,13 @@ mod tests {
         mp3
     }
 
-    /// The file as symphonia decodes it, interleaved stereo, nothing moved.
-    fn symphonia_stereo(path: &Path) -> Vec<f32> {
+    /// The file as symphonia decodes it, interleaved stereo, with or without
+    /// its declared gapless trim.
+    fn symphonia_stereo_with(path: &Path, gapless: bool) -> Vec<f32> {
         let file = std::fs::File::open(path).unwrap();
         let stream = MediaSourceStream::new(Box::new(file), symphonia::core::io::MediaSourceStreamOptions::default());
         let mut format = symphonia::default::get_probe()
-            .format(&Hint::new(), stream, &FormatOptions::default(), &MetadataOptions::default())
+            .format(&Hint::new(), stream, &FormatOptions { enable_gapless: gapless, ..Default::default() }, &MetadataOptions::default())
             .unwrap()
             .format;
         let track = format.default_track().unwrap().clone();
@@ -889,44 +942,42 @@ mod tests {
     }
 
     #[test]
-    fn an_mp3_plays_on_rekordbox_s_timeline() {
-        // #277: a cue rekordbox put on a kick is 1,152 samples after the
-        // kick in symphonia's decode of a LAME file, because rekordbox plays
-        // the Info frame as a frame of silence.
+    fn an_mp3_plays_on_its_true_audio_timeline() {
+        // The deck used to add the 1,152-frame rekordbox Info slot on top of
+        // the untrimmed LAME delay (2,259 frames for the click fixture). It
+        // now plays the file's true audio: declared LAME delay/padding trimmed,
+        // no frame-map silence.
         let dir = tempfile::tempdir().unwrap();
         let mp3 = lame_mp3(dir.path());
-        let raw = symphonia_stereo(&mp3);
+        let raw = symphonia_stereo_with(&mp3, false);
+        let true_audio = symphonia_stereo_with(&mp3, true);
         let mut streamer = Streamer::open(&mp3, 44_100).unwrap();
         let declared = streamer.total_frames();
         let played = drain(&mut streamer);
-        assert_eq!(played.len(), raw.len() + 1152 * 2);
-        assert!(played[..1152 * 2].iter().all(|&s| s == 0.0));
-        assert_eq!(&played[1152 * 2..], &raw[..]);
+        assert_eq!(played, true_audio);
+        assert!(played.len() < raw.len());
         assert_eq!(streamer.position() as usize, played.len() / 2);
         assert_eq!(declared as usize, played.len() / 2);
     }
 
     #[test]
-    fn a_seek_into_an_mp3_lands_on_rekordbox_s_timeline() {
+    fn a_seek_into_an_mp3_lands_on_the_true_audio_timeline() {
         let dir = tempfile::tempdir().unwrap();
         let mp3 = lame_mp3(dir.path());
-        let raw = symphonia_stereo(&mp3);
+        let true_audio = symphonia_stereo_with(&mp3, true);
         let mut streamer = Streamer::open(&mp3, 44_100).unwrap();
-        // Inside the frame rekordbox plays as silence, then well past it.
         for at in [500_usize, 10_000, 0, 1152] {
             assert_eq!(streamer.seek(at as u64).unwrap(), at as u64);
             assert_eq!(streamer.next_frame(), at as u64);
             let mut out = vec![0.0_f32; 16_384];
             assert_eq!(streamer.fill(&mut out).unwrap(), 8192);
-            let quiet = 1152_usize.saturating_sub(at);
-            assert!(out[..quiet * 2].iter().all(|&s| s == 0.0), "seek to {at}");
             // Past the decoder's warm-up after a seek, as the sequential
             // timeline test does: the PCM, not just the reported position.
-            let from = (at + quiet - 1152) * 2;
+            let from = at * 2;
             let warm = if from == 0 { 0 } else { 4096 };
-            let error = out[quiet * 2 + warm..]
+            let error = out[warm..]
                 .iter()
-                .zip(&raw[from + warm..])
+                .zip(&true_audio[from + warm..])
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(error < 1e-5, "seek to {at}: PCM shifted, max error {error}");
@@ -935,11 +986,11 @@ mod tests {
     }
 
     #[test]
-    fn an_mp3_whose_map_restarts_after_audio_drops_that_audio() {
+    fn a_restarted_frame_map_does_not_drop_or_move_true_audio() {
         // The first audio frame differs in channel mode from the Info frame
-        // before it and the audio after it, so rekordbox's map starts again
-        // at the second audio frame: the frame symphonia plays first is not
-        // on rekordbox's timeline at all (a lead of -1,152).
+        // before it and the audio after it, so rekordbox's frame map restarts
+        // at the second audio frame. rbxport's decoded timeline is the file's
+        // true audio either way, so no audio is dropped or delayed.
         let dir = tempfile::tempdir().unwrap();
         let mut bytes = std::fs::read(lame_mp3(dir.path())).unwrap();
         let info = bytes.windows(2).position(|w| w == [0xFF, 0xFB]).unwrap();
@@ -950,14 +1001,14 @@ mod tests {
         bytes[first + 3] ^= 0x40;
         let moved = dir.path().join("restart.mp3");
         std::fs::write(&moved, &bytes).unwrap();
-        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut std::io::Cursor::new(&bytes)), -1152);
+        // Frame-map -1,152 + untrimmed delay 1,105 = -47 against true audio.
+        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut std::io::Cursor::new(&bytes)), -47);
 
-        let raw = symphonia_stereo(&moved);
+        let true_audio = symphonia_stereo_with(&moved, true);
         let mut streamer = Streamer::open(&moved, 44_100).unwrap();
         let declared = streamer.total_frames();
         let played = drain(&mut streamer);
-        assert_eq!(played.len(), raw.len() - 1152 * 2);
-        assert_eq!(&played[..], &raw[1152 * 2..]);
+        assert_eq!(played, true_audio);
         assert_eq!(streamer.position() as usize, played.len() / 2);
         assert_eq!(declared as usize, played.len() / 2);
 
@@ -969,10 +1020,10 @@ mod tests {
             // Even track frame 0 is a seek into the stream here, so the
             // decoder warms up after it as after any other seek.
             let warm = 4096;
-            let from = (at + 1152) * 2;
+            let from = at * 2;
             let error = out[warm..]
                 .iter()
-                .zip(&raw[from + warm..])
+                .zip(&true_audio[from + warm..])
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(error < 1e-5, "seek to {at}: PCM shifted, max error {error}");
@@ -981,11 +1032,12 @@ mod tests {
     }
 
     #[test]
-    fn an_mp3_rekordbox_maps_as_symphonia_does_is_not_moved() {
-        // ffmpeg's Info frame says stereo over joint-stereo audio, so
-        // rekordbox's map starts at the audio, where symphonia's does.
+    fn an_mp3_whose_info_frame_disagrees_with_its_audio_still_has_its_delay_offset() {
+        // ffmpeg's Info frame says stereo over joint-stereo audio, so the
+        // frame-map part is 0; rekordbox still plays the untrimmed 1,105-frame
+        // encoder/decoder delay (LAME delay 576 + 529).
         let mut fixture = std::io::Cursor::new(include_bytes!("../tests/fixtures/seek-noise.mp3").to_vec());
-        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut fixture), 0);
+        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut fixture), 1_105);
     }
 
     #[test]

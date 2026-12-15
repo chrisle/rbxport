@@ -13,7 +13,9 @@
 )]
 
 pub mod aifc;
+pub mod codec;
 pub mod compatibility;
+mod ogg;
 
 use std::path::Path;
 
@@ -147,23 +149,36 @@ impl Timeline {
 
 /// The timeline of a file whose first audio track is `codec` at `sample_rate`:
 ///
-/// - an MP3 starts where rekordbox's does, see [`rbl_core::mpeg`];
+/// - an MP3 is true audio: symphonia's gapless reader trims the LAME/Xing
+///   declared encoder delay (and the decoder's 529 samples) from the start and
+///   the declared padding from the end. A file with no declaration is as
+///   decoded. See [`rbl_core::mpeg`];
 /// - AAC in an MP4 starts after the encoder priming its edit list (or an
 ///   `iTunSMPB` tag) declares, and ends at the valid length it declares, with
 ///   a leading empty edit as silence. See [`rbl_core::mp4`]. Raw ADTS `.aac`
 ///   is not an MP4 and is left as decoded;
+/// - Ogg Vorbis ends at its final page granule and Ogg Opus drops its
+///   `OpusHead` pre-skip and ends at its final granule. See [`ogg`];
 /// - anything else, ALAC included, is as decoded. ALAC carries no priming of
 ///   its own, and no evidence says its edit list is used the same way.
 pub fn timeline(path: &Path, codec: symphonia::core::codecs::CodecType, sample_rate: u32) -> Timeline {
-    use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_MP3};
+    use symphonia::core::codecs::{CODEC_TYPE_AAC, CODEC_TYPE_MP3, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS};
+    // MP3 gapless trimming happens in symphonia's reader/decoder, so the
+    // track's timeline is the decoded frame's own. Rekordbox's frame-map
+    // timeline (raw delay + tag frame) is a separate offset for rekordbox
+    // ANLZ/XML times: see `rbl_core::mpeg::rekordbox_lead_frames`.
     if codec == CODEC_TYPE_MP3 {
-        let lead = std::fs::File::open(path).map_or(0, |mut file| rbl_core::mpeg::rekordbox_lead_frames(&mut file));
-        return Timeline { silence: lead.max(0).unsigned_abs(), skip: lead.min(0).unsigned_abs(), ..Timeline::default() };
+        return Timeline::default();
     }
     if codec == CODEC_TYPE_AAC {
         let timing = std::fs::File::open(path).ok().and_then(|mut file| rbl_core::mp4::aac_timing(&mut file, sample_rate));
         if let Some(t) = timing {
             return Timeline { silence: t.silence, skip: t.skip, end: t.end, cut_at_end: t.cut_at_end };
+        }
+    }
+    if matches!(codec, CODEC_TYPE_OPUS | CODEC_TYPE_VORBIS) {
+        if let Some(t) = ogg::timing(path, codec, sample_rate) {
+            return t;
         }
     }
     Timeline::default()
@@ -181,7 +196,7 @@ impl MonoStream {
         }
 
         let probed = symphonia::default::get_probe()
-            .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+            .format(&hint, stream, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
             .map_err(|e| AudioError::Unsupported(aifc.describe(e)))?;
         let format = probed.format;
 
@@ -191,8 +206,7 @@ impl MonoStream {
             .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
             .ok_or(AudioError::NoTrack)?;
         let track_id = track.id;
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
+        let decoder = codec::make_decoder(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| AudioError::Unsupported(e.to_string()))?;
         let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
         let source_channels = track
@@ -350,7 +364,7 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
-        .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+        .format(&hint, stream, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
         .map_err(|e| AudioError::Unsupported(e.to_string()))?;
     let mut format = probed.format;
     let track = format
@@ -359,8 +373,7 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
         .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
         .ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+    let mut decoder = codec::make_decoder(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Unsupported(e.to_string()))?;
 
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
@@ -701,12 +714,14 @@ mod tests {
         assert!(worst < 2.0 / 32_768.0, "{worst}");
     }
 
-    /// The file as symphonia decodes it, mono, with nothing moved.
-    fn symphonia_mono(path: &Path) -> Vec<f32> {
+    /// The file as symphonia decodes it, mono, with or without gapless
+    /// trimming. The raw form is what rekordbox's decoder starts from; the
+    /// gapless form is the file's true audio.
+    fn symphonia_mono_with(path: &Path, gapless: bool) -> Vec<f32> {
         let file = std::fs::File::open(path).unwrap();
         let stream = MediaSourceStream::new(Box::new(file), Default::default());
         let mut format = symphonia::default::get_probe()
-            .format(&Hint::new(), stream, &FormatOptions::default(), &MetadataOptions::default())
+            .format(&Hint::new(), stream, &FormatOptions { enable_gapless: gapless, ..Default::default() }, &MetadataOptions::default())
             .unwrap()
             .format;
         let track = format.default_track().unwrap().clone();
@@ -722,17 +737,19 @@ mod tests {
     }
 
     #[test]
-    fn an_mp3_is_decoded_on_rekordbox_s_timeline() {
+    fn an_mp3_is_decoded_on_its_true_audio_timeline() {
         let dir = tempfile::tempdir().unwrap();
         let mp3 = lame_mp3(dir.path());
-        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut std::fs::File::open(&mp3).unwrap()), 1152);
-        let raw = symphonia_mono(&mp3);
+        // rekordbox's timeline is raw delay (529 + 576) plus the matching Info
+        // frame slot (1,152).
+        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut std::fs::File::open(&mp3).unwrap()), 2257);
+        let raw = symphonia_mono_with(&mp3, false);
+        let true_audio = symphonia_mono_with(&mp3, true);
         let audio = decode_mono(&mp3, None).unwrap();
-        // rekordbox plays the Info frame as a frame of silence; then the same
-        // samples, a frame later.
-        assert_eq!(audio.samples.len(), raw.len() + 1152);
-        assert!(audio.samples[..1152].iter().all(|&s| s == 0.0));
-        assert_eq!(&audio.samples[1152..], &raw[..]);
+        assert_eq!(audio.samples, true_audio);
+        let tag = rbl_core::mpeg::lame_delay_padding(&mut std::fs::File::open(&mp3).unwrap()).unwrap();
+        assert_eq!(raw.len(), true_audio.len() + (tag.front_trim() + tag.back_trim()) as usize, "declared start and end trim");
+        assert!(audio.samples.len() < raw.len());
     }
 
     #[test]
@@ -750,22 +767,24 @@ mod tests {
     }
 
     #[test]
-    fn an_mp3_s_stereo_frames_open_with_the_silence_rekordbox_plays() {
+    fn an_mp3_s_stereo_frames_open_with_the_true_audio() {
         let dir = tempfile::tempdir().unwrap();
         let mp3 = lame_mp3(dir.path());
         let (mono, stereo) = frames_of(&mp3);
         assert_eq!(mono, decode_mono(&mp3, None).unwrap().samples);
-        assert!(stereo[..1152].iter().all(|&frame| frame == [0, 0]));
+        assert_eq!(mono, symphonia_mono_with(&mp3, true));
         assert_in_step(&mono, &stereo);
     }
 
     #[test]
-    fn an_mp3_s_stereo_frames_drop_what_rekordbox_does_not_play() {
+    fn a_restarted_frame_map_does_not_drop_or_delay_true_audio() {
         let dir = tempfile::tempdir().unwrap();
         let restarted = restarted_mp3(&lame_mp3(dir.path()));
-        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut std::fs::File::open(&restarted).unwrap()), -1152);
+        // Frame-map lead is -1,152 against raw; trimmed audio is 1,105 later,
+        // so against true audio rekordbox is -47.
+        assert_eq!(rbl_core::mpeg::rekordbox_lead_frames(&mut std::fs::File::open(&restarted).unwrap()), -47);
         let (mono, stereo) = frames_of(&restarted);
-        assert_eq!(mono.len(), symphonia_mono(&restarted).len() - 1152);
+        assert_eq!(mono, symphonia_mono_with(&restarted, true));
         assert_in_step(&mono, &stereo);
     }
 
@@ -776,24 +795,31 @@ mod tests {
         let (mono, stereo) = frames_of(&damaged_mp3(&mp3));
         assert_eq!(mono, decode_mono(&damaged_mp3(&mp3), None).unwrap().samples);
         assert_eq!(stereo.len(), frames_of(&mp3).1.len(), "the damaged packet keeps its place");
-        // The Info frame's silence and two good frames, then the damaged one.
-        assert!(stereo[3 * 1152..4 * 1152].iter().all(|&frame| frame == [0, 0]));
+        // The Info frame is dropped, then two good audio frames, then the
+        // damaged third audio frame; gapless trimming shortens the first audio
+        // frame from the front.
+        let trim = usize::try_from(
+            rbl_core::mpeg::lame_delay_padding(&mut std::fs::File::open(&mp3).unwrap())
+                .unwrap()
+                .front_trim(),
+        )
+        .unwrap();
+        let start = 2 * 1152 - trim;
+        assert!(stereo[start..start + 1152].iter().all(|&frame| frame == [0, 0]));
         assert_in_step(&mono, &stereo);
     }
 
     #[test]
-    fn a_range_of_an_mp3_is_cut_on_rekordbox_s_timeline() {
+    fn a_range_of_an_mp3_is_cut_on_the_true_audio_timeline() {
         let dir = tempfile::tempdir().unwrap();
         let mp3 = lame_mp3(dir.path());
-        let raw = symphonia_mono(&mp3);
+        let true_audio = symphonia_mono_with(&mp3, true);
         let out = dir.path().join("range.wav");
-        // From 10 ms, inside the frame rekordbox plays as silence, to 50 ms.
+        // From 10 ms to 50 ms of the decoded audio, with no leading silence.
         let frames = write_range_wav(&mp3, 0.01, 0.05, &out).unwrap();
         assert_eq!(frames, 2205 - 441);
         let cut = decode_mono(&out, None).unwrap().samples;
-        let quiet = 1152 - 441;
-        assert!(cut[..quiet].iter().all(|&s| s == 0.0));
-        let drift = cut[quiet..].iter().zip(&raw).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let drift = cut.iter().zip(&true_audio[441..2205]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(drift < 1e-3, "{drift}");
     }
 }

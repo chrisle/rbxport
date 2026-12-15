@@ -198,6 +198,7 @@ pub fn load(db: &Db) -> rusqlite::Result<(Library, LoadStats)> {
 /// Startup may supply an independent read-only connection so cue reads overlap
 /// playlist, history and search metadata reads. Ordinary edit reloads keep one
 /// connection, preserving visibility of the writer's transaction.
+#[allow(clippy::too_many_lines, reason = "one row pass over the library's columns, kept in column order")]
 pub fn load_with_cue_reader(
     db: &Db,
     cue_reader: Option<Db>,
@@ -345,19 +346,26 @@ pub fn load_with_cue_reader(
     }
     lib.count = lib.ids.len();
     stats.tracks = lib.count;
+    // Cue rows in `master.db` are on rekordbox's MP3 timeline (untrimmed
+    // delay + frame-map lead), while rbxport's index/UI/deck play true audio.
+    // `read_cues` converts each row as it reads it; paths are copied out so
+    // the parallel cue reader can hold them while the rest of the library
+    // loads.
+    let cue_paths: Vec<String> = (0..lib.len()).map(|row| lib.folder_path.get(row).to_owned()).collect();
     std::thread::scope(|scope| -> rusqlite::Result<()> {
         let cue_job = cue_reader.and_then(|reader| {
             let content_row = &content_row;
+            let cue_paths = &cue_paths;
             let count = lib.len();
             std::thread::Builder::new()
                 .name("startup-cues".into())
                 .spawn_scoped(scope, move || {
-                    read_cues(reader.connection(), count, content_row)
+                    read_cues(reader.connection(), count, content_row, cue_paths)
                 })
                 .ok()
         });
         if cue_job.is_none() {
-            lib.set_cues(read_cues(conn, lib.len(), &content_row)?);
+            lib.set_cues(read_cues(conn, lib.len(), &content_row, &cue_paths)?);
         }
         load_playlists(conn, &mut lib, &content_row, &mut stats)?;
         load_histories(conn, &mut lib, &content_row, &mut stats)?;
@@ -369,7 +377,7 @@ pub fn load_with_cue_reader(
         if let Some(job) = cue_job {
             lib.set_cues(
                 job.join()
-                    .unwrap_or_else(|_| read_cues(conn, lib.len(), &content_row))?,
+                    .unwrap_or_else(|_| read_cues(conn, lib.len(), &content_row, &cue_paths))?,
             );
         }
         Ok(())
@@ -427,10 +435,13 @@ fn read_cues(
     conn: &Connection,
     tracks: usize,
     content_row: &HashMap<u64, Row>,
+    track_paths: &[String],
 ) -> rusqlite::Result<Cues> {
     // Gathered per track first, because the table is not in track order and
     // the index wants each track's cues contiguous.
     let mut per_track: Vec<Vec<Cue>> = vec![Vec::new(); tracks];
+    // Compute a track's MP3/rekordbox offset only when it has a cue, once.
+    let mut offsets: Vec<Option<i64>> = vec![None; tracks];
 
     // Drive the join from live content, using the existing cue ContentID index.
     // A plain cue scan also decrypts cues for hundreds of thousands of deleted
@@ -451,8 +462,23 @@ fn read_cues(
         let Some(&row) = content_row.get(&key) else {
             continue;
         };
-        if let Some(list) = per_track.get_mut(row as usize) {
-            list.push(read_cue(r, 1)?);
+        let row = row as usize;
+        if row >= tracks {
+            continue;
+        }
+        let offset = if let Some(offset) = offsets.get(row).copied().flatten() {
+            offset
+        } else {
+            let offset = track_paths
+                .get(row)
+                .map_or(0, |path| rbl_core::mpeg::rekordbox_offset_ms(std::path::Path::new(path)));
+            if let Some(slot) = offsets.get_mut(row) {
+                *slot = Some(offset);
+            }
+            offset
+        };
+        if let Some(list) = per_track.get_mut(row) {
+            list.push(read_cue(r, 1, offset)?);
         }
     }
     Ok(Cues::from_per_track(per_track))
@@ -461,8 +487,10 @@ fn read_cues(
 /// The columns a cue is read from, after whatever names its track.
 const CUE_COLUMNS: &str = "ID, Kind, InMsec, OutMsec, ColorTableIndex, COALESCE(Color, -1)";
 
-/// One cue from a row whose [`CUE_COLUMNS`] start at `first`.
-fn read_cue(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Cue> {
+/// One cue from a row whose [`CUE_COLUMNS`] start at `first`. `offset_ms` is
+/// the track's rekordbox-to-true timing offset (0 for everything but MP3 with
+/// an untrimmed delay/frame map).
+fn read_cue(r: &rusqlite::Row<'_>, first: usize, offset_ms: i64) -> rusqlite::Result<Cue> {
     // An id that is not a number under 2^32 — none in the reference library
     // is — reads as 0, which the interface shows but will not edit.
     let id = text(r, first)?
@@ -473,6 +501,8 @@ fn read_cue(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Cue> {
     // -1 or NULL on a plain cue; `num` reads NULL as 0 and the max folds -1
     // into it.
     let out_ms = u32::try_from(num(r, first + 3)?.max(0)).unwrap_or(0);
+    let position_ms = rbl_core::mpeg::stored_ms_to_true(position_ms, offset_ms);
+    let out_ms = rbl_core::mpeg::stored_ms_to_true(out_ms, offset_ms);
     // NULL and 0 both mean "no colour chosen"; the writer stores 0 too.
     let colour = u8::try_from(num(r, first + 4)?).unwrap_or(0);
     // A memory cue's eight-colour `Color`; anything outside 0-7 is none.
@@ -501,11 +531,12 @@ pub fn reload_cues_of(db: &Db, library: &Library, track_id: &str) -> rusqlite::R
     let Some(row) = library.row_of(track_id) else {
         return Ok(());
     };
+    let offset = rbl_core::mpeg::rekordbox_offset_ms(std::path::Path::new(library.folder_path.get(row as usize)));
     let mut stmt = db.connection().prepare(&format!(
         "SELECT {CUE_COLUMNS} FROM djmdCue WHERE ContentID = ?1 AND rb_local_deleted = 0"
     ))?;
     let cues = stmt
-        .query_map([track_id], |r| read_cue(r, 0))?
+        .query_map([track_id], |r| read_cue(r, 0, offset))?
         .collect::<rusqlite::Result<Vec<Cue>>>()?;
     library.set_cues_of(row, cues);
     Ok(())
@@ -1063,6 +1094,66 @@ mod refresh_tests {
     /// coloured Blue, Green and Pink and one left uncoloured (issue #533):
     /// 6, 4, 0 and -1. NULL and 255 are none too, and a hot cue's `Color` is
     /// not a memory colour. Both the full load and a one-track reload read it.
+    /// An Info frame with a LAME extension (delay 576, padding 1440) whose
+    /// audio channel mode matches: at 44.1 kHz its rekordbox offset is 2,257
+    /// frames = 51 ms.
+    fn write_lame_mp3(path: &std::path::Path) {
+        fn frame(mode: u8) -> Vec<u8> {
+            let mut frame = vec![0u8; 1044];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0xE0, mode << 6]);
+            frame
+        }
+        let mode = 1;
+        let mut info = frame(mode);
+        let side = 4 + 32;
+        info[side..side + 4].copy_from_slice(b"Info");
+        info[side + 4..side + 8].copy_from_slice(&0x0Fu32.to_be_bytes());
+        let lame = side + 120;
+        info[lame..lame + 9].copy_from_slice(b"Lavc63.1.");
+        let trim = (576u32 << 12) | 0x05A0;
+        info[lame + 21..lame + 24].copy_from_slice(&trim.to_be_bytes()[1..]);
+        let mut bytes = info;
+        for _ in 0..2 {
+            let mut audio = frame(mode);
+            audio[4..8].copy_from_slice(&[1, 2, 3, 4]);
+            bytes.extend_from_slice(&audio);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn mp3_cues_are_read_and_reloaded_on_the_true_audio_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = dir.path().join("click.mp3");
+        write_lame_mp3(&mp3);
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = Db::open(location, rbl_db::OpenMode::ReadWrite).unwrap();
+        let id = rbl_db::fixture::track_id(1);
+        db.connection().execute(
+            "UPDATE djmdContent SET FolderPath=?1, FileNameL='click.mp3' WHERE ID=?2",
+            rusqlite::params![mp3.to_string_lossy(), &id],
+        ).unwrap();
+        db.connection().execute("DELETE FROM djmdCue WHERE ContentID=?1", [&id]).unwrap();
+        // Stored on rekordbox's timeline: the click at true 0 ms is stored at 51 ms.
+        db.connection().execute(
+            "INSERT INTO djmdCue (ID, ContentID, Kind, InMsec, OutMsec, rb_local_deleted, created_at, updated_at)
+             VALUES ('701', ?1, 1, 51, -1, 0, '2026-01-01', '2026-01-01')",
+            [&id],
+        ).unwrap();
+        let (library, _) = load(&db).unwrap();
+        let row = library.row_of(&id).unwrap();
+        let cue = library.cues_of(row).pop().unwrap();
+        assert_eq!(cue.position_ms, 0, "stored 51 ms is true 0 ms");
+        // XML export writes the stored rekordbox time, not the true one.
+        let xml = crate::xml_export::export_xml(&library);
+        assert!(xml.contains("Start=\"0.051\""), "{xml}");
+        // Move the stored row and reload: the one-track reload converts too.
+        db.connection().execute("UPDATE djmdCue SET InMsec=60 WHERE ID='701'", []).unwrap();
+        reload_cues_of(&db, &library, &id).unwrap();
+        let cue = library.cues_of(row).pop().unwrap();
+        assert_eq!(cue.position_ms, 9, "stored 60 ms is true 9 ms");
+    }
+
     #[test]
     fn a_memory_cue_reads_its_own_colour_and_a_hot_cue_does_not() {
         let dir = tempfile::tempdir().unwrap();

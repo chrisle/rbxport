@@ -6,32 +6,15 @@
  * take.
  */
 import type { RowDto, SelectionDetails, TrackDetails, TrackField } from "@/ipc/types";
+import { fileTypeLabel } from "@/lib/fileType";
 import { formatBitrate, formatBpm, formatBytes, formatDuration } from "@/lib/format";
+
+export { fileTypeLabel };
 
 /** A label and the text beside it. */
 export interface Fact {
   label: string;
   value: string;
-}
-
-/**
- * `FileType` → the label rekordbox prints, from `german.lang`.
- *
- * The codes were counted against the file extension across the reference
- * library's 38,681 tracks: 1 is every `.mp3`, 4 `.m4a`, 5 `.flac`, 11
- * `.wav`, 12 `.aiff`/`.aif`. The capture confirms 11 prints as "WAV File".
- * One `.m4a` carries 6 — ALAC or AAC, undetermined — and prints nothing
- * rather than a guess.
- */
-export function fileTypeLabel(code: number): string {
-  switch (code) {
-    case 1: return "MP3 File";
-    case 4: return "M4A File";
-    case 5: return "FLAC File";
-    case 11: return "WAV File";
-    case 12: return "AIFF File";
-    default: return "";
-  }
 }
 
 /** The file's four facts, printed. */
@@ -50,7 +33,7 @@ export interface FileFacts {
  */
 export function fileFacts(d: TrackDetails): FileFacts {
   return {
-    type: fileTypeLabel(d.fileType),
+    type: fileTypeLabel(d.fileType, d.path),
     size: d.fileSize > 0 ? formatBytes(d.fileSize) : "",
     sampleRate: d.sampleRate > 0 ? `${d.sampleRate} Hz` : "",
     bitrate: formatBitrate(d.bitrate),

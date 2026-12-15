@@ -621,7 +621,11 @@ fn add_first_beat_cue(
     }
     state
         .write_then(
-            |writer| writer.add_cue(track_id, rbl_index::Cue::MEMORY, first_beat_ms),
+            |writer| {
+                // Analysis is on true audio; the cue row stores rekordbox time.
+                let stored_ms = rbl_core::mpeg::true_ms_to_stored(first_beat_ms, writer.cue_offset_ms(track_id));
+                writer.add_cue(track_id, rbl_index::Cue::MEMORY, stored_ms)
+            },
             |db, _cue| rbl_index::reload_cues_of(db, library, track_id).map_err(rbl_db::DbError::from),
         )
         .map_err(|e| {
