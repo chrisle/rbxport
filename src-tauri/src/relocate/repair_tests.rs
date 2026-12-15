@@ -469,6 +469,16 @@ fn cancellation_before_file_checks_keeps_the_unsearched_count() {
     cancel_auto_relocate(&active.id);
     let (rows, total) = search_rows(&state, &library, None, Some(&snapshot), &mut walks).unwrap();
     assert!(rows.is_empty());
-    assert_eq!(batch_result(&mut walks, total).unsearched, 2);
+    let report = finish(
+        app.handle(),
+        &state,
+        &library,
+        Some(&snapshot),
+        Plan::default(),
+        batch_result(&mut walks, total),
+    )
+    .unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.unsearched, 2);
     assert_eq!(state.writer_opens(), 0);
 }

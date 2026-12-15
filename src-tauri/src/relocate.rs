@@ -954,7 +954,7 @@ fn finish<R: tauri::Runtime>(
     mut plan: Plan,
     mut report: RelocateReportDto,
 ) -> AppResult<RelocateReportDto> {
-    report.cancelled = plan.cancelled;
+    report.cancelled |= plan.cancelled;
     report.unresolved = plan.unresolved;
     let gate = state.edit_gate.lock();
     check_snapshot(state, library, snapshot)?;
@@ -1030,6 +1030,8 @@ fn stored_name(library: &Library, at: usize) -> String {
 fn batch_result(walks: &mut Walks, total: usize) -> RelocateReportDto {
     walks.saving();
     RelocateReportDto {
+        // Cancellation can leave the preflight with no rows to iterate.
+        cancelled: walks.cancelled(),
         unsearched: count(total.saturating_sub(walks.examined)),
         inaccessible: count(walks.errors),
         ..RelocateReportDto::default()
@@ -1067,11 +1069,10 @@ pub async fn auto_relocate<R: tauri::Runtime>(
         }
         let roots = search_roots(&search, music, video, desktop);
         let owned = std::cell::OnceCell::new();
-        let mut plan = plan(&wanted, &roots, &mut walks,
+        let plan = plan(&wanted, &roots, &mut walks,
             |track| by_file_id(&track.path, track.file_id, playable),
             |path| owned.get_or_init(|| collection(&library, &run)).contains(path),
         );
-        plan.cancelled |= walks.cancelled();
         let report = batch_result(&mut walks, total);
         drop(walks);
         finish(&app, &state, &library, snapshot.as_deref(), plan, report)
