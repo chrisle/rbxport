@@ -29,7 +29,7 @@ added to `AUDIO_EXTENSIONS` until a decoder and timeline exist for them.
 | Ogg Vorbis (`.ogg`) | In `AUDIO_EXTENSIONS` and Explorer, lofty reads tags, but `rbl-audio` and `rbl-deck` enabled Symphonia without `ogg`/`vorbis`; any decode or playback failed at probe. | [OBS] `crates/rbl-audio/Cargo.toml`, `crates/rbl-deck/Cargo.toml`; understated fixture README noted no Ogg reader. |
 | Ogg Opus (`.opus`, Ogg Opus in `.ogg`) | In `AUDIO_EXTENSIONS`; Symphonia 0.5.5's `symphonia-format-ogg` recognizes `OpusHead` and emits `CODEC_TYPE_OPUS` with `delay` = pre-skip, but Symphonia 0.5.5 registers no Opus decoder (`core (codec):unsupported codec`). | [OBS] probe of `symphonia-format-ogg 0.5.5` `mappings/opus.rs` and a generated `.opus` file; Symphonia's reader reported `codec=CodecType(4101) delay=Some(312) padding=Some(648) n_frames=Some(96960)` for a 2.0 s track. |
 | Ogg tag fields | `rbl_db::import::keyed`/`tag_label` only took Vorbis comments for `FileType::Flac`; `field_sources` had no `Vorbis`/`Opus` arm. | [OBS] `crates/rbl-db/src/import.rs` before this change; lofty 0.22.4 has `FileType::Vorbis` and `FileType::Opus`. |
-| Ogg `djmdContent.FileType` | No extension fallback. | [UNKNOWN] no reference rows or static parse evidence establish rekordbox codes for Ogg/Opus. Left unset rather than invented. |
+| Ogg `djmdContent.FileType` | No extension fallback; browser and info display kept empty. | [UNKNOWN] no reference rows or static parse evidence establish rekordbox codes for Ogg/Opus. Left unset in the database rather than invented; the UI now falls back to the filename extension (`OPUS`, `OGG`, `OPUS File`, `OGG File`). |
 | Ogg key-tag writing | `rbl_db::key_tag` handles MP3/AIFF/FLAC only. | [UNKNOWN]/deferred: rekordbox's write path for Ogg/Opus was not audited; `format_of` returns unsupported. |
 | Raw ADTS `.aac` | Already decoded by Symphonia; no container priming declaration. | [OBS] `clicks-22k.aac` still starts 1,024 samples late on its timeline (`raw_adts_aac_is_still_decoded_as_before`). |
 | WMA/ASF, APE, WavPack, Musepack, DSD (DSF/DFF) | Not in `AUDIO_EXTENSIONS`; no decoder in the enabled Symphonia features (WMA/APE/WavPack/Musepack/DSD are not supported by Symphonia 0.5.5 at all). | [OBS] Symphonia 0.5.5 feature list; lofty 0.22.4 can read tags for APE/MPC/WavPack but not WMA, which is tag-only, not decode support. |
@@ -183,9 +183,9 @@ document `[UNKNOWN]` until reference rows establish the code.
   overlap when it builds its own grid; no rekordbox analysis of Ogg files was
   compared.
 - [UNKNOWN] Rekordbox `djmdContent.FileType` codes for Ogg Vorbis/Opus (left
-  unset) and whether rekordbox's "Write the value to the ID3 tag"/key-write
-  path writes `INITIALKEY` into Ogg/Opus files (key-tag writing stays
-  unsupported there).
+  unset in the database; the UI displays `OPUS`/`OGG` from the extension) and
+  whether rekordbox's "Write the value to the ID3 tag"/key-write path writes
+  `INITIALKEY` into Ogg/Opus files (key-tag writing stays unsupported there).
 - [UNKNOWN] Rekordbox's exact Ogg/Opus tag extraction for fields beyond those
   covered by the import test (Vorbis comments are read via lofty; Ogg/Opus
   static `ParseTag` branches were not audited).
