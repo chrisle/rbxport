@@ -55,6 +55,44 @@ renaming it `free`, so no offset changes.
   decoded rate may differ, and multi-edit files: the latter are left as
   decoded, deliberately.
 
+## Ogg Vorbis and Ogg Opus tests (generated at runtime)
+
+No Ogg Vorbis or Ogg Opus audio is committed. The test suites generate these
+files into temporary directories at runtime through
+`crates/rbl-audio/tests/support/ogg_fixtures.rs`, which writes a temporary WAV
+and invokes `ffmpeg` with `libvorbis` or `libopus` (checked with ffmpeg 9.0.2).
+Running the Ogg tests therefore needs `ffmpeg` with those encoders on PATH.
+
+Runtime files:
+
+| File | How made | What it tests |
+| --- | --- | --- |
+| `clicks-48k.ogg` | 48 kHz stereo 2.0 s click track, `libvorbis` 96 kbps | Vorbis decode and final-granule end trim |
+| `clicks-48k.opus` | 48 kHz stereo 2.0 s click track, `libopus` 96 kbps | Opus pre-skip and final-granule end trim |
+| `tagged-48k.ogg` | 48 kHz stereo 0.25 s tone with Vorbis comments | tag/import field extraction |
+| `tagged-48k.opus` | 48 kHz stereo 0.25 s tone with Vorbis comments | tag/import field extraction, and Opus in a `.ogg` extension |
+
+The click track has a 20 ms 1 kHz burst every 0.5 s (0.5, 1.0, 1.5 s), 2.0 s
+(96,000 frames at 48 kHz) long. The helper patches ffmpeg's Ogg `DESCRIPTION`
+comment key to `COMMENT` in place (same byte length) and recomputes that
+page's CRC, so the tagged files do not depend on ffmpeg's metadata key mapping.
+
+### Evidence
+
+- [OBS] ffmpeg 9.0.2 `libopus` writes `OpusHead` `pre_skip = 312` and a final
+  granule of `96312` for the 2.0 s 48 kHz click track (`duration_ts = 96312`);
+  the packets decode to `96960` frames, so the declared valid audio is
+  `96312 - 312 = 96000` frames.
+- [OBS] ffmpeg's Vorbis click track has a final granule of `96000` while its
+  packets decode past it (overlap-add); the declared length is `96000`.
+- [OBS] `rbl_audio::decode_mono`, `MonoStream`, `write_range_wav`,
+  compatibility conversion and `rbl_deck::decode::Streamer` all produce the
+  2.0 s timeline and burst positions on both runtime fixtures; Ogg seek tests
+  compare Vorbis seeks sample-for-sample with sequential PCM and Opus
+  bursts/positions after reset.
+- [ASSUME] container granule/pre-skip declaration is the right analysis
+  timeline; [UNKNOWN] whether rekordbox trims the same values.
+
 ## Understated-length fixtures (#1228)
 
 6 s of a 22,050 Hz mono tone sweep, in containers that declare about 1 s.
@@ -76,6 +114,8 @@ python3 -I make_understated_length_fixtures.py crates/rbl-audio/tests/fixtures
   trims decoded audio at the Xing count, so the MP3 converts to about 1 s. That
   is the reader's behaviour, not something the converter enforces; the FAT check
   does not rely on it.
-- [OBS] This build's symphonia has no Ogg/Vorbis reader (features `mp3`, `aac`,
-  `alac`, `isomp4`, `flac`, `wav`, `aiff`, `pcm`, `adpcm`), so the OGG is not
-  decodable here. ffmpeg decodes it and reads 1 s from the container.
+- [OBS] This branch enables symphonia `ogg`/`vorbis` and adds a pure-Rust
+  Opus decoder, so the understated OGG is now decodable. Its last page declares
+  1 s while its packets cover about 6 s; our analysis timeline trims to the
+  declared 1 s, and compatibility conversion with gapless on converts the
+  declared 1 s (44,100 frames at CD rate).

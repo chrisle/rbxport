@@ -2,7 +2,7 @@
 
 [Crate index](../README.md) · [Architecture](../../docs/development/architecture.md)
 
-Decodes audio into mono floating-point samples for analysis and provides export-format compatibility handling. Playback streaming belongs to `rbl-deck`.
+Decodes audio into mono floating-point samples for analysis and provides export-format compatibility handling. Playback streaming belongs to `rbl-deck`. Supported codecs include MP3, AAC/ALAC in M4A, raw ADTS AAC, FLAC, WAV, AIFF/AIFC PCM, and now Ogg Vorbis and Ogg Opus; deferred formats and evidence are in [the audio formats plan](../../docs/plans/audio-formats.md).
 
 ## Start here
 

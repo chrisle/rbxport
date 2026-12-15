@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 
 use rbl_deck::decode::Streamer;
 
+#[path = "../../rbl-audio/tests/support/ogg_fixtures.rs"]
+mod ogg_fixtures;
+use ogg_fixtures::Codec;
+
 const BEAT_SECS: f64 = 0.5;
 
 fn burst_samples(rate: u32) -> Vec<f32> {
@@ -290,5 +294,20 @@ fn aac_and_alac_follow_their_own_declared_timing() {
         let p = audio_fixture(name);
         let off = report(name, 22_050, &deck_left(&p, 22_050), &analysis_mono(&p));
         assert_offsets(name, &off, expected, tol);
+    }
+}
+
+#[test]
+fn ogg_vorbis_and_opus_land_on_the_beat() {
+    // Generated 48 kHz stereo click tracks; Vorbis trims its final granule
+    // and Opus its pre-skip and final granule, so beats land where they do in
+    // the WAV source (threshold crossing ~2 frames into the burst).
+    let dir = tempfile::tempdir().unwrap();
+    for (name, path) in [
+        ("ogg-vorbis", ogg_fixtures::clicks(dir.path(), Codec::Vorbis)),
+        ("ogg-opus", ogg_fixtures::clicks(dir.path(), Codec::Opus)),
+    ] {
+        let off = report(name, 48_000, &deck_left(&path, 48_000), &analysis_mono(&path));
+        assert_offsets(name, &off, 2, 8);
     }
 }
