@@ -65,17 +65,24 @@ So `rekordbox_lead_frames(click320.mp3)` is `1,105 + 1,152 = 2,257` frames
 (51.18 ms), while for the channel-mode-mismatched fixture it is `1,105`. The
 decided contract at the boundaries is:
 
-- **rbxport storage/analysis/playback:** true-audio time (`click320.mp3` click
-  at frame 2).
-- **Rekordbox-authored ANLZ/XML into rbxport:** subtract the file's
-  `rekordbox_lead_frames` to store true-audio time (`2,259` → `2` for the
-  click).
-- **rbxport ANLZ/XML out to rekordbox:** add `rekordbox_lead_frames` so
-  rekordbox plays the cue on the same sound (`2` → `2,259`). Mixxx reading
-  that stick applies its own FFmpeg/case-D rekordbox offset (`26 ms`, one
-  1,152-frame Info frame) and places the cue at `1,107`, the click on Mixxx's
-  raw-decode timeline. Thus the stored true-audio time lands on the click in
-  rbxport, rekordbox and Mixxx.
+- **rbxport in-memory index, analysis and playback:** true-audio time
+  (`click320.mp3` click at frame 2).
+- **`master.db` `djmdCue` rows:** rekordbox timeline, so rekordbox and a
+  stick read the same stored value. `rbl-index` subtracts the track's
+  `rekordbox_offset_ms` when reading/reloading cues (`51` → `0` ms for the
+  click); rbxport cue edits and the analysis first-beat cue add it when
+  writing (`0` → `51` ms). The index snapshot format is bumped so a cached
+  copy cannot keep the old raw values.
+- **Rekordbox-authored ANLZ/XML into rbxport:** their times are already on
+  rekordbox's timeline and stay on that timeline in `djmdCue`; the index
+  subtracts the offset when showing/playing them (`2,259` → `2` frames).
+- **XML out to rekordbox:** `rbl-index::xml_export` adds
+  `rekordbox_offset_ms` (`0` → `51` ms). USB ANLZ exports read the stored
+  `djmdCue` values directly, already on rekordbox's timeline (`2` → `2,259`
+  frames). Mixxx reading that stick applies its own FFmpeg/case-D rekordbox
+  offset (`26 ms`, one 1,152-frame Info frame) and places the cue at `1,107`,
+  the click on Mixxx's raw-decode timeline. Thus the stored time lands on the
+  click in rbxport, rekordbox and Mixxx.
 
 [OBS] Measured with `click320.mp3`: Audacity/ffmpeg gapless = 0 ms, Mixxx
 2.5.6 FFmpeg = 25.1 ms (1,107 frames; `N60dB` span 1,099..332,311), rbxport

@@ -70,6 +70,7 @@ struct Header {
     /// The two layer bits: 1 is Layer III.
     layer: u8,
     sample_rate_index: u8,
+    sample_rate: u32,
     /// 0 stereo, 1 joint stereo, 2 dual channel, 3 mono.
     channel_mode: u8,
     length: usize,
@@ -106,7 +107,7 @@ impl Header {
         let samples = if version == 3 { 1152 } else { 576 };
         let padding = usize::from((c >> 1) & 1);
         let length = usize::try_from(u64::from(samples / 8) * u64::from(bitrate) * 1000 / u64::from(sample_rate)).ok()? + padding;
-        Some(Self { version, layer, sample_rate_index, channel_mode: d >> 6, length, samples })
+        Some(Self { version, layer, sample_rate_index, sample_rate, channel_mode: d >> 6, length, samples })
     }
 
     /// What rekordbox compares between neighbouring frames.
@@ -180,9 +181,61 @@ pub fn rekordbox_lead_frames<R: Read + Seek>(reader: &mut R) -> i64 {
 
 fn lead_frames<R: Read + Seek>(reader: &mut R) -> std::io::Result<i64> {
     let bytes = bytes_after_id3(reader)?;
-    let frame_lead = lead_in(&bytes);
-    let trim = lame_delay_padding_in(&bytes).map_or(0, |tag| i64::try_from(tag.front_trim()).unwrap_or(i64::MAX));
-    Ok(frame_lead.saturating_add(trim))
+    Ok(lead_in_bytes(&bytes).0)
+}
+
+fn lead_in_bytes(bytes: &[u8]) -> (i64, Option<u32>) {
+    let frame_lead = lead_in(bytes);
+    let trim = lame_delay_padding_in(bytes).map_or(0, |tag| i64::try_from(tag.front_trim()).unwrap_or(i64::MAX));
+    let sample_rate = first_frames(bytes).first().map(|(_, header)| header.sample_rate);
+    (frame_lead.saturating_add(trim), sample_rate)
+}
+
+/// The offset in milliseconds between rekordbox's timeline and true (gapless)
+/// audio for an MP3 file: positive when rekordbox's time is later, zero for
+/// other formats, missing files or unreadable headers.
+///
+/// Stored rekordbox times (`djmdCue`, ANLZ, XML) convert to rbxport's timeline
+/// by subtracting this; rbxport times convert back by adding it.
+#[must_use]
+pub fn rekordbox_offset_ms(path: &std::path::Path) -> i64 {
+    let is_mp3 = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mp3"));
+    if !is_mp3 {
+        return 0;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return 0 };
+    offset_ms_from_reader(&mut file).unwrap_or(0)
+}
+
+fn offset_ms_from_reader<R: Read + Seek>(reader: &mut R) -> std::io::Result<i64> {
+    let bytes = bytes_after_id3(reader)?;
+    let (frames, Some(rate)) = lead_in_bytes(&bytes) else { return Ok(0) };
+    if rate == 0 {
+        return Ok(0);
+    }
+    let rate = i64::from(rate);
+    // Nearest millisecond, symmetrically for a negative frame-map restart.
+    let millis = if frames >= 0 {
+        (frames.saturating_mul(1000) + rate / 2) / rate
+    } else {
+        (frames.saturating_mul(1000) - rate / 2) / rate
+    };
+    Ok(millis)
+}
+
+/// A stored rekordbox timeline millisecond value on rbxport's true timeline.
+#[must_use]
+pub fn stored_ms_to_true(ms: u32, offset_ms: i64) -> u32 {
+    u32::try_from((i64::from(ms) - offset_ms).max(0)).unwrap_or(u32::MAX)
+}
+
+/// A true-timeline millisecond value as stored on rekordbox's timeline.
+#[must_use]
+pub fn true_ms_to_stored(ms: u32, offset_ms: i64) -> u32 {
+    u32::try_from((i64::from(ms) + offset_ms).max(0)).unwrap_or(u32::MAX)
 }
 
 /// The first [`SCAN_BYTES`] after any leading `ID3v2` tags.
@@ -392,5 +445,25 @@ mod tests {
         // the untrimmed delay remains against true audio.
         let mismatch = stream(&[info_with_lame_delay(0, 576, 1_440), audio(JOINT), audio(JOINT), audio(JOINT)]);
         assert_eq!(rekordbox_lead_frames(&mut std::io::Cursor::new(&mismatch)), 1_105);
+    }
+
+    #[test]
+    fn the_offset_converts_stored_milliseconds_to_true_audio_and_back() {
+        let bytes = stream(&[
+            info_with_lame_delay(JOINT, 576, 1440),
+            audio(JOINT),
+            audio(JOINT),
+            audio(JOINT),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("click.mp3");
+        std::fs::write(&path, bytes).unwrap();
+        // 2,257 frames at 44.1 kHz = 51.179 ms -> 51 ms.
+        assert_eq!(rekordbox_offset_ms(&path), 51);
+        assert_eq!(stored_ms_to_true(51, 51), 0);
+        assert_eq!(true_ms_to_stored(0, 51), 51);
+        assert_eq!(stored_ms_to_true(20, 51), 0, "before true zero clamps");
+        assert_eq!(rekordbox_offset_ms(&dir.path().join("song.wav")), 0);
+        assert_eq!(rekordbox_offset_ms(&dir.path().join("missing.mp3")), 0);
     }
 }
