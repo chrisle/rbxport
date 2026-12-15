@@ -25,11 +25,14 @@ blue detail `PWV3`, from the same audio and with the same arithmetic.
 
 ## Input
 
-16-bit stereo frames on rekordbox's timeline: the MP3 lead
-`rbl_core::mpeg::rekordbox_lead_frames` measures, and a damaged packet as
-silence for as long as it lasts (`rbl_audio::MonoStream::next_frames`). A
-frame off that timeline by one MP3 frame takes the 150-a-second sections
-from nearly all exact to about one value in ten.
+16-bit stereo frames on the file's true-audio timeline: MP3 gapless trimming
+is applied by `rbl_audio::MonoStream::next_frames`, and a damaged packet is
+played as silence for as long as it lasts. Rekordbox's MP3 frame-map lead
+(`rbl_core::mpeg::rekordbox_lead_frames`, now the offset from true audio) is
+kept as data for rekordbox ANLZ/XML timing; see
+[audio timeline](../../../../docs/reference/audio-timeline.md). A frame off
+that timeline by one MP3 frame takes the 150-a-second sections from nearly all
+exact to about one value in ten.
 
 Each frame becomes one mono value: `L/32767` and `R/32767`; where
 `||L| − |R|| < 0.001` the louder of the two — the right on an exact tie —
