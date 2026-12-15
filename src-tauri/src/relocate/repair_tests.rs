@@ -468,7 +468,7 @@ fn cancellation_before_file_checks_keeps_the_unsearched_count() {
     let mut walks = Walks::reporting(app.handle().clone(), &active, 2);
     cancel_auto_relocate(&active.id);
     let (rows, total) = search_rows(&state, &library, None, Some(&snapshot), &mut walks).unwrap();
-    assert!(rows.is_empty());
+    assert_eq!(rows, [] as [u32; 0]);
     let report = finish(
         app.handle(),
         &state,
