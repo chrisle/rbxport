@@ -128,6 +128,14 @@ describe("the file type label", () => {
     expect(fileTypeLabel(6)).toBe("");
     expect(fileTypeLabel(0)).toBe("");
   });
+
+  it("names Ogg and Opus from the extension while the database code stays unset", () => {
+    expect(fileTypeLabel(0, "/Music/track.opus")).toBe("OPUS File");
+    expect(fileTypeLabel(0, "/Music/track.ogg")).toBe("OGG File");
+    const opus = { ...details, fileType: 0, path: "/Music/track.opus" };
+    const byLabel = Object.fromEntries(summaryFacts(row, opus).map((f) => [f.label, f.value]));
+    expect(byLabel["File Type"]).toBe("OPUS File");
+  });
 });
 
 describe("the Info tab's fields", () => {

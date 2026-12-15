@@ -25,6 +25,7 @@ import { useLoadedRows } from "@/store/useLoadedRows";
 import { useTrackView, type PendingEdits, type Seed } from "@/store/useTrackView";
 import { PAGE_SIZE } from "@/lib/rowCache";
 import { SEEDED_ROWS } from "@/lib/session";
+import { fileTypeName } from "@/lib/fileType";
 import { formatBitrate, formatBpm, formatBytes, formatDuration } from "@/lib/format";
 import {
   applyClick, clickSettles, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, pressModifier, pressSelects, selectAll,
@@ -137,10 +138,7 @@ export function cellText(row: RowDto, key: Column["key"], colorNames: readonly s
     case "fileName": return row.fileName ?? "";
     case "hotCue": return row.hotCues.map(([letter]) => letter).join(", ");
     case "size": return typeof value === "number" && value > 0 ? formatBytes(value) : "";
-    case "fileType": {
-      const types: Record<number, string> = { 1: "MP3", 4: "M4A", 5: "FLAC", 6: "M4A", 11: "WAV", 12: "AIFF" };
-      return typeof value === "number" ? types[value] ?? (value ? String(value) : "") : "";
-    }
+    case "fileType": return fileTypeName(value, row.fileName);
     case "color": return typeof value === "number" ? colorNameOf(colorNames, value) : "";
     case "publishTrackInfo": return value === true ? "On" : value === false ? "Off" : "";
     case "cloud": return value === true ? "Cloud" : "";

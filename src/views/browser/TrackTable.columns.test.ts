@@ -38,6 +38,14 @@ describe("browser detail columns", () => {
     expect(cellText({ ...row, dateLabels: {}, extra: {} }, "fileCreated")).toBe("");
   });
 
+  it("names Ogg and Opus from the file extension when FileType is unset", () => {
+    const opus = { fileName: "track.opus", extra: { fileType: 0 } } as unknown as RowDto;
+    expect(cellText(opus, "fileType")).toBe("OPUS");
+    expect(cellText({ ...opus, fileName: "track.ogg" }, "fileType")).toBe("OGG");
+    expect(cellText({ ...opus, extra: {} }, "fileType")).toBe("OPUS");
+    expect(cellText({ ...opus, fileName: "track.mp3", extra: { fileType: 1 } }, "fileType")).toBe("MP3");
+  });
+
   it("prints VBR for a bitrate the library holds at zero, and nothing for one it did not send", () => {
     const row = { extra: { bitrate: 0 } } as unknown as RowDto;
     expect(cellText(row, "bitrate")).toBe("VBR");
