@@ -96,7 +96,7 @@ import { MixerStrip } from "@/views/player/MixerStrip";
 import { DualZoom } from "@/views/player/DualDeck";
 import type { PreferencesTarget } from "@/views/settings/Preferences";
 import { PreferencesProvider, usePreferencesStore } from "@/store/usePreferences";
-import type { PreferencePane } from "@/lib/preferences";
+import { storedPreferences, type PreferencePane } from "@/lib/preferences";
 import { answer, deckNumber, setPlaying, whenLoaded, withSetting, type ScriptHandler } from "@/lib/scripting";
 import { continuesFrom, playedToEnd, skipRowIndex, type ListPosition } from "@/lib/continuousPlay";
 import { useAnalysis } from "@/store/useAnalysis";
@@ -2262,6 +2262,12 @@ function AppBody() {
     advancedPrefs.relocateUserFolders, advancedPrefs.relocateFolders, advancedPrefs.relocateMusic,
     advancedPrefs.relocateVideo, advancedPrefs.relocateDesktop,
   ]);
+  // A picker or a queued search can outlive the setting it started with.
+  // Check storage too, in case the other window's change event is pending.
+  const requireRepairWritable = useEventCallback(() => {
+    const locked = advancedPrefs.protectLibrary || storedPreferences()?.advanced.protectLibrary === true;
+    if (readOnly || locked) throw new Error(t(refusal(locked)));
+  });
   // [OBS rekordbox 7.2.19 static] rekordbox runs the search under a
   // "Searching..." progress window (`UpdateMissingFiles`, a
   // `ThreadWithProgressWindow` built @0x1012a760c, run from
@@ -2269,9 +2275,14 @@ function AppBody() {
   // command has saved all accepted matches, including on cancellation.
   const searchWindow = useRef<Search>(null);
   const searching = useCallback(
-    <T,>(work: () => Promise<T>): Promise<T> =>
-      jobs.perform({ label: t("Searching..."), holdsAnalysis: true }, () => searchWindow.current?.(work) ?? work()),
-    [jobs, t],
+    <T,>(work: () => Promise<T>): Promise<T> => {
+      const start = () => {
+        requireRepairWritable();
+        return work();
+      };
+      return jobs.perform({ label: t("Searching..."), holdsAnalysis: true }, () => searchWindow.current?.(start) ?? start());
+    },
+    [jobs, t, requireRepairWritable],
   );
   const repairingFromBrowser = useRef(false);
   const browserRelocation = useCallback(
@@ -2282,16 +2293,18 @@ function AppBody() {
       const tracks = [...ids];
       repairingFromBrowser.current = true;
       void writeNow(async (b) => {
+        requireRepairWritable();
         const snapshot = await b.beginBrowserRelocation(tracks, context);
         if (automatic) {
           const done = await searching(() => b.autoRelocate(relocateSearch, tracks, snapshot));
           return autoRelocated(done, b, t);
         }
-        await relocateTracks(missingAmong(tracks, page => b.relocationTargets(page, snapshot)), relocateSteps(b, t, searching, snapshot));
+        await relocateTracks(missingAmong(tracks, page => b.relocationTargets(page, snapshot)),
+          relocateSteps(b, t, searching, snapshot, requireRepairWritable));
         return "";
       }).finally(() => { repairingFromBrowser.current = false; });
     },
-    [writeNow, searching, relocateSearch, playlistTree.context, refuse, t],
+    [writeNow, searching, relocateSearch, playlistTree.context, refuse, t, requireRepairWritable],
   );
   const autoRelocate = useCallback((ids: readonly string[]) => browserRelocation(ids, true), [browserRelocation]);
   const relocate = useCallback((ids: readonly string[]) => browserRelocation(ids, false), [browserRelocation]);
@@ -4028,6 +4041,7 @@ function AppBody() {
       {missingFilesOpen ? (
         <Suspense fallback={null}><MissingFileManager
           readOnly={readOnly}
+          requireWritable={requireRepairWritable}
           search={relocateSearch}
           searching={searching}
           onWrote={(said) => { void afterWrite(said); }}

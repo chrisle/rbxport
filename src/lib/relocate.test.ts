@@ -1,8 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { MissingTrack, RelocateReport } from "@/ipc/types";
+import type { Backend, MissingTrack, RelocateReport } from "@/ipc/types";
 import {
-  autoRelocated, fileNameOf, folderOf, forgetRelocateFolder, listIds, missingAmong, movedRoots, relocateTracks, type RelocateSteps,
+  autoRelocated, fileNameOf, folderOf, forgetRelocateFolder, listIds, missingAmong, movedRoots, relocateSteps, relocateTracks, type RelocateSteps,
 } from "./relocate";
 
 const track = (id: string, path: string): MissingTrack => ({ id, title: `Title ${id}`, artist: "", album: "", path });
@@ -105,6 +105,23 @@ describe("Relocate over several tracks, as rekordbox's relocateSelectedFiles run
     const { said, steps } = scripted({ picks: [null] });
     expect(await relocateTracks(listed([track("1", "/old/1.mp3"), track("2", "/old/2.mp3")]), steps)).toBe(0);
     expect(said).toEqual(["choose 1 in -"]);
+  });
+
+  it("rechecks protection when a file picker returns, before committing the chosen path", async () => {
+    let locked = false;
+    const backend = {
+      chooseRelocateFile: () => { locked = true; return Promise.resolve("/new/1.mp3"); },
+      relocateTrack: vi.fn<Backend["relocateTrack"]>(),
+      relocateByLocation: vi.fn<Backend["relocateByLocation"]>(),
+      tell: vi.fn<Backend["tell"]>(),
+      confirm: vi.fn<Backend["confirm"]>(),
+    };
+    const steps = relocateSteps(backend, text => text, work => work(), "initial", () => {
+      if (locked) throw new Error("protected");
+    });
+    await expect(relocateTracks(listed([track("1", "/old/1.mp3")]), steps)).rejects.toThrow("protected");
+    expect(backend.relocateTrack).not.toHaveBeenCalled();
+    expect(backend.relocateByLocation).not.toHaveBeenCalled();
   });
 
   it("refuses a file the collection already holds and goes on", async () => {

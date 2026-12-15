@@ -109,12 +109,11 @@ export function draggedBox(start: Box, dx: number, dy: number, view: { width: nu
   return { left, top, width: start.width, height: start.height };
 }
 
-/** Runs the work straight away, for when no job queue is given. */
-const now = <T,>(work: () => Promise<T>): Promise<T> => work();
-
-export function MissingFileManager({ readOnly, search, searching = now, onWrote, onFailed, onClose, onReady }: {
+export function MissingFileManager({ readOnly, requireWritable, search, searching, onWrote, onFailed, onClose, onReady }: {
   /** rekordbox holds the library, or Library Protection is on: nothing is written. */
   readOnly: boolean;
+  /** Recheck the live settings after a picker or confirmation. */
+  requireWritable: () => void;
   /** The stored Auto Relocate Search Folders. */
   search: RelocateSearch;
   /**
@@ -122,7 +121,7 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
    * status bar shows it and analysis waits for it, as it does from the
    * track menu.
    */
-  searching?: <T>(work: () => Promise<T>) => Promise<T>;
+  searching: <T>(work: () => Promise<T>) => Promise<T>;
   /** A change was saved: the status line says so and the tree is re-read. */
   onWrote: (said: string) => void;
   onFailed: (said: string) => void;
@@ -233,7 +232,6 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
 
   const chosen = selectedCount(selection, total ?? 0);
   const blocked = readOnly || busy || chosen === 0 || !snapshot;
-  const canWrite = useEventCallback(() => !readOnly);
 
   // [OBS rekordbox 7.2.14, issue #541] Sorting preserves row positions
   // (including the selection and scroll), while the tracks at them change.
@@ -338,14 +336,13 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
         const targets = await selectedIds(selection, total, PAGE, pages,
           (offset, limit) => backend.missingTracks(offset, limit, false, undefined, snapshot),
           t("The library changed. Try this edit again."));
-        if (!canWrite()) return;
+        requireWritable();
         if (confirm && !(await backend.confirm(
           [t("Are you sure you want to remove the selected tracks?"), detectPlatform().mac
             ? t("Press Command + Delete to remove immediately")
             : t("Press Ctrl + Delete to remove immediately")].join("\n"),
           { yes: t("OK"), no: t("Cancel"), title: t("Remove") },
         ))) return;
-        if (!canWrite()) return;
         // [OBS MissingFileTable::relocateSelectedFiles @0x1012a6754]
         // No failed match, partial repair or chooser cancel should leave
         // Delete targeting the rest of the list.
@@ -379,12 +376,13 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
   const relocate = () => run(async (targets) => {
     const backend = await getBackend();
     const tracks = missingAmong(targets, page => backend.relocationTargets(page, snapshot));
-    const moved = await relocateTracks(tracks, relocateSteps(backend, t, searching, snapshot));
+    const moved = await relocateTracks(tracks, relocateSteps(backend, t, searching, snapshot, requireWritable));
     return moved > 0 ? "" : null;
   });
 
   const remove = (immediate = false) => run(async (targets) => {
     const backend = await getBackend();
+    requireWritable();
     const removed = await backend.removeMissingTracks(targets, snapshot);
     return removed === 1
       ? t("Removed {count} track.", { count: removed })

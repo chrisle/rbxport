@@ -22,6 +22,50 @@ async function manager(page: Page) {
   return dialog;
 }
 
+for (const action of ["browser picker", "Auto Relocate", "Relocate", "Delete"] as const) {
+  test(`Library Protection enabled while waiting stops the next write from ${action}`, async ({ page }) => {
+    await page.goto("/?missing=7&writable=1");
+    await page.waitForFunction(() => "__menu" in window);
+    await page.evaluate(async mode => {
+      const moduleUrl = "/src/ipc/client.ts";
+      const { getBackend } = await import(moduleUrl) as typeof import("../src/ipc/client");
+      const backend = await getBackend();
+      // Simulate the other window saving just before the picker, confirmation
+      // or queued progress subscription returns, ahead of the storage event.
+      const protect = () => {
+        const prefs = JSON.parse(localStorage.getItem("rbl.preferences") ?? "{}");
+        localStorage.setItem("rbl.preferences", JSON.stringify({ ...prefs, advanced: { ...prefs.advanced, protectLibrary: true } }));
+      };
+      if (mode === "browser picker") {
+        backend.chooseRelocateFile = () => { protect(); return Promise.resolve("/new/track.mp3"); };
+      } else if (mode === "Delete") {
+        backend.confirm = () => { protect(); return Promise.resolve(true); };
+      } else {
+        const subscribe = backend.onRelocateProgress.bind(backend);
+        backend.onRelocateProgress = listener => {
+          const stop = subscribe(listener);
+          return Object.assign(stop, { ready: Promise.resolve(stop.ready).then(protect) });
+        };
+      }
+    }, action);
+    if (action === "browser picker") {
+      await page.getByRole("treeitem", { name: /All Tracks/ }).click();
+      const marker = page.getByRole("img", { name: "File is Missing" }).first();
+      await marker.click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Relocate", exact: true }).click();
+      await expect(page.getByRole("contentinfo")).toContainText("Editing is locked by Library Protection");
+      await expect((await manager(page)).getByRole("button", { name: "OK" })).toBeEnabled();
+      return;
+    }
+    const dialog = await manager(page);
+    await dialog.getByRole("button", { name: action, exact: true }).click();
+    await expect(dialog).toContainText("Editing is locked by Library Protection");
+    await expect(dialog.getByRole("button", { name: "OK" })).toBeEnabled();
+    // The follow-up search starts only after the first manual link was saved.
+    await expect(dialog).toContainText(action === "Relocate" ? "285 Track" : "286 Track");
+  });
+}
+
 test("custom search roots reach the manager in priority order and survive reset", async ({ page, context }) => {
   await page.goto("/?missing=7&writable=1");
   const prefs = await context.newPage();

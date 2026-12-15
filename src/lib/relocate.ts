@@ -163,8 +163,9 @@ type Translate = (text: string, values?: Readonly<Record<string, string | number
 
 /** The steps over the app's own dialogs and backend. */
 export function relocateSteps(
-  backend: Backend, t: Translate,
-  searching: <T>(work: () => Promise<T>) => Promise<T> = work => work(), snapshot?: string,
+  backend: Pick<Backend, "chooseRelocateFile" | "relocateTrack" | "tell" | "confirm" | "relocateByLocation">,
+  t: Translate, searching: <T>(work: () => Promise<T>) => Promise<T>,
+  snapshot: string | undefined, requireWritable: () => void,
 ): RelocateSteps {
   let interrupted = false;
   let google = false;
@@ -176,10 +177,12 @@ export function relocateSteps(
   const manager = () => t("Missing File Manager");
   return {
     choose: (track, folder) => {
+      requireWritable();
       const name = fileNameOf(track.path);
       return backend.chooseRelocateFile(`${t("Choose a new fullpath for")} : ${name}`, name, folder);
     },
     relocate: async (track, path) => {
+      requireWritable();
       const report = await backend.relocateTrack(track.id, path, snapshot);
       collect(report);
       if (report.inCollectionTotal) return false;
