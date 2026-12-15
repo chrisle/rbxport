@@ -100,19 +100,24 @@ fn push_track<S: std::hash::BuildHasher>(out: &mut String, lib: &Library, row: R
         return;
     }
     out.push_str(">\n");
+    // The index is on true audio; rekordbox's XML is on its stored MP3
+    // timeline (untrimmed delay + frame-map lead).
+    let offset = rbl_core::mpeg::rekordbox_offset_ms(std::path::Path::new(lib.folder_path.get(i)));
     for cue in &cues {
-        push_cue(out, cue);
+        push_cue(out, cue, offset);
     }
     out.push_str("    </TRACK>\n");
 }
 
-fn push_cue(out: &mut String, cue: &Cue) {
+fn push_cue(out: &mut String, cue: &Cue, offset_ms: i64) {
     // `Num` -1 is a memory cue; a hot cue is its slot from 0. `Type` 0 is a
     // cue and 4 a loop, which also carries its `End`.
     let num = cue.hot_letter().map_or(-1, |letter| i32::from(letter as u8) - i32::from(b'A'));
-    let start = f64::from(cue.position_ms) / 1000.0;
-    if cue.out_ms > cue.position_ms {
-        let end = f64::from(cue.out_ms) / 1000.0;
+    let position_ms = rbl_core::mpeg::true_ms_to_stored(cue.position_ms, offset_ms);
+    let out_ms = rbl_core::mpeg::true_ms_to_stored(cue.out_ms, offset_ms);
+    let start = f64::from(position_ms) / 1000.0;
+    if out_ms > position_ms {
+        let end = f64::from(out_ms) / 1000.0;
         let _ = writeln!(out, "      <POSITION_MARK Name=\"\" Type=\"4\" Start=\"{start:.3}\" End=\"{end:.3}\" Num=\"{num}\"/>");
     } else {
         let _ = writeln!(out, "      <POSITION_MARK Name=\"\" Type=\"0\" Start=\"{start:.3}\" Num=\"{num}\"/>");
