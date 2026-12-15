@@ -647,11 +647,11 @@ pub async fn track_pcm_waveform(
     let to_ms = to_ms.max(from_ms);
     let state = Arc::clone(&state);
     blocking("track_pcm_waveform", move || {
-        let Some(path) = library.audio_path_of(&track_id).map(std::path::PathBuf::from) else {
+        let Some(path) = library.current_audio_path_of(&track_id) else {
             return Ok(Vec::new());
         };
         let path = crate::device_library::openable(&state, &track_id, path);
-        if !path.exists() || to_ms <= from_ms {
+        if !path.is_file() || to_ms <= from_ms {
             return Ok(Vec::new());
         }
         let mut stream = rbl_deck::decode::Streamer::open(&path, RATE)
@@ -2367,10 +2367,10 @@ fn source_track(
     let analysed = extra.analysis.as_ref();
     let analysis_path = analysed.map_or_else(|| library.analysis_path.get(i), |a| a.analysis_path.as_str());
     let artwork_path = analysed.map_or_else(|| library.artwork_path.get(i), |a| a.artwork_path.as_str());
-    let folder_path = library.folder_path.get(i);
+    let folder_path = library.effective_path(row);
     // A Spotify row can store a CDN URL in ImagePath. It is not a local
     // cover to probe under the share directory during export.
-    let remote_spotify_artwork = rbl_export::incremental::is_spotify_track_uri(folder_path)
+    let remote_spotify_artwork = rbl_export::incremental::is_spotify_track_uri(&folder_path)
         && tauri::Url::parse(artwork_path).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.domain().is_some_and(|domain| {
@@ -2391,7 +2391,7 @@ fn source_track(
         // The content id is how a second export to the same stick
         // recognises a track it has already written.
         id: library.ids.get(i).copied().unwrap_or(0),
-        source_path: source_audio(folder_path, &extra.alternate_paths),
+        source_path: source_audio(&folder_path, &extra.alternate_paths),
         artwork,
         my_tags: extra.my_tags.iter().filter_map(|t| t.parse().ok()).collect(),
         title: library.title.get(i).to_owned(),
@@ -3186,7 +3186,7 @@ pub async fn deck_load<R: tauri::Runtime>(
     // deck is not heard over a preview (#242).
     preview.stop();
     let library = state.library()?;
-    let Some(path) = library.audio_path_of(&track).map(std::path::PathBuf::from) else {
+    let Some(path) = library.current_audio_path_of(&track) else {
         return Err(AppError::new(ErrorKind::NotFound, "That track's file could not be found.")
             .with_detail(format!("track {track}")));
     };
@@ -3720,12 +3720,12 @@ pub async fn reveal_track<R: tauri::Runtime>(
     track: String,
 ) -> AppResult<()> {
     let library = state.library()?;
-    let Some(path) = library.audio_path_of(&track).map(std::path::PathBuf::from) else {
+    let Some(path) = library.current_audio_path_of(&track) else {
         return Err(AppError::new(ErrorKind::NotFound, "That track's file could not be found.")
             .with_detail(format!("track {track}")));
     };
     let path = crate::device_library::openable(&state, &track, path);
-    if !path.exists() {
+    if !path.is_file() {
         return Err(AppError::new(ErrorKind::NotFound, "That track's file could not be found.")
             .with_detail(path.display().to_string()));
     }
@@ -3850,7 +3850,7 @@ pub async fn preview_play<R: tauri::Runtime>(
     position_ms: f64,
 ) -> AppResult<()> {
     let library = state.library()?;
-    let Some(path) = library.audio_path_of(&track).map(std::path::PathBuf::from) else {
+    let Some(path) = library.current_audio_path_of(&track) else {
         return Err(AppError::new(ErrorKind::NotFound, "That track's file could not be found.")
             .with_detail(format!("track {track}")));
     };
@@ -4316,30 +4316,16 @@ pub(crate) const RELOCATE_LABEL: &str = "Relocate";
 ///
 /// [OBS rekordbox 7.2.19 static, `MissingFileTable::showFileChooser`
 /// @0x1012a8408] A file the collection already holds is refused with "This
-/// file is already in the collection." and nothing is written; the answer
-/// is then `false`.
+/// file is already in the collection." and nothing is written.
 #[tauri::command]
 pub async fn relocate_track<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     track: String,
     path: String,
-) -> AppResult<bool> {
-    let library = state.library()?;
-    // The index holds paths in rekordbox's stored form (`C:/…` on Windows).
-    let chosen = std::path::PathBuf::from(rbl_db::write::rekordbox_folder_path(&path));
-    let held = blocking("relocate_track_check", move || Ok(library.row_for_path(&chosen).is_some())).await?;
-    if held {
-        return Ok(false);
-    }
-    // One Relocate is one Undo step (#502): Undo points the track back at
-    // its old file, whether or not that file is there; no file is moved.
-    recorded_edit(app, state, "relocate_track", Touched::Tracks, RELOCATE_LABEL, move |w| {
-        w.relocate_manual_with_undo(&[(track, std::path::PathBuf::from(path))])
-            .map(|(_, relocation)| LibraryEdit::Relocate(relocation))
-    })
-    .await?;
-    Ok(true)
+    snapshot: Option<String>,
+) -> AppResult<crate::relocate::RelocateReportDto> {
+    crate::relocate::relocate_one(app, Arc::clone(&state), track, path, snapshot).await
 }
 
 #[tauri::command]
@@ -5210,7 +5196,7 @@ pub async fn export_loop_wav(
     let library = state.library()?;
     let state = Arc::clone(&state);
     blocking("export_loop_wav", move || {
-        let Some(source) = library.audio_path_of(&track).map(std::path::PathBuf::from) else {
+        let Some(source) = library.current_audio_path_of(&track) else {
             return Err(AppError::new(ErrorKind::NotFound, "That track has no file to read."));
         };
         let source = crate::device_library::openable(&state, &track, source);

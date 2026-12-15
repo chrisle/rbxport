@@ -189,6 +189,12 @@ pub struct Library {
     /// not change `master.db`, so the snapshot alone would keep opening the
     /// deleted one. Empty for a library without Cloud Library Sync.
     pub(crate) cloud_paths: Vec<(Row, rbl_db::StoredPath)>,
+    /// Sorted sparse row numbers. Foreign non-shared tracks and cloud
+    /// tracks with a recorded download have different missing-file rules.
+    pub(crate) other_device: Vec<Row>,
+    pub(crate) downloaded_here: Vec<Row>,
+    /// Resolved for this session, never persisted in the startup cache.
+    pub(crate) track_paths: rbl_db::TrackPaths,
 
     /// The eight track colours' names, `djmdColor.Commnt` by `ID - 1`. An
     /// empty one is the stock name (`rbl_db::COLOR_NAMES`). Not in the
@@ -259,6 +265,9 @@ impl Clone for Library {
             my_tag_bounds: self.my_tag_bounds.clone(),
             my_tag_keys: self.my_tag_keys.clone(),
             cloud_paths: self.cloud_paths.clone(),
+            other_device: self.other_device.clone(),
+            downloaded_here: self.downloaded_here.clone(),
+            track_paths: self.track_paths.clone(),
             color_names: self.color_names.clone(),
         }
     }
@@ -513,6 +522,46 @@ impl Library {
         self.forget_file_created();
     }
 
+    fn cloud_row(&self, row: Row) -> Option<&rbl_db::StoredPath> {
+        let at = self.cloud_paths.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+        self.cloud_paths.get(at).map(|(_, stored)| stored)
+    }
+
+    /// Check a newly read link against the indexed one before a destructive
+    /// edit. A shared link can change even when its original path stays put.
+    pub fn matches_location(&self, row: Row, stored: &rbl_db::StoredPath, resolved: &str) -> bool {
+        match self.cloud_row(row) {
+            Some(original) => original == stored && self.effective_path(row) == resolved,
+            None => stored.content_link & rbl_db::track_path::CLOUD_SHARED == 0
+                && (stored.device_id.is_empty() || self.track_paths.is_own_device(stored))
+                && self.folder_path.get(row as usize) == resolved,
+        }
+    }
+
+    /// Recheck cloud copies without opening the media. Local rows borrow
+    /// the indexed path, so scanning an ordinary collection allocates nothing.
+    pub fn effective_path(&self, row: Row) -> std::borrow::Cow<'_, str> {
+        match self.cloud_row(row) {
+            Some(stored) => std::borrow::Cow::Owned(self.track_paths.resolve(stored)),
+            None => std::borrow::Cow::Borrowed(self.folder_path.get(row as usize)),
+        }
+    }
+
+    /// [OBS 7.2.11 macOS arm64] `DatabaseMediator::getMissingTrack`
+    /// @0x101a04874 skips other-device rows and `enableCloudDownload()`
+    /// (the shared, downloadable, not-downloaded flag combination).
+    pub fn expects_local_file(&self, row: Row) -> bool {
+        let Some(stored) = self.cloud_row(row) else {
+            return self.other_device.binary_search(&row).is_err();
+        };
+        if self.track_paths.is_own_device(stored) || self.downloaded_here.binary_search(&row).is_ok() {
+            return true;
+        }
+        // [ASSUME] A provider-relative path with no provider root or
+        // recorded local download is not evidence of a lost local file.
+        !self.track_paths.is_on_demand() && self.track_paths.service_root(stored.service_id).is_some()
+    }
+
     /// Looks again for the file of every cloud-shared track, as rekordbox
     /// does each time it uses one (`DatabaseMediator::
     /// checkAndUpdateCloudFilePath`, see `rbl_db::track_path`), and points
@@ -520,6 +569,7 @@ impl Library {
     /// snapshot, whose paths were resolved against the files that existed
     /// when it was built. Returns how many rows changed.
     pub fn recheck_cloud_paths(&mut self, paths: &rbl_db::TrackPaths) -> usize {
+        self.track_paths = paths.clone();
         let changed: HashMap<usize, String> = self
             .cloud_paths
             .iter()
@@ -674,6 +724,15 @@ impl Library {
         let wanted: u64 = display_id.parse().ok()?;
         let row = *self.row_by_id().get(&wanted)?;
         Some(self.artwork_path.get(row as usize))
+    }
+
+    /// Resolve for actual playback. A provider or local copy may have
+    /// appeared or disappeared since this index was built.
+    pub fn current_audio_path_of(&self, display_id: &str) -> Option<std::path::PathBuf> {
+        if let Some(loose) = display_id.strip_prefix(folder::LOOSE_PREFIX) {
+            return Some(std::path::PathBuf::from(loose));
+        }
+        self.row_of(display_id).map(|row| std::path::PathBuf::from(self.effective_path(row).into_owned()))
     }
 
     /// The absolute path of a track's audio, by its display id.

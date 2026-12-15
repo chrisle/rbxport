@@ -275,6 +275,8 @@ pub struct MissingTrackDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissingTracksDto {
+    /// Identifies this scan and its library, including pages not yet displayed.
+    pub snapshot: String,
     /// Every missing track, not just the ones in this page.
     pub total: u32,
     pub tracks: Vec<MissingTrackDto>,

@@ -714,6 +714,7 @@ pub fn run() {
             path_mappings::write_mapped_paths,
             relocate::auto_relocate,
             relocate::cancel_auto_relocate,
+            relocate::begin_browser_relocation,
             relocate::relocation_targets,
             relocate::relocate_by_location,
             preferences::open_preferences,

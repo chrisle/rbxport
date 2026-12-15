@@ -178,8 +178,42 @@ fn mix(acc: u64, a: i64, b: i64) -> u64 {
         .wrapping_add(b.unsigned_abs())
 }
 
+fn push_file_path(lib: &mut Library, row_index: Row, r: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+    let track_paths = &lib.track_paths;
+    // A cloud-library track's path names rekordbox's Dropbox folder (or,
+    // on the machine that uploaded it, its local copy), and a drive
+    // library's paths name the drive as it was mounted when the library
+    // was made; all resolved here once, as rekordbox resolves them, so
+    // every reader sees the file rekordbox would open. A cloud-shared
+    // track's resolution also depends on which of its copies exist, so
+    // its path columns are kept for `Library::recheck_cloud_paths`.
+    let stored = stored_path(r)?;
+    lib.folder_path.push(&track_paths.resolve(&stored));
+    if stored.content_link & rbl_db::track_path::CLOUD_SHARED != 0 {
+        // [OBS 7.2.11 macOS arm64] set_cloud_track_cache @0x1008c8a64
+        // checks the local device against ExtInfo.ClsInfo.Download in
+        // on-demand mode. Keep the result even if the mode later changes.
+        if !track_paths.is_own_device(&stored)
+            && downloaded_here(&text_or_default(r, 36)?, track_paths.device_id())
+        {
+            lib.downloaded_here.push(row_index);
+        }
+        lib.cloud_paths.push((row_index, stored));
+    } else if !stored.device_id.is_empty() && !track_paths.is_own_device(&stored) {
+        lib.other_device.push(row_index);
+    }
+    Ok(())
+}
+
+fn downloaded_here(ext: &str, device: Option<&str>) -> bool {
+    let Some(device) = device else { return false };
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(ext) else { return false };
+    info.pointer("/ClsInfo/Download").and_then(serde_json::Value::as_array)
+        .is_some_and(|copies| copies.iter().any(|copy| copy["DeviceId"].as_str() == Some(device)))
+}
+
 /// The path columns of a `load` row: `FolderPath`, then the four selected
-/// last.
+/// just before `ExtInfo`.
 fn stored_path(r: &rusqlite::Row<'_>) -> rusqlite::Result<rbl_db::StoredPath> {
     Ok(rbl_db::StoredPath {
         folder_path: text_or_default(r, 11)?,
@@ -204,8 +238,7 @@ pub fn load_with_cue_reader(
 ) -> rusqlite::Result<(Library, LoadStats)> {
     let conn = db.connection();
     let t0 = Instant::now();
-    let mut lib = Library::default();
-    let track_paths = db.track_paths();
+    let mut lib = Library { track_paths: db.track_paths(), ..Library::default() };
     let mut stats = LoadStats::default();
 
     let artists = load_lookup(
@@ -246,7 +279,7 @@ pub fn load_with_cue_reader(
                 ImagePath, BitRate, SampleRate, FileSize, ReleaseYear,
                 TrackNo, DiscNo, FileType, BitDepth, Lyricist, DateCreated,
                 DeliveryControl, DeliveryComment,
-                OrgFolderPath, ContentLink, ServiceID, DeviceID
+                OrgFolderPath, ContentLink, ServiceID, DeviceID, ExtInfo
          FROM djmdContent
          WHERE rb_local_deleted = 0",
     )?;
@@ -297,18 +330,7 @@ pub fn load_with_cue_reader(
         lib.rating.push(clamp_u8(num(r, 9)?, 5));
         lib.color.push(clamp_u8(num(r, 10)?, u8::MAX));
 
-        // A cloud-library track's path names rekordbox's Dropbox folder (or,
-        // on the machine that uploaded it, its local copy), and a drive
-        // library's paths name the drive as it was mounted when the library
-        // was made; all resolved here once, as rekordbox resolves them, so
-        // every reader sees the file rekordbox would open. A cloud-shared
-        // track's resolution also depends on which of its copies exist, so
-        // its path columns are kept for `Library::recheck_cloud_paths`.
-        let stored = stored_path(r)?;
-        lib.folder_path.push(&track_paths.resolve(&stored));
-        if stored.content_link & rbl_db::track_path::CLOUD_SHARED != 0 {
-            lib.cloud_paths.push((row_index, stored));
-        }
+        push_file_path(&mut lib, row_index, r)?;
         lib.file_name.push(&text_or_default(r, 12)?);
         lib.analysis_path.push(&text_or_default(r, 13)?);
         lib.artwork_path.push(&text_or_default(r, 19)?);

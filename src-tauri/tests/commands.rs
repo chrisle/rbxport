@@ -3198,12 +3198,13 @@ fn relocate_refuses_a_file_the_collection_already_holds() {
     assert_eq!(report.imported, 1);
     let before = s.state().library().unwrap().audio_path_of(&track_id(1)).map(str::to_owned);
 
-    let taken = run(commands::relocate_track(s.handle(), s.state(), track_id(1), held)).unwrap();
-    assert!(!taken, "refused");
+    let taken = run(commands::relocate_track(s.handle(), s.state(), track_id(1), held, None)).unwrap();
+    assert_eq!(taken.relocated, 0);
+    assert_eq!(taken.in_collection_total, 1);
     assert_eq!(s.state().library().unwrap().audio_path_of(&track_id(1)).map(str::to_owned), before, "nothing written");
 
     let free = write_wav(&s._dir.path().join("free.wav"), 1).display().to_string();
-    assert!(run(commands::relocate_track(s.handle(), s.state(), track_id(1), free.clone())).unwrap());
+    assert!(run(commands::relocate_track(s.handle(), s.state(), track_id(1), free.clone(), None)).unwrap().relocated == 1);
     assert_eq!(s.state().library().unwrap().audio_path_of(&track_id(1)), Some(free.as_str()));
 }
 
@@ -3230,7 +3231,7 @@ fn a_relocate_is_one_undo_that_restores_the_old_link() {
     let chosen = write_wav(&s._dir.path().join("chosen 502.wav"), 1);
     let path = chosen.display().to_string();
 
-    assert!(run(commands::relocate_track(s.handle(), s.state(), track.clone(), path.clone())).unwrap());
+    assert!(run(commands::relocate_track(s.handle(), s.state(), track.clone(), path.clone(), None)).unwrap().relocated == 1);
     let after = file_link(&s, &track);
     assert_eq!(after.0.as_deref(), Some(path.as_str()));
     assert_eq!(after.1, before.1, "manual Relocate preserves FileNameL across the IPC command");
@@ -3259,7 +3260,7 @@ fn undo_of_a_relocate_refuses_a_track_pointed_elsewhere_since_and_keeps_the_rest
     let track = track_id(3);
     run(commands::rename_playlist(s.handle(), s.state(), playlist_id(0), "Renamed 502".into())).unwrap();
     let chosen = write_wav(&s._dir.path().join("chosen.wav"), 1).display().to_string();
-    assert!(run(commands::relocate_track(s.handle(), s.state(), track.clone(), chosen)).unwrap());
+    assert!(run(commands::relocate_track(s.handle(), s.state(), track.clone(), chosen, None)).unwrap().relocated == 1);
 
     let elsewhere = write_wav(&s._dir.path().join("elsewhere.wav"), 1);
     let mut other = external(&s);

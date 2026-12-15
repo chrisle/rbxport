@@ -43,8 +43,9 @@ pub struct AppState {
     /// rather than reopened per selection. A `Mutex`, not `RwLock`, because a
     /// `rusqlite::Connection` is `Send` and not `Sync`.
     reader: parking_lot::Mutex<Option<rbl_db::Library>>,
-    /// The Missing File Manager's last scan, paged out to it a screenful at a
-    /// time. See [`crate::relocate::MissingScan`].
+    /// Prevent a slow earlier scan from replacing a newer one.
+    pub(crate) missing_scan_serial: std::sync::atomic::AtomicU64,
+    /// The Missing File Manager's last scan. See [`crate::relocate::MissingScan`].
     pub(crate) missing_scan: parking_lot::Mutex<Option<crate::relocate::MissingScan>>,
     /// What a stick's own tracks have beside their audio: the analysis and
     /// artwork its library names, by the rows' `file:` ids. Filled as the
@@ -336,6 +337,7 @@ impl AppState {
             backup_dir,
             backup_destination: RwLock::new(backup_destination),
             reader: parking_lot::Mutex::new(None),
+            missing_scan_serial: std::sync::atomic::AtomicU64::new(0),
             missing_scan: parking_lot::Mutex::new(None),
             device_assets: RwLock::new(HashMap::new()),
             fresh_analysis: parking_lot::Mutex::new(HashMap::new()),
@@ -1355,7 +1357,7 @@ pub fn rows_to_dto(library: &Library, rows: &[rbl_index::Row], first_position: u
                 )
                 .unwrap_or(0),
                 file_name: library.file_name.get(index).to_owned(),
-                missing: crate::relocate::is_missing(library.folder_path.get(index)),
+                missing: crate::relocate::row_missing(library, row),
                 extra: None,
                 device_source: None,
             }
