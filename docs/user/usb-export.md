@@ -349,8 +349,13 @@ the saved receipts before restoring the previous export and continuing the sync.
 library. If the saved files cannot be verified, RBXport leaves the recovery
 data on the USB and reports the failure.
 
-Missing sources keep a usable existing USB version and report a warning. Tracks
-without a usable copy are skipped. If audio changed but its analysis did not,
+If Sync Manager reports missing audio, **Display All Missing Files** stops
+the sync and opens the [Missing File Manager](missing-files.md) for the
+whole collection. Select the tracks you want to repair, then start the sync
+again. **Keep available copies and sync** keeps usable audio already on
+the USB and skips tracks without a usable copy.
+
+If audio changed but its analysis did not,
 re-analyse it before expecting current waveforms/cues. **Verify all files
 (slower)** in Preferences › USB Export › Sync reads exported audio and analysis to detect changes that preserve
 size and timestamps. The optional scan shows **Verifying all existing files**.

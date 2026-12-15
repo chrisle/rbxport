@@ -49,7 +49,7 @@ the code or observed, `[ASSUME]` is inferred, `[UNKNOWN]` is open.
   Writers that call `AppState::write` or `write_then` directly (imports,
   analysis, grid saves, LINK, deck plays) record nothing. Relocate by
   location and Auto Relocate record their own entry under the edit gate
-  (`relocate::record_relocation`, #502).
+  (`relocate::finish`, #502).
   Since #506 `write_then` itself ends the Redo branch whenever the write
   changed a row (SQLite `total_changes` on the writer's connection), and
   tells the window through the listener `lib.rs` sets
@@ -103,13 +103,11 @@ the code or observed, `[ASSUME]` is inferred, `[UNKNOWN]` is open.
   the row is live again or the folder it was made in is gone. A rule or
   artwork entry compares the column by SQL `IS`, as a track field does
   [OBS code; creation tests below].
-  A relocation (#502) is checked through `Writer::relocation_conflict`,
-  and again in the transaction that writes: every track of the run must
-  still hold the link (`FolderPath`, `FileNameL`, `rb_file_id`, each by SQL
-  `IS`) the run left for Undo or found for Redo, and no other track in the
-  collection may point at the path it would restore ("Can't undo
-  Relocate: the track has been pointed at another file since. The newer
-  change was kept.") [OBS code; relocation tests below].
+  For relocation, `Writer::relocation_conflict` compares the stored link
+  and cloud fields with the values left by the previous operation. It
+  repeats that check in the write transaction. A different track owning
+  the destination prevents replay even when the two paths are aliases.
+  An analysis filename changed by another editor also prevents replay.
 - **Other histories.** Text fields keep WebKit's own history. Each track's
   beat grid has its own stack in `GridEditor` (`src-tauri/src/grid.rs`),
   which Edit › Undo reaches while a deck's grid editor is armed
@@ -257,14 +255,28 @@ previous links to audio files; it never moves or deletes a file.
   location of this track") and one **Auto Relocate** run are one entry
   each, labelled Relocate. The Relocate by location that follows a chosen
   file is a second entry, so Undo takes back the found tracks first.
-- The entry keeps each track's `FolderPath`, `FileNameL` and `rb_file_id`
-  exactly as stored before and after (`TrackRelocation` in
-  `crates/rbl-db/src/write.rs`). A run is written in one transaction, and
-  its Undo and Redo each in one transaction, last track first for Undo.
-- Undo puts back the old path even when nothing is there: the track is
-  missing again and can be relocated anew. The file number goes back to the
-  old one too, so a later Auto Relocate looks for the old file.
+- `TrackRelocation` in `crates/rbl-db/src/write/relocation.rs` keeps each
+  track's `FolderPath`, `rb_file_id`, `OrgFolderPath`, `ContentLink`,
+  `ServiceID`, `DeviceID` and `ExtInfo` before and after the edit. The
+  stored `FileNameL` stays unchanged, including after a rename. Undo can
+  restore a missing path. Each write advances the local update counter
+  and timestamp and derives sync status from the row's `usn`.
+- On a rename, Undo and Redo also restore the audio filename in existing
+  `PPTH` sections of the DAT, EXT and 2EX files. A folder-only move leaves
+  analysis files alone. Failed sibling writes or a failed database commit
+  trigger restoration of the tags already written. This covers reported
+  errors. A crash during publication can still leave the files and database
+  out of sync.
 - The track lists reload after Undo and Redo (`Touched::Tracks`).
+
+### Missing File Manager deletion (#1340)
+
+**Delete** records one **Remove from Collection** entry for the confirmed
+selection. RBXport rechecks the original rows inside the transaction and
+skips restored or changed files. Undo restores the same collection and
+playlist membership IDs and their original positions. Redo removes them
+again. If a track or playlist has changed incompatibly, replay stops.
+Media files stay on disk.
 
 ## rekordbox
 
@@ -316,8 +328,8 @@ holds their ids.
 | Reset DJ Play Count | `reset_play_count` | `DJPlayCount` | Undo | code [ASSUME: no command-level Undo test] | No |
 | Reload Tag | `reload_tags` | Title, Comment, Artist, Album, Genre, Label, Key, Year, Track No. from the file | Undo, one "Track Edit" per selection: every column the files changed, before and after, references as their interned ids. Undo restores the library's values, not the files' tags; Redo writes the file values recorded at the reload. Refused if any of those values changed since. A file that cannot be read stops the reload and puts the tracks already reloaded back | `reload_tag_over_a_selection_is_one_undo_and_one_redo`, `reload_tag_undo_and_redo_refuse_a_track_changed_since`, `reload_tag_that_fails_partway_changes_no_track_and_records_nothing` (`src-tauri/tests/commands.rs`); `reload_tag_records_each_column_it_changed_with_its_exact_ids` (`writes.rs`) | No while the entry lives (#503) |
 | Remove from Collection, Delete key, AppleScript `remove collection tracks` | `remove_from_collection`, `scripting::collection::remove` | soft-deletes tracks and their memberships | Permanent: clears history, "This can't be undone" | `removing_from_collection_is_permanent_and_clears_history` | Yes, by design |
-| Missing File Manager › Delete | `relocate::remove_missing_tracks` | same | Permanent | code | Yes, by design |
-| Relocate (one track) | `relocate_track` | `FolderPath`, `FileNameL`, `rb_file_id` | Undo, one "Relocate" entry: the old link (path, name, file number) comes back even when its file is missing; no file moves. Refused if the track was pointed elsewhere since, or another track took the file | `a_relocate_is_one_undo_that_restores_the_old_link`, `undo_of_a_relocate_refuses_a_track_pointed_elsewhere_since_and_keeps_the_rest` (`src-tauri/tests/commands.rs`); `a_relocation_run_undoes_and_redoes_every_link_at_once` and the other #502 tests in `crates/rbl-db/tests/writes.rs` | No while the entry lives (#502) |
+| Missing File Manager › Delete | `relocate::remove_missing_tracks` | Selected missing tracks and playlist memberships | Undo, one Remove from Collection entry per confirmed selection | `select_all_keeps_displayed_ids_across_pages_and_delete_is_one_undo`, `track_deletion_undoes_and_redoes_with_playlist_order` | No while the entry lives |
+| Relocate (one track) | `relocate_track` | Path, file ID, cloud fields and analysis filename as described above | One Relocate entry restores the old link even if its file is missing. No file moves. A conflicting edit or another track taking the file prevents replay. | `a_relocate_is_one_undo_that_restores_the_old_link`, `undo_of_a_relocate_refuses_a_track_pointed_elsewhere_since_and_keeps_the_rest` (`src-tauri/tests/commands.rs`); `a_relocation_run_undoes_and_redoes_every_link_at_once` and the other #502 tests in `crates/rbl-db/tests/writes.rs` | No while the entry lives (#502) |
 | Relocate by location, Auto Relocate | `relocate::relocate_by_location`, `auto_relocate` | same, many tracks, one transaction | Undo, one "Relocate" entry per run for every track it pointed somewhere; a run that found nothing records nothing | `a_relocate_by_location_is_one_undo_for_every_track_it_found`, `an_auto_relocate_run_is_one_undo` (`relocate.rs` unit) | No while the entry lives (#502) |
 | Analyze (BPM, key, waveform, grid) | `analysis::analyse_track` | `.DAT/.EXT/.2EX`, BPM, key, analysis path | Not recorded [ASSUME: matches rekordbox, which has no analysis Undo]; ends the redo branch | code | Re-analysis replaces the old grid |
 | Phrase edit | `analysis::edit_phrase` | `.EXT` phrase section | Not recorded | code. [UNKNOWN] whether rekordbox's phrase editing undoes; `editapp::ScoreEditManager::undo` exists but is not traced to it | Previous phrases lost |

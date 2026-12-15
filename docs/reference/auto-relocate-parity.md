@@ -1,85 +1,96 @@
-# Auto Relocate parity with the rekordbox audit (#454)
+# Missing file recovery in RBXport and rekordbox
 
-Audit: alphatheta-docs `platform/rekordbox-auto-relocate.md` @ `bd41ac35`
-(static analysis of rekordbox 7.2.19 macOS arm64, view-only 7.2.14 Windows).
-Auto Relocate stays hidden from the UI (#415, no-unhide decision stands); only
-backend and data behaviour is covered here. Physical device and firmware
-coverage is UNKNOWN: nothing below was observed on hardware.
+[User guide](../user/missing-files.md) · [Search folders](auto-relocate-search-folders.md) · [Undo](library-undo.md)
 
-| Audit item | State |
-|---|---|
-| `FileNameL` untouched by manual Relocate | Fixed (#765). |
-| ANLZ `PPTH` rewrite in `.DAT`/`.EXT`/`.2EX`, `FolderPath` form | Fixed (#1255). |
-| `rb_data_status = case when usn != 0 then 257 else 0 end` | Fixed (#1298). |
-| Windows file-ID lookup (`OpenFileById`) | Fixed (#433, `volfs::path_of`). |
-| Search Cancel keeps what was found | Fixed here: `Walks::with_cancel`, `plan` returns `cancelled`, command `cancel_auto_relocate`. No UI is wired. |
-| Search bound | Deliberate difference: rekordbox has none. rbx keeps `MAX_ENTRIES` so a search folder that is a disk root cannot run unbounded; Cancel now exists too. |
-| End-of-run report | Deliberate difference, hidden UI: the report DTO carries found/unresolved counts rekordbox does not show. Revisit with #415. |
-| `ContentLink` bit `0x80` | Deliberate difference: rbx preserves `ContentLink` unchanged on relocate and never writes the bit. See [Deliberate difference](#contentlink-0x80-deliberate-difference). [UNKNOWN] set/clear direction and Windows value. |
-| Cloud share state (`shareOnCloud` / `updateSharedOnCloudState`) | Not implemented, infeasible: rekordbox calls `updateSharedOnCloudState` when the new path leaves a cloud service's root, and otherwise stores a service-relative path. Both need the live Dropbox / Google Drive service state (service root, share status), which rbx does not hold. Cloud-shared rows keep their existing path policy. |
-| Track kinds (browse type 1 and 6) | Equivalent: rbx relocates only live `djmdContent` rows, which are collection and video tracks. |
-| Missing scan writes nothing | Already true: `relocate::scan` reads the in-memory index (`is_missing`) and has no writer. |
-| Preferences pane: Music/Movies/Desktop/User toggles | Backend matches. `advanced.relocateMusic/Video/Desktop/UserFolders` default `true/true/true/false` (audit `AutoRelocateSelect{Music,Movie,Desktop,User}Folder` = 1/1/1/0); pinned by `preferences.test.ts`. `search_roots` walks user folders (only when ticked and existing), then Music, Movies/Videos, Desktop, as rekordbox does. |
-| Preferences pane: folder list storage | Deliberate difference: rbx stores `advanced.relocateFolders` as a JSON array, not one `;`-joined `AutoRelocateSearchPaths` string, so a folder name containing `;` stays one folder (rekordbox splits it [hypothesis]). Folders listed twice are walked once (`search_roots`); rekordbox does not de-duplicate. Add-at-top and case-sensitive Del are pane behaviour, not implemented (no pane). |
-| Preferences pane: reset | No reset exists in rbx (no pane). The audit's `reset()` restores the four toggles and keeps the folder list; the stored state is independent per key, so that behaviour holds by construction (test in `preferences.test.ts`). |
-| Preferences pane: UI and labels | Not built; gated by #415 (Auto Relocate stays hidden). When built: label the second box "Movies" on macOS and "Video" on Windows (audit: constructor sets "Video", macOS `lookAndFeelChanged` replaces it; Windows 7.2.14 shows "Video"). Code names it `video`. Physical device and firmware coverage UNKNOWN. |
+The [rekordbox 7.3.0 manual, pp. 23–24](https://cdn.rekordbox.com/files/20261125175011/rekordbox7.3.0_manual_EN.pdf#page=23)
+describes setting search folders, displaying the missing files, repairing a
+selection and reviewing what remains. The [Track menu, p. 257](https://cdn.rekordbox.com/files/20261125175011/rekordbox7.3.0_manual_EN.pdf#page=257)
+also offers repair from the browser.
 
-## ContentLink 0x80 deliberate difference
+[OBS] The detailed reference is the 7.2.19 macOS static audit of
+`MissingFileTable::relocateSelectedFiles`, supplemented by the 7.2.14
+Windows UI observations and 7.2.11 macOS static checks. These establish
+different things. A menu observed on Windows does not establish what a
+Windows writer saves. The earlier #454 assessment predates the changes
+below. The former UI hold in #415 and #487 is historical.
 
-Decision: RBXport preserves `djmdContent.ContentLink` unchanged on every
-relocate (manual, by location and Auto Relocate). rekordbox rewrites bit `0x80`
-when it changes; rbx does not, and no code path sets or clears it.
+## Behavior and test coverage
 
-Why not guess:
+| Issue | RBXport behavior | Regression checks |
+| --- | --- | --- |
+| #1340 | A scan owns its ordered rows and library identity. Manager actions freeze selected IDs before confirmation. Browser repairs freeze missing members before the chooser or job queue. A restored file, superseded scan or changed link cannot be silently overwritten. Delete removes selected collection entries and playlist memberships in a single undoable edit. | `src-tauri/src/relocate/scan_tests.rs` covers disconnection between scan and action, restored files, replacement libraries, failed deletion and Undo/Redo. |
+| #1341 | Picker, same-location and Auto use path spelling and physical identity. Component boundaries, accents and punctuation matter. A match owned by another track stays with its owner. Auto reports up to 1,000 paths. | `repair_tests.rs` and `crates/rbl-db/tests/writes.rs` cover A-B versus AB, repeated Intro files, aliases, hard links, stale owners and Undo. |
+| #1342 | The manager starts with all rows selected. Ranges span unloaded pages. Sorting keeps selected positions. Completing a repair attempt clears the selection before showing the remaining rows. | `e2e/missing-files.spec.ts` selects 1–250 of 286 and checks all three actions in Chromium and WebKit. |
+| #1343 | The manager and browser use the current local copy of an eligible collection or video entry. A directory is missing audio. Streams, remote-only downloads and inconclusive permission errors are excluded. An offline drive can be repaired. Delete stops the whole selection if it detects a disconnected drive. | Scan tests include a cloud copy changing without a reload, startup cache, a folder with an audio extension, access denial and a protected library. |
+| #1344 | All modes share a transaction and preserve the stored filename, playlist identity and cue data. See the write rules below. | An APFS fixture renames a file, disables every folder, recovers by ID and finds the original name again on a second move. Writer tests cover drive mapping and all three analysis siblings. |
+| #1345 | Local service paths and originals are resolved together. The writer reads back the stored link and verifies the chosen file's identity. The user is told about unverifiable links. | Disposable Dropbox and Google Drive roots, absent providers, other-device originals, cloud fallback, reload and Undo/Redo. |
+| #1346 | Both batch searches show a cancellable window after five seconds. Cancellation keeps completed matches in one undoable edit. Skipped locations and unsearched tracks are reported separately. | Rust tests exercise the progress event and cancellation ID, deep search, resume, cycles and a 260-track move. `e2e/relocation-search.spec.ts` covers Cancel, Escape and a new run. |
+| #1347 | The short browser menu requires all selected rows to be missing. Track menu repair is available with any missing member of an eligible selection. The manager has its own menu, keyboard commands, empty result and protection checks. | Browser tests include uncached rows, mixed selections, hidden Attribute, restored files and the export handoff. |
+| #1348 | Preferences exposes the standard roots and an ordered list of custom folders. | A separate preferences window changes search priority, disables Music, reopens the settings, removes a root and resets the toggles. |
 
-- The direction (set vs clear when a path moves onto the mapped drive) and the
-  Windows value are not established by any available evidence (see below). The
-  bit is also contradictory with how rbx reads it today.
-- `0x80` is part of `SPECIAL_PATH_LINKS` (`crates/rbl-db/src/write.rs`), so rows
-  carrying it are excluded from the ordinary base-drive path namespace: they are
-  skipped by the ordinary-row filter in relocate's stored-path handling, by
-  import path matching and by the held-folder lookup. Writing the bit wrongly
-  would move an ordinary row out of that namespace (or return an exempt row into
-  it), so its `FolderPath` could be rewritten or matched under the wrong
-  contract, corrupting mapped-drive rows.
-- Preserving the stored value keeps each row in whichever namespace rekordbox
-  last placed it. The cost is that rbx may leave a bit stale after a relocate
-  across the mapped drive that rekordbox would have flipped.
+## Search order
 
-Unaffected: the `CLOUD_SHARED` bit (`0x400000`), other `ContentLink` bits, the
-`rb_data_status` transition, the #415 decision to keep Auto Relocate hidden
-(no UI change here).
+[OBS] Auto checks the stored file ID on the original volume first. The
+macOS implementation uses APFS/HFS+ and Windows uses `OpenFileById`.
+Results in the trash or recycle bin and unsupported ID-match extensions
+are rejected. The folder fallback looks for an exact, case-sensitive
+`FileNameL` in the last successful folder of this run, specified folders,
+Music, Movies or Videos, and Desktop, in that order. Search ends on the first
+match, including when that match is already in the collection. There is
+no audio fingerprint or artist comparison.
 
-Coverage: physical device, firmware and native Windows/macOS rekordbox
-observation are UNKNOWN. Nothing here claims physical compatibility.
+RBXport resumes each configured directory walk where it stopped, retaining
+only requested names. It includes hidden entries and follows directory links
+with cycle detection. The old shared two-million-entry cutoff is gone.
+[ASSUME] The native directory iterator follows links in the same way.
+Exact traversal order within a folder depends on the filesystem.
 
-## ContentLink 0x80 research
+[OBS] Manual **Relocate** uses a file chooser. The follow-up offer strips
+matching trailing folders from the old and new locations. The batch tries
+the stored filename directly under the new root and then a case-insensitive
+substitution in the old path. It never recursively searches the library.
+Each accepted picker change and the following batch have separate Undo
+entries. The batch found count excludes the initial pick.
 
-Audit statement (`platform/rekordbox-auto-relocate.md`, "Columns written"):
-`ContentLink` is "written only when its `0x80` bit (path is on the mapped
-database drive) changes". The parenthesis names the bit's meaning; it does not
-say whether rekordbox sets or clears it, which drive ("base" or "current") is
-meant, or what the Windows value is. rbx today treats a row with the bit as
-exempt from the base-drive namespace (`SPECIAL_PATH_LINKS`), which is hard to
-reconcile with "on the mapped drive". A wrong write would corrupt a row, so
-nothing is written.
+## Write rules and limits
 
-Attempts (2026-12-04):
+- [OBS] `FileNameL` stays unchanged, including for a rename. The common
+  writer updates the file number, stored folder, local USN, timestamp and
+  sync status. An existing nonzero USN produces status 257, otherwise 0.
+  A changed basename updates the PPTH filename in existing DAT, EXT and
+  2EX analysis files. Directory-only moves preserve analysis bytes. Undo
+  and Redo check current ownership and restore the matching analysis data.
+- [OBS] With distinct database drive prefixes, the 7.2.11 macOS
+  `modifyContentFilePath` branch translates a current-prefix match to the
+  base prefix and clears `ContentLink` bit `0x80`. A base-only match sets
+  the bit to bypass translation on read. Other paths clear it. Unrelated
+  bits are retained. [ASSUME] Windows uses the same direction.
+- [OBS] Cloud sharing uses a separate bit, `0x400000`. Configured local
+  roots, sync settings and device ownership govern local transitions.
+  A verified local original can be repaired while preserving an unavailable
+  service's remote link. Other devices' originals are preserved. Desktop
+  Google Drive files may trigger one reminder per run. The notice uses
+  local settings. RBXport does not establish a provider login, upload
+  content or issue remote share or unshare requests.
+- RBXport also gives a result summary, distinguishes incomplete searches,
+  checks physical aliases and refuses unsafe removal. The recovered Auto
+  UI reports duplicate destinations without a general count.
+- [UNKNOWN] Live authenticated cloud propagation, Windows NTFS behavior
+  on a real volume, and a direct comparison against the 7.3 executable
+  are unverified. Reported write failures roll back analysis edits.
+  SQL and separate analysis files cannot be committed atomically across
+  abrupt power loss. Tests use temporary libraries and browser mocks.
+  They do not exercise installed user libraries, player firmware or USB
+  hardware.
 
-| Avenue | Target | Finding |
-|---|---|---|
-| source_code | `crates/rbl-db/src/write.rs` `Writer::relocate`, `write_link`, `SPECIAL_PATH_LINKS`, `track_path::CLOUD_SHARED` | `0x80` is only read, as an exemption; no code sets it. `CLOUD_SHARED` is `0x400000`, a different bit. |
-| docs | alphatheta-docs `platform/rekordbox-auto-relocate.md` lines 596-640; grep `0x80`, `database drive`, `replaceDrivePath` over `platform/*.md` | One parenthetical gloss; no set/clear direction, no drive definition, no value. No other platform doc mentions the bit. |
-| issue_discussion | `gh issue view 454 --comments`, grep `0x80`, `contentlink`, `mapped drive` | No comment states a direction or value. |
-| tests_fixtures | `crates/rbl-db/tests/writes.rs` ~1351-1370, `rbl-db/src/fixture.rs`, `find /srv/team-projects -name master.db` | The existing test sets `0x80` when a drive mapping exists, but that is the test author's assumption, not an observation. No real library or fixture row carries an observed `0x80`. |
-| firmware_references | alphatheta-docs `devices/*/decompiled/music_library/CloudSqliteTrack*.c`, `platform/rekordbox-onelibrary-reference.md`, `collation-constants.json` | Device code only lists the `ContentLink` column name; no `0x80` semantics. |
-| emulator | ATEMU and the device mapping `rbl_core::device_content_link` | The device mapping keeps `0xc1600` and drops `0x80`, so no device path exercises it. ATEMU does not model desktop relocation. |
-| platform_evidence | 7.2.14 Windows view-only observation in the audit; `crates/rbl-db/examples/new_content.rs` survey of 645 rekordbox-made rows | Windows was view-only, no relocate was run. The survey records one constant `ContentLink` on 643 of 645 rows, without noting `0x80`. |
+## Reproduce locally
 
-No best-effort implementation is feasible without guessing. Physical device
-and firmware coverage is UNKNOWN.
+Run the focused checks from the repository root. The browser tests use the
+mock backend. The Rust tests create disposable libraries.
 
-Observation needed to resume: in rekordbox (macOS and Windows), with a
-database drive mapping set, relocate one track from off the mapped drive onto
-it and another from on to off, on disposable library copies, then diff
-`djmdContent.ContentLink` before and after.
+```sh
+RB_LITE_TEST=1 cargo test -p rbxport --lib relocate
+RB_LITE_TEST=1 cargo test -p rbxport --test commands relocate
+RB_LITE_TEST=1 cargo test -p rbl-db --test writes
+pnpm exec playwright test e2e/missing-files.spec.ts e2e/relocation-search.spec.ts e2e/missing-export-repair.spec.ts
+```

@@ -157,6 +157,11 @@ change the button's grid transformation or reuse TAP/Shift Beatgrid to center.
   `deleteKeyPressed` (`alphatheta-docs/platform/rekordbox-auto-relocate.md`).
   [UNKNOWN] whether the main list's handler skips the prompt on Command,
   and the Windows/Linux modifier ([ASSUME] Ctrl).
+- In the [Missing File Manager](../user/missing-files.md), Delete and
+  Backspace ask before removing selected tracks from the collection. The
+  primary modifier skips this prompt for the manager's undoable removal.
+  Command+A or Ctrl+A selects every row in the scan. Escape dismisses a
+  row menu and leaves the manager open. Use OK to close the manager.
 - Releasing Cue's key, or the window losing focus, lets go of a held CUE
   (`dropCue`), as releasing the CUE button does.
 - The menu accelerator rows (`menu.*` in `BINDINGS`) are the native menu's

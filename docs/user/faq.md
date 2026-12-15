@@ -42,6 +42,15 @@ Preferences → Advanced → Database → Database management, or in rekordbox u
 Preferences → Advanced. Either one sets the location the other reads. See
 [Library location](../reference/library-location.md).
 
+## How do I find missing tracks after moving my music?
+
+Reconnect the drive and open **File → Display All Missing Files**. If the
+folders moved together, select the affected tracks, click **Relocate**, and
+pick the first file. Choose **Yes** to look for the others in the new
+location. To search a whole drive by filename, add its music folder in
+**Preferences → Advanced → Database → Auto Relocate Search Folders**,
+then run **Auto Relocate**. See [Find missing tracks](missing-files.md).
+
 ## Do I need rekordbox to use RBXport on Linux?
 
 No. On first start with no library, RBXport offers to create an empty one, and
