@@ -89,6 +89,8 @@
 
 pub mod auto_gain;
 pub mod mapped_paths;
+mod relocation;
+pub use relocation::{rekordbox_folder_path, relocation_identity, relocation_path_key, TrackRelocation};
 
 use std::path::{Path, PathBuf};
 
@@ -933,133 +935,6 @@ impl TrackEdit {
     #[must_use]
     pub fn content(&self) -> &str {
         &self.content
-    }
-}
-
-/// The `djmdContent` columns a Relocate writes: where the track's file is,
-/// its name, and the file's number ([`crate::file_id`]).
-const LINK_COLUMNS: [&str; 3] = ["FolderPath", "FileNameL", "rb_file_id"];
-
-/// One track's link to its audio file before and after a relocation, the
-/// exact stored values of [`LINK_COLUMNS`].
-#[derive(Debug, Clone, PartialEq)]
-struct TrackLink {
-    content: String,
-    before: [Value; 3],
-    after: [Value; 3],
-    /// The analysis files whose `PPTH` the run renamed with the file (#454);
-    /// empty for a run that kept the file's name.
-    ppth: Vec<PpthEdit>,
-}
-
-/// One analysis file's `PPTH` before and after a manual Relocate that
-/// changed the audio file's name.
-#[derive(Debug, Clone, PartialEq)]
-struct PpthEdit {
-    file: PathBuf,
-    before: String,
-    after: String,
-}
-
-/// The last component of a stored path, in either separator.
-fn base_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// `ppth` with its file name replaced by `name`, keeping whatever precedes
-/// it (the share tree's `?/`, or nothing) as rekordbox left it.
-fn renamed_ppth(ppth: &str, name: &str) -> String {
-    match ppth.rfind(['/', '\\']) {
-        Some(at) => format!("{}{name}", &ppth[..=at]),
-        None => name.to_owned(),
-    }
-}
-
-/// The `.DAT`, `.EXT` and `.2EX` of a track's analysis that exist and carry
-/// a `PPTH`, each paired with the `PPTH` it gets for audio file `name`.
-/// `.3EX` has no `PPTH` and is never touched.
-fn ppth_plan(share_root: &Path, analysis: Option<&str>, name: &str) -> Vec<PpthEdit> {
-    let Some(analysis) = analysis.filter(|a| !a.is_empty()) else { return Vec::new() };
-    let Ok(dat) = rbl_anlz::resolve(share_root, analysis) else { return Vec::new() };
-    ["DAT", "EXT", "2EX"]
-        .iter()
-        .filter_map(|extension| {
-            let file = rbl_anlz::sibling(&dat, extension);
-            let before = rbl_anlz::Anlz::read(&file).ok()?.path()?;
-            let after = renamed_ppth(&before, name);
-            (before != after).then_some(PpthEdit { file, before, after })
-        })
-        .collect()
-}
-
-/// Writes `want` as the `PPTH` of `file`, every other section as it was.
-/// `false` when it already says so (or the file is gone), writing nothing.
-fn set_ppth(file: &Path, want: &str) -> Result<bool> {
-    let Ok(anlz) = rbl_anlz::Anlz::read(file) else { return Ok(false) };
-    if anlz.path().as_deref() == Some(want) {
-        return Ok(false);
-    }
-    rbl_core::durable::write(file, &anlz.with_path(want))?;
-    Ok(true)
-}
-
-/// Moves every file of `edits` to its `after` (or, for `undo`, its
-/// `before`) `PPTH`; if one fails, the ones already moved are put back.
-fn apply_ppth<'a>(edits: impl IntoIterator<Item = &'a PpthEdit>, undo: bool) -> Result<()> {
-    let mut done: Vec<(&PpthEdit, &str)> = Vec::new();
-    for edit in edits {
-        let (want, was) = if undo { (&edit.before, &edit.after) } else { (&edit.after, &edit.before) };
-        match set_ppth(&edit.file, want) {
-            Ok(true) => done.push((edit, was.as_str())),
-            Ok(false) => {}
-            Err(error) => {
-                for (edit, was) in done.into_iter().rev() {
-                    let _ = set_ppth(&edit.file, was);
-                }
-                return Err(error);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A Windows path as rekordbox stores `FolderPath` (7.2.14 Windows, #454):
-/// forward slashes and an uppercase drive letter, `C:/Users/…`. Anything
-/// that does not start with a drive letter is returned as it is.
-#[must_use]
-pub fn rekordbox_folder_path(path: &str) -> String {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') {
-        format!("{}{}", path[..1].to_ascii_uppercase(), path[1..].replace('\\', "/"))
-    } else {
-        path.to_owned()
-    }
-}
-
-/// Every link one Relocate, Relocate by location or Auto Relocate run
-/// changed, in the order written (#502). Undo puts them all back in one
-/// transaction; the audio files are not touched either way.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct TrackRelocation {
-    links: Vec<TrackLink>,
-}
-
-impl TrackRelocation {
-    /// The run wrote nothing, or wrote back the links the tracks had.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.links.iter().all(|link| link.before == link.after)
-    }
-
-    /// How many tracks the run pointed somewhere.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.links.len()
-    }
-
-    /// The tracks the run relocated, in the order written.
-    pub fn tracks(&self) -> impl Iterator<Item = &str> {
-        self.links.iter().map(|link| link.content.as_str())
     }
 }
 
@@ -6125,163 +6000,6 @@ impl Writer {
         self.library.real_folder_path(folder_path)
     }
 
-    /// Points a track at a different file.
-    ///
-    /// For a track whose audio has moved. Only the location changes — the
-    /// analysis, cues and playlist memberships all key off the track's id and
-    /// stay where they are. `rb_file_id` follows the file, as rekordbox's
-    /// `modifyContentFilePath` sets it ([`crate::file_id`]): left at the old
-    /// file's number, a later Auto Relocate could take another file that
-    /// happens to have it.
-    pub fn relocate(&mut self, content: &str, path: &Path) -> Result<Changed> {
-        self.relocate_manual_with_undo(&[(content.to_owned(), path.to_path_buf())]).map(|(changed, _)| changed)
-    }
-
-    /// Manual Relocate keeps the track's stored `FileNameL`, even if the
-    /// chosen file has another basename. Rekordbox's `modifyContentFilePath`
-    /// does not write that column (7.2.19 arm64, #454). Auto Relocate keeps
-    /// its existing writer path while its UI remains hidden under #415.
-    /// Ordinary local paths use the library's base-drive namespace, as import
-    /// does; cloud and base-prefix-exempt rows retain their existing policy.
-    pub fn relocate_manual_with_undo(&mut self, moves: &[(String, PathBuf)]) -> Result<(Changed, TrackRelocation)> {
-        self.relocate_with_name_policy(moves, true)
-    }
-
-    /// Points each track of `moves` at its file in one transaction for the
-    /// existing Auto Relocate path, and keeps each
-    /// track's link (`FolderPath`, `FileNameL`, `rb_file_id`) before and
-    /// after for Undo (#502). Every path is checked before anything is
-    /// written: one that is not a file refuses the whole run. A track named
-    /// twice is moved by its first entry; one not in the collection is
-    /// passed over.
-    pub fn relocate_with_undo(&mut self, moves: &[(String, PathBuf)]) -> Result<(Changed, TrackRelocation)> {
-        self.relocate_with_name_policy(moves, false)
-    }
-
-    fn relocate_with_name_policy(&mut self, moves: &[(String, PathBuf)], preserve_name: bool) -> Result<(Changed, TrackRelocation)> {
-        for (_, path) in moves {
-            if !path.is_file() {
-                return Err(DbError::WriteRefused(format!(
-                    "{} is not a file; a track must point at one",
-                    path.display()
-                )));
-            }
-        }
-        let mapping = preserve_name.then(|| self.library.drive_mapping()).flatten();
-        self.prepare()?;
-        let share_root = self.library.location().share_root.clone();
-        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let usn = next_usn(&tx)?;
-        let stamp = time::now();
-        let mut links = Vec::with_capacity(moves.len());
-        let mut seen = std::collections::HashSet::with_capacity(moves.len());
-        let mut rows = 0;
-        for (content, path) in moves {
-            if !seen.insert(content.as_str()) {
-                continue;
-            }
-            let Some(before) = link_of(&tx, content)? else { continue };
-            let mut ppth = Vec::new();
-            if preserve_name {
-                // Rekordbox renames the analysis files' `PPTH` with the file
-                // and leaves them untouched when the name stays [OBS 7.2.14
-                // Windows, #454].
-                let new_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if matches!(&before[0], Value::Text(old) if base_name(old) != new_name) {
-                    let analysis: Option<String> = tx
-                        .query_row("SELECT AnalysisDataPath FROM djmdContent WHERE ID = ?1", params![content], |r| r.get(0))
-                        .optional()?
-                        .flatten();
-                    ppth = ppth_plan(&share_root, analysis.as_deref(), &new_name);
-                }
-            }
-            let name = if preserve_name {
-                before[1].clone()
-            } else {
-                Value::Text(path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default())
-            };
-            let ordinary = preserve_name && tx.query_row(
-                "SELECT (COALESCE(ContentLink, 0) & ?2) = 0 AND COALESCE(ServiceID, 0) = 0 FROM djmdContent WHERE ID = ?1",
-                params![content, SPECIAL_PATH_LINKS], |row| row.get::<_, bool>(0),
-            )?;
-            let folder = if ordinary {
-                // rekordbox stores a manually relocated Windows path as
-                // `C:/Users/…` [OBS 7.2.14 Windows, #454].
-                rekordbox_folder_path(&stored_file_path(path, mapping.as_ref())?)
-            } else {
-                path.to_string_lossy().into_owned()
-            };
-            let after = [
-                Value::Text(folder),
-                name,
-                Value::Text(crate::file_id::column(path)),
-            ];
-            rows += write_link(&tx, content, &after, usn, &stamp)?;
-            links.push(TrackLink { content: content.clone(), before, after, ppth });
-        }
-        set_counter(&tx, usn)?;
-        let relocation = TrackRelocation { links };
-        apply_ppth(relocation.links.iter().flat_map(|link| &link.ppth), false)?;
-        if let Err(error) = tx.commit() {
-            let _ = apply_ppth(relocation.links.iter().flat_map(|link| &link.ppth), true);
-            return Err(error.into());
-        }
-        Ok((Changed { rows, usn }, relocation))
-    }
-
-    /// Puts back every link `edit` changed, in one transaction, last first.
-    /// The old file need not be there: Undo restores where the library
-    /// pointed, so a track whose old file is gone is missing again and can
-    /// be relocated anew. Refused with [`DbError::Conflict`], writing
-    /// nothing, as [`Self::relocation_conflict`] says.
-    pub fn undo_relocation(&mut self, edit: &TrackRelocation) -> Result<Changed> {
-        self.write_relocation(edit, true)
-    }
-
-    /// Points the tracks of `edit` at the files it chose again, under the
-    /// same condition as [`Self::undo_relocation`] the other way round.
-    pub fn redo_relocation(&mut self, edit: &TrackRelocation) -> Result<Changed> {
-        self.write_relocation(edit, false)
-    }
-
-    /// Why Undo (`undo`) or Redo of `edit` would overwrite something written
-    /// since outside the history, or `None` when it would not (#506): each
-    /// track must still hold the link the history expects (the run's for
-    /// Undo, the one it replaced for Redo), compared column by column with
-    /// SQL `IS`, and no other track in the collection may have taken the
-    /// file it would point at since, which would leave two tracks on one
-    /// file.
-    pub fn relocation_conflict(&self, edit: &TrackRelocation, undo: bool) -> Result<Option<String>> {
-        relocation_conflict_in(self.library.connection(), edit, undo)
-    }
-
-    fn write_relocation(&mut self, edit: &TrackRelocation, undo: bool) -> Result<Changed> {
-        self.prepare()?;
-        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(reason) = relocation_conflict_in(&tx, edit, undo)? {
-            return Err(DbError::Conflict(reason));
-        }
-        let usn = next_usn(&tx)?;
-        let stamp = time::now();
-        let mut rows = 0;
-        let ordered: Box<dyn Iterator<Item = &TrackLink>> =
-            if undo { Box::new(edit.links.iter().rev()) } else { Box::new(edit.links.iter()) };
-        for link in ordered {
-            rows += write_link(&tx, &link.content, if undo { &link.before } else { &link.after }, usn, &stamp)?;
-        }
-        set_counter(&tx, usn)?;
-        let ppth = || edit.links.iter().flat_map(|link| &link.ppth);
-        if undo { apply_ppth(ppth().collect::<Vec<_>>().into_iter().rev(), true)? } else { apply_ppth(ppth(), false)? }
-        if let Err(error) = tx.commit() {
-            let _ = apply_ppth(ppth(), !undo);
-            return Err(error.into());
-        }
-        Ok(Changed { rows, usn })
-    }
-
     /// Soft-deletes a track and every playlist membership pointing at it.
     pub fn delete_track(&mut self, content: &str) -> Result<Changed> {
         self.prepare()?;
@@ -6329,38 +6047,35 @@ impl Writer {
     /// affected playlist's numbering, so the removal can be undone. Tracks
     /// that are not live are left out of the edit.
     pub fn delete_tracks_with_undo(&mut self, contents: &[String]) -> Result<(Changed, TrackDeletion)> {
-        let conn = self.library.connection();
+        self.delete_tracks_with_undo_if(contents, |_, _| Ok(true))
+    }
+
+    /// Verify each live link, capture the memberships and their numbering,
+    /// and delete in one transaction. A missing-file scan is not sufficient
+    /// authorization if the row was repaired while the dialog was open.
+    pub fn delete_tracks_with_undo_if(
+        &mut self,
+        contents: &[String],
+        mut include: impl FnMut(&str, &crate::StoredPath) -> Result<bool>,
+    ) -> Result<(Changed, TrackDeletion)> {
+        self.prepare()?;
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut seen = std::collections::HashSet::new();
         let mut live = Vec::new();
-        let mut memberships = Vec::new();
-        let mut affected = std::collections::BTreeSet::new();
-        for content in contents {
-            let found: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
-                params![content],
-                |r| r.get(0),
-            )?;
-            if found == 0 || live.contains(content) {
-                continue;
-            }
-            live.push(content.clone());
-            let mut stmt = conn.prepare(
-                "SELECT ID, PlaylistID FROM djmdSongPlaylist WHERE ContentID = ?1 AND rb_local_deleted = 0",
-            )?;
-            let rows = stmt
-                .query_map(params![content], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (id, playlist) in rows {
-                memberships.push(id);
-                affected.insert(playlist);
+        {
+            let mut lookup = tx.prepare(&format!(
+                "SELECT {} FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+                crate::StoredPath::COLUMNS,
+            ))?;
+            for id in contents {
+                if !seen.insert(id) { continue; }
+                let Some(stored) = lookup.query_row([id], crate::StoredPath::from_row).optional()? else { continue };
+                if include(id, &stored)? { live.push(id.clone()); }
             }
         }
-        let mut playlists = Vec::new();
-        for playlist in affected {
-            let numbered = numbered_members(conn, &playlist)?;
-            playlists.push((playlist, numbered));
-        }
-        let edit = TrackDeletion { tracks: live.clone(), memberships, playlists };
-        let changed = self.delete_tracks(&live)?;
+        let mut edit = TrackDeletion::default();
+        let changed = Self::delete_tracks_in(tx, &live, Some(&mut edit))?;
+        edit.tracks = live;
         Ok((changed, edit))
     }
 
@@ -6469,7 +6184,6 @@ impl Writer {
         use std::collections::BTreeSet;
 
         self.prepare()?;
-        let stamp = time::now();
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -6492,6 +6206,17 @@ impl Writer {
             }
         }
 
+        Self::delete_tracks_in(tx, contents, None)
+    }
+
+    fn delete_tracks_in(
+        tx: rusqlite::Transaction<'_>,
+        contents: &[String],
+        undo: Option<&mut TrackDeletion>,
+    ) -> Result<Changed> {
+        use std::collections::BTreeSet;
+
+        let stamp = time::now();
         let mut memberships: Vec<String> = Vec::new();
         let mut playlists: BTreeSet<String> = BTreeSet::new();
         for chunk in contents.chunks(500) {
@@ -6506,6 +6231,13 @@ impl Writer {
             for (id, playlist) in found {
                 memberships.push(id);
                 playlists.insert(playlist);
+            }
+        }
+
+        if let Some(edit) = undo {
+            edit.memberships.clone_from(&memberships);
+            for playlist in &playlists {
+                edit.playlists.push((playlist.clone(), numbered_members(&tx, playlist)?));
             }
         }
 
@@ -8268,80 +8000,6 @@ fn cue_conflict(conn: &Connection, revision: &CueRevision, undo: bool) -> Result
                 Some(slot) => format!("Hot Cue {} has been set since", char::from(b'A' + u8::try_from(slot).unwrap_or(0))),
                 None => "another loop has become the Active Loop since".to_owned(),
             }));
-        }
-    }
-    Ok(None)
-}
-
-/// A live track's stored link ([`LINK_COLUMNS`]), or `None` when it is not
-/// in the collection.
-fn link_of(conn: &Connection, content: &str) -> Result<Option<[Value; 3]>> {
-    conn.query_row(
-        "SELECT FolderPath, FileNameL, rb_file_id FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
-        params![content],
-        |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
-/// Writes a track's link as rekordbox's `modifyContentFilePath` does
-/// (7.2.19 arm64, `rb_data_status = case when usn != 0 then 257 else 0 end`,
-/// #454): a track the cloud has synced (`usn` set) is marked changed (257),
-/// one never synced stays 0. Undo and Redo write the link the same way, since
-/// each changes the row after its last sync too. `ContentLink` bit `0x80`,
-/// cloud share state and `FileNameL` policy are decided elsewhere.
-fn write_link(conn: &Connection, content: &str, link: &[Value; 3], usn: i64, stamp: &str) -> Result<usize> {
-    conn.execute(
-        "UPDATE djmdContent SET FolderPath = ?1, FileNameL = ?2, rb_file_id = ?3,
-         rb_data_status = CASE WHEN COALESCE(usn, 0) != 0 THEN 257 ELSE 0 END,
-         rb_local_usn = ?4, updated_at = ?5
-         WHERE ID = ?6 AND rb_local_deleted = 0",
-        params![link[0], link[1], link[2], usn, stamp, content],
-    )
-    .map_err(Into::into)
-}
-
-/// [`Writer::relocation_conflict`] on `conn`, so the transaction that
-/// writes can check again what it reads.
-fn relocation_conflict_in(conn: &Connection, edit: &TrackRelocation, undo: bool) -> Result<Option<String>> {
-    let several = edit.links.len() > 1;
-    for link in &edit.links {
-        let (expected, target) = if undo { (&link.after, &link.before) } else { (&link.before, &link.after) };
-        let held: Option<bool> = conn
-            .query_row(
-                &format!(
-                    "SELECT ({} IS ?2) AND ({} IS ?3) AND ({} IS ?4) FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
-                    LINK_COLUMNS[0], LINK_COLUMNS[1], LINK_COLUMNS[2],
-                ),
-                params![link.content, expected[0], expected[1], expected[2]],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match held {
-            None if several => return Ok(Some("one of the tracks is no longer in the collection".to_owned())),
-            None => return Ok(Some("the track is no longer in the collection".to_owned())),
-            Some(false) if several => return Ok(Some("one of the tracks has been pointed at another file since".to_owned())),
-            Some(false) => return Ok(Some("the track has been pointed at another file since".to_owned())),
-            Some(true) => {}
-        }
-        let empty = match &target[0] {
-            Value::Null => true,
-            Value::Text(path) => path.is_empty(),
-            _ => false,
-        };
-        if empty {
-            continue;
-        }
-        let mut stmt = conn.prepare_cached(
-            "SELECT ID FROM djmdContent WHERE FolderPath IS ?1 AND rb_local_deleted = 0",
-        )?;
-        let holders = stmt.query_map(params![target[0]], |r| r.get::<_, String>(0))?;
-        for holder in holders {
-            let holder = holder?;
-            if !edit.links.iter().any(|other| other.content == holder) {
-                return Ok(Some("another track in the collection uses that file".to_owned()));
-            }
         }
     }
     Ok(None)

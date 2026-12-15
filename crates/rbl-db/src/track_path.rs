@@ -62,9 +62,8 @@
 //!
 //! [UNKNOWN] The `CLSSyncMethod` 0 branch (download-on-demand, which reads
 //! `ExtInfo.ClsInfo.Download` and the "Moved from Cloud" folder) and the
-//! cloud folders of services 1, 3 and 4 are not modelled; a track that is
-//! not this machine's own keeps the Dropbox resolution of
-//! [`crate::resolve_folder_path`] unless its local copy is on this machine.
+//! cloud folders of services 1 and 4 are not modelled. A service 3 path
+//! requires a configured Google Drive folder, never the Dropbox folder.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -77,6 +76,9 @@ use crate::DriveMapping;
 /// `ContentLink` bit rekordbox reads as "shared through Cloud Library Sync"
 /// (`set_cloud_track_cache` tests bit 6 of the byte at +0x402).
 pub const CLOUD_SHARED: i64 = 0x40_0000;
+/// [OBS 7.2.11 arm64 modifyContentFilePath] A local path under the
+/// base prefix that must stay there even when the library drive moves.
+pub const DRIVE_EXEMPT: i64 = 0x80;
 /// `ServiceID` of a track kept in Dropbox.
 pub const SERVICE_DROPBOX: i64 = 2;
 /// `ServiceID` for which `modify_shared_relPath_to_absPath` uses
@@ -135,6 +137,37 @@ fn number(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<i64> {
     })
 }
 
+/// Local observations only. Settings do not establish a logged-in cloud
+/// session and must never authorize an upload or remote deletion.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CloudSettings {
+    pub google_drive: Option<String>,
+    pub dropbox_share: Option<String>,
+    pub sync_enabled: bool,
+    pub on_demand: bool,
+    pub google_notice: bool,
+}
+
+impl CloudSettings {
+    pub fn local() -> Self {
+        use rbl_core::paths::{rekordbox_settings_file, setting_value};
+        let Some(settings) = rekordbox_settings_file().and_then(|file| std::fs::read_to_string(file).ok()) else {
+            return Self::default();
+        };
+        let flag = |key, default| setting_value(&settings, key)
+            .map_or(default, |v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self {
+            dropbox_share: setting_value(&settings, "DropboxSharingPath")
+                .filter(|s| Path::new(s).is_absolute() && Path::new(s).is_dir()),
+            google_drive: setting_value(&settings, "GoogleDriveSharingPath")
+                .filter(|s| Path::new(s).is_absolute() && Path::new(s).is_dir()),
+            sync_enabled: flag("EnableLibrarySync", false),
+            on_demand: setting_value(&settings, "CLSSyncMethod").as_deref() == Some("0"),
+            google_notice: flag("IsShowGoogleDriveDesktopAppTrackAlert", true),
+        }
+    }
+}
+
 /// What rekordbox resolves every track's path against: the library's drive
 /// substitution, this machine's Dropbox folder and the library's own
 /// device id. Built once per load, applied per row.
@@ -142,6 +175,11 @@ fn number(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<i64> {
 pub struct TrackPaths {
     drive: Option<DriveMapping>,
     dropbox: Option<String>,
+    google_drive: Option<String>,
+    pub(crate) sync_enabled: bool,
+    dropbox_share: Option<String>,
+    on_demand: bool,
+    pub(crate) google_notice: bool,
     own_device: Option<String>,
     /// Explicit mappings ([`crate::path_map`]): they claim a path before
     /// the automatic resolution does, and leave every other path to it.
@@ -157,9 +195,70 @@ impl TrackPaths {
         Self {
             drive,
             dropbox: dropbox.filter(|d| !d.is_empty()),
+            google_drive: None,
+            sync_enabled: false,
+            dropbox_share: None,
+            on_demand: false,
+            google_notice: false,
             own_device: own_device.filter(|d| !d.is_empty()),
             rules: Arc::new(PathRules::default()),
         }
+    }
+
+    pub(crate) fn with_cloud(mut self, cloud: &CloudSettings) -> Self {
+        self.google_drive.clone_from(&cloud.google_drive);
+        self.dropbox_share.clone_from(&cloud.dropbox_share);
+        self.sync_enabled = cloud.sync_enabled;
+        self.google_notice = cloud.google_notice;
+        self.on_demand = cloud.on_demand;
+        self
+    }
+
+    /// A fallback folder from the Dropbox desktop app is useful for
+    /// locating existing copies. By itself it cannot authorize changing
+    /// the sharing state of a library row.
+    pub(crate) fn configured_for_sync(&self, service: i64) -> bool {
+        self.sync_enabled && match service {
+            SERVICE_DROPBOX => self.dropbox_share.is_some() && self.dropbox_share == self.dropbox,
+            SERVICE_GOOGLE_DRIVE => self.google_drive.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether Cloud Library Sync downloads tracks only on request.
+    #[must_use]
+    pub fn is_on_demand(&self) -> bool {
+        self.on_demand
+    }
+
+    #[must_use]
+    pub fn with_on_demand(mut self, enabled: bool) -> Self {
+        self.on_demand = enabled;
+        self
+    }
+
+    /// Local provider directory, without the provider's rekordbox subfolder.
+    #[must_use]
+    pub fn service_root(&self, service_id: i64) -> Option<&str> {
+        match service_id {
+            SERVICE_DROPBOX => self.dropbox.as_deref(),
+            SERVICE_GOOGLE_DRIVE => self.google_drive.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_own_device(&self, row: &StoredPath) -> bool {
+        self.own_device.as_deref() == Some(row.device_id.as_str())
+    }
+
+    #[must_use]
+    pub fn device_id(&self) -> Option<&str> {
+        self.own_device.as_deref()
+    }
+
+    pub(crate) fn drive_mapping(&self) -> Option<&DriveMapping> {
+        self.drive.as_ref()
     }
 
     /// These resolvers with `rules` applied first.
@@ -216,7 +315,14 @@ impl TrackPaths {
         if self.own_local_copy(row).is_some() {
             return self.resolve(row);
         }
-        self.stored_to_local(&row.folder_path)
+        self.rules.translate(&row.folder_path).unwrap_or_else(|| self.drive_path(row).into_owned())
+    }
+
+    fn drive_path<'a>(&self, row: &'a StoredPath) -> Cow<'a, str> {
+        if row.content_link & DRIVE_EXEMPT != 0 {
+            return Cow::Borrowed(&row.folder_path);
+        }
+        self.drive.as_ref().map_or(Cow::Borrowed(row.folder_path.as_str()), |d| d.apply(&row.folder_path))
     }
 
     /// The working path `set_content_data` and
@@ -229,8 +335,12 @@ impl TrackPaths {
         if let Some(mapped) = self.rules.translate(&row.folder_path) {
             return mapped;
         }
-        let path = self.drive.as_ref().map_or(Cow::Borrowed(row.folder_path.as_str()), |d| d.apply(&row.folder_path));
-        let cloud_root = self.dropbox.as_ref().map(|d| PathBuf::from(d).join("rekordbox"));
+        let path = self.drive_path(row);
+        let root = match row.service_id {
+            0 => self.dropbox.as_deref(),
+            service => self.service_root(service),
+        };
+        let cloud_root = root.map(|d| PathBuf::from(d).join("rekordbox"));
         crate::resolve_folder_path(&path, cloud_root.as_deref())
     }
 
@@ -278,15 +388,12 @@ impl TrackPaths {
     }
 
     /// `DatabaseMediator::existAsFileOnCloud` @0x101e6ad9c's path for a
-    /// Dropbox track: the Dropbox folder (`sharePath` up to its last
+    /// Dropbox or Google Drive track: the provider folder (`sharePath` up to its last
     /// `/rekordbox`), then `/rekordbox` when the stored `FolderPath`
     /// starts with `/Contents` (ignoring case), then `FolderPath`.
     /// [UNKNOWN] Other services' folders; `None` for them.
     fn cloud_copy(&self, row: &StoredPath) -> Option<String> {
-        if row.service_id != SERVICE_DROPBOX {
-            return None;
-        }
-        let root = self.dropbox.as_deref()?;
+        let root = self.service_root(row.service_id)?;
         let sub = if starts_with_ignore_case(&row.folder_path, "/Contents") { "/rekordbox" } else { "" };
         Some(format!("{root}{sub}{}", row.folder_path))
     }

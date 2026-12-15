@@ -312,6 +312,7 @@ pub struct Library {
     /// This machine's Dropbox folder, found once per handle as rekordbox
     /// caches it ([`dropbox::local_public_path`]).
     dropbox: std::sync::OnceLock<Option<String>>,
+    cloud: std::sync::OnceLock<track_path::CloudSettings>,
 }
 
 impl Library {
@@ -451,7 +452,7 @@ impl Library {
         }
         let schema = SchemaProbe::probe(&conn)?;
 
-        Ok(Self { conn, mode, location, opened_file, schema, dropbox: std::sync::OnceLock::new() })
+        Ok(Self { conn, mode, location, opened_file, schema, dropbox: std::sync::OnceLock::new(), cloud: std::sync::OnceLock::new() })
     }
 
     /// Convenience: detect and open the installed library read-only.
@@ -711,15 +712,31 @@ impl Library {
     /// Everything [`TrackPaths::resolve`] needs from this library and this
     /// machine, read once.
     pub fn track_paths(&self) -> TrackPaths {
+        let cloud = self.cloud.get_or_init(|| {
+            if self.location.is_real_install { track_path::CloudSettings::local() } else { track_path::CloudSettings::default() }
+        });
         TrackPaths::new(self.drive_mapping(), self.dropbox_folder(), self.own_device_id())
+            .with_cloud(cloud)
             .with_rules(path_map::active())
+    }
+
+    /// Supply local service settings for a disposable fixture, without
+    /// reading the installed account's settings or contacting the service.
+    pub fn set_fixture_cloud_settings(&self, google_drive: Option<String>, sync_enabled: bool, google_notice: bool) -> bool {
+        !self.location.is_real_install && self.cloud.set(track_path::CloudSettings {
+            dropbox_share: self.dropbox_folder(),
+            google_drive,
+            sync_enabled,
+            google_notice,
+            on_demand: false,
+        }).is_ok()
     }
 
     /// This machine's Dropbox folder as rekordbox uses it
     /// ([`dropbox::local_public_path`]), found on first use and kept for
     /// the life of this handle, as rekordbox keeps it for its session.
     pub fn dropbox_folder(&self) -> Option<String> {
-        self.dropbox.get_or_init(dropbox::local_public_path).clone()
+        self.dropbox.get_or_init(|| self.location.is_real_install.then(dropbox::local_public_path).flatten()).clone()
     }
 
     /// Fixes [`Self::dropbox_folder`] instead of looking it up, so a test

@@ -1352,10 +1352,7 @@ fn link(f: &Fixture, id: &str) -> (Option<String>, Option<String>, Option<String
 #[test]
 fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
     // [OBS static] rekordbox 7.2.19 modifyContentFilePath never writes FileNameL.
-    // These cases start with ContentLink's drive bit and rb_data_status already
-    // consistent with the chosen drive and usn, so neither moves. The
-    // rb_data_status transition has its own test; ContentLink's 0x80
-    // transition is still a #454 gap. This test guards the filename repair.
+    // The old drive exemption is cleared on a current-prefix match.
     for same_name in [true, false] {
         for source_usn in [0_i64, 57] {
             for mapped_drive in [false, true] {
@@ -1366,8 +1363,8 @@ fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
                 let mut f = fixture();
                 if mapped_drive {
                     f.conn().execute(
-                        "UPDATE djmdProperty SET BaseDBDrive = '/fixture/', CurrentDBDrive = '/'",
-                        [],
+                        "UPDATE djmdProperty SET BaseDBDrive = '/fixture/', CurrentDBDrive = ?1",
+                        [if cfg!(windows) { local_import_folder(&chosen)[..3].to_owned() } else { "/".to_owned() }],
                     ).unwrap();
                     assert!(f.writer.library().drive_mapping().is_some());
                 } else {
@@ -1382,7 +1379,8 @@ fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
                 let before = link(&f, &track_id(0));
                 let (_, edit) = f.writer.relocate_manual_with_undo(&[(track_id(0), chosen.clone())]).unwrap();
                 let after = link(&f, &track_id(0));
-                let expected = if mapped_drive { chosen.to_string_lossy().into_owned() } else { local_import_folder(&chosen) };
+                let local = local_import_folder(&chosen);
+                let expected = if mapped_drive { shared_master_folder(&f, &chosen) } else { local };
                 assert_eq!(after.0.as_deref(), Some(expected.as_str()));
                 assert_eq!(after.1, before.1, "same={same_name}, usn={source_usn}, mapped={mapped_drive}");
                 assert_eq!(after.2.as_deref(), Some(rbl_db::file_id::column(&chosen).as_str()));
@@ -1391,7 +1389,7 @@ fn manual_relocate_keeps_filename_and_link_state_across_drive_and_usn_cases() {
                     [track_id(0)],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 ).unwrap();
-                assert_eq!(state, (content_link, data_status, source_usn));
+                assert_eq!(state, (content_link & !0x80, data_status, source_usn));
                 f.writer.undo_relocation(&edit).unwrap();
                 assert_eq!(link(&f, &track_id(0)), before);
                 f.writer.redo_relocation(&edit).unwrap();
@@ -1508,15 +1506,22 @@ fn a_manual_relocate_that_keeps_the_file_name_leaves_the_analysis_byte_identical
 }
 
 #[test]
-fn auto_relocate_does_not_touch_the_analysis() {
+fn auto_relocate_updates_sibling_analysis_and_preserves_the_search_name() {
     let dir = tempfile::tempdir().unwrap();
     let chosen = dir.path().join("other name.mp3");
     std::fs::write(&chosen, b"audio").unwrap();
     let mut f = fixture();
     let files = analysis_with_ppth(&f, "?/track000.mp3");
     let original = bytes_of(&files);
-    f.writer.relocate_with_undo(&[(track_id(0), chosen)]).unwrap();
+    let (_, run) = f.writer.relocate_with_undo(&[(track_id(0), chosen)]).unwrap();
+    let after = bytes_of(&files);
+    assert_eq!(ppths(&files), vec![Some("?/other name.mp3".into()), Some("?/other name.mp3".into()), Some("?/other name.mp3".into()), None]);
+    assert_eq!(after[3], original[3]);
+    assert_eq!(link(&f, &track_id(0)).1.as_deref(), Some("track000.mp3"));
+    f.writer.undo_relocation(&run).unwrap();
     assert_eq!(bytes_of(&files), original);
+    f.writer.redo_relocation(&run).unwrap();
+    assert_eq!(bytes_of(&files), after);
 }
 
 #[test]
@@ -1553,8 +1558,8 @@ fn a_relocation_run_undoes_and_redoes_every_link_at_once() {
     assert!(!run.is_empty());
     assert_eq!(run.tracks().collect::<Vec<_>>(), vec![track_id(0).as_str(), track_id(1).as_str()]);
     let after = (link(&f, &track_id(0)), link(&f, &track_id(1)));
-    assert_eq!(after.0 .0.as_deref(), Some(a.to_string_lossy().as_ref()));
-    assert_eq!(after.1 .1.as_deref(), Some("b moved.mp3"));
+    assert_eq!(after.0 .0.as_deref(), Some(local_import_folder(&a).as_str()));
+    assert_eq!(after.1 .1, before.1 .1);
     assert_eq!(after.0 .2, Some(rbl_db::file_id::column(&a)));
 
     let usn_before: i64 = f.one("SELECT rb_local_usn FROM djmdContent WHERE ID = ?1", &[&track_id(0)]);
@@ -1612,7 +1617,9 @@ fn undo_of_a_relocation_refuses_a_track_pointed_elsewhere_since() {
     assert_eq!((link(&f, &track_id(0)), link(&f, &track_id(1))), held, "neither track was written");
 
     // A removed track refuses too.
-    let (_, single) = f.writer.relocate_with_undo(&[(track_id(2), a.clone())]).unwrap();
+    let free = dir.path().join("free.mp3");
+    std::fs::write(&free, b"audio").unwrap();
+    let (_, single) = f.writer.relocate_with_undo(&[(track_id(2), free)]).unwrap();
     f.writer.delete_track(&track_id(2)).unwrap();
     assert_eq!(
         f.writer.relocation_conflict(&single, true).unwrap().as_deref(),
@@ -6397,7 +6404,7 @@ fn shared_master_paths_alias_conflict_refuses_only_that_batch_file() {
 }
 
 #[test]
-fn shared_master_paths_manual_mac_base_and_cloud_policy() {
+fn shared_master_paths_manual_mac_base_clears_drive_exemption() {
     let (mut f, first, _) = shared_master_paths_fixture();
     f.conn().execute("UPDATE djmdProperty SET BaseDBDrive = '/Volumes/Original/'", []).unwrap();
     let stored = shared_master_folder(&f, &first);
@@ -6412,7 +6419,8 @@ fn shared_master_paths_manual_mac_base_and_cloud_policy() {
     assert_eq!(std::path::PathBuf::from(f.writer.library().real_folder_path(&stored)), first);
     f.conn().execute("UPDATE djmdContent SET ContentLink = 128 WHERE ID = ?1", [&id]).unwrap();
     f.writer.relocate_manual_with_undo(&[(id.clone(), first.clone())]).unwrap();
-    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), raw);
+    assert_eq!(f.one::<String>("SELECT FolderPath FROM djmdContent WHERE ID = ?1", &[&id]), stored);
+    assert_eq!(f.one::<i64>("SELECT ContentLink FROM djmdContent WHERE ID = ?1", &[&id]), 0);
 }
 
 
@@ -6563,4 +6571,388 @@ fn restore_ratings_leaves_a_row_edited_since_the_write() {
     assert_eq!(rating_row(&f, &b).0, previous.1, "the untouched row is put back");
     let invalid = f.writer.restore_ratings(&[RatingRestore { id: b, stars: 9, written_stars: 4, written_usn: 0 }]);
     assert!(matches!(invalid, Err(DbError::WriteRefused(_))));
+}
+
+#[test]
+fn relocation_path_ownership_preserves_components_and_checks_aliases_at_commit() {
+    use rbl_db::write::relocation_path_key as key;
+    use std::path::Path;
+    assert_ne!(key(Path::new("/Music/A/B.mp3")), key(Path::new("/Music/AB.mp3")));
+    assert_ne!(key(Path::new("/Music/A-B.mp3")), key(Path::new("/Music/AB.mp3")));
+    assert_ne!(key(Path::new("/Music/é.mp3")), key(Path::new("/Music/e.mp3")));
+    assert_eq!(key(Path::new(r"c:\Music\X.mp3")), key(Path::new("C:/Music/x.mp3")));
+    #[cfg(target_os = "macos")]
+    assert_eq!(key(Path::new("/Music/é.mp3")), key(Path::new("/music/e\u{301}.mp3")));
+    let mut f = fixture();
+    let song = f._dir.path().join("AB.mp3");
+    let alias = f._dir.path().join("Alias.mp3");
+    std::fs::write(&song, b"song").unwrap();
+    std::fs::hard_link(&song, &alias).unwrap();
+    let old = f._dir.path().join("A-B.mp3");
+    f.conn()
+        .execute(
+            "UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2",
+            params![old.to_string_lossy(), track_id(0)],
+        )
+        .unwrap();
+    let (_, run) = f
+        .writer
+        .relocate_missing_with_undo(&[
+            (track_id(0), song.clone()),
+            (track_id(0), alias.clone()),
+            (track_id(1), song.clone()),
+            (track_id(2), alias.clone()),
+        ])
+        .unwrap();
+    assert_eq!(run.len(), 1);
+    assert_eq!(run.duplicates(), &[song.clone(), alias.clone()]);
+    assert_eq!(link(&f, &track_id(0)).0, Some(local_import_folder(&song)));
+    assert_eq!(link(&f, &track_id(1)).0.as_deref(), Some("/fixture/audio/track001.mp3"));
+    f.writer.undo_relocation(&run).unwrap();
+    f.conn()
+        .execute(
+            "UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2",
+            params![alias.to_string_lossy(), track_id(1)],
+        )
+        .unwrap();
+    assert!(matches!(f.writer.redo_relocation(&run), Err(DbError::Conflict(_))));
+    let (_, refused) = f.writer.relocate_manual_with_undo(&[(track_id(0), song.clone())]).unwrap();
+    assert!(refused.is_empty());
+    assert_eq!(refused.duplicates(), &[song]);
+}
+
+#[test]
+fn relocation_rechecks_restored_sources_and_disappeared_hits() {
+    let mut f = fixture();
+    let source = f._dir.path().join("source.mp3");
+    let dest = f._dir.path().join("found.mp3");
+    std::fs::write(&source, b"back").unwrap();
+    std::fs::write(&dest, b"other").unwrap();
+    f.conn()
+        .execute(
+            "UPDATE djmdContent SET FolderPath=?1 WHERE ID=?2",
+            params![source.to_string_lossy(), track_id(0)],
+        )
+        .unwrap();
+    let old = (link(&f, &track_id(0)), link(&f, &track_id(1)));
+    let (_, run) = f
+        .writer
+        .relocate_missing_with_undo(&[(track_id(0), dest), (track_id(1), f._dir.path().join("gone.mp3"))])
+        .unwrap();
+    assert!(run.is_empty());
+    assert_eq!((link(&f, &track_id(0)), link(&f, &track_id(1))), old);
+}
+
+#[test]
+fn relocation_rolls_back_analysis_and_links_if_a_later_sibling_changed_before_undo() {
+    let mut f = fixture();
+    let files = analysis_with_ppth(&f, "?/track000.mp3");
+    let file = f._dir.path().join("renamed.mp3");
+    std::fs::write(&file, b"song").unwrap();
+    let (_, run) = f.writer.relocate_with_undo(&[(track_id(0), file)]).unwrap();
+    let after = link(&f, &track_id(0));
+    let external_edit = rbl_anlz::Anlz::read(&files[2]).unwrap().with_path("?/someone-else.mp3");
+    std::fs::write(&files[2], external_edit).unwrap();
+    let bytes = bytes_of(&files);
+    assert!(matches!(f.writer.undo_relocation(&run), Err(DbError::Conflict(_))));
+    assert_eq!(
+        bytes_of(&files),
+        bytes,
+        "DAT and EXT rolled back and the third-party edit survived"
+    );
+    assert_eq!(link(&f, &track_id(0)), after);
+}
+
+#[test]
+fn relocation_without_a_dat_leaves_orphaned_analysis_siblings_alone() {
+    let mut f = fixture();
+    let files = analysis_with_ppth(&f, "?/track000.mp3");
+    std::fs::remove_file(&files[0]).unwrap();
+    let original = bytes_of(&files[1..]);
+    let file = f._dir.path().join("renamed.mp3");
+    std::fs::write(&file, b"song").unwrap();
+    f.writer.relocate(&track_id(0), &file).unwrap();
+    assert_eq!(bytes_of(&files[1..]), original);
+}
+
+#[test]
+#[cfg(unix)]
+fn relocation_mapped_drive_exemption_survives_reopen_undo_redo() {
+    let mut f = fixture();
+    let other = tempfile::tempdir().unwrap();
+    let base = other.path().join("base");
+    std::fs::create_dir(&base).unwrap();
+    let current = f._dir.path();
+    let id = track_id(0);
+    let base_file = base.join("intro.mp3");
+    let current_file = current.join("intro.mp3");
+    let third = other.path().join("out.mp3");
+    for path in [&base_file, &current_file, &third] {
+        std::fs::write(path, b"song").unwrap();
+    }
+    f.conn()
+        .execute(
+            "UPDATE djmdProperty SET BaseDBDrive=?1, CurrentDBDrive=?2",
+            params![
+                format!("{}/", local_import_folder(&base)),
+                format!("{}/", local_import_folder(current))
+            ],
+        )
+        .unwrap();
+    f.conn()
+        .execute("UPDATE djmdContent SET ContentLink=512 WHERE ID=?1", [&id])
+        .unwrap();
+    let check = |f: &Fixture, wanted: &std::path::Path, flags: i64| {
+        let db = Library::open(f.writer.library().location().clone(), OpenMode::ReadOnly).unwrap();
+        let row = db.stored_path(&id).unwrap().unwrap();
+        assert_eq!(row.content_link, flags);
+        assert_eq!(db.track_paths().resolve(&row), local_import_folder(wanted));
+        assert_eq!(db.track_paths().location(&row), local_import_folder(wanted));
+    };
+    let (_, first) = f.writer.relocate_with_undo(&[(id.clone(), base_file.clone())]).unwrap();
+    check(&f, &base_file, 512 | 0x80);
+    assert_eq!(link(&f, &id).0, Some(local_import_folder(&base_file)));
+    let (_, second) = f
+        .writer
+        .relocate_manual_with_undo(&[(id.clone(), current_file.clone())])
+        .unwrap();
+    check(&f, &current_file, 512);
+    assert_eq!(link(&f, &id).0, Some(local_import_folder(&base_file)));
+    f.writer.undo_relocation(&second).unwrap();
+    check(&f, &base_file, 512 | 0x80);
+    f.writer.undo_relocation(&first).unwrap();
+    f.writer.redo_relocation(&first).unwrap();
+    check(&f, &base_file, 512 | 0x80);
+    f.writer.relocate(&id, &third).unwrap();
+    check(&f, &third, 512);
+}
+
+fn cloud_fixture() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
+    let f = fixture();
+    let dropbox = f._dir.path().join("Dropbox");
+    let google = f._dir.path().join("GoogleDrive");
+    for root in [&dropbox, &google] {
+        std::fs::create_dir(root).unwrap();
+    }
+    f.conn().execute("UPDATE djmdProperty SET DeviceID='own'", []).unwrap();
+    assert!(f.writer.library().set_dropbox_folder(Some(local_import_folder(&dropbox))));
+    assert!(f
+        .writer
+        .library()
+        .set_fixture_cloud_settings(Some(local_import_folder(&google)), true, true));
+    (f, dropbox, google)
+}
+
+fn track_path_state(f: &Fixture) -> rbl_db::StoredPath {
+    f.writer.library().stored_path(&track_id(0)).unwrap().unwrap()
+}
+
+#[test]
+fn relocation_repairs_own_google_original_without_a_provider_and_survives_reopen() {
+    let mut f = fixture();
+    let id = track_id(0);
+    f.conn().execute("UPDATE djmdProperty SET DeviceID='own'", []).unwrap();
+    f.conn()
+        .execute(
+            "UPDATE djmdContent SET DeviceID='own', FolderPath='/cloud/old.mp3',
+        OrgFolderPath='/gone/old.mp3', ServiceID=3, ContentLink=4194304 WHERE ID=?1",
+            [&id],
+        )
+        .unwrap();
+    let old = track_path_state(&f);
+    let chosen = f._dir.path().join("local.mp3");
+    std::fs::write(&chosen, b"song").unwrap();
+    let (_, run) = f.writer.relocate_missing_with_undo(&[(id.clone(), chosen.clone())]).unwrap();
+    assert_eq!(run.len(), 1);
+    let reopened = Library::open(f.writer.library().location().clone(), OpenMode::ReadOnly).unwrap();
+    let new = reopened.stored_path(&id).unwrap().unwrap();
+    assert_eq!(new.org_folder_path, local_import_folder(&chosen));
+    assert_eq!(new.folder_path, old.folder_path, "no unverified service transition");
+    assert_eq!(reopened.track_paths().resolve(&new), local_import_folder(&chosen));
+    drop(reopened);
+    f.writer.undo_relocation(&run).unwrap();
+    assert_eq!(track_path_state(&f), old);
+    f.writer.redo_relocation(&run).unwrap();
+    assert_eq!(track_path_state(&f), new);
+}
+
+#[test]
+fn relocation_cloud_transitions_preserve_original_flags_and_undo_all_fields() {
+    use rbl_db::track_path::CLOUD_SHARED;
+    for service in [2, 3] {
+        let (mut f, dropbox, google) = cloud_fixture();
+        let root = if service == 2 { dropbox } else { google };
+        let contents = root.join("rekordbox/contents_test");
+        std::fs::create_dir_all(&contents).unwrap();
+        let first = contents.join("first.mp3");
+        let second = contents.join("second.mp3");
+        let outside = root.with_extension("other");
+        std::fs::create_dir(&outside).unwrap();
+        let local = outside.join("third.mp3");
+        for path in [&first, &second, &local] {
+            std::fs::write(path, b"song").unwrap();
+        }
+        let id = track_id(0);
+        let original_info = r#"{"ClsInfo":{"Download":[{"DeviceId":"own"}],"Keep":123},"Other":456}"#;
+        f.conn()
+            .execute(
+                "UPDATE djmdContent SET ContentLink=512, ExtInfo=?1 WHERE ID=?2",
+                params![original_info, id],
+            )
+            .unwrap();
+        let original = track_path_state(&f);
+        let (_, enter) = f.writer.relocate_with_undo(&[(id.clone(), first.clone())]).unwrap();
+        let shared = track_path_state(&f);
+        assert_eq!(shared.content_link, CLOUD_SHARED | 512);
+        assert_eq!(shared.device_id, "own");
+        assert_eq!(shared.service_id, service);
+        assert_eq!(shared.folder_path, "/contents_test/first.mp3");
+        assert_eq!(shared.org_folder_path, local_import_folder(&first));
+        let info = |f: &Fixture| -> String { f.one("SELECT ExtInfo FROM djmdContent WHERE ID=?1", &[&id]) };
+        let json: serde_json::Value = serde_json::from_str(&info(&f)).unwrap();
+        assert_eq!(json["ClsInfo"]["Keep"], 123);
+        assert_eq!(json["Other"], 456);
+        assert!(json["ClsInfo"].get("Download").is_none());
+        std::fs::remove_file(&first).unwrap();
+        let (_, within) = f.writer.relocate_missing_with_undo(&[(id.clone(), second.clone())]).unwrap();
+        let moved = track_path_state(&f);
+        assert_eq!(moved.folder_path, "/contents_test/second.mp3");
+        assert_eq!(moved.org_folder_path, local_import_folder(&second));
+        assert_eq!(f.writer.library().track_paths().resolve(&moved), local_import_folder(&second));
+        let (_, leave) = f.writer.relocate_manual_with_undo(&[(id.clone(), local.clone())]).unwrap();
+        let unshared = track_path_state(&f);
+        assert_eq!((unshared.content_link, unshared.service_id), (512, 0));
+        assert_eq!(unshared.folder_path, local_import_folder(&local));
+        assert_eq!(unshared.org_folder_path, local_import_folder(&local));
+        f.writer.undo_relocation(&leave).unwrap();
+        assert_eq!(track_path_state(&f), moved);
+        f.writer.undo_relocation(&within).unwrap();
+        assert_eq!(track_path_state(&f), shared);
+        f.writer.undo_relocation(&enter).unwrap();
+        assert_eq!(track_path_state(&f), original);
+        assert_eq!(info(&f), original_info);
+        for run in [&enter, &within, &leave] {
+            f.writer.redo_relocation(run).unwrap();
+        }
+        assert_eq!(track_path_state(&f), unshared);
+    }
+}
+
+#[test]
+fn relocation_preserves_foreign_original_and_skips_unverified_service_changes() {
+    for service in [2, 3] {
+        let (mut f, dropbox, google) = cloud_fixture();
+        let root = if service == 2 { dropbox } else { google };
+        let id = track_id(0);
+        f.conn()
+            .execute(
+                "UPDATE djmdContent SET DeviceID='other', FolderPath='/contents_test/old.mp3',
+            OrgFolderPath='/other/old.mp3', ServiceID=?1, ContentLink=4194304 WHERE ID=?2",
+                params![service, id],
+            )
+            .unwrap();
+        let before = track_path_state(&f);
+        let local = f._dir.path().join("local.mp3");
+        std::fs::write(&local, b"song").unwrap();
+        let (_, refused) = f.writer.relocate_missing_with_undo(&[(id.clone(), local.clone())]).unwrap();
+        assert_eq!(refused.unsupported(), &[local]);
+        assert_eq!(track_path_state(&f), before);
+        let inside = root.join("rekordbox/contents_test/moved.mp3");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, b"song").unwrap();
+        let (_, run) = f.writer.relocate_missing_with_undo(&[(id, inside.clone())]).unwrap();
+        assert_eq!(run.len(), 1);
+        let after = track_path_state(&f);
+        assert_eq!(after.org_folder_path, before.org_folder_path);
+        assert_eq!(after.device_id, before.device_id);
+        assert_eq!(after.folder_path, "/contents_test/moved.mp3");
+        let resolved = f.writer.library().track_paths().resolve(&after);
+        assert_eq!(std::path::Path::new(&resolved), inside);
+        f.writer.undo_relocation(&run).unwrap();
+        assert_eq!(track_path_state(&f), before);
+    }
+}
+
+#[test]
+fn relocation_google_desktop_file_prompts_for_upload_instead_of_faking_one() {
+    let (mut f, _, google) = cloud_fixture();
+    let file = google.join("local.mp3");
+    std::fs::write(&file, b"song").unwrap();
+    let (_, run) = f.writer.relocate_missing_with_undo(&[(track_id(0), file.clone())]).unwrap();
+    assert!(run.google_drive_notice());
+    let row = track_path_state(&f);
+    assert_eq!(row.service_id, 0);
+    assert_eq!(row.content_link & rbl_db::track_path::CLOUD_SHARED, 0);
+    assert_eq!(row.folder_path, local_import_folder(&file));
+}
+
+#[test]
+fn relocation_rejects_a_changed_still_missing_source_inside_the_transaction() {
+    let mut f = fixture();
+    let file = f._dir.path().join("new.mp3");
+    std::fs::write(&file, b"song").unwrap();
+    let before = track_path_state(&f);
+    f.conn()
+        .execute(
+            "UPDATE djmdContent SET FolderPath='/gone/different.mp3' WHERE ID=?1",
+            [track_id(0)],
+        )
+        .unwrap();
+    let (_, run) = f
+        .writer
+        .relocate_missing_checked(&[(track_id(0), file)], |id, stored, effective| {
+            assert_eq!(id, track_id(0));
+            assert_eq!(effective, "/gone/different.mp3");
+            *stored == before
+        })
+        .unwrap();
+    assert!(run.is_empty());
+    assert_eq!(track_path_state(&f).folder_path, "/gone/different.mp3");
+}
+
+#[test]
+fn relocation_restores_analysis_and_cloud_fields_on_deferred_sql_commit_failure() {
+    let (mut f, dropbox, _) = cloud_fixture();
+    let chosen = dropbox.join("renamed.mp3");
+    std::fs::write(&chosen, b"song").unwrap();
+    let files = analysis_with_ppth(&f, "?/track000.mp3");
+    let before = (track_path_state(&f), link(&f, &track_id(0)), bytes_of(&files));
+    // Fail at COMMIT, after all sibling files have been published.
+    f.conn()
+        .execute_batch(
+            "PRAGMA foreign_keys=ON;
+         CREATE TABLE test_parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE test_child (id INTEGER REFERENCES test_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_commit AFTER UPDATE OF FolderPath ON djmdContent
+         BEGIN INSERT INTO test_child VALUES(42); END;",
+        )
+        .unwrap();
+    let error = f.writer.relocate_with_undo(&[(track_id(0), chosen)]).unwrap_err();
+    assert!(matches!(error, DbError::Sqlite(_)), "{error}");
+    assert_eq!((track_path_state(&f), link(&f, &track_id(0)), bytes_of(&files)), before);
+}
+
+#[test]
+fn relocation_cloud_provider_fallback_is_rechecked_before_repair() {
+    for service in [2, 3] {
+        let (mut f, dropbox, google) = cloud_fixture();
+        let root = if service == 2 { dropbox } else { google };
+        let id = track_id(0);
+        f.conn()
+            .execute(
+                "UPDATE djmdContent SET DeviceID='own', FolderPath='/contents_11/old.mp3',
+            OrgFolderPath='/missing/old.mp3', ServiceID=?1, ContentLink=4194304 WHERE ID=?2",
+                params![service, id],
+            )
+            .unwrap();
+        let before = track_path_state(&f);
+        let restored = root.join("rekordbox/contents_11/old.mp3");
+        let chosen = root.join("replacement.mp3");
+        std::fs::create_dir_all(restored.parent().unwrap()).unwrap();
+        std::fs::write(&restored, b"restored").unwrap();
+        std::fs::write(&chosen, b"other").unwrap();
+        let (_, run) = f.writer.relocate_missing_with_undo(&[(id, chosen)]).unwrap();
+        assert!(run.is_empty());
+        assert_eq!(track_path_state(&f), before);
+    }
 }

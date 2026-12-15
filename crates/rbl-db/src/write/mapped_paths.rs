@@ -21,7 +21,8 @@ use std::path::Path;
 use rusqlite::{params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use super::{link_of, next_usn, set_counter, stored_file_path, write_link, Changed, TrackLink, TrackRelocation, Writer, SPECIAL_PATH_LINKS};
+use super::relocation::{link_of, write_link, TrackLink};
+use super::{next_usn, set_counter, stored_file_path, Changed, TrackRelocation, Writer, SPECIAL_PATH_LINKS};
 use crate::path_map::PathRules;
 use crate::{Library, Result};
 
@@ -138,7 +139,7 @@ impl Writer {
                 outcome.skipped.push(skip(SkipReason::Changed));
                 continue;
             };
-            let unchanged = matches!(&before[0], rusqlite::types::Value::Text(now) if *now == change.before);
+            let unchanged = matches!(&before.folder, rusqlite::types::Value::Text(now) if *now == change.before);
             if !unchanged {
                 outcome.skipped.push(skip(SkipReason::Changed));
                 continue;
@@ -158,12 +159,10 @@ impl Writer {
                 continue;
             }
             // The name stays as it was; the file's number follows the file.
-            let after = [
-                rusqlite::types::Value::Text(change.after.clone()),
-                before[1].clone(),
-                rusqlite::types::Value::Text(crate::file_id::column(local)),
-            ];
-            rows += write_link(&tx, &change.id, &after, usn, &stamp)?;
+            let mut after = before.clone();
+            after.folder = rusqlite::types::Value::Text(change.after.clone());
+            after.file_id = rusqlite::types::Value::Text(crate::file_id::column(local));
+            rows += write_link(&tx, &change.id, &before, &after, usn, &stamp)?;
             links.push(TrackLink { content: change.id.clone(), before, after, ppth: Vec::new() });
             outcome.written.push(change.id.clone());
         }
@@ -173,6 +172,6 @@ impl Writer {
         }
         set_counter(&tx, usn)?;
         tx.commit()?;
-        Ok((Changed { rows, usn }, TrackRelocation { links }, outcome))
+        Ok((Changed { rows, usn }, TrackRelocation { links, ..TrackRelocation::default() }, outcome))
     }
 }
