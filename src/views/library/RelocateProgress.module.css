@@ -1,0 +1,31 @@
+.window {
+  box-sizing: border-box;
+  width: min(440px, 94vw);
+  padding: 16px;
+  border: 1px solid var(--c-context-menu-border);
+  background: var(--c-missing-manager);
+  color: var(--c-text);
+  font: inherit;
+  font-size: var(--f-size-ui);
+}
+.window::backdrop { background: var(--c-modal-scrim); }
+.window progress { width: 100%; margin: 10px 0; accent-color: var(--c-accent); }
+.window div {
+  color: var(--c-text-dim);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.window button {
+  display: block;
+  margin: 14px auto 0;
+  min-width: 109px;
+  height: 29px;
+  border: 1px solid var(--c-pref-button-border);
+  border-radius: 2px;
+  background: linear-gradient(var(--c-pref-button-top), var(--c-pref-button-bottom));
+  color: inherit;
+  font: inherit;
+}
+.window button:disabled { opacity: .5; }
+.window button:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }

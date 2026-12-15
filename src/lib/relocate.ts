@@ -37,7 +37,7 @@ export interface RelocateSteps {
   /** The file chooser for a track, opened in `folder`; null is a cancel. */
   choose(track: MissingTrack, folder: string | null): Promise<string | null>;
   /** Points a track at a file; false when the collection already has it. */
-  relocate(track: MissingTrack, path: string): Promise<boolean>;
+  relocate(track: MissingTrack, path: string): Promise<boolean | "skipped">;
   /** "This file is already in the collection." */
   alreadyInCollection(): Promise<void>;
   /** Asks to look for the rest using the location of `title`'s file. */
@@ -46,6 +46,7 @@ export interface RelocateSteps {
   findOthers(ids: string[], from: string, to: string): Promise<number>;
   /** "… found N files." */
   found(count: number): Promise<void>;
+  finish?(): Promise<void>;
 }
 
 /**
@@ -113,17 +114,21 @@ export async function relocateTracks(tracks: AsyncIterator<MissingTrack>, steps:
       for (let more = await tracks.next(); more.done !== true; more = await tracks.next()) ids.push(more.value.id);
       const found = await steps.findOthers(ids, from, to);
       await steps.found(found);
-      return relocated + found;
+      relocated += found;
+      break;
     }
     const picked = await steps.choose(track, lastFolder);
     if (picked === null) break;
     chosenTitle = track.title;
-    if (await steps.relocate(track, picked)) relocated += 1;
+    const moved = await steps.relocate(track, picked);
+    if (moved === "skipped") continue;
+    if (moved) relocated += 1;
     else await steps.alreadyInCollection();
     lastFolder = folderOf(picked);
     [from, to] = movedRoots(folderOf(track.path), lastFolder);
     first = false;
   }
+  await steps.finish?.();
   return relocated;
 }
 
@@ -157,22 +162,68 @@ export async function listIds(list: (offset: number, limit: number) => Promise<M
 type Translate = (text: string, values?: Readonly<Record<string, string | number>>) => string;
 
 /** The steps over the app's own dialogs and backend. */
-export function relocateSteps(backend: Backend, t: Translate): RelocateSteps {
+export function relocateSteps(
+  backend: Backend, t: Translate,
+  searching: <T>(work: () => Promise<T>) => Promise<T> = work => work(), snapshot?: string,
+): RelocateSteps {
+  let interrupted = false;
+  let google = false;
+  const unsupported: string[] = [];
+  const collect = (report: RelocateReport) => {
+    google ||= report.googleDriveNotice;
+    unsupported.push(...report.unsupported);
+  };
   const manager = () => t("Missing File Manager");
   return {
     choose: (track, folder) => {
       const name = fileNameOf(track.path);
       return backend.chooseRelocateFile(`${t("Choose a new fullpath for")} : ${name}`, name, folder);
     },
-    relocate: (track, path) => backend.relocateTrack(track.id, path),
+    relocate: async (track, path) => {
+      const report = await backend.relocateTrack(track.id, path, snapshot);
+      collect(report);
+      if (report.inCollectionTotal) return false;
+      return report.relocated ? true : "skipped";
+    },
     alreadyInCollection: () => backend.tell(t("This file is already in the collection."), manager()),
     askFindOthers: (title) => backend.confirm(
       `${t("Would you like RBXport to find other missing file using the location of this track ?")}\n${title}`,
       { yes: t("Yes"), no: t("No"), title: manager() },
     ),
-    findOthers: (ids, from, to) => backend.relocateByLocation(ids, from, to),
-    found: (count) => backend.tell(t("RBXport found {count} files.", { count }), manager()),
+    findOthers: async (ids, from, to) => {
+      const report = await searching(() => backend.relocateByLocation(ids, from, to, snapshot));
+      collect(report);
+      const partial = partialResult(report, t);
+      interrupted = partial !== null;
+      if (partial) await backend.tell(partial, manager());
+      return report.relocated;
+    },
+    found: async (count) => {
+      if (!interrupted) await backend.tell(t("RBXport found {count} files.", { count }), manager());
+    },
+    finish: () => serviceNotices(backend, t, unsupported, google),
   };
+}
+
+function partialResult(report: RelocateReport, t: Translate): string | null {
+  const { relocated, unsearched, inaccessible } = report;
+  const messages = [];
+  if (report.cancelled) messages.push(t("Search cancelled. {relocated} relocated, {unsearched} not searched.", { relocated, unsearched }));
+  if (inaccessible) {
+    if (!report.cancelled) messages.push(t("{relocated} relocated.", { relocated }));
+    messages.push(t("Search incomplete. Could not read {count} locations.", { count: inaccessible }));
+  }
+  return messages.length ? messages.join(" ") : null;
+}
+
+async function serviceNotices(backend: Pick<Backend, "tell">, t: Translate, unsupported: string[], google: boolean) {
+  const title = t("Missing File Manager");
+  if (unsupported.length) {
+    await backend.tell([t("These locations could not be verified. Their links were left unchanged."), ...unsupported].join("\n"), title);
+  }
+  if (google) {
+    await backend.tell(t("To sync these Google Drive tracks with other devices, upload them from rekordbox."), title);
+  }
 }
 
 /**
@@ -190,6 +241,9 @@ export async function autoRelocated(report: RelocateReport, backend: Pick<Backen
     const more = report.inCollectionTotal > report.inCollection.length ? [t("and more...")] : [];
     await backend.tell([...report.inCollection, ...more].join("\n"), t("Track exists in the collection"));
   }
+  await serviceNotices(backend, t, report.unsupported, report.googleDriveNotice);
+  const partial = partialResult(report, t);
+  if (partial) return partial;
   const counts = { relocated: report.relocated, unresolved: report.unresolved };
   return report.unresolved > 0
     ? t("{relocated} relocated, {unresolved} not found in the search folders.", counts)

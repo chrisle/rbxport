@@ -9,6 +9,7 @@ import type { LoadedTrack } from "@/ipc/types";
  * instead of rewriting every cell.
  */
 import { dragTracksToDesktop, getBackend, nativeTrackDragging } from "@/ipc/client";
+import { useMissingSelection } from "./TrackTable.missing";
 import { PlaylistPath } from "./PlaylistPath";
 import { reportPlaylistError } from "@/store/useTrackPlaylists";
 import { SearchField } from "@/components/SearchField";
@@ -31,7 +32,7 @@ import {
 } from "@/lib/selection";
 import { ContextMenu } from "@/components/ContextMenu";
 import {
-  deleteKeyAction, deviceTrackMenu, MISSING_TRACK_MENU, MISSING_TRACK_TITLE, trackMenuFor, type MenuTarget,
+  deleteKeyAction, deviceTrackMenu, missingTrackMenuFor, MISSING_TRACK_TITLE, trackMenuFor, type MenuTarget,
 } from "@/lib/contextMenus";
 import { hasLooseId } from "@/lib/explorer";
 import { previewFromClick, WaveformPreview } from "./WaveformPreview";
@@ -528,6 +529,14 @@ const TrackRow = memo(function TrackRow({
       </div>
     );
   }
+  // Keep the chosen columns intact. When Attribute is hidden, put the
+  // same marker beside the title (or on the whole artwork).
+  const marker = row.missing === true ? (
+    <span className={styles.missing} role="img" aria-label={t("File is Missing")}
+      title={tooltips ? t("File can not be found at the registered location.\nSelect [Relocate] from the right-click menu to register it again.") : undefined} />
+  ) : null;
+  const fallback = marker && !columns.some(col => col.key === "attr") ? marker : null;
+  const titleMarker = fallback && columns.some(col => col.key === "title") ? fallback : null;
   /**
    * Takes a reorder drag over this row, on `dragenter` as well as `dragover`:
    * taking it is what lets the drop happen at all, as the browser refuses one
@@ -655,8 +664,7 @@ const TrackRow = memo(function TrackRow({
               {row.missing === true ? (
                 // rekordbox's orange [!], where CUE would be: no missing row
                 // in either capture shows CUE beside it [OBS issue #201].
-                <span className={styles.missing} role="img" aria-label="File is Missing"
-                  title={tooltips ? "File is Missing" : undefined} />
+                marker
               ) : loaded ? (
                 <span className={styles.loaded} data-loaded data-alone={!row.analysed || undefined}
                   role="img" aria-label={t("Loaded")} />
@@ -676,6 +684,7 @@ const TrackRow = memo(function TrackRow({
                 the image decodes. `loading="lazy"` keeps a fast scroll from
                 queueing a fetch for every row it passes.
               */}
+              {fallback && !titleMarker ? fallback : null}
               <RecordIcon className={styles.record} aria-hidden />
               {row.hasArtwork ? (
                 <Artwork trackId={row.id} className={styles.artworkImage} lazy />
@@ -731,6 +740,7 @@ const TrackRow = memo(function TrackRow({
               <EditableCell
                 key={col.key}
                 value={cellText(row, col.key, colorNames)}
+                {...(col.key === "title" && titleMarker ? { display: <>{titleMarker}{row.title}</> } : {})}
                 {...(isKey ? {
                   choices: keyChoices,
                   choiceLabel: (k: string) => formatKey(k, keyDisplay),
@@ -836,7 +846,7 @@ const TrackRow = memo(function TrackRow({
             role="gridcell"
             data-i18n-ignore={row.dateLabels?.[col.key] !== undefined || undefined}
           >
-            {cellText(row, col.key, colorNames)}
+            {col.key === "title" ? titleMarker : null}{cellText(row, col.key, colorNames)}
           </div>
         );
       })}
@@ -2084,9 +2094,6 @@ export const TrackTable = memo(function TrackTable({
     onSelectedRow?.(selected);
   }, [selection.ids, view, view.token, onSelectedRow, onOpenPlaylist]);
 
-  // The rows behind the selection, resolved from what is cached. A selection
-  // spanning unfetched rows contributes only what is on hand, which is what
-  // the user can see anyway.
   /** The track menu: where it is, and which row it was opened on. */
   const [trackMenu, setTrackMenu] = useState<
     { x: number; y: number; row: RowDto } | null
@@ -2112,15 +2119,25 @@ export const TrackTable = memo(function TrackTable({
   // The track menu's commands (see `src/lib/commands.ts`): its entries and
   // the native Track menu's items (`src/lib/menuBar.ts`) both run these, on
   // the selection.
-  const selectedRows = useCallback((): RowDto[] => {
-    const found: RowDto[] = [];
-    if (selection.ids.size === 0) return found;
-    for (let i = 0; i < view.count && found.length < selection.ids.size; i++) {
+  const selectedRows = useMemo(() => {
+    const found = new Map<string, RowDto>();
+    for (let i = 0; i < view.count && found.size < selection.ids.size; i++) {
       const row = view.rowAt(i);
-      if (row !== undefined && selection.ids.has(row.id)) found.push(row);
+      if (row && selection.ids.has(row.id)) found.set(row.id, row);
     }
     return found;
   }, [selection.ids, view]);
+  const missingState = useMissingSelection(selection.ids, selectedRows, view.token,
+    spec.source.kind !== "device" && !hasLooseId(selection.ids) && !view.swapping && !view.loading);
+  const repair = (run: typeof onRelocate) => () => {
+    if (!run || !missingState || missingState === "none" || readOnly) return false;
+    // Both commands run in list order. Keep the selection from the click,
+    // excluding known present rows. The backend checks each file again.
+    const chosen = new Set([...selection.ids].filter(id => !selectedRows.has(id) || selectedRows.get(id)?.missing === true));
+    if (chosen.size < 2) run([...chosen]);
+    else void listedIds().then(listed => run(inListOrder(chosen, listed))).catch(reportPlaylistError);
+    return true;
+  };
   const onSelection = (run: ((ids: string[]) => unknown) | undefined) => () => {
     if (!run || selection.ids.size === 0) return false;
     run([...selection.ids]);
@@ -2159,20 +2176,12 @@ export const TrackTable = memo(function TrackTable({
     analysisLockOff: onSelection(onAnalysisLock && ((ids) => onAnalysisLock(ids, false))),
     reloadTag: onSelection(onReloadTag),
     removeFromCollection: onSelection(onRemoveFromCollection && ((ids) => void onRemoveFromCollection(ids))),
-    autoRelocate: onSelection(onAutoRelocate),
-    // Relocate goes through the tracks in the order the list shows them.
-    relocate: () => {
-      if (!onRelocate || selection.ids.size === 0) return false;
-      const chosen = selection.ids;
-      void view.idsInRange(0, view.count)
-        .then((listed) => onRelocate(inListOrder(chosen, listed)))
-        .catch(() => onRelocate([...chosen]));
-      return true;
-    },
+    autoRelocate: repair(onAutoRelocate),
+    relocate: repair(onRelocate),
     // The one selected row (rekordbox's menu bar wants exactly one).
     showInFinder: ({ repeat }) => {
       if (!onShowInFinder || selection.ids.size !== 1) return false;
-      const row = selectedRows()[0];
+      const row = selectedRows.values().next().value;
       if (row === undefined || row.missing === true) return false;
       if (!repeat) onShowInFinder(row);
       return true;
@@ -2187,14 +2196,14 @@ export const TrackTable = memo(function TrackTable({
       publishListMenuState(listScope, { source: "device", selected: selection.ids.size, rows: [], loose: false, playlists: deviceMenu?.playlists, busy: deviceMenu?.busy });
       return;
     }
-    const rows = selectedRows().map((row) => ({ missing: row.missing === true }));
+    const rows = Array.from(selectedRows.values(), row => ({ missing: row.missing === true }));
     publishListMenuState(listScope, {
       source: spec.source.kind,
       selected: selection.ids.size,
-      rows,
+      rows, missingState, readOnly,
       loose: hasLooseId(selection.ids), playlists, devices, anyAnalysisLocked, anyAnalysisUnlocked,
     });
-  }, [listScope, spec.source.kind, selection.ids, view.token, selectedRows, playlists, devices, deviceMenu, anyAnalysisLocked, anyAnalysisUnlocked]);
+  }, [listScope, spec.source.kind, selection.ids, view.token, selectedRows, missingState, readOnly, playlists, devices, deviceMenu, anyAnalysisLocked, anyAnalysisUnlocked]);
   useEffect(() => () => publishListMenuState(listScope, null), [listScope]);
 
   // Whether the Delete key speaks to this list: rekordbox's list hears it
@@ -2773,20 +2782,20 @@ export const TrackTable = memo(function TrackTable({
           }}
           onClose={() => setTrackMenu(null)}
         />
-      ) : trackMenu ? (
+      ) : trackMenu && missingState !== null && spec.source.kind !== "device" ? (
         <ContextMenu
           x={trackMenu.x}
           y={trackMenu.y}
-          rows={trackMenu.row.missing === true ? MISSING_TRACK_MENU : trackMenuFor(players, playlists, devices, {
+          rows={missingState === "all" ? missingTrackMenuFor(spec.source.kind) : trackMenuFor(players, playlists, devices, {
             tagList: spec.source.kind === "tagList",
             explorer: spec.source.kind === "folder",
           })}
-          title={trackMenu.row.missing === true ? MISSING_TRACK_TITLE : undefined}
+          title={missingState === "all" ? translate(MISSING_TRACK_TITLE) : undefined}
           label="Track"
           context={{
             inPlaylist: spec.source.kind === "playlist",
             inHistory: spec.source.kind === "history",
-            hasFile: true,
+            hasFile: trackMenu.row.missing !== true,
             loose: hasLooseId(selection.ids),
             readOnly,
           }}

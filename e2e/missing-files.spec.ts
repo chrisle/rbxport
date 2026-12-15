@@ -67,7 +67,7 @@ test("Auto Relocate shows Searching... and analysis asked for meanwhile waits fo
   // [OBS rekordbox 7.2.19 static] rekordbox's own word for the search.
   const search = status.locator("[data-state='running']");
   await expect(search).toHaveText("Searching...");
-  // One backend call: there is nothing for Stop to cut short.
+  // The delayed search window owns Cancel. The status bar has no separate Stop.
   await expect(search.getByRole("button")).toHaveCount(0);
 
   await rowOf(page, 0).locator('[data-col="title"]').click();
@@ -96,8 +96,7 @@ async function openManager(page: Page) {
 test("Auto Relocate searches Music, Movies and Desktop by default", async ({ page }) => {
   await open(page);
   // [OBS rekordbox 7.2.19 static, DetailAutoRelocate] Music, Movies and
-  // Desktop start ticked and Specified user folders does not. Preferences
-  // does not show these boxes, so the defaults are what is searched.
+  // Desktop start ticked and Specified user folders does not.
   const manager = await openManager(page);
   await manager.getByRole("button", { name: "Auto Relocate" }).click();
   await expect(manager).toContainText("143 Track");
@@ -112,7 +111,13 @@ test("Relocate over several tracks asks for the first file, then finds the rest 
   await rowOf(page, 0).locator('[data-col="title"]').click();
   await rowOf(page, 3).locator('[data-col="title"]').click({ modifiers: ["Shift"] });
   await rowOf(page, 1).locator('[data-col="title"]').click({ button: "right" });
-  await page.getByRole("menu", { name: "Track" }).getByRole("menuitem", { name: "Relocate", exact: true }).click();
+  const menu = page.getByRole("menu", { name: "Track" });
+  await expect(menu.getByRole("menuitem", { name: "Analyze Track" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Relocate" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  // The native Track menu can still relocate the missing part of a mixed selection.
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __menuEnabled: Record<string, boolean> }).__menuEnabled.relocate)).toBe(true);
+  await page.evaluate(() => (window as unknown as { __menu: (item: string) => void }).__menu("relocate"));
   // One chooser, for the first missing track, titled with its file name.
   await expect.poll(() => page.evaluate(() => (window as unknown as { __told?: string[] }).__told ?? [])).toHaveLength(1);
   const asked = await page.evaluate(() => {
@@ -300,7 +305,10 @@ test("the Missing File Manager lists every missing track and relocates them", as
     const w = window as unknown as { __confirmed: string[]; __confirmTitles: (string | null)[]; __confirmLabels: (string | null)[] };
     return { message: w.__confirmed.at(-1), title: w.__confirmTitles.at(-1), labels: w.__confirmLabels.at(-1) };
   });
-  expect(asked).toEqual({ message: "Are you sure you want to remove the selected tracks?", title: "Remove", labels: "OK/Cancel" });
+  expect(asked).toEqual({
+    message: expect.stringMatching(/^Are you sure you want to remove the selected tracks\?\nPress (Command|Ctrl) \+ Delete to remove immediately$/),
+    title: "Remove", labels: "OK/Cancel",
+  });
 
   // The Delete key asks the same; Cancel keeps the row.
   await page.evaluate(() => { (window as unknown as { __confirmAnswer: boolean }).__confirmAnswer = false; });
@@ -424,4 +432,216 @@ test("the Missing File Manager and its columns resize (#541)", async ({ page }) 
   const smallest = (await manager.boundingBox())!;
   expect(smallest.width).toBe(400);
   expect(smallest.height).toBe(300);
+});
+
+test("the missing marker follows the user's columns and explains recovery", async ({ page }) => {
+  await page.addInitScript(() => {
+    const saved = JSON.parse(localStorage.getItem("rbl.preferences") ?? "{}");
+    localStorage.setItem("rbl.preferences", JSON.stringify({ ...saved, view: { tooltips: true } }));
+  });
+  await open(page);
+  const row = rowOf(page, 1);
+  const marker = row.getByRole("img", { name: "File is Missing" });
+  await expect(marker).toBeVisible();
+  await expect(marker).toHaveAttribute("title", /registered location.*Relocate/s);
+  await expect(row.locator('[data-col="attr"]')).toHaveCount(0);
+  await showAttribute(page);
+  await expect(marker).toHaveCount(1);
+  await expect(row.locator('[data-col="attr"]').getByRole("img", { name: "File is Missing" })).toBeVisible();
+});
+
+test("right-click with two missing rows repairs both, and respects library protection", async ({ page }) => {
+  await open(page, "?missing=2");
+  const first = rowOf(page, 1).locator('[data-col="title"]');
+  await first.click();
+  await rowOf(page, 3).locator('[data-col="title"]').click({ modifiers: ["ControlOrMeta"] });
+  await first.click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "Track" });
+  await expect(menu.getByRole("menuitem", { name: "Relocate", exact: true })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await open(page, "?missing=2&writable=1");
+  await first.click();
+  await rowOf(page, 3).locator('[data-col="title"]').click({ modifiers: ["ControlOrMeta"] });
+  await first.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Relocate", exact: true }).click();
+  for (const index of [1, 3]) await expect(rowOf(page, index).getByRole("img", { name: "File is Missing" })).toHaveCount(0);
+  await expect(rowOf(page, 5).getByRole("img", { name: "File is Missing" })).toBeVisible();
+});
+
+for (const [action, remaining] of [["Delete", 36], ["Auto Relocate", 161], ["Relocate", 36]] as const) {
+  test(`a sorted Shift-click across an unfetched page includes every row for ${action}`, async ({ page }) => {
+    await open(page);
+    const manager = await openManager(page);
+    await expect(manager).toContainText("286 Track");
+    const grid = manager.getByRole("grid");
+    const title = grid.getByRole("columnheader", { name: "Track Title" });
+    await title.click();
+    await expect(title).toHaveAttribute("aria-sort", "ascending");
+    const first = grid.locator('[aria-rowindex="1"]');
+    await first.click();
+    // Jump directly to the third page without rendering page two.
+    await first.evaluate(row => { row.parentElement!.parentElement!.scrollTop = 245 * 25; });
+    const last = grid.locator('[aria-rowindex="250"]');
+    await expect(last).not.toHaveText("");
+    await last.click({ modifiers: ["Shift"] });
+    await expect(last).toHaveAttribute("aria-selected", "true");
+    await manager.getByRole("button", { name: action, exact: true }).click();
+    await expect(manager).toContainText(`${remaining} Track`);
+    await expect(grid.getByRole("row", { selected: true })).toHaveCount(0);
+    await expect(manager.getByRole("button", { name: "Delete" })).toBeDisabled();
+    await page.keyboard.press("Delete");
+    await expect(manager).toContainText(`${remaining} Track`);
+  });
+}
+
+test("Select All can exclude a row, Escape dismisses only the row menu, and Cancel keeps the selection", async ({ page }) => {
+  await open(page);
+  const manager = await openManager(page);
+  const grid = manager.getByRole("grid");
+  const first = grid.locator('[aria-rowindex="1"]');
+  const second = grid.locator('[aria-rowindex="2"]');
+  await first.click({ modifiers: ["ControlOrMeta"] });
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await expect(second).toHaveAttribute("aria-selected", "true");
+  await second.click({ button: "right" });
+  const menu = manager.getByRole("menu", { name: "Track" });
+  await expect(menu.getByRole("menuitem")).toHaveText(["Auto Relocate", "Relocate", "Remove from Collection"]);
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(manager).toBeVisible();
+  await page.evaluate(() => { (window as unknown as { __confirmAnswer: boolean }).__confirmAnswer = false; });
+  await second.click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Remove from Collection" }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __confirmed?: string[] }).__confirmed?.length)).toBe(1);
+  await expect(manager).toContainText("286 Track");
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await expect(second).toHaveAttribute("aria-selected", "true");
+  const mac = await page.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform + navigator.userAgent));
+  await grid.press(`${mac ? "Meta" : "Control"}+Delete`);
+  await expect(manager).toContainText("1 Track");
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await grid.press("ControlOrMeta+a");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await grid.click({ position: { x: 30, y: 150 } });
+  await expect(first).toHaveAttribute("aria-selected", "false");
+  await grid.press("Home");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await grid.press(" ");
+  await expect(first).toHaveAttribute("aria-selected", "false");
+});
+
+test("the manager row menu relocates only the clicked track and clears selection after a chooser cancel", async ({ page }) => {
+  await open(page, "?tracks=20&missing=2&writable=1");
+  const manager = await openManager(page);
+  const grid = manager.getByRole("grid");
+  const second = grid.locator('[aria-rowindex="2"]');
+  await grid.locator('[aria-rowindex="1"]').click();
+  await second.click({ button: "right" });
+  await manager.getByRole("menuitem", { name: "Relocate", exact: true }).click();
+  await expect(manager).toContainText("9 Track");
+  await expect(manager.getByRole("button", { name: "Delete" })).toBeDisabled();
+  await second.click();
+  await grid.press("Shift+ArrowDown");
+  await expect(grid.getByRole("row", { selected: true })).toHaveCount(2);
+  await page.evaluate(() => { (window as unknown as { __relocatePicks: null[] }).__relocatePicks = [null]; });
+  await manager.getByRole("button", { name: "Relocate", exact: true }).click();
+  await expect(grid.getByRole("row", { selected: true })).toHaveCount(0);
+  await expect(manager).toContainText("9 Track");
+  await expect(manager.getByRole("button", { name: "Delete" })).toBeDisabled();
+});
+
+test("a clean scan reports success, a protected scan cannot write", async ({ page }) => {
+  await open(page, "?writable=1");
+  const manager = await openManager(page);
+  await expect(manager.getByRole("status")).toHaveText("All files exist.");
+  await expect(manager.getByRole("grid")).toHaveCount(0);
+  await manager.getByRole("button", { name: "OK" }).click();
+  await open(page, "?missing=7");
+  await openManager(page);
+  const grid = manager.getByRole("grid");
+  await grid.locator('[aria-rowindex="1"]').click({ button: "right" });
+  for (const item of ["Auto Relocate", "Relocate", "Remove from Collection"]) {
+    await expect(manager.getByRole("menuitem", { name: item, exact: true })).toBeDisabled();
+  }
+  await page.keyboard.press("Escape");
+  await grid.press("Backspace");
+  await expect(manager).toContainText("286 Track");
+  expect(await page.evaluate(() => (window as unknown as { __confirmed?: string[] }).__confirmed ?? [])).toEqual([]);
+});
+
+for (const action of ["Delete", "Auto Relocate", "Relocate"]) {
+  test(`${action} never expands a scan when one drive returns and another disconnects`, async ({ page }) => {
+    await open(page, "?tracks=3&missing=3&writable=1");
+    const manager = await openManager(page);
+    await expect(manager).toContainText("1 Track");
+    const row = manager.locator('[aria-rowindex="1"]');
+    const path = row.getByRole("gridcell").last();
+    await expect(path).toHaveText(/2\.mp3$/);
+    await page.evaluate(() => {
+      const { __setFileMissing: setMissing } = window as unknown as { __setFileMissing: (id: string, missing: boolean) => void };
+      setMissing("100001", false);
+      setMissing("100002", true);
+    });
+    await manager.getByRole("button", { name: action, exact: true }).click();
+    // The old track was restored, the newly missing one belongs to the
+    // next scan. Neither was a valid target of this operation.
+    await expect(path).toHaveText(/3\.mp3$/);
+    await expect(row).toHaveAttribute("aria-selected", "false");
+    await manager.getByRole("button", { name: "OK" }).click();
+    await expect(rowOf(page, 1).getByRole("img", { name: "File is Missing" })).toHaveCount(0);
+    await expect(rowOf(page, 2).getByRole("img", { name: "File is Missing" })).toBeVisible();
+  });
+}
+
+test("the Track menu can repair a missing file whose browser page was never displayed", async ({ page }) => {
+  await open(page, "?tracks=650&missing=450&writable=1");
+  // 2.mp3 and 452.mp3 are missing. Excluding 2.mp3 leaves only the
+  // off-screen, uncached file eligible in a mixed selection.
+  const first = rowOf(page, 0);
+  const second = rowOf(page, 1);
+  await first.locator('[data-col="title"]').click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await expect(second).toHaveAttribute("aria-selected", "true");
+  await second.locator('[data-col="title"]').click({ modifiers: ["ControlOrMeta"] });
+  await expect(second).toHaveAttribute("aria-selected", "false");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __menuEnabled: Record<string, boolean> }).__menuEnabled.relocate)).toBe(true);
+  await page.evaluate(() => (window as unknown as { __menu: (id: string) => void }).__menu("relocate"));
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __relocateChooser?: string[] }).__relocateChooser))
+    .toEqual([expect.stringContaining("452.mp3")]);
+  await expect(second.getByRole("img", { name: "File is Missing" })).toBeVisible();
+});
+
+test("an all-missing selection extending beyond the browser cache gets the short menu", async ({ page }) => {
+  await open(page, "?tracks=650&missing=1&writable=1");
+  const first = rowOf(page, 0).locator('[data-col="title"]');
+  const second = rowOf(page, 1);
+  await first.click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await expect(second).toHaveAttribute("aria-selected", "true");
+  await first.click({ modifiers: ["ControlOrMeta"] });
+  await expect(rowOf(page, 0)).toHaveAttribute("aria-selected", "false");
+  await second.locator('[data-col="title"]').click({ button: "right" });
+  await expect(page.getByRole("menu", { name: "Track" }).getByRole("menuitem"))
+    .toHaveText(["Auto Relocate", "Relocate", "Remove from Collection"]);
+});
+
+test("an offline drive refusal stays readable inside the manager and disarms Delete", async ({ page }) => {
+  await page.route("**/src/main.tsx*", async route => {
+    const response = await route.fetch();
+    const setup = `
+      import { getBackend as repairBackend } from "/src/ipc/client.ts";
+      const backend = await repairBackend();
+      backend.removeMissingTracks = async () => {
+        throw { kind: "conflict", message: "Reconnect the missing drive before removing tracks from the collection." };
+      };
+    `;
+    await route.fulfill({ response, body: setup + await response.text() });
+  });
+  await open(page);
+  const manager = await openManager(page);
+  await manager.getByRole("button", { name: "Delete" }).click();
+  await expect(manager.getByRole("status")).toHaveText("Reconnect the missing drive before removing tracks from the collection.");
+  await expect(manager).toContainText("286 Track");
+  await expect(manager.getByRole("button", { name: "Delete" })).toBeDisabled();
 });

@@ -920,7 +920,7 @@ export interface Backend {
    * the last check. `keepOrder` makes such a check keep the list's sorted
    * order, as rekordbox's list keeps it after a relocate or delete.
    */
-  missingTracks(offset: number, limit: number, rescan: boolean, keepOrder?: boolean): Promise<MissingTracks>;
+  missingTracks(offset: number, limit: number, rescan: boolean, keepOrder?: boolean, snapshot?: string): Promise<MissingTracks>;
   /**
    * Whether a track's file is gone, looked at now: rekordbox looks again
    * at the one row selected (`BrowseBasicView::updateMissingStatus`).
@@ -932,13 +932,13 @@ export interface Backend {
    * stands, sorted by that column, forwards or backwards, rekordbox's way
    * (`relocate::sorted_rows`).
    */
-  sortMissingTracks(column: MissingColumn, forwards: boolean): Promise<void>;
+  sortMissingTracks(column: MissingColumn, forwards: boolean, snapshot?: string): Promise<void>;
   /**
    * The Missing File Manager's Delete: the missing tracks named, or every
-   * missing track when `tracks` is null, leave the collection and every
+   * still-missing track in this scan when `tracks` is null, leave the collection and every
    * playlist. Resolves to how many went.
    */
-  removeMissingTracks(tracks: string[] | null): Promise<number>;
+  removeMissingTracks(tracks: string[] | null, snapshot?: string): Promise<number>;
   /**
    * Collection tracks that have never been analysed and whose file is there,
    * a page of at most `limit` (1 to 128) scanned from row `from`. Ask again
@@ -955,21 +955,22 @@ export interface Backend {
    */
   chooseRelocateFile(title: string, fileName: string, folder: string | null): Promise<string | null>;
   /**
-   * Points a track at `path`. Resolves to false, writing nothing, when the
-   * collection already holds that file.
+   * Points a missing track at a free file and reports skipped destinations.
    */
-  relocateTrack(trackId: string, path: string): Promise<boolean>;
+  relocateTrack(trackId: string, path: string, snapshot?: string): Promise<RelocateReport>;
+  /** Freeze missing members of a browser selection before any picker opens. */
+  beginBrowserRelocation(tracks: string[], context: string): Promise<string>;
   /**
    * The named tracks whose file is missing, in the order named; at most 128
    * are looked at per call.
    */
-  relocationTargets(tracks: string[]): Promise<MissingTrack[]>;
+  relocationTargets(tracks: string[], snapshot?: string): Promise<MissingTrack[]>;
   /**
    * Relocate's "find other missing file using the location of this track":
    * each named missing track found where it would be had it moved from
    * `from` to `to` is pointed there. Resolves to how many were found.
    */
-  relocateByLocation(tracks: string[], from: string, to: string): Promise<number>;
+  relocateByLocation(tracks: string[], from: string, to: string, snapshot?: string): Promise<RelocateReport>;
 
   /**
    * Points missing tracks at a file of the same name found under the search
@@ -977,7 +978,9 @@ export interface Backend {
    * when `tracks` is null. A track whose name is found nowhere is left
    * missing.
    */
-  autoRelocate(search: RelocateSearch, tracks: string[] | null): Promise<RelocateReport>;
+  autoRelocate(search: RelocateSearch, tracks: string[] | null, snapshot?: string): Promise<RelocateReport>;
+  onRelocateProgress(listener: (progress: RelocateProgress) => void): (() => void) & { ready?: Promise<void> };
+  cancelAutoRelocate(id: string): Promise<void>;
 
   /** Opens a folder picker; null when it is cancelled. */
   pickFolder(title: string): Promise<string | null>;
@@ -1963,7 +1966,7 @@ export interface XmlImportReport {
 export type ConfirmReplace = (names: readonly string[]) => Promise<boolean>;
 
 /**
- * The stored Auto Relocate Search Folders (not shown in Preferences): the
+ * The enabled Auto Relocate Search Folders in Preferences: the
  * user's folders (empty unless Specified user folders is ticked), then the
  * Music, Movies/Videos and Desktop folders where ticked.
  */
@@ -1974,8 +1977,21 @@ export interface RelocateSearch {
   desktop: boolean;
 }
 
-/** What an automatic relocate did. */
+export interface RelocateProgress {
+  id: string;
+  done: number;
+  total: number;
+  path: string;
+  saving: boolean;
+}
+
+/** Outcome shared by the picker, same-location search and Auto Relocate. */
 export interface RelocateReport {
+  cancelled: boolean;
+  unsearched: number;
+  inaccessible: number;
+  unsupported: string[];
+  googleDriveNotice: boolean;
   relocated: number;
   /** Missing tracks for which nothing was found. */
   unresolved: number;
@@ -2032,6 +2048,8 @@ export interface UnanalysedTracks {
 export type MissingColumn = "title" | "artist" | "album" | "location";
 
 export interface MissingTracks {
+  /** Identifies this scan and its library, including pages not yet displayed. */
+  snapshot: string;
   /** Every missing track, not just the ones in this page. */
   total: number;
   tracks: MissingTrack[];

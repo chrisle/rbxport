@@ -172,7 +172,8 @@ describe("autoRelocated", () => {
   const t = (text: string, values?: Readonly<Record<string, string | number>>) =>
     text.replace(/\{(\w+)\}/g, (_, key: string) => String(values?.[key] ?? ""));
   const report = (over: Partial<RelocateReport>): RelocateReport =>
-    ({ relocated: 0, unresolved: 0, inCollection: [], inCollectionTotal: 0, ...over });
+    ({ cancelled: false, unsearched: 0, inaccessible: 0, unsupported: [], googleDriveNotice: false,
+      relocated: 0, unresolved: 0, inCollection: [], inCollectionTotal: 0, ...over });
 
   it("lists files the collection already has under rekordbox's title, then says what moved", async () => {
     const told: [string, string][] = [];
@@ -190,6 +191,20 @@ describe("autoRelocated", () => {
     await autoRelocated(report({ inCollection: ["/a/x.mp3"], inCollectionTotal: 1001 }),
       { tell: (message) => { told.push(message); return Promise.resolve(); } }, t);
     expect(told).toEqual(["/a/x.mp3\nand more..."]);
+  });
+
+  it("separates inaccessible paths, interrupted searches and service notices from ordinary misses", async () => {
+    const told: string[] = [];
+    const backend = { tell: (message: string) => { told.push(message); return Promise.resolve(); } };
+    const said = await autoRelocated(report({
+      cancelled: true, relocated: 1, unsearched: 17, inaccessible: 2, unsupported: ["/offline/file.mp3"], googleDriveNotice: true,
+    }), backend, t);
+    expect(said).toBe("Search cancelled. 1 relocated, 17 not searched. Search incomplete. Could not read 2 locations.");
+    expect(told).toHaveLength(2);
+    expect(told[0]).toContain("/offline/file.mp3");
+    expect(told[1]).toContain("Google Drive");
+    expect(await autoRelocated(report({ inaccessible: 3, unresolved: 7 }), backend, t))
+      .toBe("0 relocated. Search incomplete. Could not read 3 locations.");
   });
 
   it("asks nothing when every file found was free", async () => {

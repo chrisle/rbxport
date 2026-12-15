@@ -19,7 +19,7 @@ import type {
   AppErrorDto, Backend, JogImageState, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
   DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
-  PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
+  PreferencesRequest, RelocateProgress, RelocateReport, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, DeviceTrackSource, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
 } from "./types";
 import { TREE_ROOT } from "./types";
@@ -451,17 +451,29 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       all.push(row);
     }
   }
-  /** The Missing File Manager's order once a heading sorted it, by id. */
-  let missingOrder: string[] | null = null;
-  /** The missing rows in the manager's order; any not in it go last. */
-  const missingListed = () => {
-    const gone = all.filter((row) => row.missing === true);
-    if (missingOrder === null) return gone;
-    const at = new Map(missingOrder.map((id, index) => [id, index]));
-    return gone
-      .map((row, index) => ({ row, index }))
-      .sort((a, b) => (at.get(a.row.id) ?? Infinity) - (at.get(b.row.id) ?? Infinity) || a.index - b.index)
-      .map(({ row }) => row);
+  // Hold a scan independently of the current filesystem. A remount or a
+  // second lost file must never silently change Select All or a later page.
+  let missingScan: { rows: RowDto[]; owner: string; snapshot: string } | undefined;
+  let scanNumber = 0;
+  const isFileMissing = (row: RowDto) => (fileMissing.get(row.id) ?? row.missing) === true;
+  const checkedScan = (snapshot?: string) => {
+    if (!missingScan || missingScan.owner !== playlistContext || snapshot !== missingScan.snapshot) {
+      throw new Error("The missing file list has changed. Open it again.");
+    }
+    return missingScan;
+  };
+  const missingChosen = (tracks: readonly string[] | null, snapshot?: string): RowDto[] => {
+    const scan = tracks === null || snapshot !== undefined ? checkedScan(snapshot) : undefined;
+    const frozen = scan && new Map(scan.rows.map((row) => [row.id, row.extra?.location]));
+    const current = new Map(all.map((row) => [row.id, row]));
+    const chosen: RowDto[] = [];
+    for (const id of new Set(tracks ?? scan?.rows.map((row) => row.id))) {
+      const row = current.get(id);
+      if (row && isFileMissing(row) && (!frozen || (frozen.has(id) && frozen.get(id) === row.extra?.location))) {
+        chosen.push(row);
+      }
+    }
+    return chosen;
   };
   const missingEvery = options.missingEvery ?? readMissingFromUrl();
   if (missingEvery !== null) {
@@ -773,12 +785,43 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   const recordRelocation = (rows: readonly RowDto[]): Promise<EditHistoryState> => {
     const relink = (missing: boolean) => {
       for (const row of rows) {
+        fileMissing.delete(row.id);
         if (missing) row.missing = true;
         else delete row.missing;
       }
     };
     relink(false);
     return recordEdit({ label: "Relocate", undo: () => relink(true), redo: () => relink(false) });
+  };
+
+  const result = (over: Partial<RelocateReport>): RelocateReport => ({
+    relocated: 0, unresolved: 0, inCollection: [], inCollectionTotal: 0,
+    cancelled: false, unsearched: 0, inaccessible: 0, unsupported: [], googleDriveNotice: false, ...over,
+  });
+  const relocateListeners = new Set<(p: RelocateProgress) => void>();
+  const pendingSearches = new Map<string, () => void>();
+  let searchSequence = 0;
+  const searchBatch = async (targets: string[] | null, snapshot: string | undefined, path: string,
+    matches: (at: number) => boolean): Promise<RelocateReport> => {
+    const rows = missingChosen(targets, snapshot);
+    const page = window as unknown as { __relocateHeld?: boolean; __releaseRelocate?: () => void };
+    const id = String(++searchSequence);
+    const done = Math.min(1, rows.length);
+    for (const listener of relocateListeners) listener({ id, path, done, total: rows.length, saving: false });
+    let cancelled = false;
+    if (page.__relocateHeld === true) {
+      await new Promise<void>(resolve => {
+        pendingSearches.set(id, () => { cancelled = true; resolve(); });
+        page.__releaseRelocate = resolve;
+      });
+      pendingSearches.delete(id);
+      delete page.__releaseRelocate;
+    }
+    const examined = cancelled ? rows.slice(0, done) : rows;
+    const found = missingChosen(examined.filter((_, at) => matches(at)).map(row => row.id), snapshot);
+    if (found.length) await recordRelocation(found);
+    return result({ relocated: found.length, cancelled, unsearched: rows.length - examined.length,
+      unresolved: examined.length - found.length });
   };
 
   const setHasArtwork = (track: string, value: boolean) => {
@@ -3595,10 +3638,30 @@ export function createMockBackend(options: MockOptions = {}): Backend {
 
     // The tracks `?missing=N` took the files of, in collection order until
     // a heading sorts them; a check after a change keeps that order.
-    missingTracks: (offset, limit, rescan, keepOrder) => {
-      if (rescan && !keepOrder) missingOrder = null;
-      const gone = missingListed();
+    missingTracks: async (offset, limit, rescan, keepOrder, snapshot) => {
+      if (rescan) {
+        const order = keepOrder && missingScan?.owner === playlistContext
+          ? new Map(missingScan.rows.map((row, at) => [row.id, at]))
+          : null;
+        const rows: RowDto[] = [];
+        let changed = false;
+        for (const row of all) {
+          const missing = isFileMissing(row);
+          if (missing !== (row.missing === true)) {
+            changed = true;
+            if (missing) row.missing = true;
+            else delete row.missing;
+          }
+          if (missing) rows.push({ ...row });
+        }
+        if (order) rows.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
+        missingScan = { rows, owner: playlistContext, snapshot: String(++scanNumber) };
+        if (changed) void bump(false);
+      }
+      const scan = checkedScan(rescan ? missingScan?.snapshot : snapshot);
+      const gone = scan.rows;
       return wait({
+        snapshot: scan.snapshot,
         total: gone.length,
         tracks: gone.slice(offset, offset + limit).map((row) => ({
           id: row.id,
@@ -3621,7 +3684,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       }
       return wait(missing);
     },
-    sortMissingTracks: (column, forwards) => {
+    sortMissingTracks: async (column, forwards, snapshot) => {
       // `relocate::sorted_rows`, over the list as it stands: ICU's en-US
       // order, then the row's place, reversed forwards (rekordbox's
       // `compareEnd` answers -1).
@@ -3638,24 +3701,39 @@ export function createMockBackend(options: MockOptions = {}): Backend {
           case "location": return text(String(a.extra?.location ?? ""), String(b.extra?.location ?? ""));
         }
       };
-      const placed = missingListed().map((row, at) => ({ row, at }));
+      const scan = checkedScan(snapshot);
+      const placed = scan.rows.map((row, at) => ({ row, at }));
       placed.sort((a, b) => forwards
         ? Math.sign(keys(a.row, b.row)) || b.at - a.at
         : Math.sign(keys(b.row, a.row)) || a.at - b.at);
-      missingOrder = placed.map(({ row }) => row.id);
+      scan.rows = placed.map(({ row }) => row);
       return wait(undefined);
     },
-    removeMissingTracks: async (tracks) => {
-      const gone = all.filter((row) => row.missing === true && (tracks === null || tracks.includes(row.id)));
-      const ids = gone.map((row) => row.id);
-      for (const [playlist, members] of membership) {
-        membership.set(playlist, members.filter((t) => !ids.includes(t)));
+    removeMissingTracks: async (tracks, snapshot) => {
+      if (!(options.writable ?? readFlagFromUrl("writable"))) {
+        throw Object.assign(new Error("Editing is locked while rekordbox is running."), { kind: "readOnly" });
       }
-      // The mock's collection is fixed, so a deleted track stays listed but
-      // stops being missing; the manager's list is what shows the change.
-      for (const row of gone) delete row.missing;
-      if (ids.length > 0) await bump(false);
-      return ids.length;
+      const gone = new Set(missingChosen(tracks, checkedScan(snapshot).snapshot).map((row) => row.id));
+      if (gone.size === 0) return 0;
+      const before = [...all];
+      const members = membershipSnapshot();
+      const remove = () => {
+        const kept = all.filter((row) => !gone.has(row.id));
+        all.length = 0;
+        for (const row of kept) all.push(row);
+        for (const [playlist, ids] of membership) membership.set(playlist, ids.filter((id) => !gone.has(id)));
+      };
+      remove();
+      await recordEdit({
+        label: "Remove from Collection",
+        undo: () => {
+          all.length = 0;
+          for (const row of before) all.push(row);
+          restoreMembership(members);
+        },
+        redo: remove,
+      });
+      return gone.size;
     },
     // The unanalysed rows whose file is there; `?missing=N` takes files away.
     unanalysedTracks: (from, limit) => {
@@ -3700,18 +3778,21 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     },
     // A file another row of the collection already has is refused, as
     // rekordbox refuses it; anything else stops the track being missing.
-    relocateTrack: async (trackId, path) => {
-      const row = all.find((r) => r.id === trackId);
-      const taken = all.some((r) => r.id !== trackId && r.missing !== true && String(r.extra?.location ?? "") === path);
-      if (taken) return false;
-      if (row?.missing === true) await recordRelocation([row]);
-      return true;
+    relocateTrack: async (trackId, path, snapshot) => {
+      const rows = missingChosen([trackId], snapshot);
+      const taken = all.some(r => r.id !== trackId && !isFileMissing(r) && r.extra?.location === path);
+      if (taken) return result({ inCollection: [path], inCollectionTotal: 1 });
+      if (rows.length) await recordRelocation(rows);
+      return result({ relocated: rows.length });
     },
-    relocationTargets: (tracks) => {
-      const wanted = tracks.slice(0, 128);
-      return wait(wanted
-        .map((id) => all.find((row) => row.id === id))
-        .filter((row): row is RowDto => row?.missing === true)
+    beginBrowserRelocation: (tracks, context) => {
+      if (context !== playlistContext) return Promise.reject(new Error("The missing file list has changed. Open it again."));
+      const rows = missingChosen(tracks).map(row => ({ ...row }));
+      missingScan = { rows, owner: playlistContext, snapshot: String(++scanNumber) };
+      return Promise.resolve(missingScan.snapshot);
+    },
+    relocationTargets: async (tracks, snapshot) => {
+      return wait(missingChosen(tracks.slice(0, 128), snapshot)
         .map((row) => ({
           id: row.id,
           title: row.title,
@@ -3722,33 +3803,24 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     },
     // The new folder holds every missing file named: each is found.
     // `window.__relocatedBy` keeps "from -> to".
-    relocateByLocation: async (tracks, from, to) => {
+    relocateByLocation: (tracks, from, to, snapshot) => {
       const page = window as unknown as { __relocatedBy?: string[] };
       (page.__relocatedBy ??= []).push(`${from} -> ${to}`);
-      const found = all.filter((row) => row.missing === true && tracks.includes(row.id));
-      if (found.length > 0) await recordRelocation(found);
-      return found.length;
+      return searchBatch(tracks, snapshot, to, () => true);
     },
-    // The search folders hold every other missing file, in list order, so a
-    // run both relocates and leaves some unresolved; with no folder ticked
-    // nothing is found. `window.__relocateSearch` keeps what was searched;
-    // a test that sets `window.__relocateHeld` keeps the search going until
-    // it calls `window.__releaseRelocate()`, as a long walk of the folders
-    // would.
-    autoRelocate: async (search, tracks) => {
-      const page = window as unknown as {
-        __relocateSearch?: RelocateSearch[]; __relocateHeld?: boolean; __releaseRelocate?: () => void;
-      };
+    // Every other file exists under the enabled roots. Holding either search
+    // simulates a slow disk after the first track has been examined.
+    autoRelocate: (search, tracks, snapshot) => {
+      const page = window as unknown as { __relocateSearch?: RelocateSearch[] };
       (page.__relocateSearch ??= []).push(search);
-      if (page.__relocateHeld === true) {
-        await new Promise<void>((resolve) => { page.__releaseRelocate = resolve; });
-      }
       const searched = search.folders.length > 0 || search.music || search.video || search.desktop;
-      const gone = all.filter((row) => row.missing === true && (tracks === null || tracks.includes(row.id)));
-      const found = searched ? gone.filter((_, at) => at % 2 === 0) : [];
-      if (found.length > 0) await recordRelocation(found);
-      return { relocated: found.length, unresolved: gone.length - found.length, inCollection: [], inCollectionTotal: 0 };
+      return searchBatch(tracks, snapshot, search.folders[0] ?? "/Users/mock/Music", at => searched && at % 2 === 0);
     },
+    onRelocateProgress: listener => {
+      relocateListeners.add(listener);
+      return () => { relocateListeners.delete(listener); };
+    },
+    cancelAutoRelocate: id => { pendingSearches.get(id)?.(); return Promise.resolve(); },
     // No dialogs in a browser: the folder is a fixed one, so the search
     // folders list can be driven end to end.
     pickFolder: () => wait((typeof window !== "undefined"

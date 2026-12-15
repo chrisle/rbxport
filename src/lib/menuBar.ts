@@ -28,6 +28,9 @@ export interface ListMenuState {
    * fetched has fewer, and what is not known is taken to be present.
    */
   rows: readonly { missing?: boolean }[];
+  /** Includes rows outside the cache, once their status has been checked. */
+  missingState?: "none" | "some" | "all" | null;
+  readOnly?: boolean;
   /** Some of the selection is files on disk that are not in the collection. */
   loose: boolean;
   /** Authoritative selected master-row lock state; absent while pending. */
@@ -148,8 +151,10 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   const n = list?.selected ?? 0;
   const rows = list?.rows ?? [];
   const onStick = list?.source === "device";
-  const anyMissing = rows.some((row) => row.missing === true);
-  const anyPresent = rows.length < n || rows.some((row) => row.missing !== true);
+  const anyMissing = list?.missingState === undefined
+    ? rows.some((row) => row.missing === true)
+    : list.missingState === "some" || list.missingState === "all";
+  const anyPresent = list?.missingState !== "all" && (rows.length < n || rows.some((row) => row.missing !== true));
   const library = list !== undefined && LIBRARY_LISTS.has(list.source);
   const tracks = list !== undefined && n > 0 && !onStick && !list.loose;
   live("add-to-playlist", n > 0 && anyPresent && !list?.busy && (list?.playlists?.length ?? 0) > 0);
@@ -178,8 +183,8 @@ export function menuBarEnabled({ focus, lists, trees, has }: MenuBarInput): Reco
   // Show in Finder, 0x400d: exactly one row, whose file is there.
   live("show-in-finder", list !== undefined && !onStick && n === 1 && rows.length === 1 && rows[0]?.missing !== true);
   // Auto Relocate 0x4014 and Relocate 0x400e: any selected row missing.
-  live("auto-relocate", tracks && anyMissing);
-  live("relocate", tracks && anyMissing);
+  live("auto-relocate", tracks && anyMissing && !list.readOnly);
+  live("relocate", tracks && anyMissing && !list.readOnly);
 
   const kind = tree?.kind ?? null;
   // The Playlists heading exports what is under it, so it needs something there.
@@ -261,6 +266,7 @@ function changed(): void {
 function sameList(a: ListMenuState | undefined, b: ListMenuState | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.source === b.source && a.selected === b.selected && a.loose === b.loose &&
+    a.missingState === b.missingState && a.readOnly === b.readOnly &&
     a.anyAnalysisLocked === b.anyAnalysisLocked && a.anyAnalysisUnlocked === b.anyAnalysisUnlocked &&
     a.playlists === b.playlists && a.devices === b.devices && a.busy === b.busy &&
     a.rows.length === b.rows.length && a.rows.every((row, i) => row.missing === b.rows[i]?.missing);

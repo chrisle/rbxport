@@ -225,7 +225,7 @@ describe("sanitisePreferences", () => {
   it("restoring the four boxes' defaults leaves the folder list alone (#454)", () => {
     // [OBS rekordbox 7.2.19 static, `DetailAutoRelocate::reset`] reset sets
     // the four toggles to 1, 1, 1, 0 and does not clear the folder list.
-    // rbxport has no reset button; the same state is a stored object with the
+    // The Advanced reset stores the resulting object with the
     // four defaults and a folder list, which must read back with both intact.
     const out = sanitisePreferences({
       advanced: {

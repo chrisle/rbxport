@@ -127,3 +127,7 @@
 .edge[data-edge="sw"] { bottom: 0; left: 0; cursor: nesw-resize; }
 .edge[data-edge="nw"] { top: 0; left: 0; cursor: nwse-resize; }
 .edge[data-edge="se"] { bottom: 0; right: 0; cursor: nwse-resize; }
+
+/* A clean initial scan is a short acknowledgement, not an empty list. */
+.dialog[data-clean] { width: 400px; height: auto; min-height: 0; }
+.table[hidden] { display: none; }

@@ -15,6 +15,8 @@ import styles from "./ContextMenu.module.css";
 const EDGE = 8;
 
 export interface ContextMenuProps<A extends string> {
+  /** Menus inside a native modal must stay in its top-layer subtree. */
+  container?: HTMLElement | null;
   x: number;
   y: number;
   rows: readonly MenuRow<A>[];
@@ -31,7 +33,7 @@ export interface ContextMenuProps<A extends string> {
 }
 
 export function ContextMenu<A extends string>({
-  x, y, rows, context, label, title, onChoose, onClose,
+  x, y, rows, context, label, title, onChoose, onClose, container,
 }: ContextMenuProps<A>) {
   const box = useRef<HTMLDivElement>(null);
   const submenu = useRef<HTMLDivElement>(null);
@@ -172,6 +174,6 @@ export function ContextMenu<A extends string>({
         ),
       )}
     </div>,
-    document.body,
+    container ?? document.body,
   );
 }

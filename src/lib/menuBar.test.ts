@@ -92,6 +92,18 @@ describe("menuBarEnabled", () => {
     expect(enabled(LIST, { source: "history", selected: 1, rows: [{}] }, "history")).toContain("remove-from-collection");
   });
 
+  it("a missing row outside the cache enables repair only over a writable collection", () => {
+    const mixed = { selected: 300, rows: [{}], missingState: "some" } as const;
+    expect(enabled(LIST, mixed, "allTracks")).toEqual(expect.arrayContaining(["relocate", "auto-relocate"]));
+    for (const constraint of [{ readOnly: true }, { source: "device" }, { missingState: null }] as const) {
+      const menu = enabled(LIST, { ...mixed, ...constraint }, "allTracks");
+      expect(menu).not.toContain("relocate");
+      expect(menu).not.toContain("auto-relocate");
+    }
+    expect(enabled(LIST, { ...mixed, missingState: "all", rows: [{ missing: true }], anyAnalysisUnlocked: true },
+      "allTracks")).not.toContain("analyze-track");
+  });
+
   it("takes rows never fetched to be present", () => {
     expect(enabled(LIST, { selected: 3, rows: [{ missing: true }], anyAnalysisUnlocked: true }, "allTracks")).toContain("analyze-track");
   });

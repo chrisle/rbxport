@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE,
+  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE, missingTrackMenuFor,
   SEPARATOR, shortcutMenu, TRACK_MENU, trackMenuFor, treeMenu, type MenuContext, type MenuRow,
 } from "./contextMenus";
 
@@ -16,6 +16,14 @@ describe("MISSING_TRACK_MENU", () => {
       "Relocate",
       "Remove from Collection",
     ]);
+  });
+
+  it.each([
+    ["playlist", "removeFromPlaylist"], ["history", "removeFromHistory"], ["tagList", "removeFromTagList"],
+  ])("keeps the %s removal before Remove from Collection", (source, action) => {
+    const entries = entriesOf(missingTrackMenuFor(source));
+    expect(entries.map(entry => entry.action)).toEqual(["autoRelocate", "relocate", action, "removeFromCollection"]);
+    for (const entry of entries) expect(enabled(entry, { ...OPEN, readOnly: true })).toBe(false);
   });
 
   it("writes, so a read-only library greys all three", () => {

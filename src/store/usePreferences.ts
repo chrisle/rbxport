@@ -55,7 +55,10 @@ export function usePreferencesStore(initial?: Preferences): PreferencesStore {
   const reset = useCallback((pane: PreferencePane) => {
     setPreferences((current) => {
       const base = storedPreferences() ?? current;
-      const next = { ...base, [pane]: DEFAULT_PREFERENCES[pane] };
+      // [OBS] Reset restores Auto Relocate toggles but keeps the folder list.
+      const next = pane === "advanced"
+        ? { ...base, advanced: { ...DEFAULT_PREFERENCES.advanced, relocateFolders: base.advanced.relocateFolders } }
+        : { ...base, [pane]: DEFAULT_PREFERENCES[pane] };
       savePreferences(next);
       return next;
     });

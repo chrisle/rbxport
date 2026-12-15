@@ -13,7 +13,7 @@ import type {
   UpdateProgress, UpdateReady, XmlImportReport,
   ExportProgress, ExportReport, ExplorerChildren, ExplorerRoot, FilterValues, FolderPlaylistReport, Phrase, ImportReport,
   DatabaseDrive, EditHistoryState, ItunesLibrary, LibraryProblem, LibrarySummary, LinkPeerSeen, Meters,
-  LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateReport, RowDto, ScriptRequest, Tick,
+  LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateProgress, RelocateReport, RowDto, ScriptRequest, Tick,
   TreeNode, ViewHandle,
   MappedPathWritePlan, MappedPathWriteReport, PathMappingPreview, PathMappingsState, PathRoot, PathRule,
   SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist,
@@ -625,10 +625,10 @@ async function realBackend(): Promise<Backend> {
     playedTracks: () => invoke<string[]>("played_tracks"),
     resetPlayedTracks: () => invoke<void>("reset_played_tracks"),
     onPlayedChanged: (listener) => subscribe("played:changed", () => listener()),
-    missingTracks: (offset, limit, rescan, keepOrder) => invoke<MissingTracks>("missing_tracks", { offset, limit, rescan, keepOrder }),
+    missingTracks: (offset, limit, rescan, keepOrder, snapshot) => invoke<MissingTracks>("missing_tracks", { offset, limit, rescan, keepOrder, snapshot }),
     trackMissing: (trackId) => invoke<boolean | null>("track_missing", { track: trackId }),
-    sortMissingTracks: (column, forwards) => invoke<void>("sort_missing_tracks", { column, forwards }),
-    removeMissingTracks: (tracks) => invoke<number>("remove_missing_tracks", { tracks }),
+    sortMissingTracks: (column, forwards, snapshot) => invoke<void>("sort_missing_tracks", { column, forwards, snapshot }),
+    removeMissingTracks: (tracks, snapshot) => invoke<number>("remove_missing_tracks", { tracks, snapshot }),
     unanalysedTracks: (from, limit) => invoke<UnanalysedTracks>("unanalysed_tracks", { from, limit }),
     findDuplicates: (limit) => invoke<Duplicates>("find_duplicates", { limit }),
     // rekordbox's chooser [OBS 7.2.19 static, `MissingFileTable::showFileChooser`
@@ -652,10 +652,13 @@ async function realBackend(): Promise<Backend> {
       // Cancelling is a normal outcome, not an error.
       return typeof picked === "string" ? picked : null;
     },
-    relocateTrack: (trackId, path) => invoke<boolean>("relocate_track", { track: trackId, path }),
-    relocationTargets: (tracks) => invoke<MissingTrack[]>("relocation_targets", { tracks }),
-    relocateByLocation: (tracks, from, to) => invoke<number>("relocate_by_location", { tracks, from, to }),
-    autoRelocate: (search, tracks) => invoke<RelocateReport>("auto_relocate", { search, tracks }),
+    relocateTrack: (trackId, path, snapshot) => invoke<RelocateReport>("relocate_track", { track: trackId, path, snapshot }),
+    beginBrowserRelocation: (tracks, context) => invoke<string>("begin_browser_relocation", { tracks, context }),
+    relocationTargets: (tracks, snapshot) => invoke<MissingTrack[]>("relocation_targets", { tracks, snapshot }),
+    relocateByLocation: (tracks, from, to, snapshot) => invoke<RelocateReport>("relocate_by_location", { tracks, from, to, snapshot }),
+    autoRelocate: (search, tracks, snapshot) => invoke<RelocateReport>("auto_relocate", { search, tracks, snapshot }),
+    onRelocateProgress: listener => subscribe<RelocateProgress>("relocate:progress", listener),
+    cancelAutoRelocate: id => invoke<void>("cancel_auto_relocate", { id }),
     pickImage: async (title) => {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const picked = await open({

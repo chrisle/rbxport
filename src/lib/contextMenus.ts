@@ -213,6 +213,15 @@ export const MISSING_TRACK_MENU: readonly MenuRow<TrackAction>[] = [
   { label: "Remove from Collection", action: "removeFromCollection" },
 ];
 
+/** A missing track in a list keeps its list-specific removal too. */
+export function missingTrackMenuFor(source: string): readonly MenuRow<TrackAction>[] {
+  const action = deleteKeyAction(source);
+  if (!action || action === "removeFromCollection") return MISSING_TRACK_MENU;
+  const label = action === "removeFromHistory" ? "Remove from History"
+    : action === "removeFromTagList" ? "Remove from Tag List" : "Remove from Playlist";
+  return [...MISSING_TRACK_MENU.slice(0, 2), { label, action }, ...MISSING_TRACK_MENU.slice(2)];
+}
+
 /**
  * Right-clicking the tree, top to bottom as the capture has it
  * (docs/screenshots context-menu-tree@2x, over a playlist).

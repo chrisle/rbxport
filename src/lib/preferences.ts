@@ -662,7 +662,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       linkInterface: typeof dj.linkInterface === "string" && dj.linkInterface !== "" ? dj.linkInterface : null,
     },
     advanced: {
-      relocateFolders: strings(advanced.relocateFolders),
+      relocateFolders: [...new Set(strings(advanced.relocateFolders))],
       relocateMusic: bool(advanced.relocateMusic, d.advanced.relocateMusic),
       relocateVideo: bool(advanced.relocateVideo, d.advanced.relocateVideo),
       relocateDesktop: bool(advanced.relocateDesktop, d.advanced.relocateDesktop),

@@ -725,8 +725,8 @@ describe("mock Relocate Undo (#502)", () => {
     expect(missing.length).toBe(4);
     const [first = "", ...rest] = missing;
 
-    expect(await backend.relocateTrack(first, "/Users/mock/Music/Moved/a.mp3")).toBe(true);
-    expect(await backend.relocateByLocation(rest, "/old", "/new")).toBe(3);
+    expect(await backend.relocateTrack(first, "/Users/mock/Music/Moved/a.mp3")).toMatchObject({ relocated: 1 });
+    expect(await backend.relocateByLocation(rest, "/old", "/new")).toMatchObject({ relocated: 3 });
     expect(await missingIds(backend)).toEqual([]);
 
     const undone = await backend.edits.undoEdit();
@@ -738,10 +738,29 @@ describe("mock Relocate Undo (#502)", () => {
     expect(await missingIds(backend)).toEqual(rest);
   });
 
+  it("holds the displayed rows until a rescan and deletes only confirmed, still-missing IDs", async () => {
+    const hooks = {} as { __setFileMissing: (id: string, missing: boolean) => void };
+    vi.stubGlobal("window", hooks);
+    const backend = createMockBackend({ trackCount: 20, missingEvery: 5, writable: true });
+    const { snapshot } = await backend.missingTracks(0, 1, true);
+    hooks.__setFileMissing("100000", true);
+    hooks.__setFileMissing("100006", false);
+    const next = await backend.missingTracks(1, 1, false, undefined, snapshot);
+    expect(next.tracks[0]?.id).toBe("100006");
+    expect(await backend.removeMissingTracks(null, snapshot)).toBe(3);
+    expect((await backend.librarySummary()).trackCount).toBe(17);
+    expect(await missingIds(backend)).toEqual(["100000"]);
+    await expect(backend.removeMissingTracks(null, snapshot)).rejects.toThrow(/changed/);
+    await backend.edits.undoEdit();
+    expect((await backend.librarySummary()).trackCount).toBe(20);
+    expect(await missingIds(backend)).toEqual(["100000", "100001", "100011", "100016"]);
+  });
+
   it("undoes an Auto Relocate run as one step", async () => {
     const backend = backendWithMissing();
-    const missing = await missingIds(backend);
-    const report = await backend.autoRelocate({ folders: ["/x"], music: false, video: false, desktop: false }, null);
+    const page = await backend.missingTracks(0, 100, true);
+    const missing = page.tracks.map((track) => track.id);
+    const report = await backend.autoRelocate({ folders: ["/x"], music: false, video: false, desktop: false }, null, page.snapshot);
     expect(report.relocated).toBe(2);
     const history = await backend.edits.undoEdit();
     expect(history).toMatchObject({ canUndo: false, redoLabel: "Relocate" });

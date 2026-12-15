@@ -30,10 +30,17 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { ContextMenu } from "@/components/ContextMenu";
+import { MISSING_TRACK_MENU, MISSING_TRACK_TITLE } from "@/lib/contextMenus";
+import { errorMessage } from "@/lib/errorMessage";
+import { contextPress } from "@/lib/selection";
+import { useEventCallback } from "@/store/useEventCallback";
+import { detectPlatform } from "@/lib/shortcuts";
+import { EVERY, NONE, selected, selectedCount, selectedIds, selectRow } from "./MissingFileManager.selection";
 import { SortDownIcon, SortUpIcon } from "@/components/icons";
 import { getBackend } from "@/ipc/client";
 import type { MissingColumn, MissingTrack, RelocateSearch } from "@/ipc/types";
-import { autoRelocated, listIds, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
+import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
 import { useTranslation } from "@/i18n";
 import styles from "./MissingFileManager.module.css";
 
@@ -102,11 +109,6 @@ export function draggedBox(start: Box, dx: number, dy: number, view: { width: nu
   return { left, top, width: start.width, height: start.height };
 }
 
-/** Which rows the buttons act on: every one, or the ones clicked. */
-type Selection = { all: true } | { all: false; ids: ReadonlySet<string>; anchor: number };
-
-const EVERY: Selection = { all: true };
-
 /** Runs the work straight away, for when no job queue is given. */
 const now = <T,>(work: () => Promise<T>): Promise<T> => work();
 
@@ -128,11 +130,18 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
   onReady?: () => void;
 }) {
   const t = useTranslation();
+  const describeError = useEventCallback((error: unknown) => t(errorMessage(error)));
   const dialog = useRef<HTMLDialogElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [total, setTotal] = useState<number | null>(null);
   const [pages, setPages] = useState<ReadonlyMap<number, readonly MissingTrack[]>>(new Map());
-  const [selection, setSelection] = useState<Selection>(EVERY);
+  const [selection, setSelection] = useState(EVERY);
+  const [snapshot, setSnapshot] = useState<string>();
+  const [clean, setClean] = useState(false);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const grid = useRef<HTMLDivElement>(null);
+  const ok = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (clean) ok.current?.focus(); }, [clean]);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [scroll, setScroll] = useState({ top: 0, height: 0 });
@@ -141,8 +150,6 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
   const [sort, setSort] = useState<{ column: MissingColumn; forwards: boolean } | null>(null);
   /** Where the window is once it has been resized; centred until then. */
   const [box, setBox] = useState<Box | null>(null);
-  /** Sorts run one after another, each over the list the last one left. */
-  const sorting = useRef<Promise<void>>(Promise.resolve());
   /** Bumped by every rescan, so a page that lands after one is dropped. */
   const scanId = useRef(0);
   const requested = useRef(new Set<number>());
@@ -170,32 +177,44 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
     const first = await backend.missingTracks(0, PAGE, true, keepOrder);
     if (id !== scanId.current) return;
     setTotal(first.total);
+    setSnapshot(first.snapshot);
+    setClean(!keepOrder && first.total === 0);
     setPages(new Map([[0, first.tracks]]));
-    setSelection(EVERY);
+    setSelection(keepOrder ? NONE : EVERY);
     list.current?.scrollTo({ top: 0 });
   }, []);
 
   useEffect(() => {
-    void rescan(false).catch((e: unknown) => onFailed(e instanceof Error ? e.message : String(e)));
-  }, [rescan, onFailed]);
+    void rescan(false).catch((error: unknown) => {
+      const message = describeError(error);
+      setNote(message);
+      onFailed(message);
+    });
+  }, [rescan, onFailed, describeError]);
 
   // The pages the visible rows fall in, fetched once each per scan.
   const first = Math.max(0, Math.floor(scroll.top / ROW_H) - OVERSCAN);
   const last = Math.min(total ?? 0, Math.ceil((scroll.top + scroll.height) / ROW_H) + OVERSCAN);
   useEffect(() => {
-    if (total === null) return;
+    // A scroll while a sort is in flight must not reinsert a page from
+    // the old order under the next scan ID.
+    if (busy || total === null || !snapshot) return;
     const id = scanId.current;
     for (let page = Math.floor(first / PAGE); page * PAGE < last; page++) {
       if (requested.current.has(page)) continue;
       requested.current.add(page);
       void (async () => {
         const backend = await getBackend();
-        const got = await backend.missingTracks(page * PAGE, PAGE, false);
+        const got = await backend.missingTracks(page * PAGE, PAGE, false, undefined, snapshot);
         if (id !== scanId.current) return;
         setPages((current) => new Map(current).set(page, got.tracks));
-      })();
+      })().catch((error: unknown) => {
+        if (id !== scanId.current) return;
+        requested.current.delete(page);
+        setNote(describeError(error));
+      });
     }
-  }, [first, last, total]);
+  }, [first, last, total, snapshot, pages, busy, describeError]);
 
   useEffect(() => {
     const element = list.current;
@@ -212,87 +231,37 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
     [pages],
   );
 
-  const select = (index: number, track: MissingTrack, event: React.MouseEvent) => {
-    setSelection((current) => {
-      if (event.shiftKey && !current.all) {
-        const ids = new Set<string>();
-        const [from, to] = current.anchor < index ? [current.anchor, index] : [index, current.anchor];
-        for (let at = from; at <= to; at++) {
-          const row = rowAt(at);
-          if (row) ids.add(row.id);
-        }
-        return { all: false, ids, anchor: current.anchor };
-      }
-      if ((event.metaKey || event.ctrlKey) && !current.all) {
-        const ids = new Set(current.ids);
-        if (ids.has(track.id)) ids.delete(track.id);
-        else ids.add(track.id);
-        return { all: false, ids, anchor: index };
-      }
-      return { all: false, ids: new Set([track.id]), anchor: index };
-    });
-  };
+  const chosen = selectedCount(selection, total ?? 0);
+  const blocked = readOnly || busy || chosen === 0 || !snapshot;
+  const canWrite = useEventCallback(() => !readOnly);
 
-  const chosen = selection.all ? total ?? 0 : selection.ids.size;
-  /**
-   * What the backend is asked to act on: null is every missing track, or
-   * the selected ones in the list's order, as rekordbox's `getSelectedRows`
-   * gives them.
-   */
-  const targets = selection.all ? null : inListOrder(selection.ids, pages);
-
-  /**
-   * The selected rows in the list's order, each checked to be still missing
-   * as Relocate reaches it. With every row selected the whole list's ids are
-   * taken before the first chooser (`listIds`).
-   */
-  const selectedTracks = useCallback(async function* (): AsyncGenerator<MissingTrack> {
-    const backend = await getBackend();
-    let ids: string[];
-    if (selection.all) ids = await listIds(async (offset, limit) => (await backend.missingTracks(offset, limit, false)).tracks, PAGE);
-    else ids = inListOrder(selection.ids, pages);
-    yield* missingAmong(ids, (some) => backend.relocationTargets(some));
-  }, [selection, pages]);
-
-  /**
-   * A click on a heading. [OBS rekordbox 7.2.14, chris-win11, issue #541]
-   * The first click on a column sorts it forwards (an up arrow), the next
-   * turns it round; the list stays scrolled where it was, and the selection
-   * stays on the same rows of the list, not the same tracks (JUCE's
-   * `ListBox` selects by row).
-   */
+  // [OBS rekordbox 7.2.14, issue #541] Sorting preserves row positions
+  // (including the selection and scroll), while the tracks at them change.
+  // Block commands until the backend and visible rows agree on their order.
   const sortBy = (column: MissingColumn) => {
-    if (busy || total === null) return;
+    if (busy || !total || !snapshot) return;
     const forwards = sort?.column === column ? !sort.forwards : true;
-    setSort({ column, forwards });
-    const chosenRows: number[] | null = selection.all ? null : [];
-    if (chosenRows !== null && !selection.all) {
-      for (const [page, rows] of pages) {
-        rows.forEach((row, at) => { if (selection.ids.has(row.id)) chosenRows.push(page * PAGE + at); });
-      }
-    }
-    const anchor = selection.all ? 0 : selection.anchor;
-    sorting.current = sorting.current.then(async () => {
+    setBusy(true);
+    const id = ++scanId.current;
+    void (async () => {
       const backend = await getBackend();
-      await backend.sortMissingTracks(column, forwards);
-      const id = ++scanId.current;
-      const wanted = new Set<number>();
-      for (let page = Math.floor(first / PAGE); page * PAGE < Math.max(last, 1); page++) wanted.add(page);
-      for (const row of chosenRows ?? []) wanted.add(Math.floor(row / PAGE));
+      await backend.sortMissingTracks(column, forwards, snapshot);
       const fetched = new Map<number, readonly MissingTrack[]>();
-      for (const page of wanted) fetched.set(page, (await backend.missingTracks(page * PAGE, PAGE, false)).tracks);
-      if (id !== scanId.current) return;
-      requested.current = new Set(wanted);
-      setPages(fetched);
-      if (chosenRows !== null) {
-        const ids = new Set<string>();
-        for (const row of chosenRows) {
-          const track = fetched.get(Math.floor(row / PAGE))?.[row % PAGE];
-          if (track) ids.add(track.id);
-        }
-        setSelection({ all: false, ids, anchor });
+      for (let page = Math.floor(first / PAGE); page * PAGE < Math.max(last, 1); page++) {
+        fetched.set(page, (await backend.missingTracks(page * PAGE, PAGE, false, undefined, snapshot)).tracks);
       }
-    }).catch((e: unknown) => onFailed(e instanceof Error ? e.message : String(e)));
+      if (id !== scanId.current) return;
+      requested.current = new Set(fetched.keys());
+      setPages(fetched);
+      setSort({ column, forwards });
+    })().catch((error: unknown) => {
+      // A sort may have succeeded before fetching the new page failed.
+      // Never leave a clickable list of IDs from the previous order.
+      setPages(new Map());
+      requested.current.clear();
+      setSelection(NONE);
+      setNote(describeError(error));
+    }).finally(() => setBusy(false));
   };
 
   /** Drags a heading's right edge: that column alone changes width. */
@@ -357,66 +326,105 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
   const columnsTemplate = widths.map((width) => `${width}px`).join(" ");
   const tableWidth = widths.reduce((sum, width) => sum + width, 0);
 
-  const run = (action: () => Promise<string | null>) => {
+  // Freeze the IDs in display order before any write. The snapshot belongs
+  // to this scan and library, even if a drive disappears during confirmation.
+  const run = (action: (targets: string[]) => Promise<string | null>, confirm = false) => {
+    if (blocked || total === null) return;
     setBusy(true);
     setNote(null);
     void (async () => {
       try {
-        const said = await action();
-        if (said !== null) {
-          onWrote(said);
-          await rescan(true);
-        }
-      } catch (e) {
-        setNote(null);
-        onFailed(e instanceof Error ? e.message : String(e));
+        const backend = await getBackend();
+        const targets = await selectedIds(selection, total, PAGE, pages,
+          (offset, limit) => backend.missingTracks(offset, limit, false, undefined, snapshot),
+          t("The library changed. Try this edit again."));
+        if (!canWrite()) return;
+        if (confirm && !(await backend.confirm(
+          [t("Are you sure you want to remove the selected tracks?"), detectPlatform().mac
+            ? t("Press Command + Delete to remove immediately")
+            : t("Press Ctrl + Delete to remove immediately")].join("\n"),
+          { yes: t("OK"), no: t("Cancel"), title: t("Remove") },
+        ))) return;
+        if (!canWrite()) return;
+        // [OBS MissingFileTable::relocateSelectedFiles @0x1012a6754]
+        // No failed match, partial repair or chooser cancel should leave
+        // Delete targeting the rest of the list.
+        setSelection(NONE);
+        const said = await action(targets);
+        if (said !== null) onWrote(said);
+        await rescan(true);
+      } catch (error) {
+        // A manual run can have written earlier links before a later error.
+        setSelection(NONE);
+        const message = describeError(error);
+        setNote(message);
+        onFailed(message);
+        await rescan(true).catch(() => {});
       } finally {
         setBusy(false);
+        grid.current?.focus({ preventScroll: true });
       }
     })();
   };
 
-  // [OBS rekordbox 7.2.19 static] rekordbox searches under a "Searching..."
-  // progress window (`UpdateMissingFiles` @0x1012a760c); this says so here
-  // until the answer comes.
-  const autoRelocate = () => run(async () => {
+  const autoRelocate = () => run(async (targets) => {
     const backend = await getBackend();
     setNote(t("Searching..."));
-    const report = await searching(() => backend.autoRelocate(search, targets));
+    const report = await searching(() => backend.autoRelocate(search, targets, snapshot));
     const said = await autoRelocated(report, backend, t);
     setNote(said);
     return report.relocated > 0 ? said : null;
   });
 
-  // Relocate over the selected rows, rekordbox's way (src/lib/relocate.ts).
-  const relocate = () => run(async () => {
+  const relocate = () => run(async (targets) => {
     const backend = await getBackend();
-    const moved = await relocateTracks(selectedTracks(), relocateSteps(backend, t));
+    const tracks = missingAmong(targets, page => backend.relocationTargets(page, snapshot));
+    const moved = await relocateTracks(tracks, relocateSteps(backend, t, searching, snapshot));
     return moved > 0 ? "" : null;
   });
 
-  // [OBS rekordbox 7.2.19 static] Delete, the button
-  // (`MissingFileComponent::buttonClicked` → `deleteSelectedFiles(true)`
-  // @0x1012a5e74) and the Delete key (`MissingFileTable::deleteKeyPressed`
-  // @0x1012a5bb4), asks OK/Cancel under the title "Remove": "Are you sure you
-  // want to remove the selected tracks?". The key's Command + Delete, which
-  // skips the question, and the line saying so are not here, as they are
-  // not in the track list (#136).
-  const remove = () => run(async () => {
+  const remove = (immediate = false) => run(async (targets) => {
     const backend = await getBackend();
-    const sure = await backend.confirm(
-      t("Are you sure you want to remove the selected tracks?"),
-      { yes: t("OK"), no: t("Cancel"), title: t("Remove") },
-    );
-    if (!sure) return null;
-    const removed = await backend.removeMissingTracks(targets);
+    const removed = await backend.removeMissingTracks(targets, snapshot);
     return removed === 1
       ? t("Removed {count} track.", { count: removed })
       : t("Removed {count} tracks.", { count: removed });
-  });
+  }, !immediate);
 
-  const isSelected = (track: MissingTrack | undefined) =>
-    track !== undefined && (selection.all || selection.ids.has(track.id));
+  const onKey = (event: React.KeyboardEvent) => {
+    if (busy || !total || menu) return;
+    const key = event.key;
+    if (key === "Delete" || key === "Backspace") {
+      event.preventDefault();
+      if (!event.repeat && !blocked) remove(detectPlatform().mac ? event.metaKey : event.ctrlKey);
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === "a") {
+      event.preventDefault();
+      setSelection(EVERY);
+      return;
+    }
+    const top = Math.floor(scroll.top / ROW_H);
+    const height = Math.max(1, Math.floor(scroll.height / ROW_H) - 1);
+    const cursor = selection.cursor ?? top;
+    let index: number;
+    switch (key) {
+      case "Home": index = 0; break;
+      case "End": index = total - 1; break;
+      case "ArrowUp": index = cursor - 1; break;
+      case "ArrowDown": index = selection.cursor === null ? top : cursor + 1; break;
+      case "PageUp": index = cursor - height; break;
+      case "PageDown": index = cursor + height; break;
+      case " ": index = cursor; break;
+      default: return;
+    }
+    event.preventDefault();
+    index = clamp(index, 0, total - 1);
+    setSelection(selectRow(selection, index, event.shiftKey, key === " "));
+    if (list.current && (index < top || index >= top + height)) {
+      list.current.scrollTop = (index < top ? index : index - height + 1) * ROW_H;
+    }
+  };
 
   const rows = [];
   for (let index = first; index < last; index++) {
@@ -426,16 +434,28 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
         key={index}
         className={styles.row}
         role="row"
-        aria-selected={isSelected(track)}
-        data-selected={isSelected(track) || undefined}
+        aria-rowindex={index + 1}
+        aria-selected={selected(selection, index)}
+        data-selected={selected(selection, index) || undefined}
         data-even={index % 2 === 1 || undefined}
         style={{ top: index * ROW_H, gridTemplateColumns: columnsTemplate, width: tableWidth }}
-        onClick={(event) => { if (track) select(index, track, event); }}
+        onClick={(event) => {
+          if (!track || busy || contextPress(event, detectPlatform().mac)) return;
+          grid.current?.focus({ preventScroll: true });
+          setSelection(selectRow(selection, index, event.shiftKey, event.metaKey || event.ctrlKey));
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          if (!track || busy) return;
+          grid.current?.focus({ preventScroll: true });
+          if (!selected(selection, index)) setSelection(selectRow(selection, index, false, false));
+          setMenu({ x: event.clientX, y: event.clientY });
+        }}
       >
-        <span className={styles.cell} role="gridcell">{track?.title ?? ""}</span>
-        <span className={styles.cell} role="gridcell">{track?.artist ?? ""}</span>
-        <span className={styles.cell} role="gridcell">{track?.album ?? ""}</span>
-        <span className={styles.cell} role="gridcell">{track?.path ?? ""}</span>
+        <span className={styles.cell} role="gridcell" data-i18n-ignore>{track?.title ?? ""}</span>
+        <span className={styles.cell} role="gridcell" data-i18n-ignore>{track?.artist ?? ""}</span>
+        <span className={styles.cell} role="gridcell" data-i18n-ignore>{track?.album ?? ""}</span>
+        <span className={styles.cell} role="gridcell" data-i18n-ignore>{track?.path ?? ""}</span>
       </div>,
     );
   }
@@ -444,32 +464,40 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
     <dialog
       ref={dialog}
       className={styles.dialog}
+      data-clean={clean || undefined}
       style={box ? { inset: "auto", margin: 0, left: box.left, top: box.top, width: box.width, height: box.height } : undefined}
       aria-labelledby="missing-file-manager-title"
-      onCancel={(event) => { event.preventDefault(); onClose(); }}
-      onKeyDown={(event) => event.stopPropagation()}
+      onCancel={(event) => { event.preventDefault(); setMenu(null); }}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === "Escape") { event.preventDefault(); setMenu(null); }
+      }}
     >
       {EDGES.map((edge) => (
         <span key={edge} className={styles.edge} data-edge={edge} aria-hidden onPointerDown={(event) => resizeWindow(edge, event)} />
       ))}
-      <h2 id="missing-file-manager-title" className={styles.title} onPointerDown={dragWindow}>Missing File Manager</h2>
+      <h2 id="missing-file-manager-title" className={styles.title} onPointerDown={dragWindow}>{t("Missing File Manager")}</h2>
+      {clean ? <p role="status">{t("All files exist.")}</p> : null}
       <div
+        ref={grid}
         className={styles.table}
+        hidden={clean}
         role="grid"
-        aria-label="Missing files"
+        aria-label={t("Missing files")}
+        aria-multiselectable
         aria-rowcount={total ?? 0}
+        aria-busy={busy || total === null}
         tabIndex={0}
-        onKeyDown={(event) => {
-          // rekordbox's list takes Delete and Backspace alike
-          // (`CustomListBox::keyPressed` → `MissingFileTable::deleteKeyPressed`).
-          if (event.key !== "Delete" && event.key !== "Backspace") return;
-          event.preventDefault();
-          if (event.repeat || readOnly || busy || chosen === 0) return;
-          remove();
-        }}
+        onKeyDown={onKey}
       >
         <div
           ref={list}
+          onClick={(event) => {
+            if (!busy && event.target === event.currentTarget) {
+              setSelection(NONE);
+              grid.current?.focus({ preventScroll: true });
+            }
+          }}
           className={styles.list}
           onScroll={(event) => setScroll({ top: event.currentTarget.scrollTop, height: event.currentTarget.clientHeight })}
         >
@@ -485,7 +513,7 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
                   data-sorted={sorted ? true : undefined}
                   onClick={() => sortBy(column.key)}
                 >
-                  <span className={styles.label}>{column.label}</span>
+                  <span className={styles.label}>{t(column.label)}</span>
                   {sorted ? (sorted.forwards
                     ? <SortUpIcon className={styles.sortArrow} />
                     : <SortDownIcon className={styles.sortArrow} />) : null}
@@ -493,7 +521,7 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
                     className={styles.grip}
                     role="separator"
                     aria-orientation="vertical"
-                    aria-label={t("Resize {column}", { column: column.label })}
+                    aria-label={t("Resize {column}", { column: t(column.label) })}
                     onPointerDown={(event) => resizeColumn(index, event)}
                     onClick={(event) => event.stopPropagation()}
                   />
@@ -504,25 +532,36 @@ export function MissingFileManager({ readOnly, search, searching = now, onWrote,
           <div className={styles.rows} style={{ height: (total ?? 0) * ROW_H, width: tableWidth }}>{rows}</div>
         </div>
       </div>
-      <div className={styles.count} aria-live="polite">
+      <div className={styles.count} aria-live="polite" hidden={clean}>
         {/* rekordbox's own "36444 Track", the word apart so it is translated alone. */}
-        {total === null ? "Checking…" : <><span>{total}</span> <span>Track</span></>}
+        {total === null ? t("Checking…") : <><span>{total}</span> <span>{t("Track")}</span></>}
       </div>
-      {note !== null ? <p className={styles.note}>{note}</p> : null}
+      {note !== null ? <p className={styles.note} role="status">{note}</p> : null}
       <div className={styles.buttons}>
-        <button type="button" disabled={readOnly || busy || chosen === 0} onClick={autoRelocate}>Auto Relocate</button>
-        <button type="button" disabled={readOnly || busy || chosen === 0} onClick={relocate}>Relocate</button>
-        <button type="button" disabled={readOnly || busy || chosen === 0} onClick={remove}>Delete</button>
+        {!clean ? <>
+          <button type="button" disabled={blocked} onClick={autoRelocate}>{t("Auto Relocate")}</button>
+          <button type="button" disabled={blocked} onClick={relocate}>{t("Relocate")}</button>
+          <button type="button" disabled={blocked} onClick={() => remove()}>{t("Delete")}</button>
+        </> : null}
         <span className={styles.spacer} />
-        <button type="button" onClick={onClose}>OK</button>
+        <button ref={ok} type="button" disabled={busy} onClick={onClose}>{t("OK")}</button>
       </div>
+      {menu ? (
+        <ContextMenu
+          {...menu}
+          container={dialog.current}
+          rows={MISSING_TRACK_MENU}
+          title={t(MISSING_TRACK_TITLE)}
+          label={t("Track")}
+          context={{ inPlaylist: false, hasFile: false, readOnly: blocked }}
+          onChoose={action => {
+            if (action === "autoRelocate") autoRelocate();
+            if (action === "relocate") relocate();
+            if (action === "removeFromCollection") remove();
+          }}
+          onClose={() => setMenu(null)}
+        />
+      ) : null}
     </dialog>
   );
-}
-
-/** `ids` in the order the list shows them, as far as its pages are loaded. */
-function inListOrder(ids: ReadonlySet<string>, pages: ReadonlyMap<number, readonly MissingTrack[]>): string[] {
-  const order = new Map<string, number>();
-  for (const [page, rows] of pages) rows.forEach((row, at) => order.set(row.id, page * PAGE + at));
-  return [...ids].sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
 }

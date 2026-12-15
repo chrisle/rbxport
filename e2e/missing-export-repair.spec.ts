@@ -10,7 +10,7 @@ async function fixture(page: Page) {
       window.repairUnavailable = true;
       window.repairExpired = false;
       backend.validateExportFiles = async () => [{ id: "101", title: "Repair fixture", path: "/missing/fixture.wav", playlists: [{ id: "1", path: "Selected playlist" }] }];
-      backend.missingTracks = async () => ({ total: 1, tracks: [{ id: "101", title: "Repair fixture", artist: "Generated", album: "", path: "/missing/fixture.wav" }] });
+      backend.missingTracks = async () => ({ snapshot: "repair", total: 1, tracks: [{ id: "101", title: "Repair fixture", artist: "Generated", album: "", path: "/missing/fixture.wav" }] });
       backend.openMissingFiles = async () => { window.repairCalls.requests++; if (window.repairUnavailable) throw new Error("fixture owner unavailable"); return false; };
       backend.onMissingFilesRequested = listener => { window.requestMissingFiles = listener; return () => { window.requestMissingFiles = null; }; };
       backend.missingFilesReady = async () => { window.repairCalls.acknowledgments++; window.repairCalls.sawOpen = document.querySelector('dialog[aria-labelledby="missing-file-manager-title"]')?.open === true; return !window.repairExpired; };
