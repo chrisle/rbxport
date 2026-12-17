@@ -585,6 +585,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             browse_settings::rekordbox_browse_settings,
+            browse_settings::rekordbox_view_colours,
+            browse_settings::set_hot_cue_colour,
             startup::startup_milestone,
             startup::show_window,
             missing_files::open_missing_files,

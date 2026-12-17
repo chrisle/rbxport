@@ -3353,6 +3353,7 @@ mod tests {
             active_loop: false,
             loop_numerator: 0,
             loop_denominator: 0,
+            default_colour: None,
         };
         track.cues = Some(vec![cue(1, 25, None), cue(0, 494, Some(2369))]);
     }

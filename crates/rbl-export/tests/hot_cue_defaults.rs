@@ -133,3 +133,38 @@ fn upgrade_old_receipt(old_layout: bool, hot_loops: bool) {
     }
     assert_eq!((again.bytes_copied,again.analysis_files),(0,0));
 }
+
+/// rekordbox 7.3 with HOT CUE color set to CDJ exported an uncoloured A and B
+/// as colour code 0 with RGB `1AFF00` and no cue row in `exportLibrary.db`; a
+/// CDJ-3000 3.20 then drew them green. RBXport keeps its cue rows, at
+/// `colorTableIndex` 0, and a CDJ-3000 then draws the EXT's RGB [OBS `AtEmu`,
+/// 17 Dec 2026]. A change of HOT CUE color rewrites the analysis only.
+#[test]
+fn an_uncoloured_hot_cue_is_exported_in_the_hot_cue_color_chosen() {
+    let source=tempfile::tempdir().unwrap();let dest=tempfile::tempdir().unwrap();
+    let audio=source.path().join("track.mp3");std::fs::write(&audio,[1_u8;1024]).unwrap();
+    let original=rbl_anlz::AnlzBuilder::new().path("/track.mp3").finish();
+    let dat=source.path().join("library.DAT");std::fs::write(&dat,&original).unwrap();
+    std::fs::write(source.path().join("library.EXT"),&original).unwrap();
+    let cues=|colour:rbl_anlz::cues::HotCueColourType|[1_u8,2].into_iter().map(|kind|{
+        let cue=rbl_anlz::cues::ExportCue{kind,time_ms:u32::from(kind)*1000,..Default::default()};
+        rbl_anlz::cues::ExportCue{default_colour:colour.export_default(&cue),..cue}
+    }).collect::<Vec<_>>();
+    let track=|colour|SourceTrack{id:1,source_path:audio.clone(),title:"Uncoloured".into(),duration_sec:300,
+        bpm_x100:12000,analysis_source:Some(dat.clone()),cues:Some(cues(colour)),..Default::default()};
+    export(dest.path(),&[track(rbl_anlz::cues::HotCueColourType::Colorful)],&[]).unwrap();
+    let ext=||{
+        let manifest=Manifest::load(dest.path()).unwrap();
+        rbl_anlz::Anlz::read(&dest.path().join(manifest.tracks[0].anlz_dir.trim_start_matches('/')).join("ANLZ0000.EXT")).unwrap()
+    };
+    assert_eq!(colours(&ext()),[[255,0,23],[0,196,255]]);
+    assert!(export(dest.path(),&[track(rbl_anlz::cues::HotCueColourType::Colorful)],&[]).unwrap().up_to_date);
+
+    let cdj=export(dest.path(),&[track(rbl_anlz::cues::HotCueColourType::Cdj)],&[]).unwrap();
+    assert_eq!(colours(&ext()),[[0x1a,0xff,0],[0x1a,0xff,0]]);
+    assert_eq!(cdj.bytes_copied,0,"only the analysis changes");
+    let db=rbl_onelibrary::ExportLibrary::open_read_only(&dest.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+    let indices:Vec<i64>=db.connection().prepare("SELECT colorTableIndex FROM cue ORDER BY kind").unwrap()
+        .query_map([],|row|row.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(indices,[0,0],"the stick still records no colour of its own");
+}

@@ -796,6 +796,22 @@ below. The behavior of out-of-range codes on the player is not established.
 | D or L (4 or 12) | 60 |
 | Other slots, including memory | 0 |
 
+That table is the CDJ-3000 3.20 firmware's own serializer; its A-D match
+rekordbox's COLORFUL HOT CUE color. rekordbox's export instead takes the RGB from the
+HOT CUE color chosen in Preferences › View › Color, `HotCueColorType` in
+`rekordbox3.settings`. [OBS rekordbox 7.3.0 with CDJ chosen, 17 Dec 2026]
+An uncoloured hot cue A and B were written with code 0 and RGB `1AFF00`
+(index 22), and `exportLibrary.db` got no cue row for them. A CDJ-3000 3.20
+(AtEmu) drew both green. On a stick whose `exportLibrary.db` holds the cue
+with `colorTableIndex` 0, the CDJ-3000 drew the EXT's RGB; with a non-zero
+index it drew that index and ignored the EXT. RBXport keeps its cue rows at
+0 and writes the RGB from RBXport's HOT CUE color (`HotCueColourType` in
+`rbl-anlz`), which follows rekordbox's unless changed in RBXport. In
+COLORFUL it writes what it wrote before (COLORFUL's colours for every slot),
+so those files are unchanged. [ASSUME] Slots past B and
+the COLD tables follow rekordbox's on-screen tables; only A and B in CDJ were
+exported by rekordbox.
+
 A complete 88-byte PCP2 example: hot cue A at 83,032 ms, no loop or comment,
 color code 46 (RGB `FF005C`):
 
