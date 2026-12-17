@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 test("table and Info retain batched native short-date labels verbatim", async ({ page }) => {
   // Represents native response labels, deliberately different from the
   // browser's locale. This is presentation wiring, not a native OS probe.
-  await page.route("**/src/main.tsx", async (route) => {
+  await page.route("**/src/main.tsx*", async (route) => {
     const response = await route.fetch();
     const fixture = `
       import { getBackend as dateBackend } from "/src/ipc/client.ts";

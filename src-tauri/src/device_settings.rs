@@ -4,6 +4,9 @@
 //! share nothing with the library. What is on the stick and what each field
 //! means is `rbl_devices::settings`' business; this only translates.
 
+pub(crate) mod catalog_backups;
+pub(crate) mod device_backups;
+
 use std::path::Path;
 
 use rbl_devices::settings::{
@@ -15,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult, ErrorKind};
 
 /// One browse category or sort option.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MenuSlotDto {
     pub id: i64,
@@ -25,7 +28,7 @@ pub struct MenuSlotDto {
     pub visible: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColorNameDto {
     pub id: i64,
@@ -222,6 +225,61 @@ pub fn apply(current: &DeviceSettings, dto: &DeviceSettingsDto) -> AppResult<Dev
         has_device_library: current.has_device_library,
         has_one_library: current.has_one_library,
     })
+}
+
+fn stale_settings() -> AppError {
+    rbl_devices::settings::SettingsError::Changed.into()
+}
+
+fn merge_setting<T: Eq>(latest: &mut T, observed: &T, requested: T) -> AppResult<()> {
+    if *observed != requested {
+        if *latest != *observed && *latest != requested {
+            return Err(stale_settings());
+        }
+        *latest = requested;
+    }
+    Ok(())
+}
+
+fn apply_panel_edit(
+    current: &DeviceSettings,
+    observed: &DeviceSettingsDto,
+    requested: DeviceSettingsDto,
+) -> AppResult<DeviceSettings> {
+    let mut latest = to_dto(current);
+    let menus_changed = observed.categories != requested.categories
+        || observed.sorts != requested.sorts
+        || observed.sub_column != requested.sub_column;
+    let name_changed = observed.device_name != requested.device_name;
+    let library_changed = name_changed
+        || observed.colors != requested.colors
+        || observed.background_color_type != requested.background_color_type;
+    if (menus_changed && (!latest.has_menu_settings || latest.has_one_library != observed.has_one_library))
+        || (library_changed && !latest.has_library_settings)
+        || (observed.device_library_background_color_type != requested.device_library_background_color_type
+            && latest.device_library_background_color_type.is_none())
+    {
+        return Err(stale_settings());
+    }
+
+    macro_rules! merge {
+        ($($field:ident),+ $(,)?) => {
+            $(merge_setting(&mut latest.$field, &observed.$field, requested.$field)?;)+
+        };
+    }
+    merge!(
+        waveform_color, waveform_position, overview_waveform, key_display,
+        device_name, background_color_type, device_library_background_color_type,
+        categories, sorts, sub_column, colors,
+    );
+    let mut next = apply(current, &latest)?;
+    if let Some(library) = next.library.as_mut().filter(|_| !name_changed) {
+        library.device_name = latest.device_name;
+    }
+    if current.dev.is_none() && next.dev.as_ref() == Some(&DevSetting::default()) {
+        next.dev = None;
+    }
+    Ok(next)
 }
 
 /// What a stick with no settings of its own is given on export: the
@@ -449,18 +507,46 @@ pub async fn device_settings(path: String) -> AppResult<DeviceSettingsDto> {
     .await
 }
 
+/// Diagnostic read only. Never settles pending publication or initializes defaults.
+#[tauri::command]
+pub async fn inspect_device_catalogs(
+    path: String, review_migration: Option<bool>, volume_id: Option<String>,
+) -> AppResult<rbl_export::catalogs::CatalogInspection> {
+    crate::commands::blocking("inspect_device_catalogs", move || {
+        let path = Path::new(&path);
+        if review_migration != Some(true) {
+            return Ok(rbl_export::catalogs::inspect(path));
+        }
+        let mut report = rbl_export::catalogs::inspect_with_migration_review(path);
+        if let Some(id) = volume_id.as_deref() {
+            let volume = catalog_backups::mounted_volume(path, id)?;
+            if report.state == rbl_export::catalogs::CatalogState::BeforeSyncCore
+                && report.differences.contains(&rbl_export::catalogs::CatalogDifference::PlayerPlaylists)
+            {
+                if let Ok(preview) = rbl_export::device_library::review_playlist_migration(path, &volume) {
+                    report.migration_conflicts = preview.conflicts;
+                    report.migration_revision = Some(preview.revision);
+                }
+            }
+        }
+        Ok(report)
+    })
+    .await
+}
+
 /// Writes a stick's settings back, and returns what the stick now holds.
 #[tauri::command]
 pub async fn save_device_settings(
     path: String,
     settings: DeviceSettingsDto,
+    observed: DeviceSettingsDto,
 ) -> AppResult<DeviceSettingsDto> {
     crate::commands::blocking("save_device_settings", move || {
         let mount = Path::new(&path);
         if !mount.is_dir() {
             return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
         }
-        let saved = rbl_devices::settings::edit(mount, |current| apply(current, &settings))?;
+        let saved = rbl_devices::settings::edit(mount, |current| apply_panel_edit(current, &observed, settings))?;
         Ok(to_dto(&saved))
     })
     .await
@@ -470,6 +556,7 @@ impl From<rbl_devices::settings::SettingsError> for AppError {
     fn from(error: rbl_devices::settings::SettingsError) -> Self {
         match error {
             rbl_devices::settings::SettingsError::Root(error) => crate::device_library::device_error(&error),
+            rbl_devices::settings::SettingsError::Changed => Self::new(ErrorKind::Conflict, error.to_string()),
             error => Self::new(ErrorKind::Internal, error.to_string()),
         }
     }
@@ -480,6 +567,29 @@ impl From<rbl_devices::settings::SettingsError> for AppError {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_panel_edit_preserves_unrelated_settings_changed_since_the_panel_read() {
+        let stick = tempfile::tempdir().unwrap();
+        assert!(rbl_export::create_library(stick.path(), None, &[], None).unwrap());
+        let path = stick.path().to_string_lossy().into_owned();
+        let observed = tauri::async_runtime::block_on(device_settings(path.clone())).unwrap();
+        let database = stick.path().join("PIONEER/rekordbox/exportLibrary.db");
+        let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        writer.execute("UPDATE property SET deviceName='External name '", []).unwrap();
+        drop(writer);
+
+        let mut display_edit = observed.clone();
+        display_edit.waveform_color = "rgb".to_owned();
+        let updated = tauri::async_runtime::block_on(save_device_settings(path.clone(), display_edit, observed.clone())).unwrap();
+        assert_eq!(updated.device_name, "External name ");
+        assert_eq!(updated.waveform_color, "rgb");
+
+        let mut name_edit = observed.clone();
+        name_edit.device_name = "Panel name".to_owned();
+        let error = tauri::async_runtime::block_on(save_device_settings(path, name_edit, observed)).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::Conflict));
+    }
 
     #[test]
     fn a_stick_with_nothing_shows_defaults_and_writes_no_library() {
@@ -765,6 +875,7 @@ mod tests {
         let pdb = root.path().join("PIONEER/rekordbox/export.pdb");
         let before = std::fs::read(&pdb).unwrap();
         let property = rbl_pdb::Pdb::parse(&before).unwrap().property();
+        let observed = dto.clone();
         dto.sub_column = Some(5);
         let category_seq = i64::try_from(dto.categories.iter().filter(|slot| slot.visible).count()).unwrap() + 1;
         let category = dto.categories.iter_mut().find(|slot| !slot.visible).unwrap();
@@ -775,7 +886,7 @@ mod tests {
         let ordered = |slots: &[MenuSlotDto]| { let mut values: Vec<_> = slots.iter().map(|s| (s.id, s.menu_item, s.seq, s.visible)).collect(); values.sort_unstable(); values };
         let expected_categories = ordered(&dto.categories);
         let expected_sorts = ordered(&dto.sorts);
-        let saved = tauri::async_runtime::block_on(save_device_settings(path.clone(), dto)).unwrap();
+        let saved = tauri::async_runtime::block_on(save_device_settings(path.clone(), dto, observed)).unwrap();
         assert_eq!(saved.sub_column, Some(5));
         assert_eq!(ordered(&saved.categories), expected_categories);
         assert_eq!(ordered(&saved.sorts), expected_sorts);
@@ -795,7 +906,8 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             rbl_export::create_library(root.path(), None, &[], None).unwrap();
             let path = root.path().to_string_lossy().into_owned();
-            let mut value = serde_json::to_value(tauri::async_runtime::block_on(device_settings(path.clone())).unwrap()).unwrap();
+            let observed = tauri::async_runtime::block_on(device_settings(path.clone())).unwrap();
+            let mut value = serde_json::to_value(&observed).unwrap();
             value["hasMenuSettings"] = true.into();
             value["subColumn"] = 5.into();
             value["waveformColor"] = "3band".into();
@@ -812,7 +924,7 @@ mod tests {
             let before = std::fs::read(&pdb).unwrap();
             let dev = root.path().join("PIONEER/DEVSETTING.DAT");
             let dev_before = std::fs::read(&dev).ok();
-            assert!(tauri::async_runtime::block_on(save_device_settings(path, requested)).is_err(), "table {fragmented}");
+            assert!(tauri::async_runtime::block_on(save_device_settings(path, requested, observed)).is_err(), "table {fragmented}");
             assert_eq!(std::fs::read(&pdb).unwrap(), before);
             assert_eq!(std::fs::read(&dev).ok(), dev_before);
             assert!(!root.path().join("PIONEER/rekordbox/exportLibrary.db").exists());
@@ -840,6 +952,7 @@ mod tests {
             std::fs::remove_file(root.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
             let path = root.path().to_string_lossy().into_owned();
             let mut dto = tauri::async_runtime::block_on(device_settings(path.clone())).unwrap();
+            let observed = dto.clone();
             match invalid {
                 0 => dto.categories.push(dto.categories[0].clone()),
                 1 => dto.sorts[0].menu_item = 999,
@@ -851,7 +964,7 @@ mod tests {
             let before = std::fs::read(&pdb).unwrap();
             let dev = root.path().join("PIONEER/DEVSETTING.DAT");
             let dev_before = std::fs::read(&dev).ok();
-            assert!(tauri::async_runtime::block_on(save_device_settings(path, dto)).is_err());
+            assert!(tauri::async_runtime::block_on(save_device_settings(path, dto, observed)).is_err());
             assert_eq!(std::fs::read(&pdb).unwrap(), before);
             assert_eq!(std::fs::read(&dev).ok(), dev_before);
         }

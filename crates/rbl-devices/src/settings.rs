@@ -45,7 +45,7 @@
 //! over the body alone reproduces the stored value in `DEVSETTING`,
 //! `MYSETTING` and `MYSETTING2`; `DJMMYSETTING` covers the header too [OBS].
 
-use std::path::{Path, PathBuf};
+use std::{io, path::{Path, PathBuf}};
 
 use rbl_onelibrary::settings::StickSettings;
 
@@ -306,6 +306,8 @@ pub enum SettingsError {
     Library(#[from] rbl_onelibrary::Error),
     #[error(transparent)]
     Root(#[from] rbl_export::ExportError),
+    #[error("The device settings changed. Reopen the device and try again.")]
+    Changed,
     #[error("The Device Library menu settings could not be updated safely; its settings were left unchanged.")]
     Menus,
 }
@@ -341,14 +343,22 @@ fn read_files(mount_point: &Path) -> DeviceSettings {
     read_root(&export_root(mount_point))
 }
 
-fn read_root(root: &Path) -> DeviceSettings {
-    let dev = std::fs::read(root.join("DEVSETTING.DAT"))
+fn read_dev(root: &Path) -> Option<DevSetting> {
+    std::fs::read(root.join("DEVSETTING.DAT"))
         .ok()
-        .and_then(|bytes| DevSetting::parse(&bytes));
+        .and_then(|bytes| DevSetting::parse(&bytes))
+}
+
+fn pdb_background(bytes: &[u8]) -> Option<u8> {
+    rbl_pdb::Pdb::parse(bytes).ok()?.property().map(|property| property.background_color)
+}
+
+fn read_root(root: &Path) -> DeviceSettings {
+    let dev = read_dev(root);
     let library_path = root.join("rekordbox/exportLibrary.db");
     let has_one_library = library_path.is_file();
     let library = if has_one_library {
-        StickSettings::read(&library_path)
+        rbl_export::snapshot::read_stick_settings(&library_path)
             .map_err(|e| tracing::warn!(path = %library_path.display(), error = %e, "exportLibrary.db unreadable"))
             .ok()
     } else {
@@ -359,8 +369,7 @@ fn read_root(root: &Path) -> DeviceSettings {
     let device_library_background = if has_device_library {
         std::fs::read(&pdb_path)
             .ok()
-            .and_then(|bytes| rbl_pdb::Pdb::parse(&bytes).ok()?.property())
-            .map(|property| property.background_color)
+            .and_then(|bytes| pdb_background(&bytes))
     } else {
         None
     };
@@ -446,6 +455,76 @@ fn write_changes_locked(
     settings: &DeviceSettings,
     publication: &rbl_core::durable::Publication,
 ) -> Result<(), SettingsError> {
+    check_settings_root(mount_point, root)?;
+    let staged = stage_settings(root, root.strip_prefix(mount_point).map_err(io::Error::other)?, current, settings, publication)?;
+    publish_settings(mount_point, root, publication, staged)
+}
+
+#[derive(PartialEq, Eq)]
+enum SettingsImage {
+    Missing,
+    Other,
+    File(String),
+}
+
+fn settings_image(path: &Path) -> Result<SettingsImage, SettingsError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let digest = rbl_export::incremental::content_digest(path)?.ok_or(SettingsError::Changed)?;
+            Ok(SettingsImage::File(digest))
+        }
+        Ok(_) => Ok(SettingsImage::Other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SettingsImage::Missing),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[derive(Default)]
+struct StagedSettings {
+    inputs: Vec<(&'static str, SettingsImage)>,
+    files: Vec<PathBuf>,
+}
+
+fn check_settings_root(mount_point: &Path, root: &Path) -> Result<(), SettingsError> {
+    if mount_point.join(rbl_export::export_root_name(mount_point)?) != root {
+        return Err(SettingsError::Changed);
+    }
+    Ok(())
+}
+
+fn publish_settings(
+    mount_point: &Path,
+    root: &Path,
+    publication: &rbl_core::durable::Publication,
+    staged: StagedSettings,
+) -> Result<(), SettingsError> {
+    if staged.files.is_empty() {
+        return Ok(());
+    }
+    rbl_export::catalogs::commit_player_catalogs_checked(publication, staged.files, || {
+        check_settings_root(mount_point, root)?;
+        for (path, original) in staged.inputs {
+            if settings_image(&root.join(path))? != original {
+                return Err(SettingsError::Changed);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn stage_settings(
+    root: &Path,
+    relative: &Path,
+    current: &DeviceSettings,
+    settings: &DeviceSettings,
+    publication: &rbl_core::durable::Publication,
+) -> Result<StagedSettings, SettingsError> {
+    const DEV: &str = "DEVSETTING.DAT";
+    const LEGACY: &str = "rekordbox/export.pdb";
+    const ONE: &str = "rekordbox/exportLibrary.db";
+    const WAL: &str = "rekordbox/exportLibrary.db-wal";
+    const CORE: &str = "rekordbox/exportSyncCore.db";
+    const CORE_WAL: &str = "rekordbox/exportSyncCore.db-wal";
     let dev_changed = settings.dev.as_ref().is_some_and(|next| current.dev.as_ref() != Some(next));
     let library_changed = settings
         .library
@@ -454,17 +533,41 @@ fn write_changes_locked(
     let background_changed = settings.device_library_background.is_some()
         && settings.device_library_background != current.device_library_background;
     let menus_changed = settings.legacy_menus.as_ref().is_some_and(|next| current.legacy_menus.as_ref() != Some(next));
-    if !dev_changed && !library_changed && !background_changed && !menus_changed {
-        return Ok(());
+    let mut staged = StagedSettings::default();
+    let one = root.join(ONE);
+    let update_one = library_changed && one.is_file();
+    if update_one {
+        rbl_export::catalogs::require_no_catalog_rollback_journal(&root.join("rekordbox"))?;
     }
-
-    // The write must target the same root from which the settings were read.
-    if mount_point.join(rbl_export::export_root_name(mount_point)?) != root {
-        return Err(rbl_export::ExportError::Conflict(
-            "The device library changed while it was being edited. Nothing was changed; try again.".into(),
-        ).into());
+    let catalog_changed = library_changed || background_changed || menus_changed;
+    let inputs = [DEV].into_iter().filter(|_| dev_changed)
+        .chain([LEGACY].into_iter().filter(|_| catalog_changed))
+        .chain([ONE].into_iter().filter(|_| library_changed || menus_changed))
+        .chain([WAL, CORE, CORE_WAL].into_iter().filter(|_| update_one));
+    for path in inputs {
+        let image = settings_image(&root.join(path))?;
+        if (path == DEV && image == SettingsImage::Other)
+            || (path == ONE && library_changed && !update_one && image != SettingsImage::Missing)
+        {
+            return Err(SettingsError::Changed);
+        }
+        staged.inputs.push((path, image));
     }
-    let relative = root.strip_prefix(mount_point).map_err(std::io::Error::other)?;
+    if staged.inputs.is_empty() {
+        return Ok(staged);
+    }
+    if dev_changed && read_dev(root) != current.dev {
+        return Err(SettingsError::Changed);
+    }
+    if library_changed && !update_one && current.library.is_some() {
+        return Err(SettingsError::Changed);
+    }
+    let background = settings.device_library_background.filter(|_| background_changed);
+    if background_changed && std::fs::read(root.join(LEGACY)).ok()
+        .and_then(|bytes| pdb_background(&bytes)) != current.device_library_background
+    {
+        return Err(SettingsError::Changed);
+    }
     let staged_root = publication.stage().join(relative);
     // Plan every requested legacy table before staging any settings group.
     // A failed second replacement cannot publish the first or DEVSETTING.
@@ -499,46 +602,50 @@ fn write_changes_locked(
     // staging OneLibrary, so an unsupported sibling cannot leave a false save.
     let dual_menu_pdb = match current.library.as_ref().zip(settings.library.as_ref()) {
         Some((old, next)) if old.categories != next.categories || old.sorts != next.sorts || old.sub_column != next.sub_column => {
-            prepare_dual_menu_pdb(root, next, settings.device_library_background)?
+            prepare_dual_menu_pdb(root, next, background)?
         }
         _ => None,
     };
     rbl_core::durable::create_dir_all(staged_root.join("rekordbox"))?;
-    let mut files = Vec::new();
-    if dev_changed {
-        if let Some(dev) = &settings.dev {
-            rbl_core::durable::write(&staged_root.join("DEVSETTING.DAT"), &dev.encode())?;
-            files.push(relative.join("DEVSETTING.DAT"));
-        }
+    if let Some(dev) = settings.dev.as_ref().filter(|_| dev_changed) {
+        rbl_core::durable::write(&staged_root.join(DEV), &dev.encode())?;
+        staged.files.push(relative.join(DEV));
     }
-    if library_changed {
-        if let Some(library) = &settings.library {
-            let path = root.join("rekordbox/exportLibrary.db");
-            if path.is_file() {
-                let staged = staged_root.join("rekordbox/exportLibrary.db");
-                std::fs::copy(&path, &staged)?;
-                let wal = root.join("rekordbox/exportLibrary.db-wal");
-                if wal.exists() { std::fs::copy(wal, staged_root.join("rekordbox/exportLibrary.db-wal"))?; }
-                library.write(&staged)?;
-                files.extend([relative.join("rekordbox/exportLibrary.db-wal"), relative.join("rekordbox/exportLibrary.db-shm"), relative.join("rekordbox/exportLibrary.db")]);
+    if let Some(library) = settings.library.as_ref().filter(|_| update_one) {
+        for (path, original) in staged.inputs.iter().filter(|(path, _)| [ONE, WAL].contains(path)) {
+            let target = staged_root.join(path);
+            match original {
+                SettingsImage::File(_) => {
+                    std::fs::copy(root.join(path), &target)?;
+                    if settings_image(&target)? != *original {
+                        return Err(SettingsError::Changed);
+                    }
+                }
+                SettingsImage::Missing if *path == WAL => {}
+                _ => return Err(SettingsError::Changed),
             }
         }
+        let database = staged_root.join(ONE);
+        if Some(&StickSettings::read(&database)?) != current.library.as_ref() {
+            return Err(SettingsError::Changed);
+        }
+        library.write(&database)?;
+        staged.files.extend([relative.join(WAL), relative.join("rekordbox/exportLibrary.db-shm"), relative.join(ONE)]);
     }
     if let Some(bytes) = legacy_pdb.or(dual_menu_pdb) {
         rbl_core::durable::write(&staged_root.join("rekordbox/export.pdb"), &bytes)?;
-        files.push(relative.join("rekordbox/export.pdb"));
+        staged.files.push(relative.join(LEGACY));
     } else if library_changed || background_changed {
         let pdb_path = root.join("rekordbox/export.pdb");
         if let Ok(bytes) = std::fs::read(&pdb_path) {
-            let next = updated_pdb(&bytes, library_changed.then_some(settings.library.as_ref()).flatten(), settings.device_library_background);
+            let next = updated_pdb(&bytes, settings.library.as_ref().filter(|_| library_changed), background);
             if next != bytes {
                 rbl_core::durable::write(&staged_root.join("rekordbox/export.pdb"), &next)?;
-                files.push(relative.join("rekordbox/export.pdb"));
+                staged.files.push(relative.join(LEGACY));
             }
         }
     }
-    publication.commit(&files)?;
-    Ok(())
+    Ok(staged)
 }
 
 // Called only for an explicit menu edit, while publication owns the device.
@@ -786,6 +893,35 @@ mod tests {
         let written = read(stick.path()).dev.expect("the display file remains readable");
         assert_eq!(written.color, WaveformColor::Rgb);
         assert!(!stick.path().join("PIONEER/rekordbox/exportLibrary.db").exists());
+    }
+
+    #[test]
+    fn a_wal_commit_after_staging_blocks_both_settings_groups() {
+        let stick = tempfile::tempdir().unwrap();
+        let mount = stick.path();
+        assert!(rbl_export::create_library(mount, None, &[], None).unwrap());
+        let root = export_root(mount);
+        let database = root.join("rekordbox/exportLibrary.db");
+        let classic = root.join("rekordbox/export.pdb");
+        let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        writer.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+        let current = read_root(&root);
+        let mut next = current.clone();
+        next.library.as_mut().unwrap().device_name = "Panel name".into();
+        next.dev.get_or_insert_default().color = WaveformColor::Rgb;
+        let publication = settings_publication(mount).unwrap();
+        let staged = stage_settings(&root, root.strip_prefix(mount).unwrap(), &current, &next, &publication).unwrap();
+
+        writer.execute("UPDATE property SET deviceName='External name'", []).unwrap();
+        let paths = [database.clone(), database.with_extension("db-wal"), classic];
+        let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+        let error = publish_settings(mount, &root, &publication, staged).unwrap_err();
+        assert!(error.to_string().contains("device settings changed"), "{error}");
+        assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before);
+        assert!(!root.join("DEVSETTING.DAT").exists());
+        assert!(!rbl_export::recovery_pending(mount));
     }
 
     #[test]

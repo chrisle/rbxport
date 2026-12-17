@@ -78,7 +78,7 @@ export function containerOf(nodes: readonly TreeNode[], node: TreeNode): string 
   for (let i = at - 1; i >= 0; i -= 1) {
     const above = nodes[i];
     if (above === undefined || above.depth >= node.depth) continue;
-    return above.kind === "folder" ? above.id : TREE_ROOT;
+    return above.kind === "folder" || above.kind === "deviceFolder" || above.kind === "devicePlaylists" ? above.id : TREE_ROOT;
   }
   return TREE_ROOT;
 }

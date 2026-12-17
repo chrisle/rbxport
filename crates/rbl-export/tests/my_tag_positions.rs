@@ -246,6 +246,154 @@ fn rekordbox_renumbering_a_one_based_export_does_not_conflict() {
     assert_eq!(positions(dest.path())[0], (1, 0));
 }
 
+/// A track dropped on the stick's playlist from this app's Devices tree
+/// writes the stick's record again. A tag edit made there before it still
+/// conflicts, as it does with no drop.
+#[test]
+fn tag_edits_made_before_a_track_is_dropped_on_the_stick_still_conflict() {
+    use rbl_export::device_library::{self, Format};
+    let edits = [
+        ("reorder", "UPDATE myTag SET sequenceNo = 1 - sequenceNo WHERE myTag_id IN (11, 12)"),
+        ("rename", "UPDATE myTag SET name = 'Renamed' WHERE myTag_id = 11"),
+        ("assignment", "INSERT INTO myTag_content (myTag_id, content_id) SELECT 12, content_id FROM myTag_content"),
+        ("none", ""),
+    ];
+    let mut wrong = Vec::new();
+    for (what, sql) in edits {
+        for dropped in [false, true] {
+            let case = format!("{what}, dropped: {dropped}");
+            let (src, dest) = (tempfile::tempdir().unwrap(), common::stick());
+            let lib = [track(src.path(), 1, "House 1")];
+            sync(dest.path(), &lib, &library_tags()).unwrap();
+            rbl_onelibrary::playlists::open_read_write(&db(dest.path())).unwrap().execute_batch(sql).unwrap();
+            if dropped {
+                let revision = device_library::logical_edit_revision(dest.path()).unwrap().unwrap();
+                let options = rbl_export::ExportOptions { expected_catalog_revision: Some(&revision), ..Default::default() };
+                let id = device_library::read(dest.path(), Format::OneLibrary).unwrap().nodes[0].id;
+                let added = [track(src.path(), 2, "House 2")];
+                rbl_export::add_collection_to_device_playlist(dest.path(), Format::OneLibrary, id, &added, DB_ID, false, &options)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+            }
+            let mut tags = library_tags();
+            tags[0].name = "Genres".into();
+            let result = sync(dest.path(), &lib, &tags).map(|_| ()).map_err(|e| e.to_string());
+            let as_expected = match &result {
+                Ok(()) => what == "none",
+                Err(error) => what != "none" && (error.contains("changed on the USB") || error.contains("My Tags changed")),
+            };
+            if !as_expected { wrong.push((case, result)); }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Takes every My Tag off the stick's track `title`, which then has no row
+/// in `myTag_content` at all.
+fn clear_tags(dest: &Path, title: &str) {
+    let conn = rbl_onelibrary::playlists::open_read_write(&db(dest)).unwrap();
+    let cleared = conn
+        .execute("DELETE FROM myTag_content WHERE content_id = (SELECT content_id FROM content WHERE title = ?1)", [title])
+        .unwrap();
+    assert_eq!(cleared, 1, "{title} had one tag");
+}
+
+/// The My Tags on the stick's track `title`.
+fn tags_on(dest: &Path, title: &str) -> Vec<u64> {
+    let snapshot = rbl_export::snapshot::Snapshot::read(dest).unwrap();
+    let id = snapshot.one.unwrap().tracks.iter().find(|t| t.title == title).unwrap().id;
+    snapshot.tag_memberships.get(&id).cloned().unwrap_or_default()
+}
+
+/// Drops `added` on the stick's playlist from this app's Devices tree.
+fn drop_on_stick(dest: &Path, added: &[SourceTrack]) {
+    use rbl_export::device_library::{self, Format};
+    let revision = device_library::logical_edit_revision(dest).unwrap().unwrap();
+    let options = rbl_export::ExportOptions { expected_catalog_revision: Some(&revision), ..Default::default() };
+    let id = device_library::read(dest, Format::OneLibrary).unwrap().nodes[0].id;
+    rbl_export::add_collection_to_device_playlist(dest, Format::OneLibrary, id, added, DB_ID, false, &options).unwrap();
+}
+
+/// Every catalog file and this app's record, byte for byte.
+fn catalog_bytes(dest: &Path) -> Vec<Vec<u8>> {
+    let mut files: Vec<_> = ["export.pdb", "exportExt.pdb", "exportLibrary.db", "playlists3.sync", "playlists3Plus.sync"]
+        .map(|name| dest.join("PIONEER/rekordbox").join(name)).into();
+    files.push(Manifest::path(dest));
+    files.iter().map(|path| std::fs::read(path).unwrap()).collect()
+}
+
+/// Taking a track's last tag off is an edit like adding one: a sync that
+/// would tag the track again, with the old tag or another, stops.
+fn clearing_a_tracks_tags_conflicts_after(drops: usize) {
+    for (what, wanted) in [("the same tag", vec![11]), ("another tag", vec![12])] {
+        let (src, dest) = (tempfile::tempdir().unwrap(), common::stick());
+        let mut lib = [track(src.path(), 1, "House 1")];
+        sync(dest.path(), &lib, &library_tags()).unwrap();
+        clear_tags(dest.path(), "House 1");
+        for n in 0..drops {
+            let id = 2 + n as u64;
+            drop_on_stick(dest.path(), &[track(src.path(), id, &format!("House {id}"))]);
+        }
+        assert_eq!(tags_on(dest.path(), "House 1"), Vec::<u64>::new());
+        let before = catalog_bytes(dest.path());
+        lib[0].my_tags = wanted;
+        let case = format!("{what}, {drops} drops");
+        let error = sync(dest.path(), &lib, &library_tags()).map(|_| ()).expect_err(&case).to_string();
+        assert!(error.contains("My Tags changed on USB track"), "{case}: {error}");
+        assert!(catalog_bytes(dest.path()) == before, "{case}: nothing was written");
+    }
+}
+
+#[test]
+fn clearing_a_tracks_tags_on_the_stick_conflicts_with_a_sync_that_tags_it() {
+    clearing_a_tracks_tags_conflicts_after(0);
+}
+
+#[test]
+fn clearing_a_tracks_tags_still_conflicts_after_a_track_is_dropped_on_the_stick() {
+    for drops in 1..=2 {
+        clearing_a_tracks_tags_conflicts_after(drops);
+    }
+}
+
+/// Once the library has no tag on the track either, the two agree. That
+/// sync settles it, so the library can tag the track again later.
+#[test]
+fn clearing_a_tracks_tags_on_the_stick_syncs_once_the_library_agrees() {
+    for drops in 0..=2 {
+        let (src, dest) = (tempfile::tempdir().unwrap(), common::stick());
+        let mut lib = [track(src.path(), 1, "House 1")];
+        sync(dest.path(), &lib, &library_tags()).unwrap();
+        clear_tags(dest.path(), "House 1");
+        for n in 0..drops {
+            let id = 2 + n as u64;
+            drop_on_stick(dest.path(), &[track(src.path(), id, &format!("House {id}"))]);
+        }
+        for (step, wanted) in [("cleared", vec![]), ("cleared, again", vec![]), ("tagged", vec![11])] {
+            lib[0].my_tags.clone_from(&wanted);
+            sync(dest.path(), &lib, &library_tags()).unwrap_or_else(|e| panic!("{step}, {drops} drops: {e}"));
+            assert_eq!(tags_on(dest.path(), "House 1"), wanted, "{step}, {drops} drops");
+        }
+    }
+}
+
+/// A tag taken off in the library, or a track left out of the sync, is not
+/// an edit on the stick. Nor does leaving out a track whose tags the stick
+/// cleared lose anything.
+#[test]
+fn untagging_or_removing_a_track_in_the_library_is_no_tag_conflict() {
+    for cleared in [false, true] {
+        let (src, dest) = (tempfile::tempdir().unwrap(), common::stick());
+        let mut lib = [track(src.path(), 1, "House 1"), track(src.path(), 2, "House 2")];
+        sync(dest.path(), &lib, &library_tags()).unwrap();
+        if cleared { clear_tags(dest.path(), "House 2"); }
+        lib[0].my_tags.clear();
+        sync(dest.path(), &lib[..1], &library_tags()).unwrap_or_else(|e| panic!("cleared: {cleared}: {e}"));
+        let snapshot = rbl_export::snapshot::Snapshot::read(dest.path()).unwrap();
+        assert!(snapshot.tag_memberships.is_empty(), "cleared: {cleared}");
+        assert_eq!(snapshot.one.unwrap().tracks.len(), 1, "cleared: {cleared}");
+    }
+}
+
 #[test]
 fn genuine_reorders_renames_and_assignment_changes_still_conflict() {
     let reorders: [(&str, Edit); 3] = [

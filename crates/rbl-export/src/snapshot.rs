@@ -8,6 +8,15 @@ use std::{
 };
 
 mod track_ids;
+mod history_merge;
+pub(crate) use track_ids::{
+    checked_equivalent_track_ids, conflicting_owners, same_playlist_projection, same_track_projection,
+};
+
+enum TrackProjection {
+    FirstSync(u64),
+    Managed(u64),
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
@@ -107,6 +116,20 @@ struct ReadHistory {
     sources: Vec<HistorySource>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Recommendation {
+    pub(crate) first: u32,
+    pub(crate) second: u32,
+    pub(crate) rating: Option<i64>,
+    pub(crate) created: Option<i64>,
+}
+
+impl Recommendation {
+    pub(crate) fn remap(self, ids: &BTreeMap<u32, u32>) -> Option<Self> {
+        Some(Self { first: *ids.get(&self.first)?, second: *ids.get(&self.second)?, ..self })
+    }
+}
+
 impl ReadHistory {
     fn new(mut history: History, format: HistoryFormat, plays: Vec<HistoryPlay>, preserve_sources: bool) -> Self {
         history.tracks = plays.iter().map(|play| play.content_id).collect();
@@ -135,12 +158,145 @@ pub struct Snapshot {
     pub cues: Vec<String>,
     #[serde(default)]
     pub my_tags: Vec<crate::SourceMyTag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) my_tag_owner: Option<u32>,
     #[serde(default)]
     pub tag_memberships: BTreeMap<u32, Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recommendations: Vec<Recommendation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) playlist_artwork: BTreeMap<u32, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) album_artwork_by_track: BTreeMap<u32, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) covered_album_ids: BTreeMap<u32, i64>,
+    #[serde(default, skip_serializing_if = "HotCueBanks::is_empty")]
+    pub(crate) hot_cue_banks: HotCueBanks,
     /// "Background Color : Device Library": byte 9 of `export.pdb`'s
     /// `property` row, 0 when the stick has no such row.
     #[serde(default)]
     pub legacy_background: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HotCueBanks {
+    pub(crate) banks: Vec<HotCueBank>,
+    pub(crate) members: Vec<HotCueBankMember>,
+    #[serde(default)]
+    pub(crate) cues: Vec<CatalogCue>,
+    #[serde(default)]
+    cue_values: BTreeMap<i64, BankCueValues>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BankCueValues {
+    kind: Option<i64>,
+    start: Option<i64>,
+    end: i64,
+    color: i64,
+    comment: String,
+    active_loop: i64,
+    numerator: i64,
+    denominator: i64,
+}
+
+impl BankCueValues {
+    fn matches(&self, cue: &rbl_anlz::cues::ExportCue) -> bool {
+        self.kind == Some(i64::from(cue.kind))
+            && self.start == Some(i64::from(cue.time_ms) * 1000)
+            && self.end == cue.loop_time_ms.map_or(-1, |end| i64::from(end) * 1000)
+            && self.color == i64::from(cue.color_code)
+            && self.comment == cue.comment
+            && self.active_loop == i64::from(cue.active_loop)
+            && self.numerator == i64::from(cue.loop_numerator)
+            && self.denominator == i64::from(cue.loop_denominator)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BankCueRetention {
+    pub(crate) native_ids: BTreeSet<i64>,
+    pub(crate) matched_input: BTreeSet<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HotCueBank {
+    pub(crate) id: u32,
+    pub(crate) position: Option<i64>,
+    pub(crate) name: Option<String>,
+    pub(crate) artwork: HotCueBankArtwork,
+    pub(crate) attribute: Option<i64>,
+    pub(crate) parent: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum HotCueBankArtwork {
+    Absent,
+    Unassigned(i64),
+    Missing,
+    Path(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HotCueBankMember {
+    pub(crate) bank: u32,
+    pub(crate) cue: i64,
+    pub(crate) position: Option<i64>,
+    pub(crate) track: Option<u32>,
+}
+
+impl HotCueBanks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.banks.is_empty() && self.members.is_empty()
+    }
+
+    pub(crate) fn retained_tracks(&self) -> Result<BTreeSet<u32>> {
+        let banks: BTreeSet<_> = self.banks.iter().map(|bank| bank.id).collect();
+        self.members.iter().map(|member| {
+            member.track.filter(|_| banks.contains(&member.bank)).ok_or_else(|| {
+                ExportError::Conflict("OneLibrary has Hot Cue Banks with missing cue references. The USB was left as it was.".into())
+            })
+        }).collect()
+    }
+
+    pub(crate) fn protect(&self, tracks: &[crate::SourceTrack], ids: &[u32]) -> Result<()> {
+        let referenced = self.retained_tracks()?;
+        if referenced.is_empty() { return Ok(()); }
+        let retained: BTreeMap<_, _> = tracks.iter().zip(ids).filter_map(|(track, &id)| {
+            track.device.as_ref().filter(|device| device.id == id)?;
+            Some((id, track.cues.as_deref()))
+        }).collect();
+        for id in referenced {
+            let replacement = retained.get(&id).ok_or_else(|| hot_cue_bank_conflict(id))?;
+            if let Some(cues) = replacement {
+                self.retain_matching_cues(id, cues)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Match each distinct referenced cue exactly once. Bank slots may
+    /// repeat the same cue, but an ambiguous Collection match is unsafe.
+    pub(crate) fn retain_matching_cues(&self, track: u32, incoming: &[rbl_anlz::cues::ExportCue]) -> Result<BankCueRetention> {
+        let native_ids: BTreeSet<_> = self.members.iter().filter(|member| member.track == Some(track))
+            .map(|member| member.cue).collect();
+        let mut matched_input = BTreeSet::new();
+        for id in &native_ids {
+            let native = self.cue_values.get(id).ok_or_else(|| hot_cue_bank_conflict(track))?;
+            let mut candidates = incoming.iter().enumerate().filter(|(_, cue)| native.matches(cue));
+            let Some((index, _)) = candidates.next() else { return Err(hot_cue_bank_conflict(track)); };
+            if candidates.next().is_some() || !matched_input.insert(index) {
+                return Err(hot_cue_bank_conflict(track));
+            }
+        }
+        Ok(BankCueRetention { native_ids, matched_input })
+    }
+}
+
+pub(crate) fn hot_cue_bank_conflict(track: u32) -> ExportError {
+    ExportError::Conflict(format!(
+        "This export would remove or replace cues used by OneLibrary Hot Cue Banks on track {track}. The USB was left as it was."
+    ))
 }
 /// Every query in this file reads the device, so a failure is a read failure.
 fn sql(e: impl std::fmt::Display) -> ExportError {
@@ -193,17 +349,153 @@ impl Snapshot {
         Self::read_at(root, crate::export_root_name(root)?)
     }
     pub fn read_at(root: &Path, name: &str) -> Result<Self> {
-        Self::read_snapshot(root, name, None)
+        Self::read_snapshot(root, name, None, None)
     }
 
     /// The independent catalogs on an unmanaged device may have allocated
     /// different numeric track IDs. The first export needs one namespace.
     pub(crate) fn read_for_first_sync(root: &Path, db_id: u64) -> Result<Self> {
-        Self::read_snapshot(root, crate::export_root_name(root)?, Some(db_id))
+        Self::read_snapshot(root, crate::export_root_name(root)?, Some(TrackProjection::FirstSync(db_id)), None)
     }
 
-    fn read_snapshot(root: &Path, name: &str, first_sync_db_id: Option<u64>) -> Result<Self> {
-        let (mut snapshot, histories) = Self::read_with_history(root, name, false, first_sync_db_id)?;
+    pub(crate) fn read_for_history_export(root: &Path, baseline: &Self) -> Result<Self> {
+        Self::read_snapshot(root, crate::export_root_name(root)?, None, Some(baseline))
+    }
+
+    /// Read the catalogs in the same namespace for both planning and export.
+    /// Any remapping of the saved generation stays in memory.
+    pub(crate) fn read_for_export(
+        root: &Path, previous: Option<&mut Manifest>, db_id: u64, generation_matches: bool,
+        pre_sync_core: bool, requested_ratings: &BTreeMap<u64, u8>,
+    ) -> Result<Self> {
+        let Some(previous) = previous else {
+            return if pre_sync_core {
+                Self::read_for_first_sync(root, db_id)
+            } else {
+                Self::read_snapshot(root, crate::export_root_name(root)?, Some(TrackProjection::Managed(db_id)), None)
+            };
+        };
+        let history = pre_sync_core && previous.history_epoch(db_id).is_some();
+        if generation_matches {
+            return previous.baseline.clone().filter(|baseline| baseline.one.is_none() || baseline.my_tag_owner.is_some())
+                .map_or_else(|| Self::read(root), Ok);
+        }
+        let mut before = match previous.baseline.as_ref() {
+            Some(baseline) if history => Self::read_for_history_export(root, baseline)?,
+            _ => Self::read(root)?,
+        };
+        if pre_sync_core {
+            track_ids::normalize_owned_audio_paths(&mut before, root, previous, db_id)?;
+            before.adopt_paired_track_ids(root, previous, db_id, history, requested_ratings)?;
+        }
+        Ok(before)
+    }
+
+    /// Adopt the already reconciled pair's `OneLibrary` track namespace for
+    /// publishing a new export. Translate the previous receipt in memory
+    /// only so normal retention and conflict checks still use its contents.
+    pub(crate) fn adopt_paired_track_ids(
+        &mut self, root: &Path, previous: &mut Manifest, db_id: u64, history: bool, requested_ratings: &BTreeMap<u64, u8>,
+    ) -> Result<()> {
+        let (Some(legacy), Some(one), Some(baseline)) = (&self.legacy, &self.one, &previous.baseline) else { return Ok(()); };
+        if legacy.tracks.len() != one.tracks.len() {
+            return Ok(());
+        }
+        let same_player_ids = legacy.tracks.iter().zip(&one.tracks).all(|(classic, one)| classic.id == one.id);
+        if same_player_ids && baseline.one.as_ref().is_some_and(|old| {
+            old.tracks.len() == one.tracks.len() && old.tracks.iter().zip(&one.tracks)
+                .all(|(old, current)| old.id == current.id && old.path == current.path)
+        }) {
+            return Ok(());
+        }
+        let mut receipt_ids = track_ids::owned_receipt_track_ids(self, previous, db_id)?;
+        if same_player_ids && receipt_ids.iter().all(|(old, current)| old == current) {
+            return Ok(());
+        }
+        // Identify owned recordings from all three copies. Compare their
+        // original rows after aligning IDs so metadata edits reach the
+        // ordinary export conflict checks.
+        let owned_audio: BTreeSet<_> = previous.tracks.iter().filter(|entry| {
+            previous.db_id == db_id && previous.generation.is_some()
+                && entry.preserved == Some(false)
+                && requested_ratings.contains_key(&entry.library_id)
+                && baseline.identity.get(&entry.export_id) == Some(&(db_id, entry.library_id))
+        }).map(|entry| (entry.library_id, entry.audio.trim_start_matches('/'))).collect();
+        let owned_recording = |classic: &Track, plus: &Track| {
+            classic.path == plus.path && classic.analysis == plus.analysis
+                && self.legacy_identity.get(&classic.id).is_some_and(|owner| {
+                    owner.0 == db_id && self.identity.get(&plus.id) == Some(owner)
+                        && owned_audio.contains(&(owner.1, classic.path.trim_start_matches('/')))
+                })
+        };
+        let Some(ids) = track_ids::pair_track_ids(
+            legacy, one, &self.legacy_identity, &self.identity, owned_recording,
+        ) else { return Ok(()); };
+        if !same_playlist_projection(&legacy.playlists, &one.playlists, &ids) {
+            return Ok(());
+        }
+        let paths: BTreeMap<_, _> = legacy.tracks.iter().map(|track| (track.id, track.path.trim_start_matches('/'))).collect();
+        for entry in &previous.tracks {
+            if !receipt_ids.contains_key(&entry.export_id)
+                && ids.contains_key(&entry.export_id)
+                && paths.get(&entry.export_id) != Some(&entry.audio.trim_start_matches('/'))
+            {
+                return Err(track_ids::unmatched_receipt_ids());
+            }
+        }
+        // A receipt with a verified owner/path match takes precedence over
+        // the current classic IDs, which may already have been reused.
+        for (&classic, &plus) in &ids {
+            receipt_ids.entry(classic).or_insert(plus);
+        }
+        let id = |old: u32| receipt_ids.get(&old).copied().unwrap_or(old);
+        let known = |library: &Library| {
+            library.tracks.iter().map(|track| id(track.id)).collect::<BTreeSet<_>>().len() == library.tracks.len()
+        };
+        if !baseline.legacy.iter().chain(&baseline.one).all(known) {
+            return Err(track_ids::unmatched_receipt_ids());
+        }
+        let mut old = baseline.clone();
+        for catalog in old.legacy.iter_mut().chain(&mut old.one) {
+            for track in &mut catalog.tracks {
+                track.id = id(track.id);
+            }
+            for member in catalog.playlists.iter_mut().flat_map(|playlist| &mut playlist.tracks) {
+                *member = id(*member);
+            }
+            catalog.normalize();
+        }
+        for member in old.history.iter_mut().chain(&mut old.legacy_history).flat_map(|session| &mut session.tracks) {
+            *member = id(*member);
+        }
+        old.identity = old.identity.into_iter().map(|(track, owner)| (id(track), owner)).collect();
+        old.legacy_identity = old.legacy_identity.into_iter().map(|(track, owner)| (id(track), owner)).collect();
+        old.tag_memberships = old.tag_memberships.into_iter().map(|(track, tags)| (id(track), tags)).collect();
+        // Current cues are read from OneLibrary in their actual namespace. An
+        // old fingerprint may fail to pair after re-ID, which keeps the
+        // conservative existing check for a cue that would be lost.
+        let mut aligned = Self::read_snapshot(root, crate::export_root_name(root)?, Some(TrackProjection::Managed(db_id)), history.then_some(&old))?;
+        track_ids::normalize_owned_audio_paths(&mut aligned, root, previous, db_id)?;
+        if ids.iter().any(|(&classic, &one)| aligned.legacy_track_id(classic) != one) {
+            return Err(ExportError::Conflict("The USB's track identity changed during export. Nothing was changed.".into()));
+        }
+        for track in &mut previous.tracks {
+            track.export_id = id(track.export_id);
+        }
+        previous.baseline = Some(old);
+        *self = aligned;
+        Ok(())
+    }
+
+    pub(crate) fn read_staged(root: &Path, name: &str) -> Result<(Self, Vec<History>)> {
+        let mut one = Vec::new();
+        let (mut snapshot, histories) = Self::read_with_history(root, name, false, None, None, Some(&mut one))?;
+        snapshot.history = histories.into_iter().map(|entry| entry.history).collect();
+        Ok((snapshot, one))
+    }
+
+    fn read_snapshot(root: &Path, name: &str, projection: Option<TrackProjection>, history_baseline: Option<&Self>) -> Result<Self> {
+        let (mut snapshot, histories) = Self::read_with_history(root, name, false, projection, history_baseline, None)?;
         snapshot.history = histories.into_iter().map(|entry| entry.history).collect();
         Ok(snapshot)
     }
@@ -220,7 +512,7 @@ impl Snapshot {
     }
 
     pub(crate) fn read_history_import_at(root: &Path, name: &str) -> Result<(Self, Vec<HistoryImport>)> {
-        let (snapshot, histories) = Self::read_with_history(root, name, true, None)?;
+        let (snapshot, histories) = Self::read_with_history(root, name, true, None, None, None)?;
         let sessions = histories.into_iter().filter(|entry| !entry.history.folder).filter_map(|entry| {
             let mut sources = entry.sources.into_iter();
             Some(HistoryImport { history: entry.history, source: sources.next()?, aliases: sources.collect() })
@@ -228,7 +520,10 @@ impl Snapshot {
         Ok((snapshot, sessions))
     }
 
-    fn read_with_history(root: &Path, name: &str, preserve_sources: bool, first_sync_db_id: Option<u64>) -> Result<(Self, Vec<ReadHistory>)> {
+    fn read_with_history(
+        root: &Path, name: &str, preserve_sources: bool, projection: Option<TrackProjection>,
+        history_baseline: Option<&Self>, raw_one_history: Option<&mut Vec<History>>,
+    ) -> Result<(Self, Vec<ReadHistory>)> {
         let dir = root.join(name).join("rekordbox");
         let mut out = Self::default();
         let mut legacy_history = Vec::new();
@@ -241,29 +536,26 @@ impl Snapshot {
         if one.exists() {
             read_one_into(&mut out, &one, &mut history, preserve_sources)?;
         }
+        if let Some(raw) = raw_one_history {
+            raw.extend(history.iter().map(|entry| entry.history.clone()));
+        }
         if !preserve_sources {
             out.legacy_history = legacy_history.iter().map(|entry| entry.history.clone()).collect();
         }
-        if let Some(db_id) = first_sync_db_id {
+        if let Some(projection) = projection {
+            let db_id = match projection {
+                TrackProjection::FirstSync(db_id) => {
+                    track_ids::normalize_first_sync_audio_paths(&mut out, root)?;
+                    db_id
+                }
+                TrackProjection::Managed(db_id) => db_id,
+            };
             track_ids::align(&mut out, root, db_id, &mut legacy_history, &history)?;
         }
-        // Merge histories by full session contents. Equal numeric IDs alone
-        // are insufficient when the stick was used by both generations of player.
-        for mut legacy in legacy_history {
-            if let Some(existing) = history.iter_mut().find(|entry| {
-                entry.history.name == legacy.history.name && entry.history.tracks == legacy.history.tracks
-            })
-            {
-                existing.sources.append(&mut legacy.sources);
-                continue;
-            }
-            if history.iter().any(|entry| entry.history.id == legacy.history.id) {
-                legacy.history.id = history.iter().map(|entry| entry.history.id).max().unwrap_or(0)
-                    .checked_add(1).ok_or_else(|| ExportError::Conflict("USB history IDs exceed the database range.".into()))?;
-            }
-            history.push(legacy);
-        }
-        history.sort_by_key(|entry| entry.history.id);
+        let agreed = if history_baseline.is_none() && !preserve_sources { sync_core_history_baseline(&dir) } else { None };
+        let baseline = history_baseline.map(history_merge::Baseline::Receipt)
+            .or_else(|| agreed.as_ref().map(history_merge::Baseline::Agreed));
+        let history = history_merge::merge(&out, baseline, history, legacy_history, preserve_sources)?;
         Ok((out, history))
     }
 
@@ -401,6 +693,13 @@ impl Snapshot {
     /// that the sync rewrites on purpose although the stick added entries
     /// to them (`reconcile::Prepared::device_additions`, #429).
     pub fn check_changes_except(&self, previous: Option<&Manifest>, next: &Self, device_additions: &BTreeSet<u32>) -> Result<()> {
+        self.check_changes_with_ratings(previous, next, device_additions, &BTreeMap::new())
+    }
+
+    pub(crate) fn check_changes_with_ratings(
+        &self, previous: Option<&Manifest>, next: &Self, device_additions: &BTreeSet<u32>,
+        ratings: &BTreeMap<u32, crate::rating_sync::Rating>,
+    ) -> Result<()> {
         for (label, current, target, baseline) in [
             (
                 "Device Library",
@@ -423,7 +722,7 @@ impl Snapshot {
                 let Some(target) = target else {
                     return Err(ExportError::Conflict(format!("Missing {label} output")));
                 };
-                check_database_changes(label, current, target, baseline, device_additions)?;
+                check_database_changes(label, current, target, baseline, device_additions, ratings)?;
             }
         }
         if let Some(baseline) = previous.and_then(|m| m.baseline.as_ref()) {
@@ -444,6 +743,18 @@ impl Snapshot {
             for (id, tags) in &self.tag_memberships {
                 if baseline.tag_memberships.get(id) != Some(tags)
                     && next.tag_memberships.get(id) != Some(tags)
+                {
+                    return Err(ExportError::Conflict(format!(
+                        "My Tags changed on USB track {id}"
+                    )));
+                }
+            }
+            // A track whose last tag was taken off on the stick has no entry
+            // left. Only OneLibrary is read for these, so without it their
+            // absence says nothing.
+            if self.one.is_some() {
+                if let Some(id) = baseline.tag_memberships.keys()
+                    .find(|id| !self.tag_memberships.contains_key(id) && next.tag_memberships.contains_key(id))
                 {
                     return Err(ExportError::Conflict(format!(
                         "My Tags changed on USB track {id}"
@@ -489,6 +800,21 @@ impl Snapshot {
             .any(|id| !tracks.is_some_and(|t| t.iter().any(|t| t.id == *id)))
         {
             return Err(ExportError::Conflict("A track being removed is still referenced by USB history. Import and clear that history in rekordbox first.".into()));
+        }
+        Ok(())
+    }
+
+    /// Verify both physical history projections, including every occurrence.
+    pub(crate) fn verify_history_publication(&self, next: &Self, raw_one: &[History]) -> Result<()> {
+        self.check_retained_history(next)?;
+        let mut expected: Vec<_> = self.history.iter().filter(|history| !history.folder)
+            .map(|history| (history.id, history.name.as_str(), history.tracks.as_slice())).collect();
+        let mut classic: Vec<_> = next.legacy_history.iter()
+            .map(|history| (history.id, history.name.as_str(), history.tracks.as_slice())).collect();
+        expected.sort_unstable();
+        classic.sort_unstable();
+        if classic != expected || raw_one != self.history {
+            return Err(ExportError::Conflict("Play history did not read back as planned in both player catalogs.".into()));
         }
         Ok(())
     }
@@ -780,6 +1106,16 @@ pub(crate) fn legacy_playlist_ids_with(legacy: &Library, one: &Library, floor: u
 }
 
 /// The legacy `export.pdb` side of [`Snapshot::read_at`].
+pub(crate) fn read_device_catalog(path: &Path) -> Result<Snapshot> {
+    let mut snapshot = Snapshot::default();
+    if path.try_exists()? {
+        let mut history = Vec::new();
+        read_legacy_into(&mut snapshot, path, &mut history, false)?;
+        snapshot.legacy_history = history.into_iter().map(|entry| entry.history).collect();
+    }
+    Ok(snapshot)
+}
+
 fn read_legacy_into(out: &mut Snapshot, pdb: &Path, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
     use rbl_pdb::PageType;
     let bytes = std::fs::read(pdb)?;
@@ -911,41 +1247,88 @@ fn read_my_tags(conn: &rusqlite::Connection) -> Result<Vec<crate::SourceMyTag>> 
     Ok(tags)
 }
 
-/// The My Tags committed to the `exportLibrary.db` at `path` (with any
-/// `-wal` beside it), read from a private copy so that nothing on the device
-/// is created, locked or written. `Ok(None)` when no catalog is there.
-pub(crate) fn my_tags_read_only(path: &Path) -> Result<Option<Vec<crate::SourceMyTag>>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+/// Read the database and its committed WAL without letting SQLite create or
+/// update coordination files on the source volume.
+pub fn open_catalog_copy(path: &Path) -> Result<CatalogCopy> {
+    let companions = [path.with_extension("db-wal"), path.with_extension("db-journal")];
+    let generation = || {
+        std::iter::once(path)
+            .chain(companions.iter().map(std::path::PathBuf::as_path))
+            .map(crate::incremental::revision_fresh)
+            .collect::<std::io::Result<Vec<_>>>()
     };
+    let before = generation()?;
     let copy = tempfile::tempdir()?;
-    let target = copy.path().join("exportLibrary.db");
-    std::fs::write(&target, bytes)?;
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    match std::fs::read(&wal) {
-        Ok(frames) => std::fs::write(copy.path().join("exportLibrary.db-wal"), frames)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
+    let target = copy.path().join("catalog.db");
+    std::fs::copy(path, &target)?;
+    for (companion, extension) in companions.iter().zip(["db-wal", "db-journal"]) {
+        if companion.try_exists()? {
+            std::fs::copy(companion, target.with_extension(extension))?;
+        }
+    }
+    if generation()? != before {
+        return Err(ExportError::Conflict("The device catalog changed while it was being copied.".into()));
     }
     let db = rbl_onelibrary::ExportLibrary::open_read_only(&target).map_err(sql)?;
-    read_my_tags(db.connection()).map(Some)
+    Ok(CatalogCopy { db, _directory: copy })
+}
+
+/// Owns the private files for a read-only catalog connection.
+pub struct CatalogCopy {
+    // Close SQLite before deleting its files, including on Windows.
+    db: rbl_onelibrary::ExportLibrary,
+    _directory: tempfile::TempDir,
+}
+
+impl CatalogCopy {
+    pub fn database(&self) -> &rbl_onelibrary::ExportLibrary {
+        &self.db
+    }
+}
+
+pub fn read_stick_settings(path: &Path) -> Result<rbl_onelibrary::settings::StickSettings> {
+    let copy = open_catalog_copy(path)?;
+    rbl_onelibrary::settings::StickSettings::read_from(copy.database().connection()).map_err(sql)
+}
+
+/// The My Tags committed to the `exportLibrary.db` at `path`.
+/// `Ok(None)` when no catalog is there.
+pub(crate) fn my_tags_read_only(path: &Path) -> Result<Option<Vec<crate::SourceMyTag>>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let copy = open_catalog_copy(path)?;
+    read_my_tags(copy.database().connection()).map(Some)
+}
+
+/// rekordbox 7.3's `SyncCore` as a history baseline: the sessions both player
+/// catalogs last agreed on. With it, a play a player appended to one copy of
+/// such a session stays in that session instead of splitting it in two.
+/// [OBS, phase 15 case Ap2] Without a baseline, RBXport published the
+/// appended copy and the other copy as two sessions, and rekordbox added a
+/// third. `None` when the stick has no readable `SyncCore`.
+fn sync_core_history_baseline(dir: &Path) -> Option<Snapshot> {
+    let path = dir.join(crate::sync_core_write::SYNC_CORE);
+    if !path.is_file() {
+        return None;
+    }
+    let read = || -> Result<Snapshot> {
+        let copy = open_catalog_copy(&path)?;
+        let db = copy.database();
+        begin_catalog_read(db)?;
+        let mut snapshot = read_sqlite_snapshot(db)?.snapshot;
+        // SyncCore holds the one state both formats agreed on.
+        snapshot.legacy_history = snapshot.history.clone();
+        Ok(snapshot)
+    };
+    read().map_err(|error| tracing::warn!(%error, "SyncCore not used as the history baseline")).ok()
 }
 
 fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
-    let db = rbl_onelibrary::ExportLibrary::open_read_only(path).map_err(sql)?;
+    let copy = open_catalog_copy(path)?;
+    let db = copy.database();
+    begin_catalog_read(db)?;
     let conn = db.connection();
-    conn.execute_batch("BEGIN").map_err(sql)?;
-    let integrity: String = conn
-        .query_row("PRAGMA quick_check", [], |r| r.get(0))
-        .map_err(sql)?;
-    if integrity != "ok" {
-        return Err(ExportError::Conflict(format!(
-            "OneLibrary integrity check failed: {integrity}",
-        )));
-    }
     // CAST so a numerically typed value reads too; NULL becomes empty.
     let version: Option<Option<String>> = rusqlite::OptionalExtension::optional(
         conn.query_row("SELECT CAST(dbVersion AS TEXT) FROM property LIMIT 1", [], |r| r.get(0)),
@@ -957,11 +1340,38 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
         ));
     };
     let version = version.unwrap_or_default();
+    validate_one_schema(db, &version)?;
+    read_one_library(db, out)?;
+    read_one_history_and_tags(db, out, history, preserve_sources)?;
+    out.playlist_artwork = read_playlist_artwork(db)?;
+    read_album_artwork(db, out)?;
+    read_cue_fingerprints(db, out)?;
+    out.recommendations = read_recommendations(db)?;
+    out.hot_cue_banks = read_hot_cue_banks(db)?;
+    Ok(())
+}
+
+pub(crate) fn begin_catalog_read(db: &rbl_onelibrary::ExportLibrary) -> Result<()> {
+    let conn = db.connection();
+    // All queries on this connection see the same committed generation, including WAL frames.
+    conn.execute_batch("BEGIN").map_err(sql)?;
+    let integrity: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(sql)?;
+    if integrity != "ok" {
+        return Err(ExportError::Conflict(format!(
+            "OneLibrary integrity check failed: {integrity}",
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_one_schema(db: &rbl_onelibrary::ExportLibrary, version: &str) -> Result<()> {
     // A sync rebuilds the database, so a version other than ours is safe only
     // when rekordbox is known to write it and every table and column is one
     // the rebuild writes back; otherwise data would be dropped.
     let known = version == rbl_onelibrary::build::DB_VERSION
-        || rbl_onelibrary::build::ALSO_READABLE_DB_VERSIONS.contains(&version.as_str());
+        || rbl_onelibrary::build::ALSO_READABLE_DB_VERSIONS.contains(&version);
     let differences = if known { db.schema_differences().map_err(sql)? } else { Vec::new() };
     if !known || !differences.is_empty() {
         let detail = if known { format!(" and the layout differs ({})", differences.join("; ")) } else { String::new() };
@@ -970,9 +1380,147 @@ fn read_one_into(out: &mut Snapshot, path: &Path, history: &mut Vec<ReadHistory>
             rbl_onelibrary::build::DB_VERSION,
         )));
     }
-    read_one_library(&db, out)?;
-    read_one_history_and_tags(&db, out, history, preserve_sources)?;
     Ok(())
+}
+
+pub(crate) struct InspectedSqliteCatalog {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) cues: Vec<CatalogCue>,
+    pub(crate) history_positions: Vec<Vec<Option<i64>>>,
+    pub(crate) track_artwork: BTreeMap<u32, Option<String>>,
+}
+
+pub(crate) fn read_sqlite_snapshot(db: &rbl_onelibrary::ExportLibrary) -> Result<InspectedSqliteCatalog> {
+    let mut snapshot = Snapshot::default();
+    let mut history = Vec::new();
+    read_one_library(db, &mut snapshot)?;
+    read_one_history_and_tags(db, &mut snapshot, &mut history, true)?;
+    let (sessions, history_positions) = history.into_iter().map(|entry| {
+        let positions = entry.sources.into_iter().flat_map(|source| source.plays)
+            .map(|play| play.ordinal).collect();
+        (entry.history, positions)
+    }).unzip();
+    snapshot.history = sessions;
+    snapshot.recommendations = read_recommendations(db)?;
+    snapshot.playlist_artwork = read_playlist_artwork(db)?;
+    read_album_artwork(db, &mut snapshot)?;
+    snapshot.hot_cue_banks = read_hot_cue_banks(db)?;
+    let track_artwork = read_artwork_links(db, "SELECT content_id, image.path FROM content
+        LEFT JOIN image USING (image_id) WHERE content.image_id>0")?;
+    Ok(InspectedSqliteCatalog { snapshot, cues: read_catalog_cues(db, "SELECT * FROM cue ORDER BY cue_id")?, history_positions, track_artwork })
+}
+
+fn read_hot_cue_banks(db: &rbl_onelibrary::ExportLibrary) -> Result<HotCueBanks> {
+    let connection = db.connection();
+    let mut lists = connection.prepare(
+        "SELECT hotCueBankList_id, sequenceNo, name, hotCueBankList.image_id, image.path, attribute, hotCueBankList_id_parent
+         FROM hotCueBankList LEFT JOIN image USING (image_id) ORDER BY hotCueBankList_id",
+    ).map_err(sql)?;
+    let banks = lists.query_map([], |row| {
+        let artwork = match row.get::<_, Option<i64>>(3)? {
+            Some(id) if id > 0 => row.get::<_, Option<String>>(4)?
+                .map_or(HotCueBankArtwork::Missing, HotCueBankArtwork::Path),
+            Some(id) => HotCueBankArtwork::Unassigned(id),
+            None => HotCueBankArtwork::Absent,
+        };
+        Ok(HotCueBank {
+            id: row.get(0)?, position: row.get(1)?, name: row.get(2)?,
+            artwork,
+            attribute: row.get(5)?, parent: row.get(6)?,
+        })
+    }).map_err(sql)?.collect::<std::result::Result<_, _>>().map_err(sql)?;
+    let mut entries = connection.prepare(
+        "SELECT hotCueBankList_id, hotCueBankList_cue.cue_id, sequenceNo, cue.content_id
+         FROM hotCueBankList_cue LEFT JOIN cue USING (cue_id) ORDER BY hotCueBankList_id, sequenceNo, hotCueBankList_cue.cue_id",
+    ).map_err(sql)?;
+    let members: Vec<_> = entries.query_map([], |row| Ok(HotCueBankMember {
+        bank: row.get(0)?, cue: row.get(1)?, position: row.get(2)?, track: row.get(3)?,
+    })).map_err(sql)?.collect::<std::result::Result<_, _>>().map_err(sql)?;
+    if members.is_empty() {
+        return Ok(HotCueBanks { banks, members, ..HotCueBanks::default() });
+    }
+    let cues = read_catalog_cues(db, "SELECT * FROM cue WHERE cue_id IN (SELECT cue_id FROM hotCueBankList_cue) ORDER BY cue_id")?;
+    let mut projected = connection.prepare(
+        "SELECT cue_id, kind, inUsec, COALESCE(outUsec,-1), COALESCE(colorTableIndex,0), COALESCE(cueComment,''),
+         COALESCE(isActiveLoop,0), COALESCE(beatLoopNumerator,0), COALESCE(beatLoopDenominator,0)
+         FROM cue WHERE cue_id IN (SELECT cue_id FROM hotCueBankList_cue)",
+    ).map_err(sql)?;
+    let cue_values = projected.query_map([], |row| Ok((row.get(0)?, BankCueValues {
+        kind: row.get(1)?, start: row.get(2)?, end: row.get(3)?, color: row.get(4)?, comment: row.get(5)?,
+        active_loop: row.get(6)?, numerator: row.get(7)?, denominator: row.get(8)?,
+    }))).map_err(sql)?.collect::<std::result::Result<_, _>>().map_err(sql)?;
+    Ok(HotCueBanks { banks, members, cues, cue_values })
+}
+
+fn read_playlist_artwork(db: &rbl_onelibrary::ExportLibrary) -> Result<BTreeMap<u32, Option<String>>> {
+    read_artwork_links(db, "SELECT playlist_id, image.path FROM playlist
+        LEFT JOIN image USING (image_id) WHERE playlist.image_id>0")
+}
+
+fn read_album_artwork(db: &rbl_onelibrary::ExportLibrary, snapshot: &mut Snapshot) -> Result<()> {
+    let mut query = db.connection().prepare(
+        "SELECT content.content_id, album.album_id, image.path FROM content
+         JOIN album USING (album_id) LEFT JOIN image ON album.image_id=image.image_id WHERE album.image_id>0",
+    ).map_err(sql)?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(sql)?;
+    for row in rows {
+        let (track, album, path) = row.map_err(sql)?;
+        snapshot.covered_album_ids.insert(track, album);
+        snapshot.album_artwork_by_track.insert(track, path);
+    }
+    Ok(())
+}
+
+fn read_artwork_links(db: &rbl_onelibrary::ExportLibrary, query: &str) -> Result<BTreeMap<u32, Option<String>>> {
+    let mut statement = db.connection().prepare(query).map_err(sql)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(sql)?;
+    rows.collect::<std::result::Result<_, _>>().map_err(sql)
+}
+
+fn read_recommendations(db: &rbl_onelibrary::ExportLibrary) -> Result<Vec<Recommendation>> {
+    let mut query = db.connection().prepare(
+        "SELECT content_id_1, content_id_2, rating, createdDate FROM recommendedLike
+         ORDER BY content_id_1, content_id_2, rating, createdDate",
+    ).map_err(sql)?;
+    let rows = query.query_map([], |row| Ok(Recommendation {
+        first: row.get(0)?, second: row.get(1)?, rating: row.get(2)?, created: row.get(3)?,
+    })).map_err(sql)?;
+    rows.collect::<std::result::Result<_, _>>().map_err(sql)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CatalogCue {
+    #[serde(default)]
+    pub(crate) id: i64,
+    pub(crate) track: Option<u32>,
+    content_id: String,
+    pub(crate) fields: String,
+}
+
+fn read_catalog_cues(db: &rbl_onelibrary::ExportLibrary, query: &str) -> Result<Vec<CatalogCue>> {
+    use rusqlite::types::ValueRef;
+    use std::fmt::Write as _;
+
+    let mut query = db.connection().prepare(query).map_err(sql)?;
+    let content_index = query.column_index("content_id").map_err(sql)?;
+    let cue_index = query.column_index("cue_id").map_err(sql)?;
+    let mut fields: Vec<_> = query.column_names().into_iter().enumerate().collect();
+    fields.sort_unstable_by_key(|&(_, name)| name);
+    let fields: Vec<_> = fields.into_iter().map(|(index, _)| index)
+        .filter(|&index| index != content_index && index != cue_index).collect();
+    let cues = query.query_map([], |row| {
+        let content = row.get_ref(content_index)?;
+        let track = match content {
+            ValueRef::Integer(id) => u32::try_from(id).ok(),
+            _ => None,
+        };
+        let mut fingerprint = String::new();
+        for &index in &fields {
+            let _ = write!(fingerprint, "{:?}|", row.get_ref(index)?);
+        }
+        Ok(CatalogCue { id: row.get(cue_index)?, track, content_id: format!("{content:?}"), fields: fingerprint })
+    }).map_err(sql)?;
+    cues.collect::<std::result::Result<_, _>>().map_err(sql)
 }
 
 /// The tracks and playlists half of [`read_one_into`].
@@ -1036,7 +1584,6 @@ fn read_one_library(db: &rbl_onelibrary::ExportLibrary, out: &mut Snapshot) -> R
 
 /// The play history, My Tags and cue fingerprints half of [`read_one_into`].
 fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snapshot, history: &mut Vec<ReadHistory>, preserve_sources: bool) -> Result<()> {
-    use std::fmt::Write as _;
     let conn = db.connection();
     let mut q = conn.prepare("SELECT history_id, COALESCE(history_id_parent,0), COALESCE(name,''), COALESCE(attribute,0), COALESCE(sequenceNo,0) FROM history ORDER BY history_id").map_err(sql)?;
     let histories = q
@@ -1062,6 +1609,7 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
         history.push(ReadHistory::new(h, HistoryFormat::OneLibrary, plays, preserve_sources));
     }
     out.my_tags = read_my_tags(conn)?;
+    out.my_tag_owner = Some(conn.query_row("SELECT COALESCE(myTagMasterDBID,0) FROM property LIMIT 1", [], |row| row.get(0)).map_err(sql)?);
     let mut tags = conn
         .prepare(
             "SELECT content_id, myTag_id FROM myTag_content ORDER BY content_id, myTag_id",
@@ -1079,12 +1627,20 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
         let (id, tag) = row.map_err(sql)?;
         out.tag_memberships.entry(id).or_default().push(tag);
     }
-    // Preserve a fingerprint of every cue column, including format-specific data.
-    let mut q = conn
-        .prepare("SELECT * FROM cue ORDER BY cue_id")
-        .map_err(sql)?;
+    Ok(())
+}
+
+fn read_cue_fingerprints(db: &rbl_onelibrary::ExportLibrary, out: &mut Snapshot) -> Result<()> {
+    // Keep the existing receipt encoding, including column order.
+    out.cues = fingerprint_rows(db, "SELECT * FROM cue ORDER BY cue_id")?;
+    Ok(())
+}
+
+fn fingerprint_rows(db: &rbl_onelibrary::ExportLibrary, query: &str) -> Result<Vec<String>> {
+    use std::fmt::Write as _;
+    let mut q = db.connection().prepare(query).map_err(sql)?;
     let columns = q.column_count();
-    out.cues = q
+    let rows = q
         .query_map([], |r| {
             let mut row = String::new();
             for i in 0..columns {
@@ -1092,10 +1648,8 @@ fn read_one_history_and_tags(db: &rbl_onelibrary::ExportLibrary, out: &mut Snaps
             }
             Ok(row)
         })
-        .map_err(sql)?
-        .collect::<std::result::Result<_, _>>()
         .map_err(sql)?;
-    Ok(())
+    rows.collect::<std::result::Result<_, _>>().map_err(sql)
 }
 /// One database's (legacy or `OneLibrary`) tracks and playlists, checked for
 /// changes on the device that this sync would overwrite or lose — the part
@@ -1106,6 +1660,7 @@ fn check_database_changes(
     target: &Library,
     baseline: Option<&Library>,
     device_additions: &BTreeSet<u32>,
+    ratings: &BTreeMap<u32, crate::rating_sync::Rating>,
 ) -> Result<()> {
     let originals: BTreeMap<_, _> = baseline.into_iter().flat_map(|b| &b.tracks).map(|t| (t.id, t)).collect();
     let targets: BTreeMap<_, _> = target.tracks.iter().map(|t| (t.id, t)).collect();
@@ -1116,14 +1671,16 @@ fn check_database_changes(
     for track in &current.tracks {
         let original = originals.get(&track.id).copied();
         let next = targets.get(&track.id).copied();
-        let unchanged = original.is_some_and(|old| {
-            if label == "OneLibrary" && track.rating > 5 && old.rating <= 5 && track.rating == old.rating * 51 {
+        let same = |old: &Track| {
+            if ratings.contains_key(&track.id)
+                || (label == "OneLibrary" && track.rating > 5 && old.rating <= 5 && track.rating == old.rating * 51)
+            {
                 let mut corrected = track.clone();
                 corrected.rating = old.rating;
                 &corrected == old
             } else { old == track }
-        });
-        if original.is_some() && !unchanged && next != Some(track) {
+        };
+        if original.is_some() && !original.is_some_and(same) && !next.is_some_and(same) {
             return Err(ExportError::Conflict(format!(
                 "{label}: '{title}' changed on the USB. Import its changes before syncing.",
                 title = track.title
@@ -1188,7 +1745,7 @@ impl Library {
 /// alphatheta-docs platform/rekordbox-onelibrary-reference.md] and this
 /// exporter's (`rbl_onelibrary::build`). `None` when the row does not have
 /// that shape.
-fn cue_content(row: &str) -> Option<u32> {
+pub(crate) fn cue_content(row: &str) -> Option<u32> {
     row.split('|').nth(1)?.strip_prefix("Integer(")?.strip_suffix(')')?.parse().ok()
 }
 pub fn analysis_hash(files: &[(String, Vec<u8>)]) -> u64 {

@@ -278,6 +278,25 @@ export function createMockDeviceLibraries(): MockDeviceLibraries {
           node.name = name;
           return { id: edit.id, changed };
         }
+        case "move": {
+          const node = find(edit.id);
+          if (!node) throw gone();
+          const parent = Number(edit.parent);
+          if (parent !== 0 && find(edit.parent)?.folder !== true) throw new Error("That folder is no longer on the device.");
+          const ordered = (id: number) => nodes.filter((item) => item !== node && item.parent === id)
+            .sort((a, b) => a.sequence - b.sequence || a.id - b.id);
+          const siblings = ordered(parent);
+          const at = Math.min(edit.index, siblings.length);
+          if (node.parent === parent && siblings.filter((item) =>
+            item.sequence < node.sequence || (item.sequence === node.sequence && item.id < node.id)).length === at) {
+            return { id: edit.id, changed: 0 };
+          }
+          if (node.parent !== parent) ordered(node.parent).forEach((item, position) => { item.sequence = position; });
+          node.parent = parent;
+          siblings.splice(at, 0, node);
+          siblings.forEach((item, position) => { item.sequence = position; });
+          return { id: edit.id, changed: 1 };
+        }
         case "delete": {
           if (!find(edit.id)) throw gone();
           const doomed = new Set([Number(edit.id)]);
@@ -297,6 +316,18 @@ export function createMockDeviceLibraries(): MockDeviceLibraries {
             .sort((a, b) => a.sequence - b.sequence || a.id - b.id)
             .forEach((n, at) => { n.sequence = at; });
           return { id: edit.id, changed: doomed.size };
+        }
+        case "reorder": {
+          const node = find(edit.playlist);
+          if (!node || node.folder) throw gone();
+          const ordered = edit.tracks.map((row) => trackByRow(path, row));
+          const previous = [...node.tracks].sort();
+          if (ordered.length !== previous.length || [...ordered].sort().some((id, index) => id !== previous[index])) {
+            throw new Error("The playlist contents changed. Reopen the playlist and try again.");
+          }
+          const changed = Number(ordered.some((id, index) => id !== node.tracks[index]));
+          node.tracks = ordered;
+          return { id: edit.playlist, changed };
         }
         case "add":
         case "remove": {

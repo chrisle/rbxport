@@ -536,6 +536,19 @@ pub fn file_identity_at(path: &Path) -> std::io::Result<FileIdentity> {
     file_identity(&std::fs::File::open(path)?)
 }
 
+/// Identify a mounted device directory for a revision token. Windows needs
+/// a directory-capable handle. On macOS, a FAT mount root can change its
+/// reported inode while the same volume is mounted, just as in [`VolumeIdentity::check`].
+pub fn volume_revision_identity(root: &Path) -> std::io::Result<FileIdentity> {
+    let handle = same_file::Handle::from_path(root)?;
+    let identity = file_identity(handle.as_file())?;
+    #[cfg(target_os = "macos")]
+    if is_fat_mount_root(root) {
+        return Ok(FileIdentity(identity.0, 0));
+    }
+    Ok(identity)
+}
+
 /// Observe a file and its creation time together. On Unix this uses stat
 /// without opening another descriptor to a file SQLite may have locked.
 #[cfg(unix)]
@@ -621,6 +634,13 @@ pub struct Publication {
     stage: tempfile::TempDir,
     _lock: std::fs::File,
     root_handle: same_file::Handle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinishMode {
+    Publish,
+    Replay,
+    Verified,
 }
 
 /// A validation boundary during format-owned retained restoration.
@@ -782,8 +802,16 @@ impl Publication {
     /// Publish retained images while keeping new destinations bound to the
     /// caller's absence check, including during replay.
     pub fn commit_retained_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
+        self.commit_retained_with_absent_checked(paths, expected_absent, || Ok(()))
+    }
+
+    /// Recheck live inputs before publishing with the previous images retained.
+    pub fn commit_retained_with_absent_checked<E: From<std::io::Error>>(
+        &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         write(&self.stage.path().join(".verification-required"), b"1")?;
-        self.commit_with_absent(paths, expected_absent)
+        self.commit_with_absent_checked(paths, expected_absent, check)
     }
 
     /// [`Self::commit_retained_with_absent`], letting a private stage on
@@ -795,8 +823,16 @@ impl Publication {
     ///
     /// Returns whether the batched barriers were used.
     pub fn commit_retained_staged_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<bool> {
+        self.commit_retained_staged_checked(paths, expected_absent, || Ok(()))
+    }
+
+    /// Check live inputs after flushing the stage and before starting publication.
+    pub fn commit_retained_staged_checked<E: From<std::io::Error>>(
+        &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
         write(&self.stage.path().join(".verification-required"), b"1")?;
-        self.commit_with_staged_sync(paths, expected_absent, staged_sync::flush)
+        self.commit_with_staged_check(paths, expected_absent, staged_sync::flush, check)
     }
 
     /// Mark independently verified files committed before reclaiming old images.
@@ -821,12 +857,7 @@ impl Publication {
     }
 
     fn finalize_at(root: &Path, journal: &Path) -> std::io::Result<()> {
-        let marker = journal.join(".verification-required");
-        if marker.try_exists()? {
-            std::fs::remove_file(&marker)?;
-            sync_dir(journal)?;
-        }
-        Self::finish(root, journal, false)
+        Self::finish(root, journal, FinishMode::Verified)
     }
 
     /// Restore the complete previous generation, with replayable rollback intent.
@@ -872,6 +903,8 @@ impl Publication {
         let root_handle = same_file::Handle::from_path(root)?;
         let entries: Vec<PublicationEntry> = serde_json::from_slice(&std::fs::read(journal.join("publication.json"))?)?;
         validate_paths(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())?;
+        let rollback_journals = rollback_journal_guards(journal, &entries);
+        check_rollback_journal_guards(root, &rollback_journals)?;
         for (to, from) in Self::moves(journal)? {
             check(&from, RecoveryPoint::Before)?;
             check(&to, RecoveryPoint::Before)?;
@@ -893,6 +926,7 @@ impl Publication {
             }
             let path = publish_as(journal, entry);
             check(&path, RecoveryPoint::Before)?;
+            recheck_rollback_journals_at_catalog(root, &rollback_journals, &path)?;
             let old = journal.join(".previous").join(&path);
             let target = root.join(&path);
             let rejected = journal.join(".rejected").join(&path);
@@ -909,7 +943,7 @@ impl Publication {
                 sync_dir(target.parent().unwrap_or(root))?;
                 if !retire { sync_dir(old.parent().unwrap_or(journal))?; }
                 check(&path, RecoveryPoint::After)?;
-            } else if entry.had_target == Some(false) && target.try_exists()? && !journal.join(&path).try_exists()? && !rejected.try_exists()? {
+            } else if entry.present && entry.had_target == Some(false) && target.try_exists()? && !journal.join(&path).try_exists()? && !rejected.try_exists()? {
                 if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
                 rename(&target, &rejected)?;
                 sync_dir(target.parent().unwrap_or(root))?;
@@ -960,7 +994,7 @@ impl Publication {
         let lock = lock_bound(root, bound)?;
         let journal = root.join(name);
         if journal.try_exists()? {
-            Self::finish(root, &journal, true)?;
+            Self::finish(root, &journal, FinishMode::Replay)?;
         }
         if let Some(volume) = bound { volume.check(root)?; }
         // Under the exclusive lock nothing else is using a stage, so any
@@ -996,8 +1030,17 @@ impl Publication {
         self.commit_with_absent(paths, &std::collections::BTreeSet::new())
     }
 
-    fn commit_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
-        self.commit_with_staged_sync(paths, expected_absent, |_, _, _| Ok(false)).map(|_| ())
+    /// Publish while requiring selected targets to remain absent through the staging barriers.
+    pub fn commit_with_absent(&self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>) -> std::io::Result<()> {
+        self.commit_with_absent_checked(paths, expected_absent, || Ok(()))
+    }
+
+    /// Check live inputs after the serial staging barriers and before publication.
+    pub fn commit_with_absent_checked<E: From<std::io::Error>>(
+        &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.commit_with_staged_check(paths, expected_absent, |_, _, _| Ok(false), check).map(|_| ())
     }
 
     /// Refuse to start if a destination the caller found free is occupied.
@@ -1014,12 +1057,23 @@ impl Publication {
     /// staged files and directories (children before parents, the stage last)
     /// relative to the stage. It returns `false` to leave them all to the
     /// serial flushes here.
+    #[cfg(test)]
     fn commit_with_staged_sync(
         &self,
         paths: &[PathBuf],
         expected_absent: &std::collections::BTreeSet<PathBuf>,
         sync: impl FnOnce(&Self, &[PathBuf], &[PathBuf]) -> std::io::Result<bool>,
     ) -> std::io::Result<bool> {
+        self.commit_with_staged_check(paths, expected_absent, sync, || Ok(()))
+    }
+
+    fn commit_with_staged_check<E: From<std::io::Error>>(
+        &self,
+        paths: &[PathBuf],
+        expected_absent: &std::collections::BTreeSet<PathBuf>,
+        sync: impl FnOnce(&Self, &[PathBuf], &[PathBuf]) -> std::io::Result<bool>,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
         self.check_root()?;
         validate_paths(paths)?;
         self.prepare_overlapping_moves(paths)?;
@@ -1086,28 +1140,30 @@ impl Publication {
             let captured: std::collections::BTreeSet<_> = images.iter().collect();
             for entry in &entries {
                 if self.stage.path().join(&entry.path).try_exists()? != captured.contains(&entry.path) {
-                    return Err(std::io::Error::other("Staged publication image presence changed before intent"));
+                    return Err(std::io::Error::other("Staged publication image presence changed before intent").into());
                 }
             }
             if Self::moves(self.stage.path())? != moves {
-                return Err(std::io::Error::other("Staged relocation changed before intent"));
+                return Err(std::io::Error::other("Staged relocation changed before intent").into());
             }
-        }
-        // The barriers above take time: hold every new destination to the
-        // caller's absence check up to the moment intent is written.
-        for path in paths.iter().filter(|path| expected_absent.contains(*path) && !is_appledouble(path)) {
-            self.check_absent(path)?;
         }
         write(
             &self.stage.path().join("publication.json"),
-            &serde_json::to_vec(&entries)?,
+            &serde_json::to_vec(&entries).map_err(std::io::Error::from)?,
         )?;
+        check()?;
+        self.check_root()?;
+        // The barriers and input check take time. Recheck reserved absences
+        // just before the journal becomes visible to recovery.
+        for path in paths.iter().filter(|path| expected_absent.contains(*path) && !is_appledouble(path)) {
+            self.check_absent(path)?;
+        }
         std::fs::rename(self.stage.path(), &self.journal).map_err(at("start publishing to", &self.root))?;
         sync_dir(&self.root)?;
-        // This run wrote the journal and holds the lock: nothing else can
-        // have changed the device since, and a file that looks newer only
-        // has a clock ahead of this one (FAT keeps local time with no zone).
-        Self::finish(&self.root, &self.journal, false).map(|()| staged_synced)
+        // This publisher still holds the lock and can apply its own intent
+        // without interpreting FAT timestamps as evidence of a second writer.
+        Self::finish(&self.root, &self.journal, FinishMode::Publish)?;
+        Ok(staged_synced)
     }
 
     pub fn recover(root: &Path, name: &str) -> std::io::Result<()> {
@@ -1117,7 +1173,7 @@ impl Publication {
     /// [`Self::recover`] bound to a captured volume; see
     /// [`Self::finalize_pending_bound`].
     pub fn recover_bound(root: &Path, name: &str, bound: Option<&VolumeIdentity>) -> std::io::Result<()> {
-        Self::with_pending(root, name, bound, |journal| Self::finish(root, journal, true))
+        Self::with_pending(root, name, bound, |journal| Self::finish(root, journal, FinishMode::Replay))
     }
 
     /// Let a format owner repair a specifically authenticated retained state
@@ -1148,7 +1204,7 @@ impl Publication {
                 return Err(std::io::Error::other("Destination volume changed during recovery"));
             }
             let pending = PendingRecovery { root, journal, root_handle: expected_root, journal_handle: same_file::Handle::from_path(journal)? };
-            if repair(&pending)? { Ok(()) } else { Self::finish(root, journal, true) }
+            if repair(&pending)? { Ok(()) } else { Self::finish(root, journal, FinishMode::Replay) }
         })
     }
 
@@ -1211,6 +1267,8 @@ impl Publication {
             .filter(|entry| !is_appledouble(&entry.path))
             .map(|entry| PublicationEntry { path: publish_as(&journal, &entry), exact: true, ..entry })
             .collect();
+        let rollback_journals = rollback_journal_guards(&journal, &entries);
+        check_rollback_journal_guards(root, &rollback_journals)?;
         create_dir_all(keep).map_err(at("create the folder", keep))?;
         write(&keep.join("publication.json"), &bytes)?;
         let since = published_at(&journal)?;
@@ -1239,6 +1297,7 @@ impl Publication {
             rename(&root.join(path), &to).map_err(at("move aside", &root.join(path)))
         };
         let kept_paths: Vec<PathBuf> = entries.iter().zip(&theirs).filter(|(_, t)| **t).map(|(e, _)| e.path.clone()).collect();
+        check_rollback_journal_guards(root, &rollback_journals)?;
         // The device's earlier version of what stays theirs is kept.
         for path in &kept_paths {
             let previous = journal.join(".previous").join(path);
@@ -1265,12 +1324,13 @@ impl Publication {
                 .map(|(entry, _)| PublicationEntry { path: entry.path.clone(), present: entry.present, had_target: entry.had_target, exact: true })
                 .collect();
             write(&record, &serde_json::to_vec(&rest)?)?;
-            Self::finish(root, &journal, false)?;
+            Self::finish(root, &journal, FinishMode::Publish)?;
         } else {
             for (entry, theirs) in entries.iter().zip(&theirs).rev() {
                 if *theirs {
                     continue;
                 }
+                recheck_rollback_journals_at_catalog(root, &rollback_journals, &entry.path)?;
                 let target = root.join(&entry.path);
                 let previous = journal.join(".previous").join(&entry.path);
                 if previous.try_exists()? {
@@ -1296,9 +1356,7 @@ impl Publication {
     }
 
     #[allow(clippy::too_many_lines, reason = "one ordered roll-forward over the journal")]
-    /// `replay`: the journal was left by a run that stopped, so the device
-    /// may have been written to since; see [`check_external_changes`].
-    fn finish(root: &Path, journal: &Path, replay: bool) -> std::io::Result<()> {
+    fn finish(root: &Path, journal: &Path, mode: FinishMode) -> std::io::Result<()> {
         if journal.join(".rollback").try_exists()? { return Self::rollback_at(root, journal); }
         let record = journal.join("publication.json");
         let entries: Vec<PublicationEntry> = serde_json::from_slice(
@@ -1314,6 +1372,8 @@ impl Publication {
             .into_iter()
             .map(|entry| PublicationEntry { path: publish_as(journal, &entry), exact: true, ..entry })
             .collect();
+        let rollback_journals = rollback_journal_guards(journal, &entries);
+        check_rollback_journal_guards(root, &rollback_journals)?;
         let moves = Self::moves(journal)?;
         let incomplete = journal.join(".incomplete");
         if incomplete.try_exists()? {
@@ -1322,7 +1382,7 @@ impl Publication {
                 String::from_utf8_lossy(&std::fs::read(incomplete)?)
             )));
         }
-        if replay {
+        if mode == FinishMode::Replay {
             check_external_changes(root, journal, &entries)?;
         }
         let root_handle = same_file::Handle::from_path(root)?;
@@ -1335,6 +1395,7 @@ impl Publication {
             if !root_unchanged(root, &root_handle)? {
                 return Err(std::io::Error::other("Destination volume changed during publication"));
             }
+            recheck_rollback_journals_at_catalog(root, &rollback_journals, &entry.path)?;
             let image = journal.join(&entry.path);
             let target = root.join(&entry.path);
             if let Some(from) = moves.get(&entry.path) {
@@ -1459,7 +1520,9 @@ impl Publication {
                 }
             })?;
         }
-        if journal.join(".verification-required").try_exists()? { return Ok(()); }
+        if mode != FinishMode::Verified && journal.join(".verification-required").try_exists()? { return Ok(()); }
+        check_rollback_journal_guards(root, &rollback_journals)?;
+        // Retire the verification marker atomically with the recovery images.
         Self::retire(root, journal)
     }
 
@@ -1511,6 +1574,47 @@ fn sqlite_companion_of(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
     let base = name.strip_suffix("-wal").or_else(|| name.strip_suffix("-shm"))?;
     Some(path.with_file_name(base))
+}
+
+/// Older intents did not name rollback journals. Protect a database's journal
+/// unless the intent owns the companion as a file to restore or remove.
+fn rollback_journal_guards(publication: &Path, entries: &[PublicationEntry]) -> Vec<PathBuf> {
+    let mut journals = std::collections::BTreeMap::new();
+    let mut databases = Vec::new();
+    for entry in entries {
+        if is_appledouble(&entry.path) { continue; }
+        match entry.path.extension().and_then(|ext| ext.to_str()) {
+            Some("db") => databases.push(publish_as(publication, entry)),
+            Some("db-journal") => {
+                journals.insert(publish_as(publication, entry), !entry.present && entry.had_target == Some(false));
+            }
+            _ => {}
+        }
+    }
+    for database in databases {
+        journals.entry(database.with_extension("db-journal")).or_insert(true);
+    }
+    journals.into_iter().filter_map(|(path, guard)| guard.then_some(path)).collect()
+}
+
+/// Leave a live rollback journal and its database together until its writer settles it.
+fn check_rollback_journal_guards(root: &Path, journals: &[PathBuf]) -> std::io::Result<()> {
+    for journal in journals {
+        if path_entry_exists(&root.join(journal))? {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, format!(
+                "SQLite rollback journal appeared at {}; recovery data was retained", journal.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+// Moving staged media can take time. Check again at each catalog boundary.
+fn recheck_rollback_journals_at_catalog(root: &Path, journals: &[PathBuf], path: &Path) -> std::io::Result<()> {
+    if matches!(path.extension().and_then(|ext| ext.to_str()), Some("db" | "pdb")) {
+        check_rollback_journal_guards(root, journals)?;
+    }
+    Ok(())
 }
 
 /// Stages and retired journals a previous run left at `root`. Best effort:
@@ -2562,6 +2666,120 @@ mod tests {
     }
 
     #[test]
+    fn rollback_journal_appearance_holds_interrupted_catalog_publication() {
+        for explicit_guard in [false, true] {
+            for request_rollback in [false, true] {
+                check_interrupted_catalog_with_rollback_journal(request_rollback, explicit_guard);
+            }
+        }
+    }
+
+    fn check_interrupted_catalog_with_rollback_journal(request_rollback: bool, explicit_guard: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = "PIONEER/rekordbox/exportLibrary.db";
+        let rollback = "PIONEER/rekordbox/exportLibrary.db-journal";
+        let publication = root.path().join(".journal");
+        write_file(&root.path().join(catalog), b"previous catalog");
+        write_file(&publication.join(catalog), b"new catalog");
+        let mut entries = Vec::new();
+        if explicit_guard {
+            entries.push(PublicationEntry { path: rollback.into(), present: false, had_target: Some(false), exact: true });
+        }
+        entries.push(PublicationEntry { path: catalog.into(), present: true, had_target: Some(true), exact: true });
+        write_file(&publication.join("publication.json"), &serde_json::to_vec(&entries).unwrap());
+        write_file(&root.path().join(rollback), b"external rollback journal");
+
+        let keep = root.path().join("kept");
+        let blocked = |error: std::io::Error| assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        blocked(Publication::recover(root.path(), ".journal").unwrap_err());
+        blocked(Publication::set_aside(root.path(), ".journal", &keep).unwrap_err());
+        if request_rollback {
+            blocked(Publication::rollback_pending(root.path(), ".journal").unwrap_err());
+        }
+        assert_eq!(std::fs::read(root.path().join(catalog)).unwrap(), b"previous catalog");
+        assert_eq!(std::fs::read(root.path().join(rollback)).unwrap(), b"external rollback journal");
+        assert_eq!(std::fs::read(publication.join(catalog)).unwrap(), b"new catalog");
+        assert!(!keep.exists());
+
+        std::fs::remove_file(root.path().join(rollback)).unwrap();
+        Publication::recover(root.path(), ".journal").unwrap();
+        let expected: &[u8] = if request_rollback { b"previous catalog" } else { b"new catalog" };
+        assert_eq!(std::fs::read(root.path().join(catalog)).unwrap(), expected);
+        assert!(!publication.exists());
+    }
+
+    #[test]
+    fn rollback_rechecks_the_journal_after_preparing_the_catalog_move() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Path::new("PIONEER/rekordbox/exportLibrary.db");
+        let rollback = catalog.with_extension("db-journal");
+        let publication = root.path().join(".journal");
+        let previous = publication.join(".previous").join(catalog);
+        write_file(&root.path().join(catalog), b"published catalog");
+        write_file(&previous, b"previous catalog");
+        let entries = [
+            PublicationEntry { path: rollback.clone(), present: false, had_target: Some(false), exact: true },
+            PublicationEntry { path: catalog.into(), present: true, had_target: Some(true), exact: true },
+        ];
+        write_file(&publication.join("publication.json"), &serde_json::to_vec(&entries).unwrap());
+
+        let error = Publication::rollback_at_with(root.path(), &publication, true, &mut |path, point| {
+            if path == catalog && point == RecoveryPoint::Before {
+                write_file(&root.path().join(&rollback), b"external rollback journal");
+            }
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(root.path().join(catalog)).unwrap(), b"published catalog");
+        assert_eq!(std::fs::read(previous).unwrap(), b"previous catalog");
+    }
+
+    #[test]
+    fn interrupted_finalization_keeps_the_verification_requirement() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Path::new("PIONEER/rekordbox/exportLibrary.db");
+        let rollback = catalog.with_extension("db-journal");
+        write_file(&root.path().join(catalog), b"previous catalog");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        write_file(&publication.stage().join(catalog), b"published catalog");
+        publication.commit_retained_with_absent(
+            &[rollback.clone(), catalog.into()],
+            &std::collections::BTreeSet::from([rollback.clone()]),
+        ).unwrap();
+
+        let external_journal = root.path().join(&rollback);
+        write_file(&external_journal, b"external rollback journal");
+        let error = publication.finalize().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(Publication::validation_pending(root.path(), ".journal"));
+        assert_eq!(std::fs::read(&external_journal).unwrap(), b"external rollback journal");
+
+        std::fs::remove_file(external_journal).unwrap();
+        drop(publication);
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert!(Publication::validation_pending(root.path(), ".journal"));
+        Publication::finalize_pending(root.path(), ".journal").unwrap();
+        assert!(!root.path().join(".journal").exists());
+    }
+
+    #[test]
+    fn recovery_keeps_a_rollback_journal_installed_with_its_database() {
+        let root = tempfile::tempdir().unwrap();
+        let database = Path::new("backup.db");
+        let rollback = database.with_extension("db-journal");
+        {
+            let publication = Publication::new(root.path(), ".journal").unwrap();
+            write_file(&publication.stage().join(database), b"restored database");
+            write_file(&publication.stage().join(&rollback), b"restored journal");
+            publication.commit_retained(&[database.into(), rollback.clone()]).unwrap();
+        }
+        Publication::recover(root.path(), ".journal").unwrap();
+        Publication::finalize_pending(root.path(), ".journal").unwrap();
+        assert_eq!(std::fs::read(root.path().join(database)).unwrap(), b"restored database");
+        assert_eq!(std::fs::read(root.path().join(rollback)).unwrap(), b"restored journal");
+    }
+
+    #[test]
     fn a_wal_beside_a_database_that_is_put_back_is_moved_away() {
         let root = tempfile::tempdir().unwrap();
         let journal = root.path().join(".journal");
@@ -3550,6 +3768,33 @@ mod tests {
         assert!(!publication.stage().join("publication.json").exists());
         drop(publication);
         assert_mixed_old_generation(root.path());
+    }
+
+    #[test]
+    fn publication_input_check_runs_after_staging_barriers() {
+        for batched in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let witness = root.path().join("input.db");
+            std::fs::write(&witness, b"original").unwrap();
+            let (publication, paths) = mixed_publication(root.path());
+            let result = publication.commit_with_staged_check(
+                &paths, &BTreeSet::new(),
+                |_, _, _| {
+                    std::fs::write(&witness, b"external")?;
+                    Ok(batched)
+                },
+                || -> std::io::Result<()> {
+                    assert_eq!(std::fs::read(&witness)?, b"external");
+                    assert!(publication.stage().join("publication.json").is_file());
+                    Err(std::io::Error::other("Input changed"))
+                },
+            );
+            assert_eq!(result.unwrap_err().to_string(), "Input changed");
+            assert!(!root.path().join(".journal").exists());
+            drop(publication);
+            assert_mixed_old_generation(root.path());
+            assert_eq!(std::fs::read(&witness).unwrap(), b"external");
+        }
     }
 
     /// After batched barriers, a staged image that appeared, vanished or

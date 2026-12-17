@@ -10,12 +10,17 @@
 use std::{io, path::Path};
 
 pub fn eject(path: &Path) -> io::Result<()> {
+    eject_if_volume(path, None)
+}
+
+pub fn eject_if_volume(path: &Path, expected_volume_id: Option<&str>) -> io::Result<()> {
     // Enumerate real volumes: test directories and arbitrary paths must never
     // turn into an eject request for the disk containing them.
     let disks = sysinfo::Disks::new_with_refreshed_list();
     if !super::devices_from(&disks)
         .iter()
-        .any(|device| device.mount_point == path)
+        .any(|device| device.mount_point == path
+            && expected_volume_id.is_none_or(|expected| device.volume_id == expected))
     {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

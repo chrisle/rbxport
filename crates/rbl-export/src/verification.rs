@@ -2,6 +2,9 @@ use crate::{snapshot::{Library, Snapshot}, Result};
 use std::{collections::BTreeSet, path::Path};
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
+    /// Independent read-only check of the removable-media catalog family.
+    /// Staged publication verifies only the player catalogs it writes.
+    pub catalogs: Option<crate::catalogs::CatalogInspection>,
     pub parsed: bool,
     pub tracks: usize,
     pub playlists: usize,
@@ -134,6 +137,22 @@ pub(crate) fn verify_staged_incremental(
         report.errors.push("Duplicate track IDs".into());
     }
     verify_assets(root, legacy, &resolve, absent, trusted, &mut report)?;
+    let art = snapshot.playlist_artwork.iter().map(|(&id, path)| ("playlist", id, path.as_deref()))
+        .chain(snapshot.album_artwork_by_track.iter().map(|(&id, path)| ("album", id, path.as_deref())))
+        .chain(snapshot.hot_cue_banks.banks.iter().filter_map(|bank| match &bank.artwork {
+            crate::snapshot::HotCueBankArtwork::Path(path) => Some(("Hot Cue Bank", bank.id, Some(path.as_str()))),
+            crate::snapshot::HotCueBankArtwork::Missing => Some(("Hot Cue Bank", bank.id, None)),
+            _ => None,
+        }));
+    for (kind, id, path) in art {
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            if !resolve(path)?.is_file() {
+                report.errors.push(format!("Missing OneLibrary {kind} artwork: {path}"));
+            }
+        } else {
+            report.errors.push(format!("Missing OneLibrary artwork reference in {kind} artwork for row {id}"));
+        }
+    }
     let playlists: BTreeSet<_> = legacy.playlists.iter().map(|p| p.id).collect();
     for p in &legacy.playlists {
         if p.parent != 0
@@ -218,9 +237,9 @@ fn verify_track_records(root: &Path, errors: &mut Vec<String>) -> Result<()> {
     let bytes = std::fs::read(pdb_path)?;
     let pdb = rbl_pdb::Pdb::parse(&bytes)
         .map_err(|e| crate::ExportError::Conflict(format!("Invalid Device Library: {e}")))?;
-    let one = rbl_onelibrary::ExportLibrary::open_read_only(&root.join(crate::export_root_name(root)?).join("rekordbox/exportLibrary.db"))
-        .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?;
-    let mut query = one.connection().prepare("SELECT content_id, COALESCE(isHotCueAutoLoadOn,0) FROM content")
+    let one_path = root.join(crate::export_root_name(root)?).join("rekordbox/exportLibrary.db");
+    let copy = crate::snapshot::open_catalog_copy(&one_path)?;
+    let mut query = copy.database().connection().prepare("SELECT content_id, COALESCE(isHotCueAutoLoadOn,0) FROM content")
         .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?;
     let flags = query.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?)))
         .map_err(|e| crate::ExportError::OneLibraryRead(e.to_string()))?

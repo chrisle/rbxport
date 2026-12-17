@@ -269,7 +269,7 @@ impl Section {
 /// The colour is the point: an entry rekordbox wrote carries both the index it
 /// stores in `djmdCue.ColorTableIndex` and the RGB it paints for that index,
 /// which is the only place the two have been seen side by side.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CueEntry {
     /// Zero for a memory cue, otherwise the hot cue's slot — 1 is A.
     pub hot_cue: u32,

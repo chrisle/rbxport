@@ -34,7 +34,7 @@ async function startLibraryCreation(page: Page): Promise<void> {
   // Keep the real App and dialog. The native Create command returns after
   // scheduling a load, so the command's reply and the load event can arrive
   // in either order.
-  await page.route("**/src/main.tsx", async (route) => {
+  await page.route("**/src/main.tsx*", async (route) => {
     const response = await route.fetch();
     const fixture = `
       import { getBackend as fixtureBackend } from "/src/ipc/client.ts";
@@ -109,7 +109,7 @@ test("a view opened before the library is ready fills in once it is", async ({ p
 
 test("a library startup failure replaces the loading message and remains in the log", async ({ page }) => {
   const message = "database disk image is malformed";
-  await page.route("**/src/main.tsx", async route => {
+  await page.route("**/src/main.tsx*", async route => {
     const response = await route.fetch();
     const fixture = `
       import { getBackend as startupBackend } from "/src/ipc/client.ts";
@@ -162,7 +162,7 @@ test("scrolling a recovered view still fetches the rows it lands on", async ({ p
 });
 
 async function holdStartupProblem(page: Page, holdReady = false) {
-  await page.route("**/src/main.tsx", async route => {
+  await page.route("**/src/main.tsx*", async route => {
     const response = await route.fetch();
     const fixture = `
       import { getBackend as startupBackend } from "/src/ipc/client.ts";

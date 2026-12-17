@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { __setBackend } from "@/ipc/client";
-import type { Backend, Device, DeviceSettings } from "@/ipc/types";
+import type { Backend, CatalogInspection, Device, DeviceSettings } from "@/ipc/types";
 import { referenceDeviceSettings } from "@/ipc/mock-device-settings";
 import { DevicePanel } from "./DevicePanel";
 
@@ -36,6 +36,337 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); __setBackend(null); });
 
+it("reports catalog differences for the selected volume and retries its inspection", async () => {
+  const pending: CatalogInspection = {
+    state: "pendingDifferences", files: [], oneLibrary: null, syncCore: null,
+    differences: ["playerMyTagOwner", "syncCoreTracks", "syncCoreHotCueBanks", "syncCoreRecommendations", "syncCoreArtwork"], proposedRenames: [],
+  };
+  const inspect = vi.fn().mockResolvedValueOnce(pending)
+    .mockResolvedValueOnce({ ...pending, state: "inSync", differences: [] });
+  const writeDeviceDefaults = vi.fn();
+  __setBackend({
+    inspectDeviceCatalogs: inspect,
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceSettings: () => Promise.resolve(settings()),
+    writeDeviceDefaults,
+  } as unknown as Backend);
+  render();
+  await settle();
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("Device catalogs have pending differences");
+  expect(host.textContent).toContain("SyncCore tracks differ from OneLibrary");
+  expect(host.textContent).toContain("My Tag owners differ between Device Library and OneLibrary");
+  expect(host.textContent).toContain("SyncCore Hot Cue Banks differ from OneLibrary");
+  expect(host.textContent).toContain("SyncCore recommendations differ from OneLibrary");
+  expect(host.textContent).toContain("SyncCore artwork differs from OneLibrary");
+  act(() => [...host.querySelectorAll("button")].find((button) => button.textContent === "Check device catalogs again")?.click());
+  await settle();
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("Device catalog check passed");
+  expect(inspect.mock.calls).toEqual([["/generated-a"], ["/generated-a"]]);
+  expect(writeDeviceDefaults).not.toHaveBeenCalled();
+});
+
+it("explains compatible and conflicting playlist changes without offering a SyncCore write", async () => {
+  const empty = { additions: 0, deletions: 0, edits: 0 };
+  const inspection: CatalogInspection = {
+    state: "pendingDifferences", files: [], oneLibrary: null, syncCore: null,
+    differences: ["playerPlaylists", "syncCorePlaylists"], proposedRenames: [],
+    playlistChanges: {
+      deviceLibraryOnly: { ...empty, additions: 1 }, oneLibraryOnly: empty, matching: empty,
+      compatibleEdits: 1, divergent: 1, deleteVersusEdit: 1, ambiguous: 0,
+      conflicts: [{
+        id: 12, reason: "deleteVersusEdit",
+        baseline: { parent: ["Sets"], name: "Friday", folder: false, position: 1, tracks: [] },
+        deviceLibrary: { parent: ["Sets"], name: "Friday", folder: false, position: 1, tracks: [
+          { title: "Opener", path: "/Opener.wav" }, { title: "Opener", path: "/Opener.wav" },
+        ] },
+        oneLibrary: null,
+      }],
+    },
+  };
+  __setBackend({
+    inspectDeviceCatalogs: () => Promise.resolve(inspection),
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceSettings: () => Promise.resolve(settings()),
+  } as unknown as Backend);
+  render();
+  await settle();
+  expect(host.textContent).toContain("Playlist and folder changes compared with SyncCore");
+  expect(host.textContent).toContain("Device Library only · 1 added, 0 deleted, 0 edited");
+  expect(host.textContent).toContain("Compatible edits to different fields · 1");
+  expect(host.textContent).toContain("Different changes to the same playlist or folder · 1");
+  expect(host.textContent).toContain("Deleted in one catalog and edited in the other · 1");
+  const details = [...host.querySelectorAll<HTMLDetailsElement>("details")]
+    .find(element => element.querySelector("summary")?.textContent?.includes("Sets / Friday"));
+  expect(details).toBeDefined();
+  act(() => {
+    if (!details) return;
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+  });
+  expect(details?.querySelectorAll("ol li")).toHaveLength(2);
+  expect(details?.querySelector('section[aria-label="OneLibrary"]')?.textContent).toBe("OneLibraryDeleted");
+  expect([...host.querySelectorAll("button")].map(button => button.textContent)).not.toContain("Apply playlist changes");
+});
+
+it("names each conflicting track with its value in every catalog", async () => {
+  const empty = { additions: 0, deletions: 0, edits: 0 };
+  const inspection: CatalogInspection = {
+    state: "pendingDifferences", files: [], oneLibrary: null, syncCore: null,
+    differences: ["playerTracks", "syncCoreTracks"], proposedRenames: [],
+    trackChanges: {
+      deviceLibraryOnly: empty, oneLibraryOnly: empty, matching: empty,
+      divergent: 2, deleteVersusEdit: 1, ambiguous: 1,
+      conflicts: [{
+        reason: "differentEdits", title: "Opener", path: "/Contents/Opener.wav",
+        fields: [
+          { field: "bpm", baseline: 12800, deviceLibrary: 12850, oneLibrary: 0 },
+          { field: "rating", baseline: 0, deviceLibrary: 3, oneLibrary: 4 },
+          { field: "color", baseline: 0, deviceLibrary: 2, oneLibrary: 5 },
+        ],
+      }, {
+        reason: "deleteVersusEdit", title: "", path: "/Contents/Closer.wav",
+        fields: [{ field: "comment", baseline: "", deviceLibrary: "Last track", oneLibrary: null }],
+      }],
+      ambiguousPaths: [["/CONTENTS/Alias.wav", "/Contents/Alias.wav"]],
+    },
+  };
+  __setBackend({
+    inspectDeviceCatalogs: () => Promise.resolve(inspection),
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceSettings: () => Promise.resolve(settings()),
+  } as unknown as Backend);
+  render();
+  await settle();
+  const expand = (summary: string) => {
+    const details = [...host.querySelectorAll<HTMLDetailsElement>("details")]
+      .find(element => element.querySelector("summary")?.textContent === summary)!;
+    act(() => { details.open = true; details.dispatchEvent(new Event("toggle")); });
+    return details;
+  };
+  const values = (details: HTMLElement, field: string) =>
+    [...details.querySelectorAll(`section[aria-label="${field}"] li`)].map(row => row.textContent);
+
+  const edited = expand("Opener · Different edits");
+  expect(edited.querySelector("p")?.textContent).toBe("/Contents/Opener.wav");
+  expect(values(edited, "BPM")).toEqual(["SyncCore · 128.00", "Device Library · 128.50", "OneLibrary · No value"]);
+  expect(values(edited, "Rating")).toEqual(["SyncCore · 0", "Device Library · 3", "OneLibrary · 4"]);
+  expect(values(edited, "Color")).toEqual(["SyncCore · No value", "Device Library · Red", "OneLibrary · Green"]);
+  const deleted = expand("/Contents/Closer.wav · Deletion and edit");
+  expect(values(deleted, "Comments")).toEqual(["SyncCore · No value", "Device Library · Last track", "OneLibrary · Deleted"]);
+  expect(expand("Track paths to review").querySelector("li")?.textContent).toBe("/CONTENTS/Alias.wav · /Contents/Alias.wav");
+  expect(host.textContent).toContain("Showing 2 of 3 conflicting tracks.");
+  expect(host.textContent).not.toContain("track paths.");
+});
+
+it("restores the selected dated backup only after confirming a fresh preview", async () => {
+  const refresh = vi.fn();
+  const confirm = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const inspectDeviceCatalogs = vi.fn().mockResolvedValue({
+    state: "beforeSyncCore", files: [], oneLibrary: null, syncCore: null,
+    differences: [], proposedRenames: [],
+  });
+  const backupDeviceCatalogs = vi.fn().mockResolvedValue(undefined);
+  const previewDeviceCatalogRestore = vi.fn().mockResolvedValueOnce("discarded").mockResolvedValueOnce("current");
+  const restoreDeviceCatalogs = vi.fn().mockResolvedValue(undefined);
+  __setBackend({
+    inspectDeviceCatalogs, confirm, backupDeviceCatalogs, previewDeviceCatalogRestore, restoreDeviceCatalogs,
+    deviceCatalogBackups: () => Promise.resolve([{ id: "catalog-selected", createdUnixSeconds: 1_800_000_000 }]),
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceSettings: () => Promise.resolve(settings()),
+  } as unknown as Backend);
+  act(() => root.render(<DevicePanel device={device()} playlists={[]} onSync={vi.fn()} onRefresh={refresh} onError={error} />));
+  const click = async (label: string) => {
+    act(() => [...host.querySelectorAll("button")].find((button) => button.textContent === label)!.click());
+    await settle();
+  };
+  await settle();
+  await click("Back up device catalogs");
+  expect(backupDeviceCatalogs).toHaveBeenCalledExactlyOnceWith("/generated-a", "/generated-a");
+  expect(host.querySelector<HTMLSelectElement>('[aria-label="Catalog backup"]')?.value).toBe("catalog-selected");
+  await click("Restore catalog backup");
+  expect(restoreDeviceCatalogs).not.toHaveBeenCalled();
+  expect(refresh).not.toHaveBeenCalled();
+  await click("Restore catalog backup");
+  expect(restoreDeviceCatalogs).toHaveBeenCalledExactlyOnceWith("/generated-a", "/generated-a", "catalog-selected", "current");
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(inspectDeviceCatalogs).toHaveBeenCalledTimes(2);
+});
+
+it("saves backup on eject and binds replacement restore to the selected backup and volume", async () => {
+  const refresh = vi.fn();
+  let onEject = false;
+  const backup = { id: "usb-a/generation", deviceName: "USB A", createdUnixSeconds: 1_800_000_000, currentDevice: false };
+  const deviceLibraryBackups = vi.fn(() => Promise.resolve({ onEject, backups: [backup] }));
+  const setDeviceLibraryBackupOnEject = vi.fn((_path: string, _volume: string, enabled: boolean) => {
+    onEject = enabled;
+    return Promise.resolve();
+  });
+  const backupDeviceLibrary = vi.fn().mockResolvedValue(undefined);
+  const restoreDeviceLibrary = vi.fn().mockResolvedValue(undefined);
+  __setBackend({
+    inspectDeviceCatalogs: vi.fn().mockResolvedValue({
+      state: "empty", files: [], oneLibrary: null, syncCore: null, differences: [], proposedRenames: [],
+    } satisfies CatalogInspection),
+    deviceSettings: () => Promise.resolve(settings()),
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceLibraryBackups, setDeviceLibraryBackupOnEject, backupDeviceLibrary, restoreDeviceLibrary,
+    previewDeviceCatalogRestore: vi.fn().mockResolvedValue("fresh-catalog"),
+    pickFolder: vi.fn().mockResolvedValue("/original-device"),
+    confirm: vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true),
+  } as unknown as Backend);
+  act(() => root.render(<DevicePanel device={device()} playlists={[]} onSync={vi.fn()} onRefresh={refresh} onError={error} />));
+  const details = [...host.querySelectorAll("details")].find((element) => element.querySelector("summary")?.textContent === "Device library backup")!;
+  act(() => {
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+  });
+  await settle();
+  const toggle = details.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(toggle.checked).toBe(false);
+  act(() => toggle.click());
+  await settle();
+  expect(setDeviceLibraryBackupOnEject).toHaveBeenCalledExactlyOnceWith("/generated-a", "/generated-a", true);
+  expect(toggle.checked).toBe(true);
+  const click = async (label: string) => {
+    act(() => [...details.querySelectorAll("button")].find((button) => button.textContent === label)!.click());
+    await settle();
+  };
+  await click("Back up device library");
+  expect(backupDeviceLibrary).toHaveBeenCalledExactlyOnceWith("/generated-a", "/generated-a");
+  await click("Choose audio folder");
+  await click("Restore device library");
+  expect(restoreDeviceLibrary).not.toHaveBeenCalled();
+  await click("Restore device library");
+  expect(restoreDeviceLibrary).toHaveBeenCalledExactlyOnceWith("/generated-a", "/generated-a", backup.id, "fresh-catalog", "/original-device");
+  expect(refresh).toHaveBeenCalledOnce();
+});
+
+it("keeps both migration versions by default and rechecks the device when previewing or going back", async () => {
+  const first: CatalogInspection = {
+    state: "beforeSyncCore", syncCore: null,
+    files: [{ name: "export.pdb", bytes: 123, coordination: false }],
+    oneLibrary: { dbVersion: "1000", appName: null, appVersion: null, recognized73: false, tracks: 2, playlists: 1 },
+    differences: ["playerPlaylists"], proposedRenames: [],
+  };
+  const review: CatalogInspection = {
+    ...first,
+    migrationConflicts: [{
+      name: "Friday", parent: ["Sets"],
+      versions: [
+        { catalog: "deviceLibrary", id: 1, keepAllName: "Friday", tracks: [] },
+        { catalog: "oneLibrary", id: 9, keepAllName: "Friday (3)", tracks: [{ id: 1, title: "Opener", path: "/Opener.wav" }] },
+      ],
+    }],
+  };
+  const inspectDeviceCatalogs = vi.fn().mockResolvedValueOnce(first)
+    .mockResolvedValueOnce(review).mockResolvedValueOnce(review).mockResolvedValueOnce(review)
+    .mockResolvedValueOnce(first);
+  __setBackend({
+    inspectDeviceCatalogs,
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceSettings: () => Promise.resolve(settings()),
+  } as unknown as Backend);
+  const click = async (label: string) => {
+    act(() => [...host.querySelectorAll("button")].find((button) => button.textContent === label)!.click());
+    await settle();
+  };
+  render();
+  await settle();
+  await click("Review playlist conflicts");
+  expect(host.querySelector("legend")?.textContent).toBe("Sets / Friday");
+  await click("Preview selected playlists");
+  expect(host.textContent).toContain("Friday (3)");
+  await click("Back");
+  const options = [...host.querySelectorAll<HTMLInputElement>('fieldset input[type="checkbox"]')];
+  expect(options.map((option) => option.checked)).toEqual([true, true]);
+  act(() => options[0]!.click());
+  expect(options[1]!.disabled).toBe(true);
+  await click("Preview selected playlists");
+  expect(host.textContent).not.toContain("Friday (3)");
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("The device playlists changed. Open the review again.");
+  expect(inspectDeviceCatalogs.mock.calls).toEqual([
+    ["/generated-a"], ...Array.from({ length: 4 }, () => ["/generated-a", true, "/generated-a"]),
+  ]);
+});
+
+it("publishes the confirmed playlist choices against the reviewed device revision", async () => {
+  const inspected: CatalogInspection = {
+    state: "beforeSyncCore", syncCore: null,
+    files: [{ name: "export.pdb", bytes: 123, coordination: false }],
+    oneLibrary: { dbVersion: "1000", appName: null, appVersion: null, recognized73: false, tracks: 2, playlists: 1 },
+    differences: ["playerPlaylists"], proposedRenames: [],
+    migrationRevision: "reviewed",
+    migrationConflicts: [{
+      name: "Friday", parent: [],
+      versions: [
+        { catalog: "deviceLibrary", id: 1, keepAllName: "Friday", tracks: [] },
+        { catalog: "oneLibrary", id: 9, keepAllName: "Friday (2)", tracks: [{ id: 1, title: "Opener", path: null }] },
+      ],
+    }],
+  };
+  const applyDevicePlaylistMigration = vi.fn().mockResolvedValue("published-catalogs");
+  __setBackend({
+    applyDevicePlaylistMigration,
+    confirm: vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true),
+    inspectDeviceCatalogs: () => Promise.resolve(inspected),
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceSettings: () => Promise.resolve(settings()),
+  } as unknown as Backend);
+  const click = async (label: string) => {
+    act(() => [...host.querySelectorAll("button")].find((button) => button.textContent === label)!.click());
+    await settle();
+  };
+  render();
+  await settle();
+  await click("Review playlist conflicts");
+  act(() => host.querySelector<HTMLInputElement>('fieldset input[type="checkbox"]')!.click());
+  await click("Preview selected playlists");
+  await click("Apply playlist changes");
+  expect(applyDevicePlaylistMigration).not.toHaveBeenCalled();
+  await click("Apply playlist changes");
+  expect(applyDevicePlaylistMigration).toHaveBeenCalledExactlyOnceWith(
+    "/generated-a", "/generated-a", "reviewed", [{ catalog: "deviceLibrary", id: 1 }],
+  );
+  expect(host.textContent).toContain("The reviewed playlists were saved to both player catalogs.");
+});
+
+it("submits a confirmed duplicate deletion with the reviewed catalog revision", async () => {
+  const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  const removeDeviceDuplicates = vi.fn().mockResolvedValue(1);
+  const inspectDeviceCatalogs = vi.fn().mockResolvedValue({
+    state: "beforeSyncCore", syncCore: null,
+    files: [{ name: "export.pdb", bytes: 123, coordination: false }],
+    oneLibrary: { dbVersion: "1000", appName: null, appVersion: null, recognized73: false, tracks: 1, playlists: 2 },
+    differences: [], proposedRenames: [],
+  });
+  __setBackend({
+    confirm, removeDeviceDuplicates, inspectDeviceCatalogs,
+    reviewDeviceDuplicates: () => Promise.resolve({
+      revision: "preview-revision", canRemove: true, groups: [{
+        name: "Set", parent: [], tracks: ["Opener", "Opener"], playlists: [{ id: 10, position: 1 }, { id: 17, position: 2 }],
+      }],
+    }),
+    jogImage: () => Promise.resolve({ mode: null, image: null }),
+    deviceSettings: () => Promise.resolve(settings()),
+  } as unknown as Backend);
+  const click = async (label: string) => {
+    act(() => [...host.querySelectorAll("button")].find((button) => button.textContent === label)!.click());
+    await settle();
+  };
+  render();
+  await settle();
+  await click("Find duplicate playlists");
+  const options = [...host.querySelectorAll<HTMLInputElement>('fieldset input[type="checkbox"]')];
+  expect(options.map((option) => option.checked)).toEqual([false, false]);
+  act(() => options[1]!.click());
+  expect(options[0]!.disabled).toBe(true);
+  await click("Remove selected playlists");
+  expect(removeDeviceDuplicates).not.toHaveBeenCalled();
+  await click("Remove selected playlists");
+  expect(removeDeviceDuplicates).toHaveBeenCalledExactlyOnceWith("/generated-a", "/generated-a", "preview-revision", [17]);
+  expect(inspectDeviceCatalogs).toHaveBeenCalledTimes(2);
+});
+
 it("edits legacy menus without enabling OneLibrary-owned name or colour settings", async () => {
   const legacy = { ...settings(), hasOneLibrary: false, hasLibrarySettings: false };
   const save = vi.fn((_path: string, next: DeviceSettings) => Promise.resolve(next));
@@ -44,7 +375,7 @@ it("edits legacy menus without enabling OneLibrary-owned name or colour settings
   expect(column().disabled).toBe(false);
   expect(column().value).toBe("2");
   choose(5); await settle();
-  expect(save).toHaveBeenCalledExactlyOnceWith("/generated-a", { ...legacy, subColumn: 5 });
+  expect(save).toHaveBeenCalledExactlyOnceWith("/generated-a", { ...legacy, subColumn: 5 }, legacy);
   for (const name of ["Category", "Sort"]) {
     tab(name);
     expect(host.querySelector('[role="listbox"]')?.getAttribute("aria-disabled")).toBeNull();
@@ -91,6 +422,7 @@ it("serializes accepted writes and reverts only the newest failure to the preced
   expect(save).toHaveBeenCalledTimes(1);
   older.resolve(settings(5)); await settle();
   expect(column().value).toBe("6"); expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[1]).toEqual(["/generated-a", settings(6), settings(5)]);
   newer.reject(new Error("current refusal")); await settle();
   expect(column().value).toBe("5"); expect(error).toHaveBeenCalledExactlyOnceWith("current refusal");
 });
@@ -111,7 +443,7 @@ it("retires queued writes when the same path is remounted and waits for the new 
   expect(column().value).toBe("2");
   choose(6); await settle();
   expect(save).toHaveBeenCalledTimes(2);
-  expect(save.mock.calls[1]).toEqual(["/generated-a", settings(6)]);
+  expect(save.mock.calls[1]).toEqual(["/generated-a", settings(6), settings(2)]);
 });
 
 
@@ -165,7 +497,7 @@ it("retires not-yet-dispatched edits when a replacement keeps the path and expor
   expect(column().value).toBe("3");
   choose(5); await settle();
   expect(save).toHaveBeenCalledTimes(2);
-  expect(save.mock.calls[1]).toEqual(["/generated-a", settings(5)]);
+  expect(save.mock.calls[1]).toEqual(["/generated-a", settings(5), settings(3)]);
   expect(error).not.toHaveBeenCalled();
 });
 

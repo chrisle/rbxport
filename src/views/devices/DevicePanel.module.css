@@ -40,6 +40,8 @@
   padding: 6px var(--s-device-body-pad) 16px;
 }
 
+.catalogStatus { margin-bottom: 8px; }
+
 /* Captions: the field labels, the radio-group titles, the list headings. */
 .caption {
   display: block;

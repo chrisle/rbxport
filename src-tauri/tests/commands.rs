@@ -3527,6 +3527,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         None,
         None,
         None,
+        None,
     ))
     .unwrap();
     assert_eq!((written.tracks, written.playlists), (1, 0));
@@ -3541,6 +3542,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         s.state(),
         vec![playlist_id(1)],
         vec![stick.path().display().to_string()],
+        None,
         None,
         None,
         None,
@@ -3568,6 +3570,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         None,
         None,
         None,
+        None,
     ))
     .unwrap();
     assert_eq!((again.tracks, again.playlists, again.removed), (2, 1, 0));
@@ -3582,7 +3585,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
     for single_playlist in [false, true] {
         run(commands::export_tracks_to_device(
             s.handle(), s.state(), vec![second.clone()], stick.path().display().to_string(), None, None,
-            None,
+            None, None,
         )).unwrap();
         let before = rbl_export::Manifest::load(stick.path()).unwrap();
         let loose = before.tracks.iter().find(|t| t.library_id.to_string() == second).unwrap();
@@ -3592,13 +3595,14 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         let cleaned = if single_playlist {
             run(commands::export_playlist(
                 s.handle(), s.state(), playlist_id(1), stick.path().display().to_string(), None, Some(true), None,
-                None,
+                None, None,
             )).unwrap()
         } else {
             let mount = stick.path().to_path_buf();
             run(commands::sync_devices_with_mounts(
                 s.handle(), s.state(), vec![playlist_id(1)], vec![stick.path().display().to_string()],
                 None, None, None, Some(true), None, None,
+                None,
                 None,
                 move || [mount].into_iter().collect(),
             )).unwrap().remove(0).report.unwrap()
@@ -3635,6 +3639,7 @@ fn a_stick_pulled_during_a_sync_is_reported_as_disconnected() {
     });
     let reports = run(commands::sync_devices_with_mounts(
         s.handle(), s.state(), vec![playlist_id(1)], vec![mount.display().to_string()], None, None, None, None, None, None,
+        None,
         None,
         move || [mount].into_iter().collect(),
     ))
@@ -3697,6 +3702,7 @@ fn a_sync_writes_the_same_playlists_to_every_stick_and_each_stick_remembers_them
         None,
         None,
         None,
+        None,
         move || offered.into_iter().collect(),
     ))
     .unwrap();
@@ -3750,6 +3756,147 @@ fn a_sync_writes_the_same_playlists_to_every_stick_and_each_stick_remembers_them
 }
 
 #[test]
+fn manual_sync_keeps_each_devices_automatic_setting() {
+    let s = shell();
+    let audio = s._dir.path().join("Sync settings.wav");
+    write_wav(&audio, 2);
+    let imported = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
+    run(commands::create_playlist(s.handle(), s.state(), "Sync settings".into(), ROOT.into(), None)).unwrap();
+    let playlist = s.node("Sync settings").id;
+    run(commands::add_tracks_to_playlist(s.handle(), s.state(), playlist.clone(), vec![imported.tracks[0].id.clone()], None, None)).unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let sync = |sticks: &[&tempfile::TempDir], automatic, delete_unlisted_music| {
+        let mounts: std::collections::HashSet<_> = sticks.iter().map(|stick| stick.path().to_path_buf()).collect();
+        let destinations = sticks.iter().map(|stick| stick.path().display().to_string()).collect();
+        let reports = run(commands::sync_devices_with_mounts(
+            s.handle(), s.state(), vec![playlist.clone()], destinations,
+            None, automatic, None, delete_unlisted_music, None, None, None, None, move || mounts,
+        )).unwrap();
+        assert_eq!(reports.len(), sticks.len());
+        for report in reports {
+            assert!(report.error.is_none(), "{:?}", report.error);
+            assert!(report.report.unwrap().verified);
+        }
+    };
+    let read_flag = |stick: &tempfile::TempDir| rbl_export::sync_record::read(stick.path()).unwrap().automatic;
+    sync(&[&first], Some(true), None);
+    sync(&[&second], Some(false), None);
+    assert!(read_flag(&first));
+    assert!(!read_flag(&second));
+
+    sync(&[&first, &second], None, None);
+    assert!(read_flag(&first));
+    assert!(!read_flag(&second));
+
+    sync(&[&first], Some(false), None);
+    assert!(!read_flag(&first));
+
+    let journal = first.path().join(".rbxport-publication");
+    let receipts = rbl_export::sync_record::FILES.map(|path| {
+        let old = std::fs::read_to_string(first.path().join(path)).unwrap();
+        let replacement = old.replace("AutomaticSync=\"0\"", "AutomaticSync=\"1\"");
+        assert_ne!(replacement, old);
+        let staged = journal.join(path);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(staged, replacement).unwrap();
+        serde_json::json!({"path": path, "present": true, "had_target": true})
+    });
+    std::fs::write(journal.join("publication.json"), serde_json::to_vec(&receipts).unwrap()).unwrap();
+    assert!(!read_flag(&first));
+    sync(&[&first], None, Some(true));
+    assert!(read_flag(&first));
+    assert!(!journal.exists());
+}
+
+#[test]
+fn device_sync_selection_keeps_renamed_playlists_and_excludes_device_only_lists_and_history() {
+    let s = shell();
+    let stick = tempfile::tempdir().unwrap();
+    let selected_id = playlist_id(1).parse().unwrap();
+    let playlists = [
+        (selected_id, "Renamed on the device"),
+        (7, "Device-only playlist"),
+        (8, "Exported history"),
+    ].map(|(id, name)| rbl_export::SourcePlaylist { id, name: name.into(), ..Default::default() });
+    rbl_export::export(stick.path(), &[], &playlists).unwrap();
+
+    let db_id = s.state().read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+    let mut manifest = rbl_export::Manifest::load(stick.path()).unwrap();
+    manifest.db_id = db_id;
+    for playlist in &mut manifest.playlists {
+        match playlist.library_id {
+            7 => {
+                playlist.library_id = 0;
+                playlist.device_only = true;
+            }
+            8 => {
+                playlist.library_id = 0;
+                playlist.history_id = 5;
+            }
+            _ => playlist.name = "Original playlist name".into(),
+        }
+    }
+    manifest.save(stick.path()).unwrap();
+    let source = rbl_export::SyncSource { db_id, automatic: true, ..Default::default() };
+    let record = rbl_export::sync_record::render(&source, &[], 0, &Default::default());
+    std::fs::write(stick.path().join("PIONEER/rekordbox/playlists3.sync"), record).unwrap();
+
+    let state = run(commands::device_sync_state(s.state(), stick.path().display().to_string())).unwrap();
+    assert_eq!(state.selected.len(), 1);
+    assert_eq!(state.selected[0].library_id, playlist_id(1));
+    assert!(state.on_device.iter().any(|name| name == "Renamed on the device"));
+    assert_eq!(state.on_device.len(), 3);
+    assert!(state.automatic);
+
+    std::fs::remove_file(stick.path().join("PIONEER/rekordbox/playlists3.sync")).unwrap();
+    let without_record = run(commands::device_sync_state(s.state(), stick.path().display().to_string())).unwrap();
+    assert_eq!(without_record.selected.len(), 1);
+    assert_eq!(without_record.selected[0].library_id, playlist_id(1));
+    assert!(!without_record.automatic);
+}
+
+#[test]
+fn device_sync_selection_follows_a_plus_receipt_written_after_another_library() {
+    use rbl_export::{SyncNode, SyncSource};
+    use std::collections::BTreeMap;
+
+    let s = shell();
+    let stick = tempfile::tempdir().unwrap();
+    let selected = playlist_id(1).parse().unwrap();
+    let owner = s.state().read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+    let previous = owner + 1;
+    let playlists = [rbl_export::SourcePlaylist { id: selected, name: "Rename on OneLibrary".into(), ..Default::default() }];
+    rbl_export::export(stick.path(), &[], &playlists).unwrap();
+    let mut manifest = rbl_export::Manifest::load(stick.path()).unwrap();
+    manifest.db_id = previous;
+    manifest.save(stick.path()).unwrap();
+
+    let dir = stick.path().join("PIONEER/rekordbox");
+    let device_db = rbl_onelibrary::playlists::open_read_write(&dir.join("exportLibrary.db")).unwrap();
+    device_db.execute("UPDATE playlist SET playlist_id=101 WHERE playlist_id=1", []).unwrap();
+    drop(device_db);
+    let write = |file, db_id, device_id, automatic| {
+        let source = SyncSource { db_id, automatic, tree: vec![SyncNode { id: selected, parent: 0, attribute: 0 }], ..Default::default() };
+        let record = rbl_export::sync_record::render_with_ids(&source, &[selected], 0, &BTreeMap::new(), &BTreeMap::from([(selected, device_id)]));
+        std::fs::write(dir.join(file), record).unwrap();
+    };
+    write("playlists3.sync", previous, 1, false);
+    write("playlists3Plus.sync", owner, 101, true);
+    let state = || run(commands::device_sync_state(s.state(), stick.path().display().to_string())).unwrap();
+    let selection = state();
+    assert_eq!(selection.selected.len(), 1);
+    assert_eq!(selection.selected[0].library_id, playlist_id(1));
+    assert!(selection.automatic);
+    assert_eq!(rbl_export::Manifest::load(stick.path()).unwrap().db_id, previous);
+
+    write("playlists3.sync", previous + 1, 1, false);
+    let conflicting = state();
+    assert!(conflicting.selected.is_empty());
+    assert!(!conflicting.automatic);
+}
+
+#[test]
 fn exporting_a_folder_writes_the_folder_with_its_playlists_inside() {
     use rbxport_lib::dto::{SmartConditionDto, SmartRuleDto};
     let s = shell();
@@ -3774,7 +3921,7 @@ fn exporting_a_folder_writes_the_folder_with_its_playlists_inside() {
     let stick = tempfile::tempdir().unwrap();
     let written = run(commands::export_playlist(
         s.handle(), s.state(), set.id.clone(), stick.path().display().to_string(), None, None, None,
-        None,
+        None, None,
     ))
     .unwrap();
     assert_eq!(written.tracks, 1, "one track, however many playlists hold it");
@@ -4756,6 +4903,7 @@ fn r1_option_is_captured_by_usb_export_commands_and_defaults_off() {
         None,
         None,
         Some(true),
+        None,
     ))
     .unwrap();
     assert!(report.verified);
@@ -4767,6 +4915,7 @@ fn r1_option_is_captured_by_usb_export_commands_and_defaults_off() {
         s.state(),
         vec![id],
         stick.path().display().to_string(),
+        None,
         None,
         None,
         None,

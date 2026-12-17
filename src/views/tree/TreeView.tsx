@@ -25,7 +25,7 @@ import type { TreeExpansion } from "@/lib/session";
 import { runCommand } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
 import { exportsToFile, publishTreeMenuState } from "@/lib/menuBar";
-import { deviceDropPath } from "@/lib/deviceLibrary";
+import { canEditDeviceNode, deviceDropPath, parseDeviceNodeId } from "@/lib/deviceLibrary";
 import { useTranslation } from "@/i18n";
 
 /**
@@ -180,7 +180,8 @@ const Row = memo(function Row({
     const box = e.currentTarget.getBoundingClientRect();
     const y = e.clientY - box.top;
     // A folder's middle swallows the node; its edges place it alongside.
-    if (node.kind === "folder" && y > box.height / 3 && y < box.height * 2 / 3) return "into";
+    if (node.kind === "devicePlaylists" ||
+      ((node.kind === "folder" || node.kind === "deviceFolder") && y > box.height / 3 && y < box.height * 2 / 3)) return "into";
     return y > box.height / 2 ? "below" : "above";
   };
   const takeDrag = (e: React.DragEvent<HTMLDivElement>) => {
@@ -286,8 +287,7 @@ const Row = memo(function Row({
       }}
       data-move={moveEdge ?? undefined}
       onContextMenu={(e) => {
-        // Only the kinds that have a menu: the fixed roots and a stick's
-        // own row and headings, which have nothing to offer here.
+        // Only kinds with an applicable tree menu.
         if (!MENU_KINDS.has(node.kind) || !onMenu) return;
         e.preventDefault();
         onMenu(node, { x: e.clientX, y: e.clientY });
@@ -383,7 +383,7 @@ const Row = memo(function Row({
 
 /** The tree kinds a right-click opens a menu over. */
 const MENU_KINDS: ReadonlySet<TreeNode["kind"]> = new Set([
-  "directory", "collection", "playlist", "smartPlaylist", "folder", "devicePlaylists", "deviceFolder", "devicePlaylist",
+  "directory", "collection", "playlist", "smartPlaylist", "folder", "device", "devicePlaylists", "deviceFolder", "devicePlaylist",
 ]);
 
 /** A stick's own playlists and folders, which its menus and renames act on. */
@@ -477,6 +477,7 @@ export interface TreeViewProps {
   onDeleteShortcut?: (id: string) => void;
   /** Safely eject a connected volume from its row in the Devices tree. */
   onEjectDevice?: (node: TreeNode) => void;
+  onFindDeviceDuplicates?: (node: TreeNode) => void;
   /**
    * A stick's own playlists: create under its Playlists heading or a folder,
    * rename and delete. Each acts on the library the node belongs to.
@@ -499,7 +500,7 @@ export const TreeView = memo(function TreeView({
   initialExpansion, onExpansionChange,
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
-  onEjectDevice, ejectingDeviceId, deviceBusy = false,
+  onEjectDevice, onFindDeviceDuplicates, ejectingDeviceId, deviceBusy = false,
   onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport, deviceLibraryErrors,
 }: TreeViewProps) {
   const t = useTranslation();
@@ -615,7 +616,7 @@ export const TreeView = memo(function TreeView({
     }
     // A stick's playlist or folder renames in place, as rekordbox's does
     // [OBS 7.2.14: a click on the selected row]; not while it is busy.
-    if (!readOnly && !deviceBusy && onDeviceRename && (node.kind === "devicePlaylist" || node.kind === "deviceFolder")) {
+    if (!readOnly && !deviceBusy && canEditDeviceNode(node) && onDeviceRename && (node.kind === "devicePlaylist" || node.kind === "deviceFolder")) {
       setRenamingId(node.id);
     }
   }, [readOnly, onRenameNode, deviceBusy, onDeviceRename]);
@@ -661,8 +662,16 @@ export const TreeView = memo(function TreeView({
     [moving, nodes],
   );
 
-  const canMoveTo = useCallback((node: TreeNode) => carriedIds !== null && !carriedIds.has(node.id)
-    && (node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder"), [carriedIds]);
+  const canMoveTo = useCallback((node: TreeNode) => {
+    if (!moving || !carriedIds || carriedIds.has(node.id)) return false;
+    if (moving.kind === "devicePlaylist" || moving.kind === "deviceFolder") {
+      if (deviceBusy || !canEditDeviceNode(node) || !isDeviceMenuKind(node.kind)) return false;
+      const source = parseDeviceNodeId(moving.id);
+      const target = parseDeviceNodeId(node.id);
+      return source?.logical === true && target?.logical === true && source.path === target.path && source.format === target.format;
+    }
+    return node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder";
+  }, [moving, carriedIds, deviceBusy]);
 
   const onMoveOver = useCallback(
     (node: TreeNode, edge: MoveEdge) => {
@@ -760,8 +769,7 @@ export const TreeView = memo(function TreeView({
         else nextExpanded.delete(node.id);
         return { collapsed: nextCollapsed, expanded: nextExpanded };
       });
-      // Opening a lazy node is the moment to read what is under it. Told on
-      // every open, and the owner ignores what it already holds.
+      // An explicit open lets the owner refresh its cached children.
       if (node.lazy === true && wasCollapsed) onExpand?.(node, true);
     },
     [collapsed, onExpand],
@@ -829,11 +837,13 @@ export const TreeView = memo(function TreeView({
             onSelect={onSelect}
             onToggle={onToggle}
             droppable={Boolean(dragging) && node.kind === "playlist"}
-            deviceDroppable={Boolean(dragging && canDropToDevicePlaylists && onDropDeviceTracks) && node.kind === "devicePlaylist"}
+            deviceDroppable={Boolean(dragging && canDropToDevicePlaylists && onDropDeviceTracks) && node.kind === "devicePlaylist" && canEditDeviceNode(node)}
             onDropTracks={onDropTracks}
             onDropDeviceTracks={onDropDeviceTracks ? () => onDropDeviceTracks(node) : undefined}
             onDropFiles={onDropFiles}
-            onMenu={(node, at) => setMenu({ ...at, node })}
+            onMenu={(node, at) => {
+              if (node.kind !== "device" || onFindDeviceDuplicates) setMenu({ ...at, node });
+            }}
             count={showCounts && (node.kind === "playlist" || node.kind === "devicePlaylist") ? node.childCount : undefined}
             renaming={!readOnly && node.id === renamingId}
             onRename={readOnly ? undefined : renameNode}
@@ -842,7 +852,8 @@ export const TreeView = memo(function TreeView({
             doubleClickToEdit={doubleClickToEdit}
             movable={
               Boolean(onMoveNode) &&
-              (node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder")
+              (node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder" ||
+                (!deviceBusy && node.deviceAccess === "editable" && (node.kind === "devicePlaylist" || node.kind === "deviceFolder")))
             }
             moveEdge={moveTo?.node.id === node.id ? moveTo.edge : null}
             onMoveStart={onMoveNode ? setMoving : undefined}
@@ -869,11 +880,21 @@ export const TreeView = memo(function TreeView({
 
       </div>
 
-      {menu && isDeviceMenuKind(menu.node.kind) ? (
+      {menu?.node.kind === "device" ? (
         <ContextMenu
           x={menu.x}
           y={menu.y}
-          rows={deviceTreeMenu(menu.node.kind)}
+          rows={[{ label: t("Find duplicate playlists"), action: deviceBusy ? null : "findDeviceDuplicates" }]}
+          label={t("Device")}
+          context={{ inPlaylist: false, hasFile: false, readOnly: false }}
+          onChoose={() => onFindDeviceDuplicates?.(menu.node)}
+          onClose={() => setMenu(null)}
+        />
+      ) : menu && isDeviceMenuKind(menu.node.kind) ? (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          rows={deviceTreeMenu(menu.node.kind).map((row) => typeof row !== "string" && !canEditDeviceNode(menu.node) && "action" in row && row.action !== "deviceImportPlaylist" ? { ...row, action: null } : row)}
           label={menu.node.kind === "deviceFolder" ? "Folder" : menu.node.kind === "devicePlaylists" ? "Playlists" : "Playlist"}
           context={{ inPlaylist: false, hasFile: false, readOnly: readOnly || deviceBusy }}
           onChoose={(action) => {

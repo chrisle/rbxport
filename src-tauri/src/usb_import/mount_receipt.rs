@@ -21,6 +21,7 @@ type Catalog<'a> = (&'a HistorySource, &'a HashMap<u32, Recording>);
 pub(super) struct Store {
     folder: PathBuf,
     collection_folder: PathBuf,
+    owner: u64,
     volume: Option<String>,
     epoch: String,
     scope: String,
@@ -96,6 +97,7 @@ impl Store {
         Self {
             folder,
             collection_folder,
+            owner: db_id,
             volume,
             epoch,
             scope,
@@ -179,14 +181,14 @@ impl Store {
                 return Err(conflict());
             }
             if !proposed.observed.starts_with(&receipt.observed) {
-                if !self.proves_rewrite(&receipt, &proposed, source, aliases) {
+                if !self.matches_recorded_prefix(&proposed.observed, &receipt.observed)
+                    && !self.proves_rewrite(&receipt, &proposed, source, aliases)
+                {
                     return Err(conflict());
                 }
-                // The publication moved the positions, not the original slots.
-                // Preserve the old UUID seeds and let the native attempt
-                // protocol record only newly matched occurrences.
-                proposed.observed.clone_from(&receipt.observed);
-                slots = observed_slots(&receipt.uuid, &receipt.observed, tracks)?;
+                // The existing observations are the UUID seeds for their slots.
+                proposed.observed[..receipt.observed.len()].clone_from_slice(&receipt.observed);
+                slots = observed_slots(&receipt.uuid, &proposed.observed, tracks)?;
             }
             let extending = receipt.observed != proposed.observed;
             if extending && !legacy_append(&receipt, &proposed) {
@@ -301,6 +303,20 @@ impl Store {
         result
     }
 
+    /// An owned catalog can reassign USB content IDs when publishing both
+    /// formats. Compare fully identified recordings at the original ordinals.
+    fn matches_recorded_prefix(&self, current: &[Observation], saved: &[Observation]) -> bool {
+        current.len() >= saved.len() && current.iter().zip(saved).all(|(current, saved)| {
+            current == saved
+                || (!self.unverified && current.0.is_some() && current.0 == saved.0
+                    && current.2.as_ref().zip(saved.2.as_ref()).is_some_and(|(new, old)| {
+                        new == old && old.master.is_some_and(|(owner, track)| {
+                            owner != 0 && owner == self.owner && track != 0
+                        })
+                    }))
+        })
+    }
+
     fn proves_rewrite(
         &self, old: &Receipt, new: &Receipt, source: &HistorySource, aliases: &[Catalog<'_>],
     ) -> bool {
@@ -369,11 +385,25 @@ impl Store {
             .iter()
             .find(|(source, _)| source_key(source) == alias.primary)
         {
-            let current = observations(source, recordings);
+            let mut current = observations(source, recordings);
+            // A sealed publication can pair a still-published prefix with a
+            // longer player copy. Preserve the primary receipt's slot seeds
+            // and consume the suffix from the catalog that actually saw it.
+            if current.len() < proposed.observed.len()
+                && !self.unverified
+                && self.matches_recorded_prefix(&proposed.observed, &current)
+                && self.matches_recorded_prefix(&proposed.observed, &alias.observed)
+                && self.matches_recorded_prefix(&receipt.observed, &alias.primary_observed)
+            {
+                current.clone_from(&proposed.observed);
+            }
+            if !self.matches_recorded_prefix(&current, &receipt.observed) {
+                return Err(conflict());
+            }
+            current[..receipt.observed.len()].clone_from_slice(&receipt.observed);
             let mode = if current == receipt.observed {
                 UsbHistoryWrite::Existing
-            } else if current.starts_with(&receipt.observed)
-                && legacy_append(&receipt, proposed)
+            } else if legacy_append(&receipt, proposed)
                 && current.iter().all(|entry| entry.2.is_some())
             {
                 UsbHistoryWrite::Append {
@@ -382,7 +412,7 @@ impl Store {
             } else {
                 return Err(conflict());
             };
-            // Only a co-observed original can supply the slot identities.
+            // The primary receipt supplies the already-issued slot identities.
             receipt.observed = current;
             let mut slots = observed_slots(&receipt.uuid, &receipt.observed, tracks)?;
             return import_with_receipt(
@@ -394,8 +424,8 @@ impl Store {
                 mode,
             );
         }
-        if !proposed.observed.starts_with(&alias.observed)
-            || !receipt.observed.starts_with(&alias.primary_observed)
+        if !self.matches_recorded_prefix(&proposed.observed, &alias.observed)
+            || !self.matches_recorded_prefix(&receipt.observed, &alias.primary_observed)
             || proposed.observed.iter().any(|entry| entry.2.is_none())
         {
             return Err(conflict());
@@ -422,21 +452,20 @@ impl Store {
             }
             let receipt = recover_attempt(writer, &path, &uuid)?;
             if let Some(receipt) = receipt {
-                let mut primary_observed = observations(source, recordings);
+                let current = observations(source, recordings);
                 if target.is_some()
                     || native_history_exists(writer, &proposed.uuid)?
-                    || !primary_observed.starts_with(&receipt.observed)
+                    || !self.matches_recorded_prefix(&current, &receipt.observed)
                 {
                     return Err(conflict());
                 }
                 // Record the already-admitted prefix. If a suffix is
                 // refused, the observed alias still identifies that prefix.
                 let mut observed = proposed.observed.clone();
-                primary_observed.truncate(receipt.observed.len());
                 observed.truncate(receipt.observed.len());
                 target = Some(Alias {
                     primary: key,
-                    primary_observed,
+                    primary_observed: receipt.observed,
                     observed,
                 });
             } else if native_history_exists(writer, &uuid)? {
@@ -929,6 +958,29 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 #[allow(clippy::unwrap_used, clippy::panic, reason = "disposable mount fixtures fail immediately on setup errors")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renumbered_play_needs_the_managed_owner_recording_and_original_position() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = || Store::new(directory.path(), &directory.path().join("master.db"),
+            123, Some("fixture"), "epoch", "mount".into());
+        let recording = Recording {
+            path: "Contents/first.mp3".into(),
+            master: Some((123, 9)),
+            fallback: None,
+        };
+        let saved = [(Some(2), 1, Some(recording.clone()))];
+        let renumbered = [(Some(2), 101, Some(recording.clone()))];
+        assert!(store().matches_recorded_prefix(&renumbered, &saved));
+        assert!(!store().unverified().matches_recorded_prefix(&renumbered, &saved));
+        assert!(!store().matches_recorded_prefix(&[(Some(3), 101, Some(recording.clone()))], &saved));
+        let replaced = Recording { path: "Contents/other.mp3".into(), ..recording.clone() };
+        assert!(!store().matches_recorded_prefix(&[(Some(2), 101, Some(replaced))], &saved));
+        let foreign = Recording { master: Some((456, 9)), ..recording };
+        assert!(!store().matches_recorded_prefix(
+            &[(Some(2), 101, Some(foreign.clone()))], &[(Some(2), 1, Some(foreign))],
+        ));
+    }
     use rbl_export::snapshot::HistoryPlay;
 
     #[test]

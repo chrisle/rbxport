@@ -922,8 +922,8 @@ carry the DJ's settings under the device root. Players can modify them.
 
 ## 10. Sync records
 
-`playlists3.sync` and `playlists3Plus.sync`, identical bytes, UTF-8 XML with
-**CRLF** and a blank line after the declaration:
+The pre-7.3 capture had identical `playlists3.sync` and `playlists3Plus.sync`
+files. They used UTF-8 XML with **CRLF** and a blank line after the declaration.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -935,6 +935,21 @@ carry the DJ's settings under the device root. Players can modify them.
   </Playlists>
 </Sync>
 ```
+
+**[OBS, static]** In rekordbox 7.3.0.0379 for arm64, the selected device's
+`isDeviceLibraryPlus` result selects the filename in `getDeviceSettingPath`
+at `0x101000ef0`. The path tries `PIONEER/rekordbox` first and then
+`.PIONEER/rekordbox`. The UI opens the file for the selected format, if
+present, at `0x1010033b8`. The settings update can write that format and
+then call `DeviceSyncSetting::writeLegacy` for a Plus device at
+`0x101002120`. The Plus-capable writer at `0x100ff5d1c` includes
+`orgDBID` when its corresponding field is nonzero. The binary SHA-256
+starts with `c5e06a0b2b253263`. The disassembly is retained locally in
+`rekordbox-export/static-sync-records/` alongside the parity audit.
+The two sync records in the audit's working copy match the
+pre-migration records byte for byte. **[UNKNOWN]** Which values and device
+playlist IDs appear after a real 7.3 Sync Manager update and a second
+unchanged reconnect.
 
 `DBID` is the library's `djmdProperty.DBID`. A node's `Id` is
 `djmdPlaylist.ID` in **upper-case hex**, 0 for the root. `Attribute` is 0 for

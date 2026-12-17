@@ -9,7 +9,11 @@ async function fixture(page: Page) {
       window.repairCalls = { sync: 0, writes: 0, requests: 0, acknowledgments: 0, sawOpen: false };
       window.repairUnavailable = true;
       window.repairExpired = false;
-      backend.validateExportFiles = async () => [{ id: "101", title: "Repair fixture", path: "/missing/fixture.wav", playlists: [{ id: "1", path: "Selected playlist" }] }];
+      window.repairResolved = false;
+      window.repairSwap = false;
+      const repairList = backend.listDevices.bind(backend);
+      backend.listDevices = async () => (await repairList()).map(device => window.repairSwap ? { ...device, volumeId: "replacement-volume" } : device);
+      backend.validateExportFiles = async () => window.repairResolved ? [] : [{ id: "101", title: "Repair fixture", path: "/missing/fixture.wav", playlists: [{ id: "1", path: "Selected playlist" }] }];
       backend.missingTracks = async () => ({ snapshot: "repair", total: 1, tracks: [{ id: "101", title: "Repair fixture", artist: "Generated", album: "", path: "/missing/fixture.wav" }] });
       backend.openMissingFiles = async () => { window.repairCalls.requests++; if (window.repairUnavailable) throw new Error("fixture owner unavailable"); return false; };
       backend.onMissingFilesRequested = listener => { window.requestMissingFiles = listener; return () => { window.requestMissingFiles = null; }; };
@@ -87,6 +91,44 @@ test("a late native request is retired after the actual main dialog loads", asyn
   expect(await page.evaluate(() => (window as unknown as { repairCalls: { sawOpen: boolean } }).repairCalls.sawOpen)).toBe(true);
   await expect(page.getByRole("dialog", { name: "Missing File Manager", exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => (window as unknown as { repairCalls: { sync: number; writes: number } }).repairCalls)).toMatchObject({ sync: 0, writes: 0 });
+});
+
+for (const swapped of [false, true]) test(`reopening Sync Manager after repair checks the original USB selection (swapped=${swapped})`, async ({ page }) => {
+  await fixture(page);
+  const open = page.getByRole("button", { name: "Sync Manager", exact: true });
+  const manager = page.getByRole("dialog", { name: "Sync Manager", exact: true });
+  const playlist = manager.getByRole("checkbox", { name: "Melodic Vox", exact: true });
+  const device = manager.getByRole("checkbox", { name: "DJ STICK", exact: true });
+  const sync = manager.getByRole("button", { name: "SYNC", exact: true });
+  await open.click();
+  await playlist.check();
+  await device.check();
+  await sync.click();
+  await page.evaluate(() => { (window as unknown as { repairUnavailable: boolean }).repairUnavailable = false; });
+  const prompt = page.locator('dialog[aria-labelledby="missing-files-title"]');
+  await prompt.getByRole("button", { name: "Display All Missing Files", exact: true }).click();
+  const repair = page.getByRole("dialog", { name: "Missing File Manager", exact: true });
+  await expect(repair).toBeVisible();
+  await page.evaluate(replacement => {
+    const state = window as unknown as { repairResolved: boolean; repairSwap: boolean };
+    state.repairResolved = true;
+    state.repairSwap = replacement;
+  }, swapped);
+  await repair.getByRole("button", { name: "OK", exact: true }).click();
+  await open.click();
+  if (swapped) {
+    await expect(manager.getByText("The library or a selected USB device changed. Select your playlists and devices again.")).toBeVisible();
+    await expect(sync).toBeDisabled();
+    await expect(device).not.toBeChecked();
+    expect(await page.evaluate(() => (window as unknown as { repairCalls: { sync: number } }).repairCalls.sync)).toBe(0);
+    return;
+  }
+  await expect(playlist).toBeChecked();
+  await expect(device).toBeChecked();
+  expect(await page.evaluate(() => (window as unknown as { repairCalls: { sync: number } }).repairCalls.sync)).toBe(0);
+  await sync.click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { repairCalls: { sync: number } }).repairCalls.sync)).toBe(1);
+  await expect(prompt).toHaveCount(0);
 });
 
 test("a failed repair module leaves the actual missing prompt usable", async ({ page }) => {

@@ -32,6 +32,114 @@ fn both(stick: &std::path::Path) -> (BrowseSettings, BrowseSettings) {
 }
 
 #[test]
+fn viewing_settings_does_not_create_wal_sidecars_on_the_stick() {
+    let source = tempfile::tempdir().unwrap();
+    let stick = tempfile::tempdir().unwrap();
+    rbl_export::export(stick.path(), &[track(source.path())], &[]).unwrap();
+    let path = stick.path().join("PIONEER/rekordbox/exportLibrary.db");
+    let writer = rbl_onelibrary::playlists::open_read_write(&path).unwrap();
+    let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    drop(writer);
+    let sidecars = [path.with_extension("db-wal"), path.with_extension("db-shm")];
+    assert!(sidecars.iter().all(|path| !path.exists()));
+    let before = std::fs::read(&path).unwrap();
+    let settings = rbl_devices::settings::read(stick.path());
+    assert!(settings.has_one_library);
+    assert!(!settings.library.unwrap().categories.is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert!(sidecars.iter().all(|path| !path.exists()));
+}
+
+#[test]
+fn an_external_rollback_writer_blocks_device_settings_publication() {
+    let source = tempfile::tempdir().unwrap();
+    let stick = tempfile::tempdir().unwrap();
+    rbl_export::export(stick.path(), &[track(source.path())], &[]).unwrap();
+    let catalogs = stick.path().join("PIONEER/rekordbox");
+    let database = catalogs.join("exportLibrary.db");
+    let classic = catalogs.join("export.pdb");
+    let journal = database.with_extension("db-journal");
+    let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+    writer.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+         PRAGMA cache_spill=OFF;
+         BEGIN IMMEDIATE;
+         UPDATE property SET deviceName='External name';",
+    ).unwrap();
+    let before = [&database, &classic, &journal].map(|path| std::fs::read(path).unwrap());
+
+    let result = rbl_devices::settings::edit(stick.path(), |current| -> Result<_, rbl_devices::settings::SettingsError> {
+        let mut next = current.clone();
+        next.library.as_mut().unwrap().device_name = "Settings edit".into();
+        Ok(next)
+    });
+    let error = result.err().unwrap();
+    assert!(error.to_string().contains("exportLibrary.db-journal"), "{error:?}");
+    assert_eq!([&database, &classic, &journal].map(|path| std::fs::read(path).unwrap()), before);
+    assert!(!rbl_export::recovery_pending(stick.path()));
+
+    let display = rbl_devices::settings::edit(stick.path(), |current| -> Result<_, rbl_devices::settings::SettingsError> {
+        let mut next = current.clone();
+        next.dev.get_or_insert_default().color = rbl_devices::settings::WaveformColor::Rgb;
+        Ok(next)
+    }).unwrap();
+    assert_eq!(display.dev.unwrap().color, rbl_devices::settings::WaveformColor::Rgb);
+    assert_eq!([&database, &classic, &journal].map(|path| std::fs::read(path).unwrap()), before);
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn an_external_settings_commit_invalidates_the_panel_edit() {
+    let stick = tempfile::tempdir().unwrap();
+    rbl_export::create_library(stick.path(), None, &[], None).unwrap();
+    let dir = stick.path().join("PIONEER/rekordbox");
+    let database = dir.join("exportLibrary.db");
+    let classic = dir.join("export.pdb");
+    let original_classic = std::fs::read(&classic).unwrap();
+    let outcome = rbl_devices::settings::edit(stick.path(), |current| -> Result<_, rbl_devices::settings::SettingsError> {
+        let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        writer.execute("UPDATE property SET deviceName='External name'", []).unwrap();
+        drop(writer);
+        let mut next = current.clone();
+        next.library.as_mut().unwrap().device_name = "Panel name".into();
+        Ok(next)
+    });
+    let error = outcome.unwrap_err();
+    assert!(error.to_string().contains("device settings changed"), "{error}");
+    assert_eq!(rbl_devices::settings::read(stick.path()).library.unwrap().device_name, "External name");
+    assert_eq!(std::fs::read(&classic).unwrap(), original_classic);
+    assert!(!rbl_export::recovery_pending(stick.path()));
+}
+
+#[test]
+fn a_settings_edit_keeps_a_track_change_committed_before_staging() {
+    let source = tempfile::tempdir().unwrap();
+    let stick = tempfile::tempdir().unwrap();
+    rbl_export::export(stick.path(), &[track(source.path())], &[]).unwrap();
+    let database = stick.path().join("PIONEER/rekordbox/exportLibrary.db");
+    let wal = database.with_extension("db-wal");
+    let result = rbl_devices::settings::edit(stick.path(), |current| -> Result<_, rbl_devices::settings::SettingsError> {
+        let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0").unwrap();
+        writer.execute("UPDATE content SET djComment='Player edit' WHERE content_id=1", []).unwrap();
+        let main_bytes = std::fs::read(&database).unwrap();
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        // Retain the committed WAL generation without a live SQLite handle.
+        drop(writer);
+        std::fs::write(&database, main_bytes).unwrap();
+        std::fs::write(&wal, wal_bytes).unwrap();
+        let mut next = current.clone();
+        next.library.as_mut().unwrap().device_name = "Panel name".into();
+        Ok(next)
+    }).unwrap();
+    assert_eq!(result.library.unwrap().device_name, "Panel name");
+    let copy = rbl_export::snapshot::open_catalog_copy(&database).unwrap();
+    let comment: String = copy.database().connection().query_row("SELECT djComment FROM content WHERE content_id=1", [], |row| row.get(0)).unwrap();
+    assert_eq!(comment, "Player edit");
+}
+
+#[test]
 fn a_device_settings_edit_is_kept_by_a_sync_made_with_other_defaults() {
     let source = tempfile::tempdir().unwrap();
     let stick = tempfile::tempdir().unwrap();

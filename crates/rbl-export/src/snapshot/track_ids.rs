@@ -9,9 +9,218 @@ use std::path::Path;
 
 type Owner = (u64, u64);
 
-pub(super) fn conflicting_owners(a: Owner, b: Owner) -> bool {
+pub(crate) fn conflicting_owners(a: Owner, b: Owner) -> bool {
     let differs = |a, b| a != 0 && b != 0 && a != b;
     differs(a.0, b.0) || differs(a.1, b.1)
+}
+
+/// Prove equivalent track rows using unique paths and compatible owner IDs.
+/// Alternate spellings also require proof that both paths name the same file.
+pub(crate) fn checked_equivalent_track_ids(
+    root: &Path,
+    legacy: &super::Library,
+    one: &super::Library,
+    legacy_owners: &BTreeMap<u32, Owner>,
+    one_owners: &BTreeMap<u32, Owner>,
+) -> Option<BTreeMap<u32, u32>> {
+    let mut files = crate::device_library::StickFiles::new(root);
+    pair_track_ids(legacy, one, legacy_owners, one_owners, |left, right| {
+        verified_audio_alias(&mut files, left, right)
+    })
+}
+
+pub(super) fn pair_track_ids(
+    legacy: &Library,
+    one: &Library,
+    legacy_owners: &BTreeMap<u32, Owner>,
+    one_owners: &BTreeMap<u32, Owner>,
+    mut same_recording: impl FnMut(&super::Track, &super::Track) -> bool,
+) -> Option<BTreeMap<u32, u32>> {
+    if legacy.tracks.len() != one.tracks.len() {
+        return None;
+    }
+    let by_path: BTreeMap<_, _> = one.tracks.iter().map(|row| (crate::path_key(&row.path), row)).collect();
+    if by_path.len() != one.tracks.len() || by_path.contains_key("") {
+        return None;
+    }
+    let mut paired = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    for row in &legacy.tracks {
+        let target = *by_path.get(&crate::path_key(&row.path))?;
+        let same = if row.id == target.id { row == target }
+            else { super::Track { id: target.id, ..row.clone() } == *target };
+        if !(same || same_recording(row, target))
+            || legacy_owners.get(&row.id).zip(one_owners.get(&target.id))
+                .is_some_and(|(&left, &right)| conflicting_owners(left, right))
+            || !used.insert(target.id) || paired.insert(row.id, target.id).is_some()
+        {
+            return None;
+        }
+    }
+    Some(paired)
+}
+
+fn verified_audio_alias(
+    files: &mut crate::device_library::StickFiles, left: &super::Track, right: &super::Track,
+) -> bool {
+    left.path != right.path
+        && (super::Track { id: right.id, path: right.path.clone(), ..left.clone() }) == *right
+        && files.plain_file_identity(&left.path).is_some_and(|identity| {
+            files.plain_file_identity(&right.path) == Some(identity)
+        })
+}
+
+pub(crate) fn same_playlist_projection(
+    legacy: &[super::Playlist],
+    one: &[super::Playlist],
+    track_ids: &BTreeMap<u32, u32>,
+) -> bool {
+    legacy.len() == one.len() && legacy.iter().zip(one).all(|(left, right)| {
+        left.id == right.id && left.parent == right.parent && left.name == right.name &&
+            left.folder == right.folder && left.sequence == right.sequence &&
+            same_track_projection(&left.tracks, &right.tracks, track_ids)
+    })
+}
+
+pub(crate) fn same_track_projection(
+    source: &[u32],
+    target: &[u32],
+    track_ids: &BTreeMap<u32, u32>,
+) -> bool {
+    source.len() == target.len() &&
+        source.iter().zip(target).all(|(a, b)| track_ids.get(a) == Some(b))
+}
+
+/// On a stick without a receipt, canonicalize an audio spelling only when
+/// both catalogs have a unique candidate and both paths reach the same file.
+/// Numeric IDs are still aligned by the normal first-sync checks.
+pub(super) fn normalize_first_sync_audio_paths(snapshot: &mut Snapshot, root: &Path) -> Result<()> {
+    let (Some(legacy), Some(one)) = (&mut snapshot.legacy, &mut snapshot.one) else { return Ok(()) };
+    let keys = |library: &Library| {
+        unique_keys(library.tracks.iter().enumerate().filter_map(|(index, row)| {
+            let path = row.path.trim_start_matches('/');
+            (!path.is_empty()).then(|| (crate::path_key(path), index))
+        }))
+    };
+    let legacy_keys = keys(legacy);
+    let one_keys = keys(one);
+    let mut files = crate::device_library::StickFiles::new(root);
+    for (key, left) in legacy_keys {
+        let (Some(left), Some(right)) = (left, one_keys.get(&key).copied().flatten()) else { continue };
+        let (left, right) = (&mut legacy.tracks[left], &mut one.tracks[right]);
+        if !verified_audio_alias(&mut files, left, right) {
+            continue;
+        }
+        if snapshot.legacy_identity.get(&left.id).zip(snapshot.identity.get(&right.id))
+            .is_some_and(|(&classic, &plus)| conflicting_owners(classic, plus))
+        {
+            return Err(ExportError::Conflict(format!(
+                "The USB's two libraries record conflicting master IDs for the same audio path (Device Library track {}). Reconcile the two device libraries in rekordbox before syncing again.",
+                left.id,
+            )));
+        }
+        let file = files.locate(&right.path);
+        if let Some(relative) = file.strip_prefix(root).ok().and_then(Path::to_str) {
+            right.path = format!("/{}", relative.replace('\\', "/"));
+            left.path.clone_from(&right.path);
+        }
+    }
+    Ok(())
+}
+
+/// Keep the receipt's audio spelling for planning, when a current catalog
+/// still identifies the same owned recording and names the same USB file.
+/// Leave the original catalog bytes and every other metadata field alone.
+pub(super) fn normalize_owned_audio_paths(
+    snapshot: &mut Snapshot, root: &Path, previous: &crate::Manifest, db_id: u64,
+) -> Result<()> {
+    let Some(baseline) = &previous.baseline else { return Ok(()) };
+    if db_id == 0 || previous.db_id != db_id || previous.generation.is_none() {
+        return Ok(());
+    }
+    let canonical = unique_keys(baseline.one.iter().flat_map(|library| &library.tracks)
+        .map(|track| (track.id, track.path.as_str())));
+    let owned = unique_keys(previous.tracks.iter().filter_map(|row| {
+        let owner = (db_id, row.library_id);
+        let path = canonical.get(&row.export_id).copied().flatten()?;
+        (row.library_id != 0 && row.preserved == Some(false)
+            && baseline.identity.get(&row.export_id) == Some(&owner)
+            && path.trim_start_matches('/') == row.audio.trim_start_matches('/'))
+            .then_some((owner, path))
+    }));
+    let mut files = crate::device_library::StickFiles::new(root);
+    let key = |path: &str| crate::path_key(path.trim_start_matches('/'));
+    for (catalog, identities) in [
+        (&mut snapshot.legacy, &snapshot.legacy_identity),
+        (&mut snapshot.one, &snapshot.identity),
+    ] {
+        let Some(catalog) = catalog else { continue };
+        let previous_path = |track: &super::Track| {
+            let path = owned.get(identities.get(&track.id)?).copied().flatten()?;
+            (track.path != path && key(&track.path) == key(path)).then_some(path)
+        };
+        if !catalog.tracks.iter().any(|track| previous_path(track).is_some()) {
+            continue;
+        }
+        let local_paths = unique_keys(catalog.tracks.iter().map(|track| (key(&track.path), track.id)));
+        for track in &mut catalog.tracks {
+            let Some(path) = previous_path(track) else { continue };
+            if local_paths.get(&key(path)).copied().flatten() != Some(track.id)
+                || !crate::checked_under(root, path)?.is_file()
+                || !files.plain_file_identity(path).is_some_and(|original| {
+                    files.plain_file_identity(&track.path) == Some(original)
+                })
+            {
+                return Err(unmatched_receipt_ids());
+            }
+            track.path = path.to_owned();
+        }
+    }
+    Ok(())
+}
+
+/// Recover the saved export IDs independently of the current Device Library
+/// IDs. Both catalogs can have replaced an ID since the receipt was written.
+pub(super) fn owned_receipt_track_ids(
+    snapshot: &Snapshot, previous: &crate::Manifest, db_id: u64,
+) -> Result<BTreeMap<u32, u32>> {
+    fn by_path(library: &Library) -> BTreeMap<&str, Option<u32>> {
+        unique_keys(library.tracks.iter().map(|track| (track.path.trim_start_matches('/'), track.id)))
+    }
+
+    let (Some(legacy), Some(one), Some(baseline)) = (&snapshot.legacy, &snapshot.one, &previous.baseline) else {
+        return Ok(BTreeMap::new());
+    };
+    if db_id == 0 || previous.db_id != db_id || previous.generation.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    let legacy = by_path(legacy);
+    let one = by_path(one);
+    let mut translated = BTreeMap::new();
+    for entry in &previous.tracks {
+        let path = entry.audio.trim_start_matches('/');
+        let owner = (db_id, entry.library_id);
+        if entry.library_id == 0 || path.is_empty() || entry.preserved != Some(false)
+            || baseline.identity.get(&entry.export_id) != Some(&owner)
+        {
+            continue;
+        }
+        let (Some(legacy_id), Some(one_id)) = (legacy.get(path).copied().flatten(), one.get(path).copied().flatten()) else {
+            continue;
+        };
+        if snapshot.legacy_identity.get(&legacy_id) == Some(&owner) && snapshot.identity.get(&one_id) == Some(&owner) {
+            if translated.insert(entry.export_id, one_id).is_some() {
+                return Err(unmatched_receipt_ids());
+            }
+        } else if legacy_id != entry.export_id && one_id != entry.export_id {
+            return Err(ExportError::Conflict("rekordbox changed the device track identities. Reconcile this device before reusing its previous selection.".into()));
+        }
+    }
+    Ok(translated)
+}
+
+pub(super) fn unmatched_receipt_ids() -> ExportError {
+    ExportError::Conflict("The renamed USB track IDs do not match the recorded audio. Nothing was changed.".into())
 }
 
 /// Names how a USB track's owner IDs changed, for the log only (#720). An
@@ -50,7 +259,7 @@ pub(super) fn owner_change(old: Owner, new: Owner) -> &'static str {
     }
 }
 
-fn unique_keys<K: Ord>(entries: impl IntoIterator<Item = (K, u32)>) -> BTreeMap<K, Option<u32>> {
+fn unique_keys<K: Ord, V>(entries: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, Option<V>> {
     let mut keys = BTreeMap::new();
     for (key, id) in entries {
         keys.entry(key)

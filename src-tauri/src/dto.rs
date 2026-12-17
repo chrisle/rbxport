@@ -590,6 +590,8 @@ pub struct DeviceSyncStateDto {
     /// when it holds no export.
     pub on_device: Vec<String>,
     pub libraries: Vec<DeviceLibraryTreeDto>,
+    pub catalog_state: rbl_export::catalogs::CatalogState,
+    pub catalog_differences: Vec<rbl_export::catalogs::CatalogDifference>,
     /// The stick's sync record asks to be synced again when it is plugged
     /// in, and the record is this library's.
     pub automatic: bool,

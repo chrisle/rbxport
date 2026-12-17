@@ -169,9 +169,13 @@ pub fn prepare(
     }
     let existing_sources = sources(root, before)?;
     identify_tracks(&mut tracks, before, previous, db_id, &existing_sources);
-    let (mut additions, dropped) = device_additions(before, previous, &keys, &playlists);
-    if previous.is_none() {
-        additions.extend(rekordbox_device_additions(before, record, &tracks, &playlists));
+    let (mut additions, mut dropped) = device_additions(before, previous, &keys, &playlists);
+    let (kept_here, left_out) = rekordbox_device_additions(before, previous, record, &tracks, &playlists);
+    additions.extend(kept_here);
+    // Without a record of this app's, every track on the stick is the
+    // stick's already, and is kept whether a playlist names it or not.
+    if previous.is_some() {
+        dropped.extend(left_out.into_iter().filter(|id| existing_sources.contains_key(id)));
     }
     let kept: BTreeSet<u32> = additions.values().flatten().flatten().copied().collect();
     retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, options.keep_unlisted, &kept, &dropped)?;
@@ -266,12 +270,7 @@ fn device_additions(
     let Some((previous, baseline)) = previous.and_then(|m| m.baseline.as_ref().map(|b| (m, b))) else { return (out, dropped) };
     // A library track's device id, as the last sync recorded it: the track
     // it exported before one it only carried.
-    let mut export_ids: BTreeMap<String, u32> = BTreeMap::new();
-    for carried in [false, true] {
-        for t in previous.tracks.iter().filter(|t| (t.preserved == Some(true)) == carried) {
-            export_ids.entry(t.key()).or_insert(t.export_id);
-        }
-    }
+    let export_ids = recorded_ids(previous);
     let keys_by_id: BTreeMap<u32, String> = export_ids.iter().map(|(key, id)| (*id, key.clone())).collect();
     for p in playlists.iter().filter(|p| !p.folder && !p.device_only && p.device_id != 0 && p.id != 0 && p.id < DEVICE_PLAYLIST_ID_BASE) {
         let Some(recorded) = previous.playlists.iter().find(|m| m.export_id == p.device_id && m.library_id == p.id && !m.device_only && !m.folder) else { continue };
@@ -292,6 +291,227 @@ fn device_additions(
         out.insert(p.device_id, unchanged.then_some(stick));
     }
     (out, dropped)
+}
+
+/// The device id the last sync recorded for each track, by key.
+fn recorded_ids(previous: &Manifest) -> BTreeMap<String, u32> {
+    let mut ids = BTreeMap::new();
+    for carried in [false, true] {
+        for t in previous.tracks.iter().filter(|t| (t.preserved == Some(true)) == carried) {
+            ids.entry(t.key()).or_insert(t.export_id);
+        }
+    }
+    ids
+}
+
+/// Keeps what the last sync recorded of the library when the request was
+/// read back from the stick (`RequestSource::DeviceContents`). Such a request
+/// names every track by its file on the stick and every playlist by its
+/// entries there, so the record made from it alone would read as a sync in
+/// which the library held what the stick does, and the next sync would take
+/// a dropped track out again.
+///
+/// `before` is the stick as the request was read, and `trusted` the files
+/// on it that are still as the last sync left them. Anything a player or
+/// rekordbox had changed by then keeps the last sync's record too
+/// ([`keep_unseen_edits`]), so the next sync still stops on it.
+pub(crate) fn keep_library_record(manifest: &mut Manifest, previous: &Manifest, before: &Snapshot, trusted: &BTreeSet<String>) -> UnseenEdits {
+    if previous.db_id != manifest.db_id {
+        return UnseenEdits::default();
+    }
+    let unseen = UnseenEdits {
+        catalogs: keep_unseen_edits(manifest, previous, before),
+        analysis: keep_unseen_analysis(manifest, previous, trusted),
+    };
+    let keys: BTreeMap<u32, String> = recorded_ids(previous).into_iter().map(|(key, id)| (id, key)).collect();
+    // A record older than `collection_rating`: that build wrote the
+    // library's stars to both catalogs.
+    let written = previous.baseline.as_ref();
+    let stars = |library: Option<&Library>| -> BTreeMap<u32, u32> {
+        library.into_iter().flat_map(|l| &l.tracks).map(|t| (t.id, t.rating)).collect()
+    };
+    let (legacy, one) = (stars(written.and_then(|b| b.legacy.as_ref())), stars(written.and_then(|b| b.one.as_ref())));
+    let written_stars = |id: u32| legacy.get(&id).filter(|stars| one.get(&id) == Some(*stars))
+        .and_then(|stars| u8::try_from(*stars).ok()).filter(|stars| *stars <= 5);
+
+    let old: BTreeMap<u32, &crate::ManifestTrack> = previous.tracks.iter().filter(|t| t.library_id != 0).map(|t| (t.export_id, t)).collect();
+    let mut named: BTreeSet<u64> = manifest.tracks.iter().map(|t| t.library_id).filter(|id| *id != 0).collect();
+    for track in manifest.tracks.iter_mut().filter(|t| t.library_id == 0) {
+        let Some(old) = old.get(&track.export_id).filter(|old| crate::path_key(&old.audio) == crate::path_key(&track.audio)) else { continue };
+        if !named.insert(old.library_id) {
+            continue;
+        }
+        track.library_id = old.library_id;
+        track.source.clone_from(&old.source);
+        track.size = old.size;
+        track.modified = old.modified;
+        track.conversion.clone_from(&old.conversion);
+        track.conversion_source_hash = old.conversion_source_hash;
+        track.collection_rating = old.collection_rating.or_else(|| written_stars(old.export_id));
+        if !track.in_place {
+            // The hash is of the copy as that sync left it, so it goes only
+            // with the stamp taken then.
+            if old.copy_stamp.is_some() {
+                track.audio_hash = old.audio_hash;
+                track.copy_stamp = old.copy_stamp;
+            } else {
+                track.audio_hash = 0;
+            }
+        }
+    }
+    for playlist in manifest.playlists.iter_mut().filter(|p| !p.device_only && !p.folder) {
+        let Some(old) = previous.playlists.iter().find(|old| old.export_id == playlist.export_id
+            && old.library_id == playlist.library_id && !old.device_only && !old.folder) else { continue };
+        playlist.history_id = old.history_id;
+        if playlist.library_id != 0 {
+            playlist.library_entries = old.library_entries.clone().or_else(|| {
+                stick_now(written?, old.export_id)?.iter().map(|id| keys.get(id).cloned()).collect()
+            });
+        }
+    }
+    for id in &previous.loose {
+        if named.contains(id) && !manifest.loose.contains(id) {
+            manifest.loose.push(*id);
+        }
+    }
+    // Which revision of each library file the stick was written from.
+    if let (Some(now), Some(old)) = (&mut manifest.generation, &previous.generation) {
+        for (path, revision) in &old.inputs {
+            now.inputs.entry(path.clone()).or_insert_with(|| revision.clone());
+        }
+    }
+    unseen
+}
+
+/// Edits made on the stick since the last sync that a device edit from here
+/// published along with its own. Its record must not vouch for them.
+#[derive(Debug, Default)]
+pub(crate) struct UnseenEdits {
+    /// The record's baseline differs from what the stick holds, so it cannot
+    /// stand in for reading the stick.
+    pub catalogs: bool,
+    /// The analysis files changed since the last sync, by path on the stick.
+    pub analysis: BTreeSet<String>,
+}
+
+/// Puts the last sync's rows back in the new baseline wherever the stick
+/// already differed from them, and leaves the rest as just published.
+/// Returns whether any were.
+fn keep_unseen_edits(manifest: &mut Manifest, previous: &Manifest, before: &Snapshot) -> bool {
+    let (Some(now), Some(old)) = (&mut manifest.baseline, &previous.baseline) else { return false };
+    let mut kept = false;
+    let mut deleted = BTreeSet::new();
+    for (now, before, old) in [(&mut now.legacy, &before.legacy, &old.legacy), (&mut now.one, &before.one, &old.one)] {
+        let (Some(now), Some(before), Some(old)) = (now, before, old) else { continue };
+        let held: BTreeMap<u32, _> = before.tracks.iter().map(|t| (t.id, t)).collect();
+        let synced: BTreeMap<u32, _> = old.tracks.iter().map(|t| (t.id, t)).collect();
+        for track in &mut now.tracks {
+            let (Some(held), Some(synced)) = (held.get(&track.id), synced.get(&track.id)) else { continue };
+            if held != synced {
+                *track = (*synced).clone();
+                kept = true;
+            }
+        }
+        // A track deleted on the stick, which this edit did not put back.
+        let published: BTreeSet<u32> = now.tracks.iter().map(|t| t.id).collect();
+        for synced in old.tracks.iter().filter(|t| !held.contains_key(&t.id) && !published.contains(&t.id)) {
+            now.tracks.push(synced.clone());
+            deleted.insert(synced.id);
+            kept = true;
+        }
+        for synced in &old.playlists {
+            let held = before.playlists.iter().find(|p| p.id == synced.id);
+            if held.is_some_and(|held| held.parent == synced.parent && held.name == synced.name && held.folder == synced.folder && held.tracks == synced.tracks) {
+                continue;
+            }
+            kept = true;
+            match now.playlists.iter_mut().find(|p| p.id == synced.id) {
+                Some(row) => row.clone_from(synced),
+                // Deleted on the stick, which is an edit as well.
+                None => now.playlists.push(synced.clone()),
+            }
+        }
+    }
+    // A deleted track's entry holds its id, which the next sync would
+    // otherwise give to another track, putting this one back under a new id
+    // that no check connects with the deletion.
+    for old in previous.tracks.iter().filter(|t| deleted.contains(&t.export_id)) {
+        if !manifest.tracks.iter().any(|t| t.export_id == old.export_id) {
+            manifest.tracks.push(old.clone());
+        }
+    }
+    // A playlist deleted on the stick is found by its recorded entry.
+    for old in previous.playlists.iter().filter(|p| !p.device_only && p.export_id != 0) {
+        if !manifest.playlists.iter().any(|p| p.export_id == old.export_id) {
+            manifest.playlists.push(old.clone());
+        }
+    }
+    let synced: BTreeSet<&String> = old.cues.iter().collect();
+    let added: BTreeSet<&String> = before.cues.iter().filter(|row| !synced.contains(row)).collect();
+    let edited: BTreeSet<u32> = added.iter().filter_map(|row| crate::snapshot::cue_content(row)).collect();
+    if !added.is_empty() {
+        now.cues.retain(|row| synced.contains(row)
+            || !added.contains(row) && !crate::snapshot::cue_content(row).is_some_and(|id| edited.contains(&id)));
+        kept = true;
+    }
+    if before.my_tags != old.my_tags {
+        now.my_tags.clone_from(&old.my_tags);
+        kept = true;
+    }
+    for (id, tags) in &before.tag_memberships {
+        if old.tag_memberships.get(id) == Some(tags) {
+            continue;
+        }
+        kept = true;
+        match old.tag_memberships.get(id) {
+            Some(tags) => now.tag_memberships.insert(*id, tags.clone()),
+            None => now.tag_memberships.remove(id),
+        };
+    }
+    // A track whose last tag was taken off on the stick, read from OneLibrary.
+    if before.one.is_some() {
+        for (id, tags) in old.tag_memberships.iter().filter(|(id, _)| !before.tag_memberships.contains_key(id)) {
+            now.tag_memberships.insert(*id, tags.clone());
+            kept = true;
+        }
+    }
+    kept
+}
+
+/// Keeps the last sync's cue receipts for analysis files changed since, and
+/// returns their paths: the player's cues are in them
+/// (`analysis_cues::check_removed`).
+fn keep_unseen_analysis(manifest: &mut Manifest, previous: &Manifest, trusted: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut unseen = BTreeSet::new();
+    let old: BTreeMap<u32, &crate::ManifestTrack> = previous.tracks.iter().map(|t| (t.export_id, t)).collect();
+    let receipts = previous.generation.as_ref();
+    for track in &mut manifest.tracks {
+        let Some(old) = old.get(&track.export_id).filter(|old| !old.anlz_dir.is_empty() && old.anlz_dir == track.anlz_dir) else { continue };
+        for extension in ["DAT", "EXT", "2EX"] {
+            let path = format!("{}/ANLZ0000.{extension}", old.anlz_dir.trim_start_matches('/'));
+            let hash = old.analysis_hashes.get(extension);
+            if trusted.contains(&path) || hash.is_some() && hash == track.analysis_hashes.get(extension) {
+                continue;
+            }
+            let cues = receipts.and_then(|g| g.analysis_cues.get(&path).cloned()
+                .or_else(|| (g.outputs.get(&path) == Some(&None)).then(Vec::new)));
+            if hash.is_none() && cues.is_none() {
+                continue;
+            }
+            match hash {
+                Some(hash) => track.analysis_hashes.insert(extension.to_owned(), *hash),
+                None => track.analysis_hashes.remove(extension),
+            };
+            if let Some(now) = &mut manifest.generation {
+                match cues {
+                    Some(cues) => now.analysis_cues.insert(path.clone(), cues),
+                    None => now.analysis_cues.remove(&path),
+                };
+            }
+            unseen.insert(path);
+        }
+    }
+    unseen
 }
 
 /// How far apart, in milliseconds, the `Timestamp` rekordbox's sync record
@@ -317,29 +537,40 @@ const SAME_CHANGE_MS: u64 = 2;
 /// of its libraries must agree on it. Anything else is written from the
 /// library, as a first sync from here always has [UNKNOWN: what rekordbox
 /// does with a removal, a reorder or an edit in one library].
+///
+/// A track dropped on the stick from here before any sync leaves a record
+/// that knows nothing of the library's playlists, so rekordbox's still
+/// decides for each one that record does not name as the library's. Also
+/// returns the entries that playlists written from the library leave out.
 fn rekordbox_device_additions(
     before: &Snapshot,
+    previous: Option<&Manifest>,
     record: Option<&SyncRecord>,
     tracks: &[SourceTrack],
     playlists: &[SourcePlaylist],
-) -> BTreeMap<u32, Option<Vec<u32>>> {
+) -> (BTreeMap<u32, Option<Vec<u32>>>, BTreeSet<u32>) {
     let mut out = BTreeMap::new();
-    let Some(record) = record else { return out };
+    let mut dropped = BTreeSet::new();
+    let Some(record) = record else { return (out, dropped) };
     for p in playlists.iter().filter(|p| !p.folder && !p.device_only && p.device_id != 0 && p.id != 0 && p.id < DEVICE_PLAYLIST_ID_BASE) {
-        let (Some(recorded), Some(changed)) = (record.timestamps.get(&p.id), p.entries_changed_ms) else { continue };
-        if recorded.abs_diff(changed) > SAME_CHANGE_MS {
+        if previous.is_some_and(|m| m.playlists.iter().any(|old| old.export_id == p.device_id && old.library_id == p.id && !old.device_only)) {
             continue;
         }
         let Some(stick) = stick_now(before, p.device_id) else { continue };
+        let unchanged = record.timestamps.get(&p.id).zip(p.entries_changed_ms)
+            .is_some_and(|(recorded, changed)| recorded.abs_diff(changed) <= SAME_CHANGE_MS);
         // The library's entries as the stick numbers them; one the stick
         // does not hold means the library's playlist has changed after all.
-        let Some(library) = p.track_indices.iter().map(|i| tracks.get(*i).and_then(|t| t.device.as_ref()).map(|d| d.id)).collect::<Option<Vec<u32>>>() else { continue };
-        if stick == library || !is_subsequence(&library, &stick) {
-            continue;
+        let library: Vec<Option<u32>> = p.track_indices.iter().map(|i| tracks.get(*i).and_then(|t| t.device.as_ref()).map(|d| d.id)).collect();
+        let held = library.iter().copied().collect::<Option<Vec<u32>>>();
+        if unchanged && held.is_some_and(|held| stick != held && is_subsequence(&held, &stick)) {
+            out.insert(p.device_id, Some(stick));
+        } else {
+            let library: BTreeSet<u32> = library.into_iter().flatten().collect();
+            dropped.extend(stick.into_iter().filter(|id| !library.contains(id)));
         }
-        out.insert(p.device_id, Some(stick));
     }
-    out
+    (out, dropped)
 }
 
 /// The stick's playlist `id`, when every library the stick holds has it,
@@ -766,8 +997,8 @@ fn release_year(value: i64) -> u16 {
 
 /// `OneLibrary`'s share of [`sources`]: every track it has metadata for.
 fn sources_from_one(root: &Path, dir: &Path, out: &mut BTreeMap<u32, SourceTrack>) -> Result<()> {
-    let db = rbl_onelibrary::ExportLibrary::open_read_only(&dir.join("exportLibrary.db"))
-        .map_err(sql)?;
+    let copy = crate::snapshot::open_catalog_copy(&dir.join("exportLibrary.db"))?;
+    let db = copy.database();
     let mut q = db.connection().prepare("SELECT c.content_id, COALESCE(c.title,''), COALESCE(a.name,''), COALESCE(al.name,''), COALESCE(g.name,''), COALESCE(l.name,''), COALESCE(k.name,''), COALESCE(c.djComment,''), COALESCE(c.dateAdded,''), COALESCE(c.releaseDate,''), COALESCE(c.bpmx100,0), COALESCE(c.length,0), COALESCE(c.rating,0), COALESCE(c.color_id,0), COALESCE(c.releaseYear,0), COALESCE(c.bitrate,0), COALESCE(c.samplingRate,0), COALESCE(c.fileSize,0), COALESCE(i.path,''), COALESCE(c.trackNo,0), COALESCE(c.discNo,0), COALESCE(c.bitDepth,0), COALESCE(c.djPlayCount,0), COALESCE(c.analysedBits,0), COALESCE(c.isHotCueAutoLoadOn,0), COALESCE(c.dateCreated,''), COALESCE(c.isrc,''), COALESCE(c.contentLink,0), COALESCE(c.fileType,0) FROM content c LEFT JOIN artist a ON a.artist_id=c.artist_id_artist LEFT JOIN album al ON al.album_id=c.album_id LEFT JOIN genre g ON g.genre_id=c.genre_id LEFT JOIN label l ON l.label_id=c.label_id LEFT JOIN key k ON k.key_id=c.key_id LEFT JOIN image i ON i.image_id=c.image_id").map_err(sql)?;
     let rows = q
         .query_map([], |r| {
@@ -954,7 +1185,7 @@ pub fn all(
     if let Some(manifest) = manifest {
         for entry in &manifest.tracks {
             if let Some(device) = sources.get_mut(&entry.export_id).and_then(|source| source.device.as_mut()) {
-                device.exported = entry.preserved != Some(true);
+                device.exported = !crate::carried_entry(root, entry);
             }
         }
     }

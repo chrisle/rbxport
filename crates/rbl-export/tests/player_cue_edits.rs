@@ -211,6 +211,181 @@ fn a_sync_still_refuses_to_drop_cue_rows_a_player_added_to_a_track_it_removes() 
     assert_eq!(rbl_export::snapshot::Snapshot::read(usb.path()).unwrap(), before);
 }
 
+#[test]
+fn removing_a_track_preserves_player_cues_found_only_in_analysis() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let tracks = [track(src.path(), 1), track(src.path(), 2)];
+    sync(usb.path(), &tracks, &[playlist(10, &[0, 1])]).unwrap();
+    let dat = stick_anlz(usb.path(), 1, "DAT");
+    let ext = stick_anlz(usb.path(), 1, "EXT");
+    let manifest = Manifest::load(usb.path()).unwrap();
+    let audio = usb.path().join(manifest.tracks[1].audio.trim_start_matches('/'));
+    let before = rbl_export::snapshot::Snapshot::read(usb.path()).unwrap();
+
+    edit_on_player(&dat, Some(&player_cues()), None);
+    edit_on_player(&ext, Some(&player_cues()), None);
+    let edited = std::fs::read(&ext).unwrap();
+    let removal = || sync(usb.path(), &tracks[..1], &[playlist(10, &[0])]);
+    assert!(matches!(removal(), Err(rbl_export::ExportError::Conflict(message)) if message.contains("'Track 2'")));
+    assert_eq!(rbl_export::snapshot::Snapshot::read(usb.path()).unwrap(), before);
+    assert_eq!(std::fs::read(&ext).unwrap(), edited);
+    assert!(audio.exists());
+
+    let shifted = [Beat { beat_number: 1, tempo_x100: 12600, time_ms: 25 }];
+    edit_on_player(&dat, Some(&library_cues()), Some(&shifted));
+    edit_on_player(&ext, Some(&library_cues()), None);
+    // The DAT was already untrusted at preflight because its grid changed.
+    // A player can still add a cue there while the export is staging.
+    let mut changed = false;
+    let raced = export_full(
+        usb.path(), &tracks[..1], &[playlist(10, &[0])], &[], None,
+        Some(&SyncSource { db_id: 123, tree: vec![rbl_export::SyncNode { id: 10, parent: 0, attribute: 0 }], automatic: false, cloud_db_id: 0 }),
+        &mut |progress| {
+            if progress.stage == "verifying" && !changed {
+                changed = true;
+                edit_on_player(&dat, Some(&player_cues()), Some(&shifted));
+            }
+        },
+    );
+    assert!(changed);
+    assert!(matches!(raced, Err(rbl_export::ExportError::Conflict(message)) if message.contains("'Track 2'")));
+    assert!(audio.exists());
+
+    // A grid edit with the original cues still allows intentional removal.
+    edit_on_player(&dat, Some(&library_cues()), Some(&shifted));
+    assert_eq!(removal().unwrap().removed, 1);
+}
+
+#[test]
+fn removing_a_track_checks_a_companion_created_after_export() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let mut removed = track(src.path(), 2);
+    removed.analysis.retain(|(extension, _)| extension == "DAT");
+    let tracks = [track(src.path(), 1), removed];
+    sync(usb.path(), &tracks, &[playlist(10, &[0, 1])]).unwrap();
+    let ext = stick_anlz(usb.path(), 1, "EXT");
+    assert!(!ext.exists());
+    std::fs::write(&ext, AnlzBuilder::new().path("/original.mp3").finish()).unwrap();
+    edit_on_player(&ext, Some(&player_cues()), None);
+
+    let removal = sync(usb.path(), &tracks[..1], &[playlist(10, &[0])]);
+    assert!(matches!(removal, Err(rbl_export::ExportError::Conflict(message)) if message.contains("'Track 2'")));
+    assert!(ext.exists());
+}
+
+/// A track dropped on one of the stick's playlists from this app's Devices
+/// tree after a player stored a cue on another track. The drop writes the
+/// stick's record again and leaves the cue where it is, so a later sync that
+/// takes that track off must refuse as it does without the drop.
+mod after_a_drop {
+    use super::*;
+    use rbl_export::device_library::{self, Format};
+    use rbl_export::snapshot::Snapshot;
+
+    fn drop_on_stick(root: &Path, track: &SourceTrack) {
+        let revision = device_library::logical_edit_revision(root).unwrap().expect("both libraries agree");
+        let id = device_library::read(root, Format::OneLibrary).unwrap().nodes.iter().find(|n| n.name == "Playlist 10").unwrap().id;
+        let options = rbl_export::ExportOptions { expected_catalog_revision: Some(&revision), ..Default::default() };
+        let report = rbl_export::add_collection_to_device_playlist(root, Format::OneLibrary, id, std::slice::from_ref(track), 123, false, &options).unwrap();
+        assert_eq!(report.tracks_added, 1);
+    }
+
+    /// Syncs tracks 1 and 2, makes `edit` to track 2 on the stick, drops
+    /// `drops` further tracks, then syncs without track 2. With no drops this
+    /// is the safeguard as it stands.
+    fn removal_after(drops: usize, edit: &dyn Fn(&Path)) -> (tempfile::TempDir, rbl_export::Result<rbl_export::ExportReport>) {
+        let src = tempfile::tempdir().unwrap();
+        let usb = tempfile::tempdir().unwrap();
+        let tracks: Vec<SourceTrack> = (1..=4).map(|id| track(src.path(), id)).collect();
+        sync(usb.path(), &tracks[..2], &[playlist(10, &[0, 1])]).unwrap();
+        edit(usb.path());
+        for dropped in &tracks[2..2 + drops] {
+            drop_on_stick(usb.path(), dropped);
+        }
+        let before = Snapshot::read(usb.path()).unwrap();
+        let result = sync(usb.path(), &tracks[..1], &[playlist(10, &[0])]);
+        if result.is_err() {
+            assert_eq!(Snapshot::read(usb.path()).unwrap(), before, "a refused sync writes nothing");
+        }
+        (usb, result)
+    }
+
+    fn assert_refused(case: &str, result: &rbl_export::Result<rbl_export::ExportReport>) {
+        assert!(matches!(result, Err(rbl_export::ExportError::Conflict(m)) if m.contains("'Track 2'") && m.contains("cue points")), "{case}: {result:?}");
+    }
+
+    /// The analysis file of track 2, which the first sync numbered 2.
+    fn anlz(root: &Path, extension: &str) -> PathBuf {
+        let manifest = Manifest::load(root).unwrap();
+        let entry = manifest.tracks.iter().find(|t| t.export_id == 2).unwrap();
+        root.join(entry.anlz_dir.trim_start_matches('/')).join(format!("ANLZ0000.{extension}"))
+    }
+
+    #[test]
+    fn a_cue_row_a_player_added_still_stops_the_sync_that_removes_its_track() {
+        for drops in 0..=2 {
+            let (_usb, result) = removal_after(drops, &|root| edit(root, "INSERT INTO cue(content_id,kind,inUsec,cueComment) VALUES(2,2,7000000,'set on the CDJ')"));
+            assert_refused(&format!("{drops} drops"), &result);
+        }
+    }
+
+    #[test]
+    fn cues_a_player_stored_only_in_analysis_still_stop_the_sync_that_removes_their_track() {
+        for drops in 0..=2 {
+            let (usb, result) = removal_after(drops, &|root| {
+                for extension in ["DAT", "EXT"] { edit_on_player(&anlz(root, extension), Some(&player_cues()), None); }
+            });
+            assert_refused(&format!("{drops} drops"), &result);
+            for extension in ["DAT", "EXT"] { assert!(has_cues(&anlz(usb.path(), extension), &player_cues()), "{drops} drops"); }
+        }
+    }
+
+    #[test]
+    fn cues_in_a_companion_a_player_created_still_stop_the_sync_that_removes_their_track() {
+        for drops in 0..=2 {
+            let (_usb, result) = removal_after(drops, &|root| {
+                let companion = anlz(root, "2EX");
+                assert!(!companion.exists());
+                let cues = rbl_anlz::cues::sections(&player_cues(), true);
+                let mut analysis = Anlz::read(&anlz(root, "EXT")).unwrap();
+                analysis.sections.retain(|s| !s.is_cue_list());
+                analysis.sections.extend(cues);
+                std::fs::write(companion, analysis.to_bytes()).unwrap();
+            });
+            assert_refused(&format!("{drops} drops"), &result);
+        }
+    }
+
+    /// An older build's record has the analysis hashes and no cue receipts.
+    #[test]
+    fn an_older_record_still_stops_the_sync_that_removes_a_players_cue() {
+        for drops in 0..=1 {
+            let (_usb, result) = removal_after(drops, &|root| {
+                let mut manifest = Manifest::load(root).unwrap();
+                manifest.generation = None;
+                manifest.save(root).unwrap();
+                edit_on_player(&anlz(root, "EXT"), Some(&player_cues()), None);
+            });
+            assert_refused(&format!("{drops} drops"), &result);
+        }
+    }
+
+    /// Nothing was added on a player, or only a beat grid: the track can be
+    /// taken off after a drop as before it.
+    #[test]
+    fn a_track_without_player_cues_can_still_be_removed_after_a_drop() {
+        let shifted = [Beat { beat_number: 1, tempo_x100: 12600, time_ms: 25 }];
+        for drops in 0..=2 {
+            for grid in [None, Some(&shifted[..])] {
+                let (_usb, result) = removal_after(drops, &|root| if grid.is_some() { edit_on_player(&anlz(root, "DAT"), None, grid) });
+                assert!(result.is_ok(), "{drops} drops, grid {}: {result:?}", grid.is_some());
+            }
+        }
+    }
+}
+
 /// [`track`], with its analysis in library files (as rekordbox keeps it under
 /// `share/PIONEER/USBANLZ`) rather than in memory, so a test can take them
 /// away.

@@ -1,5 +1,5 @@
 //! Resolve history plays only through the catalog that supplied them.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rbl_export::{
     snapshot::{HistoryFormat, HistoryImport, HistorySource, Snapshot, Track},
@@ -77,6 +77,81 @@ impl Recordings {
             HistoryFormat::DeviceLibrary => &self.legacy,
         }
     }
+
+    /// A sealed publication identifies a shared history and its ordered
+    /// prefix. Admit an append from one catalog and hold divergent appends.
+    pub(super) fn reconcile_owned_appends(
+        &self, histories: Vec<HistoryImport>, manifest: &Manifest,
+    ) -> (Vec<HistoryImport>, Vec<(String, usize)>) {
+        let Some(baseline) = &manifest.baseline else { return (histories, Vec::new()) };
+        let owner = manifest.db_id;
+        let by_recording = unique_rows(&manifest.tracks, |track| track.library_id);
+        let prior_one: HashMap<_, _> = baseline.history.iter().filter(|row| !row.folder)
+            .map(|row| (row.id, row)).collect();
+        let prior_legacy: HashMap<_, _> = baseline.legacy_history.iter().filter(|row| !row.folder)
+            .map(|row| (row.id, row)).collect();
+        let mut by_source = BTreeMap::new();
+        for (index, entry) in histories.iter().enumerate() {
+            let key = (entry.source.format == HistoryFormat::OneLibrary, entry.source.session_id);
+            by_source.entry(key).and_modify(|index| *index = None).or_insert(Some(index));
+        }
+        let mut histories: Vec<_> = histories.into_iter().map(Some).collect();
+        let mut conflicts = Vec::new();
+        for (&(is_one, id), &index) in &by_source {
+            let (true, Some(index), Some(Some(other))) = (is_one, index, by_source.get(&(false, id))) else {
+                continue;
+            };
+            let (Some(one), Some(legacy)) = (&histories[index], &histories[*other]) else { continue };
+            let (Some(old_one), Some(old_legacy)) = (prior_one.get(&id), prior_legacy.get(&id)) else { continue };
+            if !one.aliases.is_empty() || !legacy.aliases.is_empty()
+                || old_one.name != one.history.name || old_one.name != legacy.history.name
+                || old_one.name != old_legacy.name || old_one.tracks != old_legacy.tracks
+                || old_one.tracks.is_empty()
+            {
+                continue;
+            }
+            let (longer, shorter) = if one.source.plays.len() > legacy.source.plays.len() {
+                (index, *other)
+            } else {
+                (*other, index)
+            };
+            let (Some(long), Some(short)) = (&histories[longer], &histories[shorter]) else { continue };
+            let prefix = old_one.tracks.len();
+            if short.source.plays.len() < prefix || long.source.plays.len() <= prefix {
+                continue;
+            }
+            let proves_prefix = |source: &HistorySource| {
+                source.plays.iter().enumerate().all(|(index, play)| {
+                    if i64::try_from(index + 1).ok() != play.ordinal {
+                        return false;
+                    }
+                    let Some(recording) = self.for_source(source).get(&play.content_id) else { return false };
+                    let Some((db_id, track)) = recording.master else { return false };
+                    db_id == owner && track != 0 && by_recording.get(&track).copied().flatten()
+                        .is_some_and(|row| {
+                            row.preserved == Some(false)
+                                && stick_path(&row.audio) == Some(recording.path.as_str())
+                                && baseline.identity.get(&row.export_id) == Some(&(owner, track))
+                                && old_one.tracks.get(index).is_none_or(|old| *old == row.export_id)
+                        })
+                })
+            };
+            if !proves_prefix(&short.source) || !proves_prefix(&long.source) {
+                continue;
+            }
+            if short.source.plays.len() > prefix {
+                conflicts.push((old_one.name.clone(), short.source.plays.len() + long.source.plays.len()));
+                histories[shorter] = None;
+                histories[longer] = None;
+                continue;
+            }
+            let Ok([Some(long), short]) = histories.get_disjoint_mut([longer, shorter]) else { continue };
+            let Some(short) = short.take() else { continue };
+            long.history.id = id;
+            long.aliases.push(short.source);
+        }
+        (histories.into_iter().flatten().collect(), conflicts)
+    }
 }
 
 impl Matches {
@@ -87,8 +162,8 @@ impl Matches {
         }
     }
 
-    // The display merger groups equal names and raw USB IDs. Those IDs are
-    // local to each database, so only verified collection matches prove aliasing.
+    // The snapshot groups candidates by name and track order. Import checks
+    // every association against the Collection or its recording receipt.
     pub(super) fn aliases_match(
         &self,
         source: &HistorySource,
@@ -98,7 +173,8 @@ impl Matches {
         aliases.iter().all(|alias| {
             alias.format != source.format
                 && alias.has_ordered_ordinals()
-                && alias.plays.len() == source.plays.len()
+                // Unequal lengths are only grouped by reconcile_owned_appends.
+                && alias.plays.len() <= source.plays.len()
                 && source.plays.iter().zip(&alias.plays).all(|(left, right)| {
                     match (
                         self.for_source(source).get(&left.content_id),
@@ -117,7 +193,7 @@ impl Matches {
     }
 }
 
-fn unique_rows<T>(rows: &[T], id: impl Fn(&T) -> u32) -> HashMap<u32, Option<&T>> {
+fn unique_rows<T, K: Eq + std::hash::Hash>(rows: &[T], id: impl Fn(&T) -> K) -> HashMap<K, Option<&T>> {
     let mut indexed = HashMap::new();
     for row in rows {
         indexed
