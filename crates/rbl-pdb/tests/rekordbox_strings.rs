@@ -124,3 +124,62 @@ fn a_short_string_is_appended_without_padding() {
     assert_eq!(push_device_sql_string(&mut row, "é"), 8);
     assert_eq!(row[6..8], [0, 0]);
 }
+
+/// rekordbox 7.3 rewrites the artist table of a stick it has merged with a
+/// copy of the name in the string at `0x08`, which moves the offset
+/// [OBS 7.3.0.0379, phase 14 captures 17 and 33: these rows byte for byte].
+/// rekordbox shows the name the offset points at.
+#[test]
+fn artist_rows_rewritten_by_rekordbox_7_3_read_their_name() {
+    let rows: [&[u8]; 3] = [
+        b"\x60\x00\x00\x00\x01\x00\x00\x00\x09Alx\x0d\x09Alx",
+        b"\x60\x00\x20\x00\x02\x00\x00\x00\x29RBX Laboratory Nine\x1d\x29RBX Laboratory Nine",
+        b"\x60\x00\x40\x00\x03\x00\x00\x00\x11RBX Lab\x11\x11RBX Lab",
+    ];
+    let mut file = FileBuilder::new(4096);
+    file.add_table(2, &rows.map(<[u8]>::to_vec));
+    let bytes = file.finish();
+    let pdb = Pdb::parse(&bytes).unwrap();
+    let names: Vec<_> = pdb.named_rows(pdb.table(PageType::Artists).unwrap())
+        .into_iter().map(|row| (row.id, row.name)).collect();
+    assert_eq!(names, [(1, "Alx".into()), (2, "RBX Laboratory Nine".into()), (3, "RBX Lab".into())]);
+}
+
+/// An edited second copy is what rekordbox shows, and an offset aimed back
+/// at the first copy made rekordbox show no artist [OBS 7.3.0.0379, phase 14
+/// captures 26 and 27].
+#[test]
+fn a_rekordbox_7_3_artist_row_is_read_through_its_offset() {
+    let edited: &[u8] = b"\x60\x00\x00\x00\x01\x00\x00\x00\x11RBX Lab\x11\x11RBX Two";
+    let aimed_back: &[u8] = b"\x60\x00\x20\x00\x02\x00\x00\x00\x11RBX Lab\x08\x11RBX Two";
+    let mut file = FileBuilder::new(4096);
+    file.add_table(2, &[edited.to_vec(), aimed_back.to_vec()]);
+    let bytes = file.finish();
+    let pdb = Pdb::parse(&bytes).unwrap();
+    let names: Vec<_> = pdb.named_rows(pdb.table(PageType::Artists).unwrap())
+        .into_iter().map(|row| row.name).collect();
+    assert_eq!(names, ["RBX Two", ""]);
+}
+
+/// A name too long for a one-byte offset: rekordbox 7.3 writes subtype
+/// `0x64`, the long-form copy at `0x08`, the `u16` offset straight after it
+/// and the name on a four-byte boundary [OBS 7.3.0.0379, phase 14 capture
+/// 37: this row byte for byte]. An empty first string puts the offset at
+/// `0x0a` [OBS].
+#[test]
+fn far_artist_rows_read_their_name() {
+    let name = format!("RBX {}", "Long".repeat(64));
+    let mut rewritten = b"\x64\x00\x00\x00\x01\x00\x00\x00\x40\x08\x01\x00".to_vec();
+    rewritten.extend_from_slice(name.as_bytes());
+    rewritten.extend_from_slice(b"\x14\x01\x00\x00\x40\x08\x01\x00");
+    rewritten.extend_from_slice(name.as_bytes());
+    let mut empty_lead = b"\x64\x00\x20\x00\x02\x00\x00\x00\x03\x00\x0c\x00\x09Far".to_vec();
+    empty_lead.extend_from_slice(&[0; 3]);
+    let mut file = FileBuilder::new(4096);
+    file.add_table(2, &[rewritten, empty_lead]);
+    let bytes = file.finish();
+    let pdb = Pdb::parse(&bytes).unwrap();
+    let names: Vec<_> = pdb.named_rows(pdb.table(PageType::Artists).unwrap())
+        .into_iter().map(|row| row.name).collect();
+    assert_eq!(names, [name, "Far".into()]);
+}
