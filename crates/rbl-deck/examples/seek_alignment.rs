@@ -9,6 +9,9 @@
 #[allow(dead_code)]
 #[path = "../src/decode.rs"]
 mod decode;
+#[allow(dead_code)]
+#[path = "../src/readahead.rs"]
+mod readahead;
 use rbl_deck::{DeckError, Result};
 fn main() {
     let mut args = std::env::args().skip(1);
