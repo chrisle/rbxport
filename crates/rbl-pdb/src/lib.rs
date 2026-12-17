@@ -214,11 +214,16 @@ impl<'a> Pdb<'a> {
             let num_rows = row_index_len(p);
 
             if is_data_page && num_rows > 0 {
-                let groups = (num_rows - 1) / 16 + 1;
+                let groups = num_rows.div_ceil(16) as usize;
+                let page_size = self.page_size as usize;
+                // A damaged index length must never move the footer into the header or past it.
+                if groups * 0x24 > page_size - PAGE_HEADER_LEN {
+                    break;
+                }
                 for group in 0..groups {
                     // Groups build backwards from the end of the page.
-                    let base = self.page_size as usize - (group as usize * 0x24);
-                    let flags_at = page + base.wrapping_sub(4);
+                    let base = page_size - group * 0x24;
+                    let flags_at = page + base - 4;
                     let present = u2(self.bytes, flags_at);
                     let in_group =
                         if group < groups - 1 { 16 } else { (num_rows - 1) % 16 + 1 };
@@ -226,7 +231,7 @@ impl<'a> Pdb<'a> {
                         if present & (1 << row) == 0 {
                             continue; // deleted: index entry survives, data does not
                         }
-                        let ofs_at = page + base.wrapping_sub(6 + 2 * row as usize);
+                        let ofs_at = page + base - (6 + 2 * row as usize);
                         let row_offset = u2(self.bytes, ofs_at) as usize;
                         let absolute = page + PAGE_HEADER_LEN + row_offset;
                         if absolute < self.bytes.len() {
@@ -472,23 +477,11 @@ impl Pdb<'_> {
                     name: self.string_at(row.offset + 8),
                 })
                 .collect(),
-            // Artists and albums point at their name by offset, and artists use
-            // a two-byte offset when the subtype says the name is far away.
+            // Artists and albums point at their name by offset.
             PageType::Artists => self
                 .rows(table)
                 .into_iter()
-                .map(|row| {
-                    let subtype = self.u2_at(row, 0);
-                    let ofs = if subtype == 0x64 {
-                        self.u2_at(row, 0x0a) as usize
-                    } else {
-                        usize::from(self.u1_at(row, 0x09))
-                    };
-                    NamedRow {
-                        id: self.u4_at(row, 4),
-                        name: if ofs == 0 { String::new() } else { self.string_at(row.offset + ofs) },
-                    }
-                })
+                .map(|row| NamedRow { id: self.u4_at(row, 4), name: self.artist_name(row) })
                 .collect(),
             PageType::Albums => self
                 .rows(table)
@@ -621,6 +614,41 @@ impl Pdb<'_> {
             created_date: self.string_at(date_at),
             background_color: self.u1_at(row, rows::PROPERTY_COLOR_AT),
         })
+    }
+
+    /// An artist row's name.
+    ///
+    /// After the id, at `0x08`, every artist row holds a `DeviceSQL` string,
+    /// then the name's offset, then the name. rbxport and rekordbox 7.2
+    /// leave that first string empty (`0x03`), so the offset sits at `0x09`
+    /// [OBS]. rekordbox 7.3 fills it with a copy of the name when it
+    /// rewrites the artist table of a stick it has merged, which moves the
+    /// offset behind the copy: `09 'Alx' 0d 09 'Alx'` and
+    /// `11 'RBX Lab' 11 11 'RBX Lab'` [OBS 7.3.0.0379, phase 14]. rekordbox
+    /// shows the string the offset points at: with the second copy edited
+    /// it showed the edit, and with the offset aimed at the first copy it
+    /// showed an empty artist [OBS].
+    ///
+    /// Subtype `0x64` holds the offset as a `u16` on the next even row
+    /// offset: `0x0a` behind an empty first string [OBS], and `0x110`
+    /// behind a 260-character name in the long form, `40 08 01 00`, where
+    /// rekordbox 7.3 wrote `14 01 00 00` and the name at `0x114`
+    /// [OBS 7.3.0.0379, phase 14 capture 37].
+    fn artist_name(&self, row: RowRef) -> String {
+        let lead = row.offset + 0x08;
+        let Some(lead_len) = self.string_len_at(lead) else { return String::new() };
+        let ofs = if self.u2_at(row, 0) == 0x64 {
+            usize::from(u2(self.bytes, row.offset + (0x08 + lead_len).next_multiple_of(2)))
+        } else {
+            usize::from(u1(self.bytes, lead + lead_len))
+        };
+        // The name follows its offset; an offset pointing anywhere else is
+        // not a row this reader understands. rekordbox shows such a row
+        // with an empty artist [OBS: offset moved onto the first copy].
+        if ofs <= 0x08 + lead_len {
+            return String::new();
+        }
+        self.string_at(row.offset + ofs)
     }
 
     /// The encoded length of the `DeviceSQL` string at `offset`, header

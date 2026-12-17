@@ -62,6 +62,15 @@ fn rbxports_own_pages_of_more_than_255_rows_still_read_whole() {
     assert_eq!(entry_count(&bytes), ENTRIES as usize);
 }
 
+#[test]
+fn an_oversized_row_index_does_not_read_past_its_page() {
+    let mut bytes = entries_file();
+    let page = full_pages(&bytes)[0];
+    bytes[page + 0x18..page + 0x1b].copy_from_slice(&[0xff, 0x1f, 0x00]);
+
+    assert_eq!(entry_count(&bytes), 0);
+}
+
 /// rekordbox's header on a page of more than 255 rows [OBS: a rekordbox 7
 /// stick, playlist-entry pages of 284 rows]: the index length in the low 13
 /// bits of `0x18..0x1b` and the present rows in the top 11 (`1c 81 23` for
