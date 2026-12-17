@@ -3551,6 +3551,11 @@ function AppBody() {
   useEffect(() => {
     void getBackend().then((backend) => backend.mirrorPreferences(prefs.preferences)).catch(() => undefined);
   }, [prefs.preferences]);
+  // Exports draw uncoloured hot cues in this, as rekordbox's do.
+  const hotCueColor = prefs.preferences.view.hotCueColor;
+  useEffect(() => {
+    void getBackend().then((backend) => backend.setHotCueColor(hotCueColor)).catch(() => undefined);
+  }, [hotCueColor]);
 
   const exportPlaylistFile = useCallback((node: TreeNode, format: "m3u8" | "txt") => {
     void (async () => {

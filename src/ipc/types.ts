@@ -284,10 +284,26 @@ export interface AppErrorDto {
  */
 export type WaveformKind = "bands" | "bandsDetail" | "mono" | "monoDetail" | "colour" | "colourDetail";
 
+/**
+ * rekordbox's View › Color as `rekordbox3.settings` stores it, `null` where
+ * it has no value: `HotCueColorType` 1 CDJ, 2 COLD1, 3 COLD2, 4 COLORFUL;
+ * `ColorTypeV600` 0 BLUE, 1 RGB, 3 3Band.
+ */
+export interface RekordboxViewColors {
+  hotCueColorType: number | null;
+  waveformColorType: number | null;
+}
 
 export interface Backend {
   /** The installed rekordbox browseSetting.xml, when present. Read-only. */
   rekordboxBrowseSettings(): Promise<string | null>;
+  /** rekordbox's View › Color choices from rekordbox3.settings. Read-only. */
+  rekordboxViewColors(): Promise<RekordboxViewColors>;
+  /**
+   * The HOT CUE color exports draw uncoloured hot cues in: `cdj`, `cold1`,
+   * `cold2` or `colorful`, as View › HOT CUE color names them.
+   */
+  setHotCueColor(color: string): Promise<void>;
   librarySummary(): Promise<LibrarySummary>;
   /** Session-only escape hatch, available only when the native process opted in. */
   disableReadOnly(): Promise<void>;

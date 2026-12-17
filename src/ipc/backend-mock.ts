@@ -2330,6 +2330,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
 
   return {
     rekordboxBrowseSettings: () => Promise.resolve(null),
+    rekordboxViewColors: () => Promise.resolve({ hotCueColorType: null, waveformColorType: null }),
+    setHotCueColor: () => Promise.resolve(),
     librarySummary: () =>
       ready
         ? wait<LibrarySummary>({
