@@ -81,6 +81,11 @@ beforeEach(() => {
   backend = {
     ...mock,
     playedTracks: async () => [...new Set([...await mock.playedTracks(), ...(linkOn ? linkPlayed : [])])],
+    resetPlayedTracks: async () => {
+      linkPlayed.clear();
+      await mock.resetPlayedTracks();
+      linkListener?.();
+    },
     onLinkStatus: (listener) => {
       linkListener = () => { void mock.linkStatus().then(listener); };
       return () => { linkListener = null; };
@@ -99,7 +104,7 @@ afterEach(() => {
 });
 
 describe("TrackTable, played tracks", () => {
-  it("colours a track once the deck records its play, and none after RESET", async () => {
+  it("clears LINK colors after RESET and keeps the deck's marks", async () => {
     render();
     await settle();
     await settle();
@@ -107,7 +112,7 @@ describe("TrackTable, played tracks", () => {
     expect(playedTitles()).toEqual([]);
 
     const view = await backend.openView(COLLECTION);
-    const [first, , third] = await backend.fetchRows(view.viewId, 0, 3);
+    const [first, second, third] = await backend.fetchRows(view.viewId, 0, 3);
     await act(async () => {
       await backend.edits.recordPlay(first!.id);
       await backend.edits.recordPlay(third!.id);
@@ -115,9 +120,15 @@ describe("TrackTable, played tracks", () => {
     await settle();
     expect(playedTitles()).toEqual([first!.title, third!.title]);
 
+    linkOn = true;
+    linkPlayed.add(second!.id);
+    act(() => { linkListener?.(); });
+    await settle();
+    expect(playedTitles()).toEqual([first!.title, second!.title, third!.title]);
+
     await act(async () => { await backend.resetPlayedTracks(); });
     await settle();
-    expect(playedTitles()).toEqual([]);
+    expect(playedTitles()).toEqual([first!.title, third!.title]);
   });
 
   it("shows a player's plays only while LINK is on", async () => {

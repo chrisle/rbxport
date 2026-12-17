@@ -274,6 +274,11 @@ impl Source for StateSource {
     }
 
     fn played_changed(&self) {
+        if let Some(state) = self.0.upgrade() {
+            if let Err(error) = state.save_link_marks() {
+                tracing::warn!(%error, "could not retain LINK played colors");
+            }
+        }
         (self.1)(PLAYED_CHANGED, serde_json::Value::Null);
     }
 

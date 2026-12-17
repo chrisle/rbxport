@@ -3367,12 +3367,12 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     },
     playedTracks: () => wait([...new Set([...deckPlayed, ...(linkMode === "on" ? linkPlayed : [])])].sort()),
     resetPlayedTracks: () => {
-      const had = deckPlayed.size + linkPlayed.size > 0;
-      deckPlayed.clear();
+      const had = linkPlayed.size > 0;
       linkPlayed.clear();
       if (had) playedChanged();
       return wait(undefined);
     },
+    setResetLinkColorsOnExit: () => wait(undefined),
     onPlayedChanged: (listener) => {
       playedListeners.add(listener);
       return () => playedListeners.delete(listener);

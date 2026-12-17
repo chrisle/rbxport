@@ -44,6 +44,7 @@ const settle = async () => {
 interface Props {
   spec?: ViewSpec;
   keyboard?: typeof DEFAULT_PREFERENCES.keyboard;
+  centerSelectedTrack?: boolean;
   duplicateDialog?: boolean;
   libraryGeneration?: number;
   pendingEdits?: Map<string, { rating: number }>;
@@ -56,7 +57,11 @@ interface Props {
 function render(props: Props) {
   act(() => {
     root.render(
-      <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, keyboard: props.keyboard ?? DEFAULT_PREFERENCES.keyboard }, update: noop, reset: noop }}>
+      <PreferencesProvider value={{ preferences: {
+        ...DEFAULT_PREFERENCES,
+        view: { ...DEFAULT_PREFERENCES.view, centerSelectedTrack: props.centerSelectedTrack ?? false },
+        keyboard: props.keyboard ?? DEFAULT_PREFERENCES.keyboard,
+      }, update: noop, reset: noop }}>
         <TrackTable
           spec={props.spec ?? COLLECTION}
           onSortChange={noop}
@@ -389,6 +394,24 @@ describe("the list's commands, from a key and from anywhere else (#431)", () => 
     });
     await settle();
     expect(rows.at(-1)?.id).toBe(secondByKey);
+  });
+
+  it.each([false, true])("scrolls at the selected cursor with centering=%s", async (centerSelectedTrack) => {
+    render({ centerSelectedTrack, spec: { ...COLLECTION, sort: "title", descending: true } });
+    await settle();
+    key({ key: "ArrowDown", code: "ArrowDown" });
+    for (let each = 0; each < 15; each++) {
+      key({ key: "ArrowDown", code: "ArrowDown", shiftKey: true });
+      await settle();
+    }
+    expect(selectedIds()).toHaveLength(16);
+    const scroll = host.querySelector<HTMLElement>('[data-testid="track-scroll"]');
+    expect(scroll).not.toBeNull();
+    if (centerSelectedTrack) expect(scroll?.scrollTop).toBeGreaterThan(0);
+    else expect(scroll?.scrollTop).toBe(0);
+    key({ key: "Home", code: "Home" });
+    await settle();
+    expect(scroll?.scrollTop).toBe(0);
   });
 
   it("selects the whole list the same way for Select All and its command", async () => {

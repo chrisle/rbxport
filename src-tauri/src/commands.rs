@@ -5579,14 +5579,23 @@ pub fn played_tracks(state: State<'_, Arc<AppState>>) -> Vec<String> {
     state.played_tracks()
 }
 
-/// Preferences › View › Browse › Coloring of played tracks › RESET: no row
-/// is coloured as played any more (#540).
+/// Preferences › View › Browse › Coloring of played tracks (LINK EXPORT).
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, reason = "Tauri's State extractor and AppHandle are injected by value")]
-pub fn reset_played_tracks<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>) {
-    if state.reset_played() {
-        let _ = tauri::Emitter::emit(&app, crate::link::PLAYED_CHANGED, ());
-    }
+pub fn reset_played_tracks<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>) -> AppResult<()> {
+    let result = state.reset_link_played();
+    let _ = tauri::Emitter::emit(&app, crate::link::PLAYED_CHANGED, ());
+    result
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value, reason = "Tauri's State extractor and AppHandle are injected by value")]
+pub fn set_reset_link_colors_on_exit<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, reset: bool,
+) -> AppResult<()> {
+    state.set_reset_link_colors_on_exit(reset)?;
+    let _ = tauri::Emitter::emit(&app, crate::link::PLAYED_CHANGED, ());
+    Ok(())
 }
 
 /// Remove from History: the tracks' plays leave the session.

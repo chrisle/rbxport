@@ -5,6 +5,7 @@
  * Color's Appearance is drawn greyed on Dark: the light theme is not built,
  * and a radio that cannot be chosen still says the choice exists.
  */
+import { useState } from "react";
 import { getBackend } from "@/ipc/client";
 import { BROWSE_ICON_SIZES, BROWSE_SCALE_STEPS } from "@/lib/preferences";
 import { LANGUAGE_CHOICES, useTranslation } from "@/i18n";
@@ -31,7 +32,7 @@ export interface ViewPaneProps {
 /** Coloring of played tracks › RESET, once the question is answered OK. */
 async function resetPlayedTracks(t: (text: string) => string): Promise<void> {
   const backend = await getBackend();
-  if (await backend.confirm(t("Do you want to reset all coloring of played tracks?"), { yes: t("OK"), no: t("Cancel") })) {
+  if (await backend.confirm(t("Reset LINK EXPORT played-track colors?"), { yes: t("OK"), no: t("Cancel") })) {
     await backend.resetPlayedTracks();
   }
 }
@@ -39,6 +40,7 @@ async function resetPlayedTracks(t: (text: string) => string): Promise<void> {
 export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) {
   const t = useTranslation();
   const { preferences, update } = usePreferencesContext();
+  const [resetFailed, setResetFailed] = useState(false);
   const view = preferences.view;
   const set = (patch: Partial<typeof view>) => update("view", patch);
 
@@ -192,6 +194,11 @@ export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) 
           steps={BROWSE_SCALE_STEPS}
           onChange={(browseLineSpace) => set({ browseLineSpace })}
         />
+        <Checkbox
+          label={t("Show the selected track to the center")}
+          checked={view.centerSelectedTrack}
+          onChange={(centerSelectedTrack) => set({ centerSelectedTrack })}
+        />
         <Separator />
         <Sub>{t("Sidebar Icon Size")}</Sub>
         <Slider
@@ -201,15 +208,19 @@ export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) 
           onChange={(stop) => set({ browseIconSize: BROWSE_ICON_SIZES[stop] ?? view.browseIconSize })}
         />
         <Separator />
-        {/* rekordbox 7.2.19's ViewBrowsePlayedColorComponent: RESET asks,
-            then takes the played colour off every track
-            (`buttonClicked` @0x101a79a7c). Its "Reset color when exiting"
-            box is not here: it is ticked by default, which is what this
-            does, keeping nothing past quitting (#540). */}
-        <Sub>Coloring of played tracks</Sub>
+        <Sub>Coloring of played tracks (LINK EXPORT)</Sub>
+        <Checkbox
+          label={t("Reset color when exiting RBXport")}
+          checked={view.resetLinkColorsOnExit}
+          onChange={(resetLinkColorsOnExit) => set({ resetLinkColorsOnExit })}
+        />
         <div className={styles.actions}>
-          <Button onClick={() => { void resetPlayedTracks(t); }}>RESET</Button>
+          <Button onClick={() => {
+            setResetFailed(false);
+            void resetPlayedTracks(t).catch(() => setResetFailed(true));
+          }}>RESET</Button>
         </div>
+        {resetFailed && <p role="alert">{t("Could not reset LINK played-track colors.")}</p>}
       </Section>
       <Section title="RBXport VU Meter">
         <Radios label="RBXport VU Meter" value={view.vuMeter}
@@ -225,6 +236,11 @@ export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) 
             { value: "alphanumeric", label: "Alphanumeric" },
           ]}
           onChange={(keyDisplay) => set({ keyDisplay })}
+        />
+        <Checkbox
+          label={t("Display key information from the database")}
+          checked={view.databaseKeyDisplay}
+          onChange={(databaseKeyDisplay) => set({ databaseKeyDisplay })}
         />
         <Separator />
         <Sub>Sort keys</Sub>

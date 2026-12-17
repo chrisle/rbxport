@@ -778,6 +778,7 @@ pub fn run() {
             commands::loaded_rows,
             commands::played_tracks,
             commands::reset_played_tracks,
+            commands::set_reset_link_colors_on_exit,
             commands::remove_from_history,
             commands::remove_from_collection,
             commands::reorder_playlist,

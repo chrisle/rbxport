@@ -734,6 +734,7 @@ export interface Backend {
   playedTracks(): Promise<string[]>;
   /** Coloring of played tracks › RESET: nothing is coloured as played. */
   resetPlayedTracks(): Promise<void>;
+  setResetLinkColorsOnExit(reset: boolean): Promise<void>;
   /** Called as the played tracks change; LINK turning on or off is `onLinkStatus`. */
   onPlayedChanged(listener: () => void): () => void;
 

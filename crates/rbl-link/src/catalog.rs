@@ -271,33 +271,58 @@ impl Parsed {
 /// Preferences' RESET (`ViewBrowsePlayedColorComponent::buttonClicked`
 /// @`0x101a79a7c` -> `clearAllLinkPlayedStatus`) [OBS static].
 #[derive(Clone, Default)]
-pub struct Played(Arc<Mutex<HashSet<u32>>>);
+pub struct Played(Arc<Mutex<PlayedSet>>);
+
+#[derive(Default)]
+struct PlayedSet {
+    scope: u64,
+    tracks: HashSet<u32>,
+}
 
 impl Played {
     pub fn mark(&self, track: u32) {
-        self.0.lock().insert(track);
+        self.0.lock().tracks.insert(track);
     }
 
     /// Takes the mark off; whether there was one.
     pub fn unmark(&self, track: u32) -> bool {
-        self.0.lock().remove(&track)
+        self.0.lock().tracks.remove(&track)
     }
 
     /// Takes every mark off; whether there were any.
     pub fn clear(&self) -> bool {
         let mut set = self.0.lock();
-        let had = !set.is_empty();
-        set.clear();
+        let had = !set.tracks.is_empty();
+        set.tracks.clear();
         had
     }
 
     pub fn contains(&self, track: u32) -> bool {
-        self.0.lock().contains(&track)
+        self.0.lock().tracks.contains(&track)
     }
 
     /// The marked tracks, in no particular order.
     pub fn ids(&self) -> Vec<u32> {
-        self.0.lock().iter().copied().collect()
+        self.0.lock().tracks.iter().copied().collect()
+    }
+
+    /// Moves the browser's marks to another loaded library.
+    pub fn replace_scope(&self, ids: impl IntoIterator<Item = u32>) {
+        let mut set = self.0.lock();
+        set.scope = set.scope.wrapping_add(1);
+        set.tracks = ids.into_iter().collect();
+    }
+
+    fn scope(&self) -> u64 {
+        self.0.lock().scope
+    }
+
+    fn update_in_scope(&self, scope: u64, track: u32, marked: bool) -> bool {
+        let mut set = self.0.lock();
+        if set.scope != scope {
+            return false;
+        }
+        if marked { set.tracks.insert(track) } else { set.tracks.remove(&track) }
     }
 }
 
@@ -359,21 +384,20 @@ impl IndexCatalog {
     }
 
     /// Sets a track's played mark; whether the window's colouring changed.
-    fn mark_played(&self, track: u32) -> bool {
+    fn mark_played(&self, scope: u64, track: u32) -> bool {
         self.played.mark(track);
-        let new = !self.colour.contains(track);
-        self.colour.mark(track);
-        new
+        self.colour.update_in_scope(scope, track, true)
     }
 
     /// Clears a track's played mark; whether the window's colouring changed.
-    fn unmark_played(&self, track: u32) -> bool {
+    fn unmark_played(&self, scope: u64, track: u32) -> bool {
         self.played.unmark(track);
-        self.colour.unmark(track)
+        self.colour.update_in_scope(scope, track, false)
     }
 
     /// A player's history edits, as `PSvDBMain::OnHistoryCmd` makes them.
     fn history_edit(&self, edit: &Edit) -> bool {
+        let scope = self.colour.scope();
         let Some(library) = self.source.library() else {
             return false;
         };
@@ -398,7 +422,7 @@ impl IndexCatalog {
                 let added = self.source.add_to_history(session, track);
                 if added {
                     history.last = track;
-                    if self.mark_played(track) {
+                    if self.mark_played(scope, track) {
                         self.source.played_changed();
                     }
                 }
@@ -415,7 +439,7 @@ impl IndexCatalog {
                 // an earlier session may also hold the track [OBS static,
                 // `notifyDBUpdatedHistory` kind 2 -> `updatePlayedStatus(id,
                 // false, true)` @`0x101e4c898`].
-                if self.unmark_played(track) {
+                if self.unmark_played(scope, track) {
                     self.source.played_changed();
                 }
                 // What is now last, which a repeat of it may not follow.
@@ -454,7 +478,7 @@ impl IndexCatalog {
                     *history = LinkHistory::default();
                     let mut changed = false;
                     for track in tracks {
-                        changed |= self.unmark_played(track);
+                        changed |= self.unmark_played(scope, track);
                     }
                     if changed {
                         self.source.played_changed();

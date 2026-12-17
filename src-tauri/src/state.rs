@@ -4,7 +4,7 @@
 //! here rather than sent to the frontend, which is what keeps IPC payloads to a
 //! window of rows regardless of collection size.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -83,6 +83,17 @@ struct PlayedMarks {
     /// (`DatabaseMediator::addTrackToPlayHistory` -> `updatePlayedStatus(id,
     /// true, false)` @`0x100c55e14`).
     deck: parking_lot::Mutex<std::collections::HashSet<String>>,
+    retained: parking_lot::Mutex<Option<BTreeMap<String, Vec<u32>>>>,
+}
+
+const LINK_MARKS_FILE: &str = "link-played-marks.json";
+
+fn played_library_key(path: &std::path::Path, file: Option<rbl_core::durable::FileIdentity>) -> Option<String> {
+    let identity = serde_json::to_vec(&file?).ok()?;
+    let mut key = blake3::Hasher::new();
+    key.update(&identity);
+    key.update(path.as_os_str().as_encoded_bytes());
+    Some(key.finalize().to_hex().to_string())
 }
 
 /// One reversible library operation. Grid edits keep their own history because
@@ -368,13 +379,84 @@ impl AppState {
         ids.into_iter().collect()
     }
 
-    /// Preferences' RESET: every mark goes. Whether there were any.
-    pub fn reset_played(&self) -> bool {
-        let link = self.played.link.clear();
-        let mut deck = self.played.deck.lock();
-        let had = link || !deck.is_empty();
-        deck.clear();
-        had
+    fn write_link_marks(&self, marks: &BTreeMap<String, Vec<u32>>) -> AppResult<()> {
+        let path = self.backup_dir.join(LINK_MARKS_FILE);
+        if marks.is_empty() && !path.try_exists().map_err(|error| AppError::internal(error.to_string()))? {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(marks).map_err(|error| AppError::internal(error.to_string()))?;
+        if std::fs::read(&path).is_ok_and(|before| before == bytes) {
+            return Ok(());
+        }
+        crate::durable::create_dir_all(&self.backup_dir)
+            .and_then(|()| crate::durable::write(&path, &bytes))
+            .map_err(|error| AppError::internal(format!("LINK played colors could not be saved: {error}")))
+    }
+
+    fn save_link_marks_for(&self, inner: &Inner, marks: &mut BTreeMap<String, Vec<u32>>) -> AppResult<()> {
+        let Some(key) = inner.location.as_ref().and_then(|location| played_library_key(&location.master_db, inner.library_file)) else {
+            return Ok(());
+        };
+        let mut current = self.played.link.ids();
+        current.sort_unstable();
+        if current.is_empty() {
+            marks.remove(&key);
+        } else {
+            marks.insert(key, current);
+        }
+        self.write_link_marks(marks)
+    }
+
+    pub fn save_link_marks(&self) -> AppResult<()> {
+        let inner = self.inner.read();
+        let mut retained = self.played.retained.lock();
+        if let Some(marks) = retained.as_mut() {
+            self.save_link_marks_for(&inner, marks)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_reset_link_colors_on_exit(&self, reset: bool) -> AppResult<()> {
+        let inner = self.inner.read();
+        let mut retained = self.played.retained.lock();
+        if reset {
+            self.write_link_marks(&BTreeMap::new())?;
+            *retained = None;
+        } else if retained.is_none() {
+            let mut marks: BTreeMap<String, Vec<u32>> = match std::fs::read(self.backup_dir.join(LINK_MARKS_FILE)) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| AppError::internal(error.to_string()))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(error) => return Err(AppError::internal(error.to_string())),
+            };
+            if let Some(saved) = inner.location.as_ref()
+                .and_then(|location| played_library_key(&location.master_db, inner.library_file))
+                .and_then(|key| marks.get(&key))
+            {
+                for &id in saved {
+                    self.played.link.mark(id);
+                }
+            }
+            self.save_link_marks_for(&inner, &mut marks)?;
+            *retained = Some(marks);
+        }
+        Ok(())
+    }
+
+    /// [OBS static] The LINK preference clears the browser's LINK marks.
+    pub fn reset_link_played(&self) -> AppResult<()> {
+        let inner = self.inner.read();
+        let mut retained = self.played.retained.lock();
+        let key = inner.location.as_ref().and_then(|location| played_library_key(&location.master_db, inner.library_file));
+        if let Some((marks, key)) = retained.as_mut().zip(key) {
+            if let Some(previous) = marks.remove(&key) {
+                if let Err(error) = self.write_link_marks(marks) {
+                    marks.insert(key, previous);
+                    return Err(error);
+                }
+            }
+        }
+        self.played.link.replace_scope([]);
+        Ok(())
     }
 
     /// Stable local recovery directory, independent of the backup destination.
@@ -761,8 +843,20 @@ impl AppState {
         let mut fresh = self.fresh_analysis.lock();
         let mut inner = self.inner.write();
         let same_master = inner.location.as_ref().is_some_and(|old| old.master_db == location.master_db);
-        if !same_master || file_identity.is_none() || inner.library_file != file_identity {
+        let owner_changed = !same_master || file_identity.is_none() || inner.library_file != file_identity;
+        if owner_changed {
             inner.playlist_deletion_session = uuid::Uuid::new_v4().to_string();
+            let mut retained = self.played.retained.lock();
+            if let Some(marks) = retained.as_mut() {
+                if let Err(error) = self.save_link_marks_for(&inner, marks) {
+                    tracing::warn!(%error, "could not retain LINK played colors on library change");
+                }
+            }
+            let saved = retained.as_ref().and_then(|marks| {
+                played_library_key(&location.master_db, file_identity).and_then(|key| marks.get(&key))
+            });
+            self.played.link.replace_scope(saved.into_iter().flatten().copied());
+            self.played.deck.lock().clear();
         }
         inner.library_file = file_identity;
         // A same-master analysis that landed after this index read stays;
@@ -770,11 +864,6 @@ impl AppState {
         fresh.retain(|track, _| same_master
             && library.row_of(track).is_some_and(|row| library.analysis_path.get(row as usize).is_empty()));
         drop(fresh);
-        // Another library's ids name other tracks: its rows start unmarked,
-        // as rekordbox's do when it opens another master database.
-        if inner.location.as_ref().is_some_and(|old| old.master_db != location.master_db) {
-            self.reset_played();
-        }
         if let Some(session) = inner.link.as_ref().filter(|_| {
             inner.library.as_ref().is_none_or(|old| old.folder_path != library.folder_path)
         }) {
@@ -1604,7 +1693,7 @@ mod played_tests {
 
     /// Issue 540: the deck's plays are coloured at once; a player's are
     /// kept but drawn only while LINK is on, as rekordbox 7.2.19 draws its
-    /// link played bit; RESET and another library clear both.
+    /// link played bit; the LINK reset leaves deck marks in place.
     #[test]
     fn played_tracks_show_deck_plays_and_hold_link_plays_until_link_is_on() {
         let state = AppState::with_backups(tempfile::tempdir().unwrap().path().join("backups"));
@@ -1616,10 +1705,55 @@ mod played_tests {
         assert_eq!(state.played_tracks(), ["12"], "a player's play waits for LINK");
         assert!(state.link_played().contains(34), "but is kept");
 
-        assert!(state.reset_played());
-        assert_eq!(state.played_tracks(), [] as [String; 0]);
+        state.reset_link_played().unwrap();
+        assert_eq!(state.played_tracks(), ["12"]);
         assert!(!state.link_played().contains(34));
-        assert!(!state.reset_played(), "nothing left to reset");
+    }
+
+    #[test]
+    fn retained_link_marks_follow_the_library_across_restarts_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("backups");
+        let one = rbl_db::fixture::build(&dir.path().join("one"), rbl_db::fixture::Shape::default()).unwrap();
+        let two = rbl_db::fixture::build(&dir.path().join("two"), rbl_db::fixture::Shape::default()).unwrap();
+        let load = |state: &AppState, location: &rbl_db::LibraryLocation| {
+            let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+            let (library, _) = rbl_index::load(&db).unwrap();
+            state.set_library(library, false, db.schema().db_version, 0, location.clone());
+        };
+        let state = AppState::with_backups(&storage);
+        state.set_reset_link_colors_on_exit(false).unwrap();
+        load(&state, &one);
+        state.link_played().mark(34);
+        state.save_link_marks().unwrap();
+        let original_database = std::fs::read(&one.master_db).unwrap();
+        load(&state, &two);
+        assert!(!state.link_played().contains(34));
+        state.link_played().mark(52);
+        state.save_link_marks().unwrap();
+        drop(state);
+
+        let reopened = AppState::with_backups(&storage);
+        load(&reopened, &one);
+        assert_eq!(reopened.link_played().ids(), [] as [u32; 0]);
+        reopened.set_reset_link_colors_on_exit(false).unwrap();
+        assert_eq!(reopened.link_played().ids(), [34]);
+        reopened.reset_link_played().unwrap();
+        assert_eq!(reopened.link_played().ids(), [] as [u32; 0]);
+        reopened.link_played().mark(34);
+        reopened.save_link_marks().unwrap();
+        assert_eq!(reopened.link_played().ids(), [34]);
+        load(&reopened, &two);
+        assert_eq!(reopened.link_played().ids(), [52]);
+        reopened.set_reset_link_colors_on_exit(true).unwrap();
+        assert_eq!(reopened.link_played().ids(), [52], "reset on exit leaves active marks visible");
+        drop(reopened);
+
+        let reset = AppState::with_backups(&storage);
+        reset.set_reset_link_colors_on_exit(false).unwrap();
+        load(&reset, &one);
+        assert_eq!(reset.link_played().ids(), [] as [u32; 0]);
+        assert_eq!(std::fs::read(&one.master_db).unwrap(), original_database);
     }
 
     #[test]
