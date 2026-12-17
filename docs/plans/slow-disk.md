@@ -1,6 +1,14 @@
 # Playback on slow disks (SD cards)
 
-Status: investigation, no code changed yet.
+Status: proposed changes 1 and 2 are in (17 Dec 2026). A deck now reads its
+file through `crates/rbl-deck/src/readahead.rs`: a reader thread keeps a file
+up to 64 MiB whole in memory once read, and a larger one 8 MiB ahead of the
+decoder, retrying a failed read for about 3 s. `Streamer::decode_packet` ends
+the track only on symphonia's end of stream; any other read error stops the
+deck with `DeckError::TrackRead`, which the window shows, and is logged with
+its kind and OS code. Both are covered by tests with simulated stalls and
+failures; the decoded ring is unchanged (change 3). [UNKNOWN] Not yet tried on
+the reporting user's card. Change 4, a notice about a slow disk, is not done.
 
 ## Symptom
 
