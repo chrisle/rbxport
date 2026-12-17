@@ -1107,8 +1107,8 @@ flowchart TD
     Verified -->|Yes| Seal[finalize_pending] --> Clean
     Verified -->|No| Rollback[rollback_pending: restore previous generation]
     Validate -->|No: legacy journal| Clean
-    Ext -->|Retained or move journal| Refuse
-    Ext -->|Legacy journal, DeviceChanged| Aside[Publication::set_aside]
+    Ext -->|Move journal| Refuse
+    Ext -->|Legacy or retained journal, DeviceChanged| Aside[Publication::set_aside]
     Aside --> Gen{Was the last file changed by the other writer already published?}
     Gen -->|Yes| Finish[Finish the remaining entries]
     Gen -->|No| Back[Roll back: restore .previous, remove created files]
@@ -1125,7 +1125,13 @@ handled with the other files in the intent.
 `set_aside` leaves the other writer's files as it wrote them. It keeps a
 `-wal` or `-shm` file only when the database next to it also belongs to the
 other writer. The stick's earlier versions go to `keep/previous` and files it
-had to move go to `keep/theirs`. If a new image is lost during replay, the
+had to move go to `keep/theirs`. A retained journal, one still awaiting its
+own verification, is settled the same way and then retired: the other writer
+has already taken one generation as its own, so the stick's earlier versions
+go to `keep/previous` instead of being verified against. [OBS, rekordbox 7.3,
+phase 15 case U4] An export killed at publication and then opened in
+rekordbox left the stick refused with `DeviceChanged` on `export.pdb` on every
+later sync while retained journals were refused here. If a new image is lost during replay, the
 journal is marked `.incomplete` and an error is returned. A lost image is
 never treated as a deletion.
 

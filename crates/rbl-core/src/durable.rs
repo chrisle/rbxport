@@ -1236,7 +1236,10 @@ impl Publication {
     /// removed. Either way the other writer's files are left as it wrote
     /// them. A SQLite `-wal` or `-shm` belongs to the database beside it, so
     /// it is left only when that database is the other writer's, and is
-    /// otherwise moved out of the way.
+    /// otherwise moved out of the way. A publication still awaiting its own
+    /// verification is settled the same way: once another writer has
+    /// written over it, the journal is retired either way, with the device's
+    /// earlier versions kept.
     ///
     /// The journal's record is kept as `keep/publication.json`, and whatever
     /// the settling moves off the device under `keep/` in the device's own
@@ -1325,6 +1328,16 @@ impl Publication {
                 .collect();
             write(&record, &serde_json::to_vec(&rest)?)?;
             Self::finish(root, &journal, FinishMode::Publish)?;
+            // A retained publication stops short of retiring its journal
+            // until it is verified. The other writer has already taken the
+            // new generation as its own, so there is nothing left to verify
+            // it against: its earlier versions are kept with the rest and the
+            // journal retired, or the device could never be written again.
+            if journal.try_exists()? {
+                move_into(&journal.join(".previous"), &keep.join("previous"))?;
+                check_rollback_journal_guards(root, &rollback_journals)?;
+                Self::retire(root, &journal)?;
+            }
         } else {
             for (entry, theirs) in entries.iter().zip(&theirs).rev() {
                 if *theirs {
@@ -1543,6 +1556,26 @@ impl Publication {
         let _ = remove_tree(discarded.path());
         Ok(())
     }
+}
+
+/// Moves every file under `from` to the same place under `to`, merging into
+/// folders that already exist there. Both are on one file system.
+fn move_into(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.try_exists()? {
+        return Ok(());
+    }
+    if from.is_dir() {
+        create_dir_all(to).map_err(at("create the folder", to))?;
+        for entry in std::fs::read_dir(from).map_err(at("read the folder", from))? {
+            let entry = entry?;
+            move_into(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        create_dir_all(parent)?;
+    }
+    rename(from, to).map_err(at("keep", from))
 }
 
 impl Drop for Publication {
@@ -2619,6 +2652,71 @@ mod tests {
         Publication::recover(root.path(), ".journal").unwrap();
         assert!(Publication::set_aside(root.path(), ".journal", &keep).unwrap().is_none());
         assert!(std::fs::read_dir(root.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(RETIRED_PREFIX)));
+    }
+
+    #[test]
+    fn a_journal_awaiting_verification_that_another_writer_changed_is_settled() {
+        // Forward: the writer rewrote a database already published.
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join(".journal");
+        let db = "PIONEER/rekordbox/exportLibrary.db";
+        write_file(&root.path().join(db), b"rewritten new database");
+        write_file(&journal.join(".previous").join(db), b"the device's database");
+        write_file(&root.path().join("PIONEER/first.pdb"), b"new first");
+        write_file(&journal.join(".previous/PIONEER/first.pdb"), b"the device's own");
+        write_file(&root.path().join("PIONEER/sync"), b"earlier sync record");
+        write_file(&journal.join("PIONEER/sync"), b"new sync record");
+        write_file(&journal.join(".verification-required"), b"1");
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[
+                PublicationEntry { path: "PIONEER/first.pdb".into(), present: true, had_target: Some(true), exact: true },
+                PublicationEntry { path: db.into(), present: true, had_target: Some(true), exact: true },
+                PublicationEntry { path: "PIONEER/sync".into(), present: true, had_target: Some(true), exact: true },
+            ])
+            .unwrap(),
+        );
+        mark_newer(&root.path().join(db));
+        assert!(is_device_changed(&Publication::recover(root.path(), ".journal").unwrap_err()));
+
+        let keep = root.path().join("kept");
+        let theirs = Publication::set_aside(root.path(), ".journal", &keep).unwrap().unwrap();
+        assert_eq!(theirs, [PathBuf::from(db)]);
+        assert!(!journal.exists(), "the journal is retired");
+        assert!(!Publication::validation_pending(root.path(), ".journal"));
+        let read = |p: &str| std::fs::read(root.path().join(p)).unwrap();
+        assert_eq!(read(db), b"rewritten new database");
+        assert_eq!(read("PIONEER/first.pdb"), b"new first");
+        assert_eq!(read("PIONEER/sync"), b"new sync record");
+        let kept = |p: &str| std::fs::read(keep.join("previous").join(p)).unwrap();
+        assert_eq!(kept(db), b"the device's database");
+        assert_eq!(kept("PIONEER/first.pdb"), b"the device's own");
+        assert_eq!(kept("PIONEER/sync"), b"earlier sync record");
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert!(std::fs::read_dir(root.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(RETIRED_PREFIX)));
+
+        // Backward: the writer changed a file the publication had not reached.
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join(".journal");
+        write_file(&root.path().join(db), b"rekordbox rewrote it");
+        write_file(&journal.join(db), b"staged db");
+        write_file(&root.path().join("PIONEER/first.pdb"), b"new first");
+        write_file(&journal.join(".previous/PIONEER/first.pdb"), b"the device's own");
+        write_file(&journal.join(".verification-required"), b"1");
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[
+                PublicationEntry { path: "PIONEER/first.pdb".into(), present: true, had_target: Some(true), exact: true },
+                PublicationEntry { path: db.into(), present: true, had_target: Some(true), exact: true },
+            ])
+            .unwrap(),
+        );
+        mark_newer(&root.path().join(db));
+        let keep = root.path().join("kept");
+        Publication::set_aside(root.path(), ".journal", &keep).unwrap().unwrap();
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(root.path().join(db)).unwrap(), b"rekordbox rewrote it");
+        assert_eq!(std::fs::read(root.path().join("PIONEER/first.pdb")).unwrap(), b"the device's own");
     }
 
     #[test]
