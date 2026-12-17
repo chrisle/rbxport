@@ -611,10 +611,11 @@ async function realBackend(): Promise<Backend> {
     linkStatus: () => invoke<LinkStatus>("link_status"),
     linkPeers: () => invoke<LinkPeerSeen[]>("link_peers"),
     onLinkPeers: (listener) => subscribe<LinkPeerSeen[]>("link:peers", listener),
-    startLinkExport: (iface, settings, keySort) => invoke<LinkStatus>("start_link_export", {
+    startLinkExport: (iface, settings, keySort, exportName) => invoke<LinkStatus>("start_link_export", {
       interface: iface ?? null,
       deviceSettings: settings ?? null,
       alphabeticalKeys: keySort === "alphabetical",
+      exportName: exportName ?? null,
     }),
     stopLinkExport: () => invoke<LinkStatus>("stop_link_export"),
     loadTrackOnLink: (playerNumber, trackId) => invoke<void>("link_load_track", { playerNumber, trackId }),

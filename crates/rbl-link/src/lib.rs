@@ -214,7 +214,7 @@ impl LinkExport {
         interface: Interface,
         ports: Ports,
     ) -> Result<Self, LinkError> {
-        Self::start_with_unsupported_command_reporter(source, interface, ports, None, Played::default())
+        Self::start_with_unsupported_command_reporter(source, interface, ports, None, Played::default(), None)
     }
 
     /// Starts Link Export and optionally observes generic unsupported database
@@ -228,9 +228,34 @@ impl LinkExport {
         ports: Ports,
         unsupported_command_reporter: Option<UnsupportedCommandReporter>,
         colour: Played,
+        export_name: Option<&str>,
+    ) -> Result<Self, LinkError> {
+        Self::start_with_peer_ports(
+            source,
+            interface,
+            ports,
+            unsupported_command_reporter,
+            colour,
+            export_name,
+            (rbl_prolink::PORT_STATUS, rbl_prolink::PORT_BEAT),
+        )
+    }
+
+    fn start_with_peer_ports(
+        source: Arc<dyn Source>,
+        interface: Interface,
+        ports: Ports,
+        unsupported_command_reporter: Option<UnsupportedCommandReporter>,
+        colour: Played,
+        export_name: Option<&str>,
+        (player_port, beat_port): (u16, u16),
     ) -> Result<Self, LinkError> {
         let library = source.library().ok_or(LinkError::NoLibrary)?;
         let catalog = Arc::new(IndexCatalog::new(Arc::clone(&source), Played::default()).with_colour(colour));
+        let export_name = export_name
+            .and_then(|name| name.split('\0').next())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
 
         // Bound first, as rekordbox binds its link stack at launch; but the
         // beacon's join decides when they serve. Its device number, `0`
@@ -247,9 +272,10 @@ impl LinkExport {
                 mode: interface_mode::selected(interface.mac),
                 announce_port: ports.announce,
                 status_port: ports.status,
-                player_port: rbl_prolink::PORT_STATUS,
-                beat_port: rbl_prolink::PORT_BEAT,
-                computer_name: computer_name(),
+                player_port,
+                beat_port,
+                computer_name: export_name.map_or_else(computer_name, str::to_owned),
+                export_name: export_name.map(str::to_owned),
             },
             Arc::new(Facts { source }),
         )
@@ -568,6 +594,91 @@ mod tests {
                 beacon::LibraryFacts::device_settings(&facts).key_display,
                 display
             );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn new_link_sessions_report_the_configured_name_and_automatic_name_after_reset() {
+        use std::net::UdpSocket;
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(fixture.path(), rbl_db::fixture::Shape {
+            tracks: 0, playlists: 0, tracks_per_playlist: 0, history_sessions: 0, start_usn: 1000,
+        }).unwrap();
+        let share_root = location.share_root.clone();
+        let db = rbl_db::Library::open(location, rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let source: Arc<dyn Source> = Arc::new(StaticSource { library: Arc::new(library), share_root });
+        let keep_alive = "5173707431576d4a4f4c060043444a2d333030300000000000000000000000000103003601012497ed0b4043c0a80198030000000164";
+        let keep_alive: Vec<_> = keep_alive.as_bytes().chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let mut identity_query = [0; 36];
+        identity_query[..10].copy_from_slice(&rbl_prolink::MAGIC);
+        identity_query[10] = rbl_prolink::DEVICE_IDENTITY_QUERY_KIND;
+        identity_query[11..19].copy_from_slice(b"CDJ-3000");
+
+        for (setting, expected) in [(Some("  Test session 🎧  "), "Test session 🎧".to_owned()), (None, computer_name())] {
+            let player = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let peer_port = player.local_addr().unwrap().port();
+            player.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let link = LinkExport::start_with_peer_ports(
+                Arc::clone(&source), Interface::loopback(), Ports::EPHEMERAL, None, Played::default(),
+                setting, (peer_port, peer_port),
+            ).unwrap();
+            let (announce, status) = link.beacon_ports();
+            player.send_to(&keep_alive, (Ipv4Addr::LOCALHOST, announce)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !matches!(link.link_state(), LinkState::Up { .. }) {
+                assert!(Instant::now() < deadline, "LINK did not join: {:?}", link.link_state());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            player.send_to(&identity_query, (Ipv4Addr::LOCALHOST, status)).unwrap();
+            let mut packet = [0; 512];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let identity = loop {
+                let (length, from) = player.recv_from(&mut packet).unwrap();
+                if from.port() == status && rbl_prolink::packet_kind(&packet[..length]) == Ok(0x11) {
+                    break &packet[..length];
+                }
+                assert!(Instant::now() < deadline, "LINK did not answer the identity request");
+            };
+            assert_eq!(identity.len(), rbl_prolink::CONNECT_IDENTITY_LEN);
+            let units: Vec<_> = identity[40..].chunks_exact(2)
+                .map(|unit| u16::from_be_bytes([unit[0], unit[1]]))
+                .take_while(|unit| *unit != 0)
+                .collect();
+            let expected = expected.chars().scan(rbl_prolink::CONNECT_IDENTITY_NAME_UNITS, |left, ch| {
+                *left = left.checked_sub(ch.len_utf16())?;
+                Some(ch)
+            }).collect::<String>();
+            assert_eq!(String::from_utf16(&units).unwrap(), expected);
+
+            let mut media_query = [0; rbl_prolink::MEDIA_QUERY_LEN];
+            media_query[..10].copy_from_slice(&rbl_prolink::MAGIC);
+            media_query[10] = 0x05;
+            media_query[11..19].copy_from_slice(b"CDJ-3000");
+            media_query[0x24..0x28].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+            media_query[0x2b] = link.beacon.number().unwrap();
+            media_query[0x2f] = rbl_prolink::SLOT_REKORDBOX_LEGACY;
+            player.send_to(&media_query, (Ipv4Addr::LOCALHOST, status)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let media = loop {
+                let (length, from) = player.recv_from(&mut packet).unwrap();
+                if from.port() == status && rbl_prolink::packet_kind(&packet[..length]) == Ok(0x06) {
+                    break &packet[..length];
+                }
+                assert!(Instant::now() < deadline, "LINK did not answer the media query");
+            };
+            let label: Vec<_> = media[0x2c..0x6c].chunks_exact(2)
+                .map(|unit| u16::from_be_bytes([unit[0], unit[1]]))
+                .take_while(|unit| *unit != 0)
+                .collect();
+            let expected_label = setting.map_or(rbl_prolink::REKORDBOX_NAME, str::trim);
+            assert_eq!(String::from_utf16(&label).unwrap(), expected_label);
+            link.stop();
         }
     }
 

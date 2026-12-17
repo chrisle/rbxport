@@ -69,6 +69,10 @@ export interface Playback {
   idle: boolean;
   error: string | null;
   toggle: () => void;
+  /** Starts temporary playback owned by the current load, or retargets its held cue. */
+  startGatePreview: (prepare: () => void) => number | null;
+  /** Pauses the matching preview without affecting a replacement load. */
+  endGatePreview: (loadId: number) => boolean;
   /**
    * Starts a stopped deck after `delayMs` of silence: quantized play on a
    * synced deck, held for the master's next beat. The engine counts the wait
@@ -274,6 +278,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
   /** Transport/settings intent survives a load and an audio-engine rebuild. */
   const desiredPlaying = useRef(false);
   const desiredDelay = useRef<number | null>(null);
+  const gatePreviewLoad = useRef<number | null>(null);
   /** A queued start must wait for frames from the deck, not the load event. */
   const awaitingLoadedStart = useRef<number | null>(null);
   /** The fresh load and first authoritative generation of an ordinary ready start. */
@@ -386,6 +391,11 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     const request = { trackId: nextTrack, loadId: allocateLoadId(), intent: selected.intent };
     publishOwner(null);
     confirmEnginePlaying(null);
+    if (gatePreviewLoad.current !== null) {
+      gatePreviewLoad.current = null;
+      desiredPlaying.current = false;
+      desiredDelay.current = null;
+    }
     targetLoad.current = request;
     held.set(DECK, request);
     readyLoad.current = 0;
@@ -655,6 +665,7 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     loadPending.current = false;
     applyingLoad.current = 0;
     desiredPlaying.current = false;
+    gatePreviewLoad.current = null;
     awaitingLoadedStart.current = null;
     readyStart.current = null;
     desiredDelay.current = null;
@@ -706,11 +717,8 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
     return isLoaded() && applyingLoad.current === 0;
   }, [isLoaded]);
 
-  const toggle = useCallback(() => {
+  const requestTransport = useCallback((wanted: boolean) => {
     if (idle) return;
-    // While a load is pending the visible transport is stopped, but a play
-    // may already be queued. A second press cancels that intent.
-    const wanted = isReady() ? !playing : !desiredPlaying.current;
     desiredPlaying.current = wanted;
     if (!wanted) {
       awaitingLoadedStart.current = null;
@@ -751,7 +759,29 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
         setError(reasonFrom(failure));
       }
     })();
-  }, [idle, isReady, playing, DECK]);
+  }, [idle, isReady, DECK]);
+
+  const toggle = useCallback(() => {
+    // While a load is pending a second press cancels any queued play.
+    requestTransport(isReady() ? !playing : !desiredPlaying.current);
+  }, [requestTransport, isReady, playing]);
+
+  const startGatePreview = useCallback((prepare: () => void) => {
+    const load = currentLoadId();
+    if (idle || load === null || (desiredPlaying.current && gatePreviewLoad.current !== load)) return null;
+    gatePreviewLoad.current = load;
+    prepare();
+    if (!desiredPlaying.current) requestTransport(true);
+    return load;
+  }, [currentLoadId, idle, requestTransport]);
+
+  const endGatePreview = useCallback((load: number) => {
+    if (load !== gatePreviewLoad.current) return false;
+    gatePreviewLoad.current = null;
+    if (currentLoadId() !== load) return false;
+    requestTransport(false);
+    return true;
+  }, [currentLoadId, requestTransport]);
 
   const playAfter = useCallback(
     (delayMs: number) => {
@@ -1138,10 +1168,10 @@ export function usePlayback(trackId: string | null, DECK: DeckId = DEFAULT_DECK,
 
   return useMemo(() => ({
     playing, confirmedPlayOrder, currentLoadId, promoteCuePlayback, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
-    scrubBegin, scrubTo, scrubEnd, isScrubbing, positionRef, positionNow, subscribe,
+    startGatePreview, endGatePreview, scrubBegin, scrubTo, scrubEnd, isScrubbing, positionRef, positionNow, subscribe,
     tempo, masterTempo, keyShift, shiftsKey, setKeyShift, setTempo, nudgeTempo, setMasterTempo,
     loop, currentLoop, setLoop, moveLoop, setLoopActive, clearLoop,
   }), [playing, confirmedPlayOrder, currentLoadId, promoteCuePlayback, loadedTrack, wantsPlaying, position, duration, idle, error, toggle, playAfter, seek, moveBy, moveByGridBeats, seekFraction,
-    scrubBegin, scrubTo, scrubEnd, isScrubbing, positionNow, subscribe, tempo, masterTempo, keyShift, shiftsKey,
+    startGatePreview, endGatePreview, scrubBegin, scrubTo, scrubEnd, isScrubbing, positionNow, subscribe, tempo, masterTempo, keyShift, shiftsKey,
     setKeyShift, setTempo, nudgeTempo, setMasterTempo, loop, currentLoop, setLoop, moveLoop, setLoopActive, clearLoop]);
 }

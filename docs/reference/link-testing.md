@@ -164,8 +164,10 @@ HW-BRW-03 (HISTORY), HW-BRW-06 (KEY category navigation), and exact cue/artwork 
 
 The XDJ-AZ firmware suite exports a generated tone to a disposable FAT32
 image, browses its playlist, loads deck 1, and checks playback and cue audio.
-This establishes emulator/deck-1 coverage; it does not establish physical
-XDJ-AZ or multideck behavior.
+Set `no_host_audio: true` in the XDJ-AZ booth entry so the capture test has
+exclusive use of the audio bridge. A second client can close the capture early
+while the deck continues playing.
+The suite covers deck 1 of the emulated XDJ-AZ.
 
 ## Manual hardware run
 

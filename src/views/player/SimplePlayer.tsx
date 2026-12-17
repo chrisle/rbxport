@@ -57,6 +57,7 @@ export interface SimplePlayerProps {
   grid: BeatGrid;
   /** Where CUE returns to, in seconds: the amber triangle under the overview. */
   cuePoint: number;
+  cueColour?: string | undefined;
   /** The overview's element and its measured size, for the canvas. */
   overviewRef: React.Ref<HTMLDivElement>;
   overview: { width: number; height: number };
@@ -72,7 +73,7 @@ export interface SimplePlayerProps {
 
 export const SimplePlayer = memo(function SimplePlayer({
   track, loadIntent, deck, shell, armed, droppable, onDragOver, onDrop,
-  playing, idle, onToggle, positionSource, total, bpmX100, baseBpmX100, onBpmChange, cues, grid, cuePoint,
+  playing, idle, onToggle, positionSource, total, bpmX100, baseBpmX100, onBpmChange, cues, grid, cuePoint, cueColour,
   overviewRef, overview, overviewHead, scrubFill, scrubPress,
   onEject, onLoadSelected, drawn,
 }: SimplePlayerProps) {
@@ -181,14 +182,12 @@ export const SimplePlayer = memo(function SimplePlayer({
           <div className={styles.scrub} aria-hidden>
             <div ref={scrubFill} className={styles.scrubFill} />
           </div>
-          {/* The cue point, an amber triangle with its apex on the overview's
-              baseline. The full deck keeps the point and does not draw it;
-              this capture does. */}
+          {/* The cue point is a triangle with its apex on the overview's baseline. */}
           {track && total > 0 ? (
             <i
               className={styles.cuePoint}
               data-testid="simple-player-cue-point"
-              style={{ left: `${Math.min(cuePoint / total, 1) * 100}%` }}
+              style={{ left: `${Math.min(cuePoint / total, 1) * 100}%`, backgroundColor: cueColour }}
               aria-hidden
             />
           ) : null}

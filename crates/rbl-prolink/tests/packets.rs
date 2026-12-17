@@ -114,6 +114,42 @@ fn the_identity_reply_matches_the_capture() {
 }
 
 #[test]
+fn link_identity_keeps_the_name_terminated_without_splitting_unicode() {
+    use rbl_prolink::{connect_identity, CONNECT_IDENTITY_LEN, CONNECT_IDENTITY_NAME_UNITS};
+
+    let prefix = "A".repeat(CONNECT_IDENTITY_NAME_UNITS - 2);
+    let exact = connect_identity(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, &format!("{prefix}🎧more"));
+    let name: Vec<_> = exact[40..].chunks_exact(2)
+        .map(|unit| u16::from_be_bytes([unit[0], unit[1]])).collect();
+    assert_eq!(exact.len(), CONNECT_IDENTITY_LEN);
+    assert_eq!(name.last(), Some(&0));
+    assert_eq!(String::from_utf16(&name[..name.len() - 1]).unwrap(), format!("{prefix}🎧"));
+
+    let prefix = "A".repeat(CONNECT_IDENTITY_NAME_UNITS - 1);
+    let split = connect_identity(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, &format!("{prefix}🎧"));
+    assert_eq!(split[CONNECT_IDENTITY_LEN - 4..], [0; 4]);
+}
+
+#[test]
+fn link_media_label_keeps_the_header_name_and_terminates_unicode() {
+    let reply = rbl_prolink::MediaResponse {
+        name: REKORDBOX_NAME.to_owned(), device_number: REKORDBOX_DEVICE_NUMBER,
+        slot: rbl_prolink::SLOT_REKORDBOX, tracks: 2, playlists: 1,
+    };
+    let prefix = "A".repeat(29);
+    let encoded = reply.encode_with_label(&format!("{prefix}🎧more"));
+    let label: Vec<_> = encoded[0x2c..0x6c].chunks_exact(2)
+        .map(|unit| u16::from_be_bytes([unit[0], unit[1]])).collect();
+    assert_eq!(rbl_prolink::status_device_name(&encoded).unwrap(), REKORDBOX_NAME);
+    assert_eq!(label.last(), Some(&0));
+    assert_eq!(String::from_utf16(&label[..31]).unwrap(), format!("{prefix}🎧"));
+
+    let prefix = "A".repeat(30);
+    let encoded = reply.encode_with_label(&format!("{prefix}🎧"));
+    assert_eq!(&encoded[0x68..0x6c], &[0; 4]);
+}
+
+#[test]
 fn the_rx3_device_property_exchange_matches_the_capture() {
     let query =
         rbl_prolink::DevicePropertyQuery::decode(&hex(CAPTURED_DEVICE_PROPERTY_QUERY)).unwrap();

@@ -113,7 +113,8 @@ fn start_on(interface: Option<String>) -> (Beacon, UdpSocket, Arc<Facts>) {
             status_port: 0,
             player_port: player.local_addr().unwrap().port(),
             beat_port: player.local_addr().unwrap().port(),
-            computer_name: "test-mac".to_owned(),
+            computer_name: "Test export 🎧".to_owned(),
+            export_name: Some("Test export 🎧".to_owned()),
         },
         facts.clone(),
     )
@@ -166,6 +167,19 @@ fn a_player_is_listed_from_its_keep_alive_and_answered_on_its_status_port() {
     assert_eq!(greeting.len(), 0x30);
     assert_eq!(&greeting[0x0b..0x14], b"rekordbox");
 
+    let mut identity_query = [0; 36];
+    identity_query[..10].copy_from_slice(&rbl_prolink::MAGIC);
+    identity_query[10] = rbl_prolink::DEVICE_IDENTITY_QUERY_KIND;
+    identity_query[11..19].copy_from_slice(b"CDJ-3000");
+    player.send_to(&identity_query, status).unwrap();
+    let identity = receive(&player, 0x11);
+    assert_eq!(identity.len(), rbl_prolink::CONNECT_IDENTITY_LEN);
+    let units: Vec<_> = identity[40..].chunks_exact(2)
+        .map(|unit| u16::from_be_bytes([unit[0], unit[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    assert_eq!(String::from_utf16(&units).unwrap(), "Test export 🎧");
+
     // The media query is answered with the library's counts, naming back
     // the slot the player asked about: the emulator's `03` and a current
     // CDJ-3000's `04` alike. The captured query names 192.168.1.152 as the
@@ -181,6 +195,12 @@ fn a_player_is_listed_from_its_keep_alive_and_answered_on_its_status_port() {
         player.send_to(&query, status).unwrap();
         let response = receive(&player, 0x06);
         assert_eq!(response.len(), 0xc0);
+        assert_eq!(rbl_prolink::status_device_name(&response).unwrap(), "rekordbox");
+        let label: Vec<_> = response[0x2c..0x6c].chunks_exact(2)
+            .map(|unit| u16::from_be_bytes([unit[0], unit[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        assert_eq!(String::from_utf16(&label).unwrap(), "Test export 🎧");
         assert_eq!(response[0x2b], slot, "the slot named back");
         assert_eq!(u32::from_be_bytes(response[0xa4..0xa8].try_into().unwrap()), 38_681);
         assert_eq!(u32::from_be_bytes(response[0xac..0xb0].try_into().unwrap()), 627);
@@ -476,6 +496,7 @@ fn start_master() -> (Beacon, UdpSocket, UdpSocket) {
             player_port: player.local_addr().unwrap().port(),
             beat_port: beats.local_addr().unwrap().port(),
             computer_name: "test-mac".to_owned(),
+            export_name: None,
         },
         Arc::new(Facts::default()),
     )

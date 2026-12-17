@@ -10,7 +10,7 @@ const held = vi.hoisted(() => ({
   backend: { linkStatus: vi.fn(), onLinkStatus: vi.fn(), startLinkExport: vi.fn(), stopLinkExport: vi.fn() },
 }));
 vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve(held.backend) }));
-vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false } }, update: held.update }) }));
+vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, exportName: "Library 🎧", waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false } }, update: held.update }) }));
 const off: LinkStatus = { on: false, problem: null, interface: null, interfaces: [], players: [], master: false, masterBpm: 120, state: "off", number: null };
 const blocked = { ...off, problem: "rekordbox is running and holds the link ports. Quit it to turn LINK on." };
 let host: HTMLDivElement;
@@ -84,7 +84,16 @@ it("starts LINK with device settings and independent key order", async () => {
     waveformPosition: "left",
     overviewWaveform: "full",
     keyDisplay: "alphanumeric",
-  }, "musical");
+  }, "musical", "Library 🎧");
+  expect(host.querySelector<HTMLInputElement>('input[aria-label="Export Name"]')?.matches(":disabled")).toBe(true);
+});
+
+it("restores automatic Export Name when reset", async () => {
+  held.backend.linkStatus.mockResolvedValue(off);
+  await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
+  const reset = [...host.querySelectorAll("button")].find(button => button.textContent === "Reset");
+  act(() => reset?.click());
+  expect(held.update).toHaveBeenCalledWith("djSystem", { exportName: null });
 });
 
 it("offers automatic LINK joining and saves it as an opt-in", async () => {

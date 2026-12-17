@@ -281,6 +281,8 @@ export interface DjSystemPreferences {
    * `Ethernet 2`), or null to take the one the players are reached through.
    */
   linkInterface: string | null;
+  /** Optional computer label advertised when starting LINK. */
+  exportName: string | null;
   /** Start PRO DJ LINK when a player or mixer first appears on the network. */
   autoJoinLink: boolean;
   linkKeySort: "alphabetical" | "musical";
@@ -354,6 +356,9 @@ export interface AdvancedPreferences {
   syncType: SyncType;
   /** Allow BEAT/BPM SYNC with double/half BPM. */
   syncDoubleHalf: boolean;
+  /** Calling a saved Hot Cue also changes the deck's temporary CUE point. */
+  smartCue: boolean;
+  gateCue: boolean;
   quantizeBeat: QuantizeBeat;
   /** Ask the download server for a newer version when the app starts. */
   checkUpdates: boolean;
@@ -468,6 +473,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     subColumn: null,
     createDatabaseFolders: true,
     linkInterface: null,
+    exportName: null,
     autoJoinLink: false,
     linkKeySort: "musical",
   },
@@ -487,6 +493,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
     folderDropClash: "copy",
     syncType: "beat",
     syncDoubleHalf: true,
+    smartCue: false,
+    gateCue: false,
     quantizeBeat: "1/1",
     checkUpdates: true,
     updateFrequency: "start",
@@ -498,6 +506,19 @@ export const DEFAULT_PREFERENCES: Preferences = {
     overrides: {},
   },
 };
+
+/** UTF-16 units in the LINK identity reply, excluding its NUL terminator. */
+export const LINK_EXPORT_NAME_LIMIT = 127;
+
+function storedExportName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let name = "";
+  for (const character of value.split("\0", 1)[0] ?? "") {
+    if (name.length + character.length > LINK_EXPORT_NAME_LIMIT) break;
+    name += character;
+  }
+  return name.trim() ? name : null;
+}
 
 /** Show either notation regardless of how the library stored the key. */
 export function formatKey(key: string, display: KeyDisplay): string {
@@ -660,6 +681,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       autoJoinLink: bool(dj.autoJoinLink, d.djSystem.autoJoinLink),
       linkKeySort: oneOf(dj.linkKeySort, ["alphabetical", "musical"] as const, d.djSystem.linkKeySort),
       linkInterface: typeof dj.linkInterface === "string" && dj.linkInterface !== "" ? dj.linkInterface : null,
+      exportName: storedExportName(dj.exportName),
     },
     advanced: {
       relocateFolders: [...new Set(strings(advanced.relocateFolders))],
@@ -689,6 +711,8 @@ export function sanitisePreferences(value: unknown): Preferences {
       folderDropClash: oneOf(advanced.folderDropClash, FOLDER_DROP_CLASH, d.advanced.folderDropClash),
       syncType: oneOf(advanced.syncType, SYNC_TYPES, d.advanced.syncType),
       syncDoubleHalf: bool(advanced.syncDoubleHalf, d.advanced.syncDoubleHalf),
+      smartCue: bool(advanced.smartCue, d.advanced.smartCue),
+      gateCue: bool(advanced.gateCue, d.advanced.gateCue),
       quantizeBeat: oneOf(advanced.quantizeBeat, QUANTIZE_BEATS, d.advanced.quantizeBeat),
       checkUpdates: bool(advanced.checkUpdates, d.advanced.checkUpdates),
       updateFrequency: oneOf(advanced.updateFrequency, UPDATE_FREQUENCIES, d.advanced.updateFrequency),

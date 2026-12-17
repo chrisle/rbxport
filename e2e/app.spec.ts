@@ -1738,6 +1738,30 @@ test("settings has the LINK switch, and says why a browser cannot turn it on", a
   await expect(section.getByRole("button", { name: "Connect to PRO DJ LINK" })).toHaveCount(0);
 });
 
+test("LINK Export Name survives reload and Reset restores automatic naming", async ({ page }) => {
+  const openLinkPreferences = async () => {
+    await page.getByRole("banner").getByRole("button", { name: "Settings" }).click();
+    const dialog = page.getByRole("dialog", { name: "Preferences" });
+    await dialog.getByRole("tab", { name: "PRO DJ LINK" }).click();
+    return dialog.getByRole("group", { name: "Export Name" });
+  };
+
+  await page.goto("/");
+  let settings = await openLinkPreferences();
+  await settings.getByRole("textbox", { name: "Export Name" }).fill("RBX Café 🎧");
+  await expect(settings.getByRole("button", { name: "Reset" })).toBeEnabled();
+
+  await page.reload();
+  settings = await openLinkPreferences();
+  await expect(settings.getByRole("textbox", { name: "Export Name" })).toHaveValue("RBX Café 🎧");
+  await settings.getByRole("button", { name: "Reset" }).click();
+  await expect(settings.getByRole("button", { name: "Reset" })).toBeDisabled();
+
+  await page.reload();
+  settings = await openLinkPreferences();
+  await expect(settings.getByPlaceholder("Automatic")).toHaveValue("");
+});
+
 test("the automatic LINK switch sits at the right edge with left-aligned help", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("banner").getByRole("button", { name: "Settings" }).click();

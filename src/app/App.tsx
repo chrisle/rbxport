@@ -998,13 +998,14 @@ function AppBody() {
           keyDisplay: stickDefaults.keyDisplay,
         },
         stickDefaults.linkKeySort,
+        stickDefaults.exportName ?? undefined,
       ) : await backend.stopLinkExport();
       setLink(status);
       return status;
     } finally {
       setLinkBusy(false);
     }
-  }, [linkInterface, stickDefaults.keyDisplay, stickDefaults.linkKeySort,
+  }, [linkInterface, stickDefaults.exportName, stickDefaults.keyDisplay, stickDefaults.linkKeySort,
     stickDefaults.overviewWaveform, stickDefaults.waveformColor, stickDefaults.waveformPosition]);
   const toggleLink = useCallback(() => {
     void setLinkOn(!link?.on);

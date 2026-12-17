@@ -1207,6 +1207,7 @@ pub async fn start_link_export<R: tauri::Runtime>(
     interface: Option<String>,
     device_settings: Option<rbl_prolink::DeviceSettings>,
     alphabetical_keys: Option<bool>,
+    export_name: Option<String>,
 ) -> AppResult<LinkStatusDto> {
     if let Some(status) = state.link_status() {
         tracing::debug!("LINK asked to start while running; the running session stands");
@@ -1232,6 +1233,7 @@ pub async fn start_link_export<R: tauri::Runtime>(
             interface.as_deref(),
             device_settings,
             key_order,
+            export_name.as_deref(),
             move |status| {
                 let _ = tauri::Emitter::emit(&emitter, "link:status", status);
             },

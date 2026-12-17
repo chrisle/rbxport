@@ -45,7 +45,7 @@ export interface PressProps {
 }
 
 type Held =
-  | { kind: "pointer"; id: number; target: HTMLElement }
+  | { kind: "pointer"; id: number; target: HTMLElement; stop: () => void }
   | { kind: "mouse"; target: HTMLElement; stop: () => void };
 
 /**
@@ -62,7 +62,7 @@ export function usePress(handlers: PressHandlers, { capture = true } = {}): Pres
   const pointerPressed = useRef(false);
 
   useEffect(() => () => {
-    if (held.current?.kind === "mouse") held.current.stop();
+    held.current?.stop();
     held.current = null;
   }, []);
 
@@ -77,9 +77,18 @@ export function usePress(handlers: PressHandlers, { capture = true } = {}): Pres
     pointerPressed.current = true;
     if (held.current) return;
     const target = event.currentTarget;
-    if (down(press(event, target)) === false) return;
+    const started = press(event, target);
+    if (down(started) === false) return;
     if (capture) target.setPointerCapture(event.pointerId);
-    held.current = { kind: "pointer", id: event.pointerId, target };
+    const lost = () => {
+      stop();
+      pointerPressed.current = false;
+      held.current = null;
+      up(started, true);
+    };
+    const stop = () => window.removeEventListener("blur", lost);
+    if (!capture) window.addEventListener("blur", lost);
+    held.current = { kind: "pointer", id: event.pointerId, target, stop };
   });
 
   const onPointerMove = useEventCallback((event: React.PointerEvent<HTMLElement>) => {
@@ -94,6 +103,7 @@ export function usePress(handlers: PressHandlers, { capture = true } = {}): Pres
     if (event.type === "pointercancel") pointerPressed.current = false;
     const now = held.current;
     if (now?.kind !== "pointer" || now.id !== event.pointerId) return;
+    now.stop();
     held.current = null;
     if (now.target.hasPointerCapture(event.pointerId)) {
       now.target.releasePointerCapture(event.pointerId);

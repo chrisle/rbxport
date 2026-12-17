@@ -79,6 +79,8 @@ pub struct BeaconConfig {
     pub beat_port: u16,
     /// This computer's name, as rekordbox puts it in the identity reply.
     pub computer_name: String,
+    /// An explicit label for this session's media on the player's Source screen.
+    pub export_name: Option<String>,
 }
 
 /// The tempo-master state the app drives and the beat clock reads.
@@ -1378,7 +1380,7 @@ fn answer_media_query(
         tracks,
         playlists,
     }
-    .encode();
+    .encode_with_label(config.export_name.as_deref().unwrap_or(REKORDBOX_NAME));
     send(
         socket,
         &response,
@@ -1539,6 +1541,7 @@ mod all_in_one_tests {
             player_port: 50002,
             beat_port: 50001,
             computer_name: "fixture".into(),
+            export_name: None,
         }
     }
 

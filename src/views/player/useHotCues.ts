@@ -11,8 +11,8 @@
  * mode "Calling and playing saved hot cue points" (p.102): "Select a hot cue
  * point. Playback starts from the selected hot cue point." The only
  * exception it names is the Gate Cue preference ("Gate playback during Pause
- * (Gate Cue)", p.248), which rbx does not offer, so a call from pause plays
- * and keeps playing [OBS manual].
+ * (Gate Cue)", p.248). Player handles the held preview before dispatching an
+ * ordinary call here [OBS manual].
  *
  * With Q on, a call on a playing deck waits for the beat. rekordbox 7.2.19
  * in EXPORT mode plays on to the next quantize step (at the cue's own place
@@ -81,7 +81,10 @@ export interface HotCueDeck {
    */
   jumpAt?: ((
     atSeconds: number, toSeconds: number, fromSeconds: number, wrapSeconds: number, loop?: DeckLoopRange | null,
+    onLaunch?: () => void,
   ) => void) | undefined;
+  /** Invoked when a saved Hot Cue reaches its launch point. */
+  onLaunch?: ((cue: Cue) => void) | undefined;
   /**
    * Sets the deck's loop and starts it, for a hot cue saved as a loop. A head
    * outside the range goes to the in point; one inside it stays. Without it a
@@ -130,7 +133,7 @@ export interface HotCueActions {
 
 export function useHotCues(deck: HotCueDeck): HotCueActions {
   const {
-    trackId, cues, positionSeconds, seek, play, playing, jumpAt, setLoop, activeLoop, beatLoopBeats, exitLoop, quantiseTo, readOnly, onError,
+    trackId, cues, positionSeconds, seek, play, playing, jumpAt, onLaunch, setLoop, activeLoop, beatLoopBeats, exitLoop, quantiseTo, readOnly, onError,
   } = deck;
   const editReason = cueWriteReason(trackId, readOnly);
   const canEdit = editReason === undefined;
@@ -148,8 +151,7 @@ export function useHotCues(deck: HotCueDeck): HotCueActions {
           : null;
         // Calling a hot cue is a jump that plays: from pause rekordbox starts
         // playback at the cue (manual p.102), and a playing deck carries on
-        // from it. Unlike a memory cue it does not become the cue point, on a
-        // CDJ or in rekordbox [REF].
+        // from it. Smart Cue makes it the current CUE point when the jump runs.
         if (quantiseTo && jumpAt && playing?.()) {
           // In a playing loop the call leaves it now and fires no later than
           // its out point, where the head would have wrapped: see
@@ -161,7 +163,10 @@ export function useHotCues(deck: HotCueDeck): HotCueActions {
           );
           if (at !== null) {
             if (loop) exitLoop?.();
-            jumpAt(at / 1000, cue.positionMs / 1000, head, loop ? loop.outSeconds - loop.inSeconds : 0, hotLoop);
+            jumpAt(
+              at / 1000, cue.positionMs / 1000, head, loop ? loop.outSeconds - loop.inSeconds : 0, hotLoop,
+              onLaunch ? () => onLaunch(cue) : undefined,
+            );
             return;
           }
         }
@@ -169,6 +174,7 @@ export function useHotCues(deck: HotCueDeck): HotCueActions {
         // the engine in, the head ends at the in point inside the loop.
         if (hotLoop) setLoop?.(hotLoop.inSeconds, hotLoop.outSeconds);
         seek(cue.positionMs / 1000);
+        onLaunch?.(cue);
         play();
         return;
       }
@@ -194,7 +200,7 @@ export function useHotCues(deck: HotCueDeck): HotCueActions {
       const positionMs = Math.round(quantiseTo ? nearestBeatMs(quantiseTo, at) : at);
       write((edits) => edits.addCue(trackId, { hot: letter }, positionMs));
     },
-    [cues, seek, play, playing, jumpAt, setLoop, activeLoop, beatLoopBeats, exitLoop, canEdit, trackId, positionSeconds, quantiseTo, write],
+    [cues, seek, play, playing, jumpAt, onLaunch, setLoop, activeLoop, beatLoopBeats, exitLoop, canEdit, trackId, positionSeconds, quantiseTo, write],
   );
 
   const clear = useCallback(
