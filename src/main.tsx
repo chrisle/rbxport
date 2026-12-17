@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./styles/base.css";
 import { Localization } from "./i18n";
 import { syncRekordboxBrowseAtStartup } from "./lib/rekordboxBrowse";
+import { syncRekordboxColoursAtStartup } from "./lib/rekordboxColors";
 import { initializeSentry } from "./lib/sentry";
 import * as Sentry from "@sentry/react";
 
@@ -57,6 +58,8 @@ function secondaryWindow(): Promise<ReactNode> | null {
 // production bundle can share code back into this module, so a top-level await
 // on that dynamic import would leave both sides waiting and the window blank.
 const view = secondaryWindow();
-const browse = preferences || sync || log ? Promise.resolve() : syncRekordboxBrowseAtStartup().catch(() => {});
+const browse = preferences || sync || log
+  ? Promise.resolve()
+  : Promise.all([syncRekordboxBrowseAtStartup(), syncRekordboxColoursAtStartup()]).catch(() => {});
 const mainWindow = view ?? import("./app/App").then(({ App }) => <App />);
 void Promise.all([mainWindow, browse]).then(([element]) => mount(element));

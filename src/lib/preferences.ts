@@ -393,7 +393,11 @@ export interface KeyboardPreferences {
 }
 
 export interface Preferences {
-  rekordbox: { syncBrowseSettings: boolean };
+  rekordbox: {
+    syncBrowseSettings: boolean;
+    /** Follow rekordbox's View › Color: Waveform color and HOT CUE color. */
+    syncColorSettings: boolean;
+  };
   view: ViewPreferences;
   audio: AudioPreferences;
   analysis: AnalysisPreferences;
@@ -421,7 +425,7 @@ export type PreferencePane = keyof Preferences;
  * is the measured size, and a stick's rows default to the reference rows.
  */
 export const DEFAULT_PREFERENCES: Preferences = {
-  rekordbox: { syncBrowseSettings: true },
+  rekordbox: { syncBrowseSettings: true, syncColorSettings: true },
   view: {
     locale: "en",
     showBpmChanges: true,
@@ -629,7 +633,10 @@ export function sanitisePreferences(value: unknown): Preferences {
   const rekordbox = part<Preferences["rekordbox"]>(raw.rekordbox);
   const d = DEFAULT_PREFERENCES;
   return {
-    rekordbox: { syncBrowseSettings: bool(rekordbox.syncBrowseSettings, true) },
+    rekordbox: {
+      syncBrowseSettings: bool(rekordbox.syncBrowseSettings, true),
+      syncColorSettings: bool(rekordbox.syncColorSettings, true),
+    },
     usbExport: { xdjR1Support: bool(usb.xdjR1Support, false), deleteUnlistedMusic: bool(usb.deleteUnlistedMusic, false), maximumCompatibility: bool(usb.maximumCompatibility, false), conversionFormat: oneOf(usb.conversionFormat, ["wav", "aiff", "mp3"] as const, "wav"), verifyAllFiles: bool(usb.verifyAllFiles, false), importButtonCues: bool(usb.importButtonCues, true), importButtonHistory: bool(usb.importButtonHistory, true), importButtonSettings: bool(usb.importButtonSettings, false), importButtonRatings: bool(usb.importButtonRatings, true) },
     view: {
       locale: oneOf(view.locale, LOCALES, d.view.locale),
