@@ -1115,6 +1115,7 @@ stays as it was:
 | "A track being removed is still referenced by USB history" | `Snapshot::check_retained_history` |
 | "My Tag '…' changed on the USB" | `Snapshot::check_changes` |
 | "'…' has cue points added or changed on a player, and this sync would take it off the USB" | `Snapshot::check_removed_cues`, before the per-track loop and again in `check_changes`: a cue row added or changed on the stick since the last sync, on a track this sync takes off the stick. Rows on tracks the sync keeps are replaced by the library's (#522). Import does not clear it (no import rewrites `manifest.baseline`); keeping the track in the sync or deleting it from the USB does. |
+| "USB track '…' has damaged or incomplete analysis files", "N USB tracks have damaged or incomplete analysis files" | `unkeepable_analysis`, once the audio plan is made and before anything is staged, and again in the per-track loop: a carried track whose analysis has no readable DAT while its DAT, EXT or 2EX is still on the stick, so clearing its reference would delete them. Every such track is named in one refusal (the first five, then a count). Reanalysing in rekordbox does not clear it, since that changes only the library; including the tracks in the sync from the library, which rewrites them, or deleting them from the USB does. |
 | "The export did not verify, so the USB was left as it was" | `verify_staged_incremental` |
 | "Exported media changed during sync", "The device changed during sync. Close other writers and retry." | step 33 |
 

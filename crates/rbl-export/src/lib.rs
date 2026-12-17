@@ -1957,6 +1957,129 @@ fn export_cancellable_inner(
     let overlap_space = prepared_audio::overlap_space(destination, previous.as_ref(), &audio_plan, &trusted, allocation_unit)?;
     prepared_audio::preflight(&audio_plan, plan.peak_bytes, plan.overlap_bytes, overlap_space, plan.unknown_size, allocation_unit,
         || fs2::available_space(destination))?;
+    // Whether a carried track's analysis is reused, unread, by its receipts,
+    // with the recipe the manifest records for it.
+    let analysis_reuse = |track: &SourceTrack, key: &str, place: &Layout, carried: Option<&ManifestTrack>| -> Result<(String, bool)> {
+        let source = track.source_path.to_string_lossy().into_owned();
+        let recipe = incremental::analysis_recipe(track, &place.audio)?;
+        let comparison_recipe = if source_contents_unchanged.contains(key) {
+            previous.as_ref().and_then(|m| m.generation.as_ref()).and_then(|g| g.inputs.get(&source))
+                .map_or_else(|| Ok(recipe.clone()), |revision| incremental::analysis_recipe_with_revision(track, &place.audio, revision))?
+        } else { recipe.clone() };
+        let reused = carried.filter(|c| c.anlz_dir == place.anlz_dir)
+            .is_some_and(|c| previous.as_ref().and_then(|m| m.generation.as_ref())
+                .is_some_and(|g| g.transform_version == incremental::TRANSFORM_VERSION
+                    && !g.has_source_analysis_warning(track.id)
+                    && g.analysis_recipes.get(key) == Some(&comparison_recipe))
+                && c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))));
+        Ok((recipe, reused))
+    };
+    // The analysis a track exports when it is not reused by receipt: its
+    // source's files, or the stick's own when those cannot be read, with the
+    // warning that says which. `retainable`: the stick's audio is the one
+    // published. The check before the loop decides with this, as the loop does.
+    let source_or_kept_analysis = |track: &SourceTrack, carried: Option<&ManifestTrack>, retainable: bool, content_changed: bool, audio: &str, converted: bool|
+        -> Result<(AnalysisFiles, Option<ExportWarning>)> {
+        let loaded = incremental::load_source_analysis(track);
+        let missing = track.analysis_source.as_ref().is_some_and(|p| !p.is_file());
+        let partial = loaded.as_ref().is_ok_and(incremental::SourceAnalysis::is_partial);
+        if missing || partial || loaded.is_err() {
+            let retained = carried.filter(|c| retainable
+                && (!partial || !content_changed) && !c.anlz_dir.is_empty())
+                .map(|c| {
+                    let has_receipts = c.analysis_extensions.iter().all(|e| {
+                        trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))
+                    });
+                    (c, has_receipts)
+                });
+            let (kept, is_kept) = match retained {
+                Some((c, has_receipts)) if !partial || (has_receipts && !c.analysis_extensions.is_empty()) => {
+                    // A retained manifest can name an analysis directory
+                    // that is not the database's current one. Validate
+                    // every companion before load_analysis reads any of
+                    // them, including optional EXT and 2EX files.
+                    let fallback_base = checked_under(destination, &format!("{}/ANLZ0000.DAT", c.anlz_dir))?;
+                    for extension in ["EXT", "2EX"] {
+                        checked_under(destination, &format!("{}/ANLZ0000.{extension}", c.anlz_dir))?;
+                    }
+                    let fallback = SourceTrack { analysis_source: Some(fallback_base), ..Default::default() };
+                    if has_receipts {
+                        let loaded = incremental::load_analysis(&fallback);
+                        let kept = if partial { loaded.unwrap_or_default() } else { loaded? };
+                        if partial && kept.iter().any(|(ext, _)| !c.analysis_extensions.contains(ext)) {
+                            (Vec::new(), false)
+                        } else {
+                            (kept, true)
+                        }
+                    } else {
+                        // Changed since the last sync, most likely by a
+                        // player's cue or grid edit. The library has no
+                        // analysis to replace it with, so dropping it
+                        // would delete the track's waveforms, beat grid
+                        // and cues from the stick for nothing (#522).
+                        // Keep it whenever it still reads as analysis;
+                        // the library's cues, if any, still go over it
+                        // below.
+                        let kept = incremental::load_analysis(&fallback).unwrap_or_default();
+                        let is_kept = !kept.is_empty();
+                        (kept, is_kept)
+                    }
+                }
+                _ => (Vec::new(), false),
+            };
+            let detail = match &loaded {
+                Ok(analysis) => analysis.diagnostic(),
+                Err(error) => Some(error.to_string()),
+            };
+            // The same audio can be reanalyzed. An old complete bundle
+            // may stand in only when all readable, newly rendered source
+            // files match. Never mix incompatible revisions or use edits
+            // that cannot be tied to our published bytes.
+            let (files, reason) = match loaded {
+                Ok(analysis) if partial && !missing => {
+                    let matches = analysis.fallback_has_all_extensions(&kept)
+                        && analysis.files.iter().try_fold(true, |matches, (ext, bytes)| {
+                            if !matches { return Ok::<_, std::io::Error>(false); }
+                            let expected = render_export_analysis(track, audio, converted, ext, bytes)?;
+                            Ok(kept.iter().any(|(old_ext, old_bytes)| old_ext == ext && old_bytes == &expected))
+                        })?;
+                    if matches { (kept, "analysis-kept") } else { (analysis.files, "analysis-partial") }
+                }
+                _ if is_kept => (kept, "analysis-kept"),
+                _ => (kept, "analysis-unavailable"),
+            };
+            Ok((files, Some(ExportWarning { track_id: track.id, title: track.title.clone(),
+                reason: reason.into(), detail })))
+        } else { Ok((loaded?.files, None)) }
+    };
+    // Every carried track the loop's analysis check would refuse, found
+    // before anything is staged and named at once. The selection's tracks come
+    // before the carried ones, so the loop would copy all of them first, and
+    // naming one per attempt sent the user back once per track. Errors, and
+    // tracks the loop leaves out or copies, stay the loop's to handle; its own
+    // check stays for anything that changes in between.
+    let mut unkeepable = Vec::new();
+    for (track, audio) in tracks.iter().zip(&audio_plan) {
+        if cancelled() { return Err(ExportError::Cancelled); }
+        let Ok(prepared_audio::AudioPreparation::Ready(ready)) = audio else { continue };
+        if !track.device.as_ref().is_some_and(|d| d.preserve) || track.preparation_error.is_some() || ready.writes_audio() { continue; }
+        let carried = stale.get(&ready.key).copied();
+        let Ok((_, reused)) = analysis_reuse(track, &ready.key, &ready.placement.place, carried) else { continue };
+        let (analysis, detail) = if let Some(c) = carried.filter(|_| reused) {
+            (c.analysis_extensions.iter().map(|e| (e.clone(), Vec::new())).collect(), None)
+        } else {
+            let retainable = ready.unchanged || ready.retained_audio || ready.in_place || ready.adopted || ready.moved;
+            // `content_changed` is false for a carried track: the loop's
+            // `source_changed` excludes it.
+            let Ok((files, warning)) = source_or_kept_analysis(track, carried, retainable, false,
+                &ready.placement.place.audio, ready.placement.conversion.is_some()) else { continue };
+            (files, warning.and_then(|w| w.detail))
+        };
+        if unkeepable_analysis(destination, track, &analysis, detail.as_deref()).unwrap_or(false) {
+            unkeepable.push(track.title.as_str());
+        }
+    }
+    if !unkeepable.is_empty() { return Err(unkeepable_analysis_refusal(&unkeepable)); }
     for (index, (track, audio)) in tracks.iter().zip(audio_plan).enumerate() {
         // Reported before the track is dealt with, so a skip reports too:
         // whatever happens below, the count moves on by one.
@@ -2146,18 +2269,9 @@ fn export_cancellable_inner(
             }
         }
 
-        let recipe = incremental::analysis_recipe(track, &place.audio)?;
-        analysis_recipes.insert(key.clone(), recipe.clone());
-        let comparison_recipe = if source_contents_unchanged.contains(&key) {
-            previous.as_ref().and_then(|m| m.generation.as_ref()).and_then(|g| g.inputs.get(&source))
-                .map_or_else(|| Ok(recipe.clone()), |revision| incremental::analysis_recipe_with_revision(track, &place.audio, revision))?
-        } else { recipe.clone() };
-        let mut analysis_reused = carried.filter(|c| c.anlz_dir == place.anlz_dir)
-            .filter(|c| previous.as_ref().and_then(|m| m.generation.as_ref())
-                .is_some_and(|g| g.transform_version == incremental::TRANSFORM_VERSION
-                    && !g.has_source_analysis_warning(track.id)
-                    && g.analysis_recipes.get(&key) == Some(&comparison_recipe))
-                && c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))));
+        let (recipe, reused) = analysis_reuse(track, &key, &place, carried)?;
+        analysis_recipes.insert(key.clone(), recipe);
+        let mut analysis_reused = carried.filter(|_| reused);
         let mut hydrated = track.clone();
         let source_changed = !source_receipt_matches && !source_contents_unchanged.contains(&key) && !track.source_unavailable && !preserved;
         let content_hashes = carried.map(|c| {
@@ -2211,102 +2325,19 @@ fn export_cancellable_inner(
         } else if let Some(c) = analysis_reused {
             c.analysis_extensions.iter().map(|e| (e.clone(), Vec::new())).collect()
         } else {
-            let loaded = incremental::load_source_analysis(track);
-            let missing = track.analysis_source.as_ref().is_some_and(|p| !p.is_file());
-            let partial = loaded.as_ref().is_ok_and(incremental::SourceAnalysis::is_partial);
-            if missing || partial || loaded.is_err() {
-                let retained = carried.filter(|c| (unchanged || retained_audio || in_place || adopted || moved.is_some())
-                    && (!partial || !content_changed) && !c.anlz_dir.is_empty())
-                    .map(|c| {
-                        let has_receipts = c.analysis_extensions.iter().all(|e| {
-                            trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/')))
-                        });
-                        (c, has_receipts)
-                    });
-                let (kept, is_kept) = match retained {
-                    Some((c, has_receipts)) if !partial || (has_receipts && !c.analysis_extensions.is_empty()) => {
-                        // A retained manifest can name an analysis directory
-                        // that is not the database's current one. Validate
-                        // every companion before load_analysis reads any of
-                        // them, including optional EXT and 2EX files.
-                        let fallback_base = checked_under(destination, &format!("{}/ANLZ0000.DAT", c.anlz_dir))?;
-                        for extension in ["EXT", "2EX"] {
-                            checked_under(destination, &format!("{}/ANLZ0000.{extension}", c.anlz_dir))?;
-                        }
-                        let fallback = SourceTrack { analysis_source: Some(fallback_base), ..Default::default() };
-                        if has_receipts {
-                            let loaded = incremental::load_analysis(&fallback);
-                            let kept = if partial { loaded.unwrap_or_default() } else { loaded? };
-                            if partial && kept.iter().any(|(ext, _)| !c.analysis_extensions.contains(ext)) {
-                                (Vec::new(), false)
-                            } else {
-                                (kept, true)
-                            }
-                        } else {
-                            // Changed since the last sync, most likely by a
-                            // player's cue or grid edit. The library has no
-                            // analysis to replace it with, so dropping it
-                            // would delete the track's waveforms, beat grid
-                            // and cues from the stick for nothing (#522).
-                            // Keep it whenever it still reads as analysis;
-                            // the library's cues, if any, still go over it
-                            // below.
-                            let kept = incremental::load_analysis(&fallback).unwrap_or_default();
-                            let is_kept = !kept.is_empty();
-                            (kept, is_kept)
-                        }
-                    }
-                    _ => (Vec::new(), false),
-                };
-                let detail = match &loaded {
-                    Ok(analysis) => analysis.diagnostic(),
-                    Err(error) => Some(error.to_string()),
-                };
-                // The same audio can be reanalyzed. An old complete bundle
-                // may stand in only when all readable, newly rendered source
-                // files match. Never mix incompatible revisions or use edits
-                // that cannot be tied to our published bytes.
-                let (files, reason) = match loaded {
-                    Ok(analysis) if partial && !missing => {
-                        let matches = analysis.fallback_has_all_extensions(&kept)
-                            && analysis.files.iter().try_fold(true, |matches, (ext, bytes)| {
-                                if !matches { return Ok::<_, std::io::Error>(false); }
-                                let expected = render_export_analysis(track, &place.audio, conversion.is_some(), ext, bytes)?;
-                                Ok(kept.iter().any(|(old_ext, old_bytes)| old_ext == ext && old_bytes == &expected))
-                            })?;
-                        if matches { (kept, "analysis-kept") } else { (analysis.files, "analysis-partial") }
-                    }
-                    _ if is_kept => (kept, "analysis-kept"),
-                    _ => (kept, "analysis-unavailable"),
-                };
-                report.warnings.push(ExportWarning { track_id: track.id, title: track.title.clone(),
-                    reason: reason.into(), detail });
-                files
-            } else { loaded?.files }
+            let retainable = unchanged || retained_audio || in_place || adopted || moved.is_some();
+            let (files, warning) = source_or_kept_analysis(track, carried, retainable, content_changed, &place.audio, conversion.is_some())?;
+            report.warnings.extend(warning);
+            files
         };
         let track = &hydrated;
         // The DAT is required for a verified analysis reference. Clearing a
         // carried reference with an unusable DAT would delete its remaining
-        // files. Keep the existing generation instead.
-        if let Some(dat) = track.analysis_source.as_ref().filter(|path| {
-            preserved && path.starts_with(destination) && track.analysis.iter().all(|(extension, _)| extension != "DAT")
-        }) {
-            let refusal = |reason| ExportError::Conflict(format!(
-                "USB track '{}' {reason}. Restore its analysis files or re-analyze the track in rekordbox before retrying. The USB was left unchanged.",
-                track.title,
-            ));
-            match std::fs::symlink_metadata(dat) {
-                Ok(_) => return Err(refusal("has analysis files that could not be read safely")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            for extension in ["EXT", "2EX"] {
-                match std::fs::symlink_metadata(dat.with_extension(extension)) {
-                    Ok(_) => return Err(refusal("is missing its analysis DAT but still has companion files")),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
+        // files. Keep the existing generation instead. Every track was checked
+        // before the loop; this catches a change since.
+        let detail = report.warnings.last().filter(|w| w.track_id == track.id).and_then(|w| w.detail.as_deref());
+        if unkeepable_analysis(destination, track, &track.analysis, detail)? {
+            return Err(unkeepable_analysis_refusal(&[track.title.as_str()]));
         }
         let exported_analysis = if analysis_reused.is_some() || track.device.as_ref().is_some_and(|d| d.preserve) { None } else {
             Some(track.analysis.iter().map(|(extension, bytes)| {
@@ -3718,6 +3749,50 @@ fn sources_unchanged(
 fn fail_track(report: &mut ExportReport, track: &SourceTrack, reason: &str) {
     tracing::warn!(title = %track.title, path = %track.source_path.display(), %reason, "track left out of the export");
     report.failed.push(format!("{}: {reason}", track.title));
+}
+
+/// A track's analysis files by extension, as `SourceTrack::analysis` holds them.
+type AnalysisFiles = Vec<(String, Vec<u8>)>;
+
+/// A carried USB track whose analysis has no usable DAT while its files are
+/// still on the stick. Clearing its reference would delete those files, so
+/// the sync is refused instead. `detail` is why the analysis could not be
+/// read, for the log only.
+fn unkeepable_analysis(destination: &Path, track: &SourceTrack, analysis: &[(String, Vec<u8>)], detail: Option<&str>) -> Result<bool> {
+    let Some(dat) = track.analysis_source.as_ref().filter(|path| {
+        track.device.as_ref().is_some_and(|d| d.preserve) && path.starts_with(destination)
+            && analysis.iter().all(|(extension, _)| extension != "DAT")
+    }) else { return Ok(false) };
+    let present = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    let reason = if present(dat)? {
+        "its analysis could not be read"
+    } else if present(&dat.with_extension("EXT"))? || present(&dat.with_extension("2EX"))? {
+        "its DAT is missing but its EXT or 2EX is still there"
+    } else {
+        return Ok(false);
+    };
+    tracing::warn!(title = %track.title, path = %dat.display(), reason, detail = detail.unwrap_or_default(), "USB track's analysis cannot be kept or cleared");
+    Ok(true)
+}
+
+/// The refusal for carried tracks `unkeepable_analysis` finds. Reanalysing
+/// in rekordbox changes only the library, never the stick: what works is
+/// syncing the tracks from the library, which rewrites them, or deleting
+/// them from the USB.
+fn unkeepable_analysis_refusal(titles: &[&str]) -> ExportError {
+    const SHOWN: usize = 5;
+    ExportError::Conflict(if let [title] = titles {
+        format!("USB track '{title}' has damaged or incomplete analysis files. Include it in this sync if it is in your library, so RBXport rewrites it, or delete it from the USB in rekordbox. The USB was left unchanged.")
+    } else {
+        let mut names: Vec<String> = titles.iter().take(SHOWN).map(|title| format!("'{title}'")).collect();
+        let more = titles.len().saturating_sub(SHOWN);
+        let last = if more > 0 { format!("{more} more") } else { names.pop().unwrap_or_default() };
+        format!("{} USB tracks have damaged or incomplete analysis files: {} and {last}. Include them in this sync if they are in your library, so RBXport rewrites them, or delete them from the USB in rekordbox. The USB was left unchanged.", titles.len(), names.join(", "))
+    })
 }
 
 fn destination_audio_read_failed(destination: &Path, source: &Path, error: &std::io::Error) -> bool {
@@ -5246,9 +5321,10 @@ mod tests {
                 assert!(report.verified);
                 assert_eq!(report.bytes_copied, 0);
             } else {
-                let reason = if case == "missing DAT" { "is missing its analysis DAT" }
-                    else { "has analysis files that could not be read safely" };
-                assert!(matches!(result, Err(ExportError::Conflict(message)) if message.contains(reason)), "{case}");
+                // Reanalysing in rekordbox never reaches the stick; the
+                // message names only what does.
+                assert!(matches!(result, Err(ExportError::Conflict(message)) if message == "USB track 'Existing' has damaged or incomplete analysis files. \
+                    Include it in this sync if it is in your library, so RBXport rewrites it, or delete it from the USB in rekordbox. The USB was left unchanged."), "{case}");
                 assert_eq!(after, before);
                 assert_eq!(final_files(), before_files);
                 assert!(!super::recovery_pending(root));
@@ -5267,6 +5343,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn carried_tracks_with_truncated_analysis_are_all_named_before_any_copy() {
+        use super::{DeviceTrack, ExportError, SourcePlaylist, SourceTrack, analysis_directory, export, export_full,
+            snapshot::Snapshot, staged_files, under};
+
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        std::fs::create_dir(root.join("Music")).unwrap();
+        let carried: Vec<SourceTrack> = [(5, "Damaged One"), (6, "Healthy"), (7, "Damaged Two")].into_iter().map(|(id, title)| {
+            let audio = format!("/Music/{id}.mp3");
+            std::fs::write(under(root, &audio), [id; 2048]).unwrap();
+            let directory = analysis_directory(&audio, "PIONEER");
+            let dat = under(root, &format!("{directory}/ANLZ0000.DAT"));
+            std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+            let image = rbl_anlz::AnlzBuilder::new().path(&audio).waveform_preview(b"PWAV", &[9; 400]).finish();
+            for extension in ["DAT", "EXT", "2EX"] { std::fs::write(dat.with_extension(extension), &image).unwrap(); }
+            SourceTrack {
+                id: id.into(), title: title.into(), source_path: under(root, &audio), analysis_source: Some(dat),
+                device: Some(DeviceTrack { id: id.into(), audio, analysis_dir: directory, preserve: true, ..Default::default() }),
+                ..Default::default()
+            }
+        }).collect();
+        let stick = SourcePlaylist { id: 1, name: "Stick".into(), track_indices: vec![0, 1, 2], ..Default::default() };
+        assert!(export(root, &carried, &[stick]).unwrap().verified);
+        // As an interrupted write left them in the field: the DAT intact, the
+        // EXT and 2EX cut short of the length their header declares.
+        for track in [&carried[0], &carried[2]] {
+            for extension in ["EXT", "2EX"] {
+                let path = track.analysis_source.as_ref().unwrap().with_extension(extension);
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+            }
+        }
+        let before = Snapshot::read(root).unwrap();
+        let files = || staged_files(root, &[]).unwrap().into_iter()
+            .map(|path| { let hash = blake3::hash(&std::fs::read(root.join(&path)).unwrap()); (path, hash) })
+            .collect::<Vec<_>>();
+        let before_files = files();
+
+        // The library track is laid out before the carried ones, so finding
+        // them one by one in the per-track loop would copy it first.
+        let source = tempfile::tempdir().unwrap();
+        let new = SourceTrack { id: 1, title: "New".into(), source_path: source.path().join("new.mp3"), ..Default::default() };
+        std::fs::write(&new.source_path, [1; 4096]).unwrap();
+        let set = SourcePlaylist { id: 2, name: "Set".into(), track_indices: vec![0], ..Default::default() };
+        let mut stages = Vec::new();
+        let result = export_full(root, &[new], &[set], &[], None, None, &mut |p| stages.push(p.stage));
+        let Err(ExportError::Conflict(message)) = result else { panic!("expected a refusal, got {:?}", result.map(|r| r.verified)) };
+        assert_eq!(message, "2 USB tracks have damaged or incomplete analysis files: 'Damaged One' and 'Damaged Two'. \
+            Include them in this sync if they are in your library, so RBXport rewrites them, or delete them from the USB in rekordbox. The USB was left unchanged.");
+        assert!(!stages.contains(&"copying") && !stages.contains(&"checking"), "{stages:?}");
+        assert_eq!(Snapshot::read(root).unwrap(), before);
+        assert_eq!(files(), before_files);
+        assert!(!super::recovery_pending(root));
+    }
+
+    #[test]
+    fn unkeepable_analysis_refusal_names_five_tracks_then_counts_the_rest() {
+        let super::ExportError::Conflict(message) = super::unkeepable_analysis_refusal(&["A", "B", "C", "D", "E", "F", "G"]) else { unreachable!() };
+        assert!(message.starts_with("7 USB tracks have damaged or incomplete analysis files: 'A', 'B', 'C', 'D', 'E' and 2 more. Include them"), "{message}");
     }
 
     #[test]
