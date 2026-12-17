@@ -115,8 +115,22 @@ impl Streamer {
                 DeckError::Io(e)
             }
         })?;
+        Self::from_source(path, source, aifc, device_rate)
+    }
+
+    /// [`Self::open`] once the file is open: `source` is its bytes, `path`
+    /// names its format and its timing.
+    fn from_source(
+        path: &Path,
+        source: Box<dyn symphonia::core::io::MediaSource>,
+        aifc: rbl_audio::aifc::Aifc,
+        device_rate: u32,
+    ) -> Result<Self> {
+        // Read ahead on a thread of its own, so a slow disk's stall uses up
+        // read-ahead rather than the audio ring (`readahead.rs`).
+        let source = crate::readahead::ReadAhead::new(source).map_err(DeckError::Io)?;
         let stream = MediaSourceStream::new(
-            source,
+            Box::new(source),
             symphonia::core::io::MediaSourceStreamOptions::default(),
         );
 
@@ -452,9 +466,28 @@ impl Streamer {
     fn decode_packet(&mut self) -> Result<bool> {
         loop {
             // The end of the stream is reported as an error rather than a
-            // condition, and a reader that has run out is not a failure.
-            let Ok(packet) = self.format.next_packet() else {
-                return Ok(false);
+            // condition, and a reader that has run out is not a failure. A
+            // read that failed is: before, it ended the track as if it had
+            // played to its end, with nothing said (`docs/plans/slow-disk.md`).
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(false);
+                }
+                Err(symphonia::core::errors::Error::IoError(e)) => {
+                    // Kind and OS code only, as for an open that fails.
+                    tracing::warn!(
+                        operation = "track-read",
+                        kind = ?e.kind(),
+                        os_error = e.raw_os_error(),
+                        "the track stopped being readable while it played"
+                    );
+                    return Err(DeckError::TrackRead(e));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the demuxer stopped early");
+                    return Ok(false);
+                }
             };
             if packet.track_id() != self.track_id {
                 continue;
@@ -1157,13 +1190,75 @@ mod tests {
     fn a_short_read_before_the_end_is_still_a_decode_error() {
         let dir = tempfile::tempdir().unwrap();
         let mp3 = lame_mp3(dir.path());
+        // The file has lost its tail, as a partial copy has, while its header
+        // still declares the whole length. (Cut after it was opened, the deck
+        // would already hold the file in memory: see `readahead.rs`.)
+        std::fs::OpenOptions::new().write(true).open(&mp3).unwrap().set_len(2_000).unwrap();
         let mut streamer = Streamer::open(&mp3, 44_100).unwrap();
         let total = streamer.total_frames();
-        // The file loses its tail after it was opened, as a drive that goes
-        // away or a partial copy would.
-        std::fs::OpenOptions::new().write(true).open(&mp3).unwrap().set_len(2_000).unwrap();
+        assert!(total > 0, "the header still declares the length");
         let error = streamer.seek(total / 2).expect_err("a seek into a missing tail is not an end seek");
         assert!(matches!(error, DeckError::Decode(_)), "{error:?}");
+    }
+
+    /// A file whose reads start failing partway, as a card that is pulled or
+    /// a reader that resets and stays down.
+    struct FailsAfter {
+        file: std::fs::File,
+        at: u64,
+        good: u64,
+    }
+
+    impl std::io::Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.at >= self.good {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            let room = usize::try_from(self.good - self.at).unwrap().min(buf.len());
+            let n = self.file.read(&mut buf[..room])?;
+            self.at += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for FailsAfter {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.at = self.file.seek(pos)?;
+            Ok(self.at)
+        }
+    }
+
+    impl symphonia::core::io::MediaSource for FailsAfter {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            self.file.metadata().ok().map(|m| m.len())
+        }
+    }
+
+    /// `docs/plans/slow-disk.md`, cause 2: a read that failed was taken as
+    /// the end of the stream, so the deck stopped as though the track had
+    /// played out, and nothing said why.
+    #[test]
+    fn a_file_that_stops_being_readable_is_an_error_not_the_end_of_the_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        tone(&path, 44_100, 3.0);
+        let source = FailsAfter { file: std::fs::File::open(&path).unwrap(), at: 0, good: 200_000 };
+        let mut streamer = Streamer::from_source(&path, Box::new(source), rbl_audio::aifc::Aifc::default(), 44_100).unwrap();
+        let mut block = vec![0.0_f32; 1024];
+        let mut played = 0;
+        let error = loop {
+            match streamer.fill(&mut block) {
+                Ok(0) => panic!("the track ended after {played} frames instead of reporting the failed read"),
+                Ok(frames) => played += frames,
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(&error, DeckError::TrackRead(e) if e.raw_os_error() == Some(5)), "{error:?}");
+        assert!(played > 40_000, "what could be read was played first: {played} frames");
+        assert!(!streamer.finished());
     }
 
     #[test]
