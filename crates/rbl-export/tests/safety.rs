@@ -292,6 +292,32 @@ fn device_only_playlist_and_play_history_survive_deselection() {
     assert!(verify(usb.path()).unwrap().is_ok());
 }
 #[test]
+fn one_library_recommendations_survive_reexport_for_retained_recordings() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let root = usb.path();
+    let tracks = [track(src.path(), 1), track(src.path(), 2), track(src.path(), 3)];
+    sync(root, &tracks, &[playlist(10, &[0, 1, 2])]).unwrap();
+    edit(root, "INSERT INTO recommendedLike VALUES (1,2,4,12345), (2,1,NULL,12346), (2,3,5,12347), (1,2,4,12345)");
+    let rows = || {
+        let copy = rbl_export::snapshot::open_catalog_copy(&root.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        let mut query = copy.database().connection().prepare(
+            "SELECT content_id_1, content_id_2, rating, createdDate FROM recommendedLike ORDER BY content_id_1, content_id_2, rating, createdDate"
+        ).unwrap();
+        query.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?, row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let before = rows();
+    assert_eq!(before.len(), 4);
+    assert!(sync(root, &tracks, &[playlist(10, &[1, 0, 2])]).unwrap().verified);
+    assert_eq!(rows(), before);
+
+    assert!(sync(root, &tracks[..2], &[playlist(10, &[1, 0])]).unwrap().verified);
+    assert_eq!(rows(), before[..3]);
+    assert!(sync(root, &tracks[..2], &[playlist(10, &[1, 0])]).unwrap().up_to_date);
+}
+
+#[test]
 fn last_selected_playlist_can_be_removed() {
     let src = tempfile::tempdir().unwrap();
     let usb = common::stick();
@@ -472,6 +498,122 @@ fn same_size_artwork_change_and_removed_analysis_extension_are_published() {
     assert_eq!(std::fs::read(image).unwrap(), b"other");
     assert!(!ext.exists());
 }
+#[test]
+fn a_retained_playlist_keeps_its_cover_when_its_original_track_is_removed() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let root = usb.path();
+    let mut first = track(src.path(), 1);
+    let mut second = track(src.path(), 2);
+    let original = src.path().join("first.jpg");
+    let replacement = src.path().join("second.jpg");
+    std::fs::write(&original, b"playlist cover").unwrap();
+    std::fs::write(&replacement, b"new track cover").unwrap();
+    first.artwork = Some(original);
+    second.artwork = Some(replacement);
+    sync(root, &[first], &[playlist(10, &[0])]).unwrap();
+    edit(root, "UPDATE playlist SET image_id=(SELECT image_id FROM content WHERE content_id=1) WHERE playlist_id=1;
+                UPDATE image SET path=ltrim(path, '/')");
+    let cover_paths = || {
+        let copy = rbl_export::snapshot::open_catalog_copy(&root.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+        copy.database().connection().query_row(
+            "SELECT p_image.path, t_image.path FROM playlist p
+             LEFT JOIN image p_image ON p.image_id=p_image.image_id
+             JOIN content t JOIN image t_image ON t.image_id=t_image.image_id",
+            [], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+        ).unwrap()
+    };
+    let (playlist_cover, _) = cover_paths();
+    let playlist_cover = playlist_cover.unwrap();
+
+    assert!(sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap().verified);
+    let (retained, track_cover) = cover_paths();
+    assert_eq!(retained.as_deref(), Some(playlist_cover.as_str()));
+    assert_ne!(track_cover, playlist_cover);
+    assert_eq!(std::fs::read(root.join(playlist_cover.trim_start_matches('/'))).unwrap(), b"playlist cover");
+    assert_eq!(std::fs::read(root.join(track_cover.trim_start_matches('/'))).unwrap(), b"new track cover");
+    assert!(sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap().up_to_date);
+
+    let one_path = root.join("PIONEER/rekordbox/exportLibrary.db");
+    let original_catalog = std::fs::read(&one_path).unwrap();
+    std::fs::remove_file(root.join(playlist_cover.trim_start_matches('/'))).unwrap();
+    assert!(!verify(root).unwrap().is_ok());
+    assert!(sync(root, &[second], &[playlist(10, &[0])]).is_err());
+    assert_eq!(std::fs::read(&one_path).unwrap(), original_catalog);
+}
+
+#[test]
+fn an_album_cover_survives_removing_the_track_that_supplied_its_image() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let root = usb.path();
+    let mut first = track(src.path(), 1);
+    let mut second = track(src.path(), 2);
+    let cover = src.path().join("album.jpg");
+    let replacement = src.path().join("track.jpg");
+    std::fs::write(&cover, b"album cover").unwrap();
+    std::fs::write(&replacement, b"track cover").unwrap();
+    first.artwork = Some(cover);
+    sync(root, &[first, second.clone()], &[playlist(10, &[0, 1])]).unwrap();
+    edit(root, "UPDATE album SET image_id=(SELECT image_id FROM content WHERE content_id=1) WHERE name='Album'");
+    second.artwork = Some(replacement);
+
+    assert!(sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap().verified);
+    let db = root.join("PIONEER/rekordbox/exportLibrary.db");
+    let copy = rbl_export::snapshot::open_catalog_copy(&db).unwrap();
+    let (album_cover, track_cover) = copy.database().connection().query_row(
+        "SELECT a_image.path, t_image.path FROM content t JOIN album a USING (album_id)
+         LEFT JOIN image a_image ON a.image_id=a_image.image_id JOIN image t_image ON t.image_id=t_image.image_id",
+        [], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+    ).unwrap();
+    let album_cover = root.join(album_cover.unwrap().trim_start_matches('/'));
+    assert_eq!(std::fs::read(&album_cover).unwrap(), b"album cover");
+    assert_eq!(std::fs::read(root.join(track_cover.trim_start_matches('/'))).unwrap(), b"track cover");
+    assert!(sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap().up_to_date);
+
+    let before = std::fs::read(&db).unwrap();
+    std::fs::remove_file(album_cover).unwrap();
+    assert!(!verify(root).unwrap().is_ok());
+    assert!(sync(root, &[second], &[playlist(10, &[0])]).is_err());
+    assert_eq!(std::fs::read(db).unwrap(), before);
+}
+
+#[test]
+fn same_named_albums_keep_their_separate_one_library_covers() {
+    let src = tempfile::tempdir().unwrap();
+    let usb = common::stick();
+    let root = usb.path();
+    let mut tracks = [track(src.path(), 1), track(src.path(), 2)];
+    let new_track = track(src.path(), 3);
+    for (track, cover) in tracks.iter_mut().zip(["first", "second"]) {
+        let path = src.path().join(format!("{cover}.jpg"));
+        std::fs::write(&path, cover.as_bytes()).unwrap();
+        track.artwork = Some(path);
+    }
+    sync(root, &tracks, &[playlist(10, &[0, 1])]).unwrap();
+    edit(root, "UPDATE album SET image_id=(SELECT image_id FROM content WHERE content_id=1) WHERE name='Album';
+                INSERT INTO album (album_id,name,image_id) SELECT 99,'Album',image_id FROM content WHERE content_id=2;
+                UPDATE content SET album_id=99 WHERE content_id=2");
+
+    let requested = [tracks[0].clone(), tracks[1].clone(), new_track];
+    assert!(sync(root, &requested, &[playlist(10, &[0, 1, 2])]).unwrap().verified);
+    let copy = rbl_export::snapshot::open_catalog_copy(&root.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+    let mut query = copy.database().connection().prepare(
+        "SELECT content.album_id, image.path FROM content JOIN album USING (album_id)
+         LEFT JOIN image ON album.image_id=image.image_id ORDER BY content_id",
+    ).unwrap();
+    let rows = query.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))
+        .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_ne!(rows[0].0, rows[1].0);
+    for ((_, path), cover) in rows[..2].iter().zip([b"first".as_slice(), b"second".as_slice()]) {
+        let file = root.join(path.as_ref().unwrap().trim_start_matches('/'));
+        assert_eq!(std::fs::read(file).unwrap(), cover);
+    }
+    assert!(rows[2].1.is_none());
+    assert!(sync(root, &requested, &[playlist(10, &[0, 1, 2])]).unwrap().up_to_date);
+}
+
 #[test]
 fn late_external_edit_aborts_publication() {
     let src = tempfile::tempdir().unwrap();

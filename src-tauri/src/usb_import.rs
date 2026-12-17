@@ -155,8 +155,8 @@ pub fn library_trees(root: &Path) -> AppResult<Vec<DeviceLibraryTreeDto>> {
     }
     let one = export.join("rekordbox/exportLibrary.db");
     if one.exists() {
-        let db = rbl_onelibrary::ExportLibrary::open_read_only(&one).map_err(err)?;
-        let mut q = db.connection().prepare("SELECT playlist_id, COALESCE(playlist_id_parent,0), name, attribute FROM playlist ORDER BY sequenceNo").map_err(err)?;
+        let copy = rbl_export::snapshot::open_catalog_copy(&one).map_err(err)?;
+        let mut q = copy.database().connection().prepare("SELECT playlist_id, COALESCE(playlist_id_parent,0), name, attribute FROM playlist ORDER BY sequenceNo").map_err(err)?;
         let nodes = q.query_map([], |r| Ok(DevicePlaylistNodeDto { id: r.get::<_,i64>(0)?.to_string(), parent_id: r.get::<_,i64>(1)?.to_string(), name: r.get(2)?, folder: r.get::<_,i64>(3)? != 0 })).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
         libraries.push(DeviceLibraryTreeDto { name: "OneLibrary".into(), nodes });
     }
@@ -180,6 +180,8 @@ pub struct ImportReport {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ambiguous_history_order: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conflicting_histories: Vec<String>,
     /// Plays added to Histories from a USB without verified history
     /// tracking. Their DJ Play Count is left unchanged (#581).
     #[serde(skip_serializing_if = "is_zero")]
@@ -415,7 +417,11 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
     crate::file_journal::recover(state.backup_dir(), &location)?;
     recover_stale_stages(state.backup_dir())?;
     let one_path = export.join("rekordbox/exportLibrary.db");
-    let one = if !history_only && one_path.exists() { Some(rbl_onelibrary::ExportLibrary::open_read_only(&one_path).map_err(err)?) } else { None };
+    let one = if !history_only && one_path.exists() {
+        Some(rbl_export::snapshot::open_catalog_copy(&one_path).map_err(err)?)
+    } else {
+        None
+    };
     let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).map_err(write_error)?;
     // No id would match the stick's rows and manifest that carry none (#774).
     if db_id == 0 {
@@ -423,8 +429,8 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
     }
     // USB id -> master id, analysis path. masterDbId prevents importing another library's ids.
     let mut tracks: HashMap<u32, (String, String)> = HashMap::new();
-    if let Some(db) = &one {
-        let mut q = db.connection().prepare("SELECT content_id, masterContentId, COALESCE(analysisDataFilePath,'') FROM content WHERE masterDbId=?1 AND masterContentId>0").map_err(err)?;
+    if let Some(copy) = &one {
+        let mut q = copy.database().connection().prepare("SELECT content_id, masterContentId, COALESCE(analysisDataFilePath,'') FROM content WHERE masterDbId=?1 AND masterContentId>0").map_err(err)?;
         for entry in q.query_map([i64::try_from(db_id).unwrap_or(i64::MAX)], |r| Ok((r.get::<_,u32>(0)?, (r.get::<_,i64>(1)?.to_string(), r.get::<_,String>(2)?)))).map_err(err)? {
             let (id, value) = entry.map_err(err)?; tracks.insert(id, value);
         }
@@ -785,6 +791,14 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
             }
         }
         let recordings = store.as_ref().map(|_| history::Recordings::from_catalogs(&catalogs, manifest.as_ref(), db_id));
+        if let Some((recordings, manifest)) = recordings.as_ref().zip(manifest.as_ref()).filter(|_| epoch.is_some()) {
+            let (eligible, conflicts) = recordings.reconcile_owned_appends(histories, manifest);
+            histories = eligible;
+            for (name, plays) in conflicts {
+                report.skipped += plays;
+                report.conflicting_histories.push(name);
+            }
+        }
         let history_tracks = state.read_db(|db| {
             let paths = db.track_paths();
             let mut query = db.connection().prepare("SELECT FolderPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0")?;
@@ -1607,7 +1621,7 @@ mod tests {
         changed.path("/usb.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(true);
         std::fs::write(usb.join(anlz).join("ANLZ0000.DAT"), changed.finish()).unwrap();
         rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack { analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: vec!["DAT".into()], audio_hash: 0,
-            export_id: 1, library_id: id.parse().unwrap(), source: source_path, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
+            export_id: 1, library_id: id.parse().unwrap(), collection_rating: None, source: source_path, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
         }] }.save(&usb).unwrap();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
@@ -1725,7 +1739,7 @@ mod tests {
         ];
         write_stick(&usb.join(anlz), &cues);
         rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack { analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: vec!["DAT".into(), "EXT".into()], audio_hash: 0,
-            export_id: 1, library_id: id.parse().unwrap(), source: source_path, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
+            export_id: 1, library_id: id.parse().unwrap(), collection_rating: None, source: source_path, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
         }] }.save(&usb).unwrap();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let rows = |state: &AppState| state.read_db(|db| {
@@ -1959,7 +1973,7 @@ mod tests {
             if let Some((export_id, library)) = owned {
                 rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack {
                     analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: vec!["DAT".into(), "EXT".into()], audio_hash: 0,
-                    export_id, library_id: rbl_db::fixture::track_id(library).parse().unwrap(), source, audio: "audio.mp3".into(), anlz_dir: String::new(), size: 0, modified: 0, analysis: 0,
+                    export_id, library_id: rbl_db::fixture::track_id(library).parse().unwrap(), collection_rating: None, source, audio: "audio.mp3".into(), anlz_dir: String::new(), size: 0, modified: 0, analysis: 0,
                     artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
                 }] }.save(&usb).unwrap();
             }
@@ -2878,6 +2892,232 @@ mod tests {
         assert_eq!(independent.len(), 1);
         assert_eq!(independent[0].1, rbl_db::fixture::track_id(2));
         assert_eq!(std::fs::read(one).unwrap(), usb_before);
+    }
+
+    #[test]
+    fn history_import_preserves_counted_plays_when_both_owned_catalogs_renumber() {
+        check_history_import_after_renumbering(false, false);
+    }
+
+    #[test]
+    fn history_import_counts_an_owned_player_append_before_resync() {
+        check_history_import_after_renumbering(true, false);
+        check_history_import_after_renumbering(true, true);
+    }
+
+    #[test]
+    fn first_history_import_refuses_divergent_appends_to_the_same_owned_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        publish_history_fixture(dir.path(), &state, &usb);
+        let classic = usb.join("PIONEER/rekordbox/export.pdb");
+        let one = usb.join("PIONEER/rekordbox/exportLibrary.db");
+        let bytes = std::fs::read(&classic).unwrap();
+        std::fs::write(&classic, append_fixture_history_play(&bytes, 2)).unwrap();
+        let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        writer.execute("INSERT INTO history_content VALUES(7,3,4)", []).unwrap();
+        drop(writer);
+
+        let run = stock_run(&state, &usb);
+        let before = [std::fs::read(&classic).unwrap(), std::fs::read(&one).unwrap()];
+        let mut expected = collection_play_counts(&state);
+        let opens = state.writer_opens();
+        let imported = run();
+        assert_eq!((imported.histories, imported.skipped), (0, 8), "{:?}", imported.warnings);
+        assert_eq!(imported.conflicting_histories, ["Renumbered"]);
+        assert_eq!(state.writer_opens(), opens);
+        assert_eq!(collection_play_counts(&state), expected);
+        assert_eq!([std::fs::read(&classic).unwrap(), std::fs::read(&one).unwrap()], before);
+
+        let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        writer.execute("UPDATE history_content SET content_id=2 WHERE history_id=7 AND sequenceNo=4", []).unwrap();
+        drop(writer);
+        let imported = run();
+        assert_eq!((imported.histories, imported.skipped), (4, 0), "{:?}", imported.warnings);
+        assert_eq!(imported.warnings, [] as [String; 0]);
+        expected[0] += 2;
+        expected[1] += 2;
+        assert_eq!(collection_play_counts(&state), expected);
+        assert_eq!(imported_history_rows(&state, "Renumbered").len(), 4);
+        assert_eq!(run().histories, 0);
+    }
+
+    fn append_fixture_history_play(bytes: &[u8], track: u32) -> Vec<u8> {
+        let pdb = rbl_pdb::Pdb::parse(bytes).unwrap();
+        let mut plays: Vec<_> = pdb.rows(pdb.table(rbl_pdb::PageType::Other(12)).unwrap())
+            .iter().map(|row| bytes[row.offset..row.offset + 12].to_vec()).collect();
+        plays.push([track, 7, 4].into_iter().flat_map(u32::to_le_bytes).collect());
+        rbl_pdb::build::replace_table(bytes, 12, &plays).unwrap()
+    }
+
+    fn publish_history_fixture(dir: &Path, state: &AppState, usb: &Path) -> Vec<rbl_export::SourceTrack> {
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let owner = rbl_export::SyncSource { db_id, ..Default::default() };
+        let options = rbl_export::ExportOptions { sync: Some(&owner), ..Default::default() };
+        let tracks: Vec<_> = (0..3).map(|index| {
+            let source_path = dir.join(format!("recording-{index}.mp3"));
+            std::fs::write(&source_path, [u8::try_from(index).unwrap(); 1024]).unwrap();
+            rbl_export::SourceTrack {
+                id: rbl_db::fixture::track_id(index).parse().unwrap(),
+                source_path,
+                title: format!("Recording {index}"),
+                ..Default::default()
+            }
+        }).collect();
+        let publish = || rbl_export::export_with_options(usb, &tracks, &[], &[], &options, &mut |_| {}).unwrap();
+        assert!(publish().verified);
+        let one = usb.join("PIONEER/rekordbox/exportLibrary.db");
+        let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        writer.execute_batch(
+            "INSERT INTO history VALUES(7,0,'Renumbered',0,0);
+             INSERT INTO history_content VALUES(7,1,1),(7,2,2),(7,1,3);",
+        ).unwrap();
+        drop(writer);
+        assert!(publish().verified);
+        tracks
+    }
+
+    fn check_history_import_after_renumbering(import_before_resync: bool, append_to_legacy: bool) {
+        use rbl_pdb::PageType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let tracks = publish_history_fixture(dir.path(), &state, &usb);
+        let db_id = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let owner = rbl_export::SyncSource { db_id, ..Default::default() };
+        let options = rbl_export::ExportOptions { sync: Some(&owner), ..Default::default() };
+        let publish = || rbl_export::export_with_options(&usb, &tracks, &[], &[], &options, &mut |_| {}).unwrap();
+        let one = usb.join("PIONEER/rekordbox/exportLibrary.db");
+        let run = stock_run(&state, &usb);
+        let mut expected = collection_play_counts(&state);
+        expected[0] += 2;
+        expected[1] += 1;
+        assert_eq!(run().histories, 3);
+        assert_eq!(collection_play_counts(&state), expected);
+        let original = imported_history_rows(&state, "Renumbered");
+
+        let classic = usb.join("PIONEER/rekordbox/export.pdb");
+        let mut bytes = std::fs::read(&classic).unwrap();
+        let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+        let track_id_offsets: Vec<_> = [(PageType::Tracks, 0x48), (PageType::Other(12), 0)]
+            .into_iter()
+            .flat_map(|(kind, field)| {
+                pdb.rows(pdb.table(kind).unwrap()).into_iter().map(move |row| row.offset + field)
+            })
+            .collect();
+        for offset in track_id_offsets {
+            let id = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            bytes[offset..offset + 4].copy_from_slice(&(id + 100).to_le_bytes());
+        }
+        if append_to_legacy {
+            bytes = append_fixture_history_play(&bytes, 101);
+        }
+        std::fs::write(&classic, bytes).unwrap();
+
+        let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        writer.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             UPDATE content SET content_id=content_id+200;
+             UPDATE history_content SET content_id=content_id+200;",
+        ).unwrap();
+        if !append_to_legacy {
+            writer.execute("INSERT INTO history_content VALUES(7,201,4)", []).unwrap();
+        }
+        drop(writer);
+        if import_before_resync {
+            if append_to_legacy {
+                // The shorter catalog must still carry the published
+                // ordinals, even when the recordings themselves agree.
+                let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+                writer.execute("UPDATE history_content SET sequenceNo=5 WHERE sequenceNo=3", []).unwrap();
+                drop(writer);
+                let refused = run();
+                assert_eq!(refused.histories, 0);
+                assert_ne!(refused.warnings, [] as [String; 0]);
+                assert_eq!(collection_play_counts(&state), expected);
+                assert_eq!(imported_history_rows(&state, "Renumbered"), original);
+                let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+                writer.execute("UPDATE history_content SET sequenceNo=3 WHERE sequenceNo=5", []).unwrap();
+            }
+            let before = [std::fs::read(&classic).unwrap(), std::fs::read(&one).unwrap()];
+            let imported = run();
+            assert_eq!((imported.histories, imported.skipped), (1, 0), "{:?}", imported.warnings);
+            assert_eq!(imported.warnings, [] as [String; 0]);
+            let repeat = run();
+            assert_eq!((repeat.histories, repeat.skipped), (0, 0), "{:?}", repeat.warnings);
+            assert_eq!([std::fs::read(&classic).unwrap(), std::fs::read(&one).unwrap()], before);
+        }
+        let report = publish();
+        assert!(report.verified);
+        assert_eq!(report.bytes_copied, 0);
+        assert!(publish().up_to_date);
+        let imported = run();
+        assert_eq!(imported.histories, usize::from(!import_before_resync), "{:?}", imported.warnings);
+        assert_eq!(imported.warnings, [] as [String; 0]);
+        expected[0] += 1;
+        assert_eq!(collection_play_counts(&state), expected);
+        let updated = imported_history_rows(&state, "Renumbered");
+        assert_eq!(updated.len(), 4);
+        assert_eq!(&updated[..3], original.as_slice());
+        assert_eq!(updated[3].1, rbl_db::fixture::track_id(0));
+        assert_eq!(run().histories, 0);
+        assert_eq!(collection_play_counts(&state), expected);
+
+        let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        writer.execute_batch(
+            "DELETE FROM history_content WHERE history_id=7;
+             DELETE FROM history WHERE history_id=7;",
+        ).unwrap();
+        drop(writer);
+        let legacy_only = run();
+        assert_eq!(legacy_only.histories, 0);
+        assert_eq!(legacy_only.warnings, [] as [String; 0]);
+        assert_eq!(imported_history_rows(&state, "Renumbered"), updated);
+        assert_eq!(collection_play_counts(&state), expected);
+    }
+
+    #[test]
+    fn history_import_counts_a_mirrored_play_once_across_independent_track_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, usb) = history_import_fixture(dir.path());
+        let one = write_history_sessions(&state, &usb, &[(8, "Mirrored", &[1])]);
+        let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        writer.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             UPDATE content SET content_id=101 WHERE content_id=1;
+             UPDATE history_content SET content_id=101 WHERE history_id=8;",
+        ).unwrap();
+        drop(writer);
+        let owner = state.read_db(|db| rbl_db::export_info::db_id(db.connection())).unwrap();
+        let content = rbl_db::fixture::track_id(0);
+        let legacy = legacy_history_catalog(
+            &one, u32::try_from(owner).unwrap(), content.parse().unwrap(), "Mirrored", "/Contents/0.mp3",
+        );
+        let usb_catalogs = || [std::fs::read(&one).unwrap(), std::fs::read(&legacy).unwrap()];
+        let before = usb_catalogs();
+        let mut expected_counts = collection_play_counts(&state);
+        expected_counts[0] += 1;
+
+        let run = stock_run(&state, &usb);
+        let imported = run();
+        assert_eq!(imported.histories, 1, "{:?}", imported.warnings);
+        assert_eq!(imported.warnings, [] as [String; 0]);
+        let rows = imported_history_rows(&state, "Mirrored");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, content);
+        assert_eq!(collection_play_counts(&state), expected_counts);
+        assert_eq!(run().histories, 0);
+        assert_eq!(usb_catalogs(), before);
+
+        // The legacy alias must still identify the counted play by itself.
+        let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
+        writer.execute_batch("DELETE FROM history_content WHERE history_id=8; DELETE FROM history WHERE history_id=8;").unwrap();
+        drop(writer);
+        let switched = usb_catalogs();
+        assert_eq!(run().histories, 0);
+        assert_eq!(collection_play_counts(&state), expected_counts);
+        assert_eq!(imported_history_rows(&state, "Mirrored"), rows);
+        assert_eq!(usb_catalogs(), switched);
     }
 
     #[test]

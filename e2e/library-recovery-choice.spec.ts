@@ -4,7 +4,7 @@ test("Preferences can select the only available library after startup could not 
   const masterDb = "/Volumes/RECOVERY/PIONEER/Master/master.db";
   // Keep this a disposable unloaded-backend fixture. The real chooser and
   // Preferences window run unchanged; no installed settings or DB are used.
-  await page.route("**/src/main.tsx", async (route) => {
+  await page.route("**/src/main.tsx*", async (route) => {
     const response = await route.fetch();
     const fixture = `
       import { getBackend as fixtureBackend } from "/src/ipc/client.ts";

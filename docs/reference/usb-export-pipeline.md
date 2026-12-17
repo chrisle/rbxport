@@ -205,14 +205,11 @@ The `sync` callback in `SyncManager.tsx` runs these steps in order:
    that copy; one without is skipped.
 4. Sticks whose estimate says `enoughSpace === false` are left out with "Not
    enough temporary space to sync safely". The others continue.
-5. Nothing is imported (#199). SYNC only writes: play history and CDJ/mixer
-   settings already on the stick are kept by the export (`reconcile`
-   retains device history; My Settings files are copied only where the
-   stick has none), and a rating or cue edited on the stick stops the sync
-   with a conflict (see "Conflicts that leave the stick unchanged") until
-   **Import** brings it back. Import is a
-   separate action (`runUsbImport`), and what it brings back is the
-   `usbExport.importButton*` preferences. This is rekordbox's split [OBS
+5. SYNC publishes to the player catalogs and keeps existing device history
+   and CDJ/mixer settings. It reconciles [eligible ratings and history](#player-ratings-and-history)
+   and reports unresolved changes as conflicts. **Import** explicitly
+   brings changes back to the desktop Collection through `runUsbImport`
+   according to the `usbExport.importButton*` preferences. [OBS
    rekordbox 5.5.0 manual pp. 35-36, 84; USB Export Guide 2025-10 p. 5]:
    its sync exports the ticked playlists "in the latest status", while
    cues, beat grids, colors, ratings and comments come back only through
@@ -520,13 +517,13 @@ is reported as `ExportError::Cancelled`.
 | 29 | Verify the staged generation (`verifying`). | `verification::verify_staged_incremental` | Both databases are present and agree, ids are unique, referenced files exist (stage, then staged moves, then the stick), changed analysis parses, the playlist tree is valid. Trusted reused outputs are not parsed again. On failure: "The export did not verify, so the USB was left as it was". |
 | 30 | Stage the Tauri layer's settings images. | `settings_files` | Only My Settings names and `DEVSETTING.DAT` are accepted. They overwrite step 26's copy of the same file. |
 | 31 | Write the manifest into the stage: generation (request, inputs, recipes, warnings), baseline = staged snapshot, structure digest. | `Manifest::save_at` | Output receipts and database signatures are filled in after publication (step 37). |
-| 32 | List the publication: staged files, staged moves, removals for `exportLibrary.db-wal`/`-shm` and dropped analysis extensions, and obsolete owned files. | `staged_files` | Names are mapped to NFC so they match the database paths ([why](#filesystems)). An obsolete file is removed only if it is trusted or still has the stamp this app recorded; analysis directories are never removed recursively. |
+| 32 | List the staged files, staged moves, removals for `exportLibrary.db-wal`/`-shm` and dropped analysis extensions, and obsolete owned files. Require OneLibrary and SyncCore rollback journals to stay absent when replacing OneLibrary. | `staged_files`, `protect_player_catalog_publication` | Names are mapped to NFC so they match the database paths ([why](#filesystems)). An obsolete file is removed only if it is trusted or still has the stamp this app recorded. Analysis directories are removed only when empty. |
 | 33 | Recheck: Verify all files source hashes, trusted outputs, database signatures, analysis stamps, and input revisions. | `incremental::recheck` | "The device changed during sync. Close other writers and retry." if anything changed while staging. |
-| 34 | Last cancellation check, then report `publishing`. | `cancelled()` | After this point the run is not cancellable. |
-| 35 | Publish while retaining the previous generation. | `Publication::commit_retained` | Writes `.verification-required` into the journal. A failure with the marker present rolls back. |
+| 34 | Check for cancellation, then report `publishing`. | `cancelled()` | The progress UI disables Stop while saving. |
+| 35 | Flush the stage, recheck the live catalog fingerprints and migration revision, then publish while retaining the previous generation. | `Publication::commit_retained_staged_checked` | A change before intent aborts publication. Equivalent OneLibrary checkpoints pass the catalog check. `.verification-required` keeps the previous images available for rollback. |
 | 36 | Verify the published databases and their track count. | `verification::verify_databases` | Failure rolls back: "Published generation did not verify: …; the previous library was restored". |
 | 37 | Record output receipts and database signatures in the manifest and seal it. | `incremental::output_revisions`, `Publication::seal` | Receipts are read from the stick after publication, not from the stage. |
-| 38 | Finalize the journal; remove emptied directories. | `Publication::finalize` | Old images are reclaimed only now. Empty-directory removal is cosmetic and uses `remove_dir`, which refuses a populated directory. |
+| 38 | Finalize the journal and remove emptied directories. | `Publication::finalize` | Finalization retires the verification marker with the old images. A SQLite rollback journal can hold finalization for a retry. `remove_dir` refuses a populated directory. |
 
 ### Reconcile: what is kept, replaced, or removed
 
@@ -663,13 +660,91 @@ own deselected tracks would otherwise take it off (#471). [ASSUME]
 rekordbox does the same, since it kept the added track in no playlist at
 step 4; its handling of a deselected playlist's tracks was not observed.
 
+**A track dropped on the stick from rbxport.** A drop from the Devices tree
+exports the stick's own contents plus the new tracks
+(`RequestSource::DeviceContents`) and writes the manifest again.
+`reconcile::keep_library_record` then puts back what the last sync recorded
+of the library: each track's library id, source and copy receipts, the
+collection rating, each playlist's library entries, single-track exports and
+History session ids. The next sync therefore treats the drop as in the table
+above. On a stick rekordbox synced and rbxport has not, rekordbox's
+`Timestamp` still decides.
+
+Where a player or rekordbox had already changed the stick before the drop,
+the baseline keeps the last sync's version of that playlist, track row, cue
+or My Tag, and the cue receipts of that analysis file. The next sync then
+stops on the edit as it would with no drop. Such a baseline does not match
+what the stick holds, so the manifest records no database signatures, and
+the next export reads both databases in full. The drop's own changes are not
+held back: a playlist dropped on can still be taken off by unticking it.
+A drop on a playlist whose library entries were removed on the stick is
+refused.
+
+A track deleted on the stick keeps its baseline row and its manifest entry
+through a drop. The entry holds the track's device id, so no dropped track
+takes that id and the next sync still finds the deletion. Dropping the
+deleted track itself is refused. A sync that leaves the track out goes
+through and forgets it.
+
 `crates/rbl-export/tests/device_playlist_edits.rs` runs the rekordbox steps
-on a temporary stick, with and without a manifest, using the #309 times.
+on a temporary stick, with and without a manifest, using the #309 times, and
+with step 2 made by rbxport's own drop. The edits made before a drop are
+there too, with the cue cases in `player_cue_edits.rs` and the My Tag cases
+in `my_tag_positions.rs`.
 
 rekordbox's side is in
 [usb-export-db.md](usb-export-db.md#what-a-later-sync-does-to-a-playlist-edited-on-the-device).
 Every column follows the same steps: sync, add on the stick, sync, change
 the library, sync.
+
+#### Player ratings and history
+
+For a managed USB with a verified export receipt, both player catalogs
+identify a rating row by the same master library ID, content ID and audio
+path. The receipt keeps the Collection rating and the published device
+rating independently. A player change carries forward to both catalogs
+when the Collection rating is unchanged. Equal changes converge, and
+different changes stop the export. An explicit rating change in the
+Collection takes effect when the players have left the last exported value
+alone. The export leaves the Collection rating in the desktop database.
+Zero stars is a valid change. Removing a rated track still goes through the
+ordinary device-change check.
+
+Matching history copies pair one-to-one by name and ordered track
+occurrences. A session previously published to both catalogs can retain a
+one-sided append when the other copy matches the receipt and both formats
+still refer to the same verified tracks. The session keeps its ID and
+repeated plays. Competing edits to that shared session require review. A
+session still present in either catalog remains eligible for export, and
+history folders publish in OneLibrary. Before publication, both physical
+catalogs are checked against the history each format can represent.
+
+The rating redistribution and shared-session append rules apply to media
+without SyncCore. [OBS, emulator] CDJ-3000 3.20 wrote Device Library ratings
+and history, and XDJ-AZ 1.30 wrote OneLibrary ratings and history. RBXport
+mirrored each change into the other format and retained it after an
+unchanged repeat export. Generated catalog tests cover conflicts and
+shared-session appends.
+
+On a stick rekordbox 7.3 has migrated, SyncCore holds the state rekordbox
+last saw both player catalogs agree on, and rekordbox reads a row both
+player catalogs hold but SyncCore lacks as two additions. RBXport therefore
+writes SyncCore's `playlist` and `playlist_content` tables, and its `history`
+and `history_content` tables, with the OneLibrary it publishes, in the same
+publication, under the conditions in `crates/rbl-export/src/sync_core_write.rs`.
+Every other SyncCore table, track rows included, stays rekordbox's to merge.
+[OBS, rekordbox 7.3 with the XDJ-AZ 1.30 emulator] A player rating on a
+migrated stick changed only OneLibrary. RBXport refuses to export over it
+until it is imported, and rekordbox carried it to `export.pdb` and SyncCore.
+A player history session that RBXport mirrored to `export.pdb` without
+SyncCore came back from rekordbox as two sessions; with the session written
+to SyncCore too, rekordbox kept one. With no export receipt of its own,
+RBXport reads SyncCore's sessions as the agreed history baseline, so a play
+appended on one player format stays in its session; rekordbox then kept one
+session. [OBS, CDJ-3000 3.20 emulator] A legacy-only player session reached
+OneLibrary and SyncCore once, and a player memory cue changed only the
+analysis files, which rekordbox did not copy into SyncCore. [UNKNOWN]
+History folders; RBXport leaves SyncCore unchanged for them.
 
 ### Per track
 
@@ -810,8 +885,10 @@ In loop order:
 
 `plan::preview` takes a read lease, refuses a stick with a pending journal
 ("This USB requires recovery before its space can be estimated. Sync it to
-recover."), and returns a plan with nothing to copy or stage when the no-op
-conditions of step 8 hold.
+recover."), and returns a plan with nothing to copy or stage when its no-op
+checks pass. Preview and export use the same catalog and history identity
+checks before deciding which audio can be reused. The preview also reports
+conflicting ratings before an export starts.
 
 ### Verify all files
 
@@ -851,7 +928,8 @@ populated one.
   `src-tauri/src/lib.rs` emits `devices:changed` when the set changes, and
   the Sync Manager refreshes on that event.
 - `RB_LITE_FAKE_VOLUMES` (`rbl_devices::FAKE_VOLUMES`) replaces real volumes
-  with a `:`-separated list of directories, for tests and development.
+  with a platform path list for tests and development. Use `:` between
+  paths on macOS and Linux, and `;` on Windows.
 
 ### Filesystems
 
@@ -927,7 +1005,7 @@ final names on the stick.
 4. With the marker present, the journal and `.previous` stay. The exporter
    verifies the published databases and calls `seal`, which writes the final
    manifest to the stick and a copy into the journal's `.sealed/`.
-5. `finalize` removes the marker, renames the journal to
+5. `finalize` renames the journal, including the verification marker, to
    `.rbxport-retired-*`, flushes the root, and deletes it. `rollback` instead
    writes a `.rollback` marker and restores every `.previous` image, undoes
    moves, and moves files the publication created into `.rejected/`. It is
@@ -1020,14 +1098,16 @@ POSIX `fsync` semantics plus the final `F_FULLFSYNC`.
 flowchart TD
     Start[recover / Publication::new] --> J{.rbxport-publication exists?}
     J -->|No| Clean[Delete leftover .rbxport-staging-* and .rbxport-retired-*]
-    J -->|Yes| Replay["finish(replay = true)"]
-    Replay --> Ext{check_external_changes: a target written after the journal and matching neither the new image nor .previous?}
+    J -->|Yes| Replay[Replay publication]
+    Replay --> Busy{Live SQLite rollback journal?}
+    Busy -->|Yes| Refuse[Keep the journal and any verification marker]
+    Busy -->|No| Ext{check_external_changes: a target written after the journal and matching neither the new image nor .previous?}
     Ext -->|No| Forward[Roll forward] --> Validate{.verification-required?}
     Validate -->|Yes| Verified{Independent verify succeeds?}
     Verified -->|Yes| Seal[finalize_pending] --> Clean
     Verified -->|No| Rollback[rollback_pending: restore previous generation]
     Validate -->|No: legacy journal| Clean
-    Ext -->|Retained or move journal| Refuse[Keep the journal; return the error]
+    Ext -->|Retained or move journal| Refuse
     Ext -->|Legacy journal, DeviceChanged| Aside[Publication::set_aside]
     Aside --> Gen{Was the last file changed by the other writer already published?}
     Gen -->|Yes| Finish[Finish the remaining entries]
@@ -1035,6 +1115,12 @@ flowchart TD
     Finish --> Keep[Record kept under root/rbxport/recovered-ms/]
     Back --> Keep
 ```
+
+Recovery checks for live rollback journals before resuming a publication or
+restoring its previous files. For older intents that omitted the guard,
+recovery checks for the journal alongside any SQLite database in the intent.
+A rollback journal explicitly included as a file to restore or remove is
+handled with the other files in the intent.
 
 `set_aside` leaves the other writer's files as it wrote them. It keeps a
 `-wal` or `-shm` file only when the database next to it also belongs to the
@@ -1114,7 +1200,9 @@ stays as it was:
 | "… longer than export.pdb can hold" | row-length checks |
 | "A track being removed is still referenced by USB history" | `Snapshot::check_retained_history` |
 | "My Tag '…' changed on the USB" | `Snapshot::check_changes` |
+| "My Tags changed on USB track …" | `Snapshot::check_changes`: the track's tags differ from the last sync's, including all of them taken off, and this sync would write others |
 | "'…' has cue points added or changed on a player, and this sync would take it off the USB" | `Snapshot::check_removed_cues`, before the per-track loop and again in `check_changes`: a cue row added or changed on the stick since the last sync, on a track this sync takes off the stick. Rows on tracks the sync keeps are replaced by the library's (#522). Import does not clear it (no import rewrites `manifest.baseline`); keeping the track in the sync or deleting it from the USB does. |
+| "'…' has cue points in analysis changed since the last sync, and this sync would take it off the USB" | `analysis_cues::check_removed` checks legacy analysis companions before copying and again before publication. New exports record decoded cue fingerprints, so edits to unrelated sections do not block removal. An older receipt can establish whether its companion bytes changed. A changed companion with cues and an older receipt requires review before removal. |
 | "The export did not verify, so the USB was left as it was" | `verify_staged_incremental` |
 | "Exported media changed during sync", "The device changed during sync. Close other writers and retry." | step 33 |
 

@@ -16,7 +16,7 @@
 //! looks for or stamps). The byte-for-byte files are exactly these:
 //!
 //! * every catalog and every `.json` file or dot file (journal records,
-//!   markers, the manifest, SQLite `-wal`/`-shm`), wherever they sit;
+//!   markers, the manifest, SQLite `-wal`/`-shm`/`-journal`), wherever they sit;
 //! * every file that was written after the publication began, and the
 //!   journal's files that answer to it, which recovery compares byte for byte
 //!   with the journal's image, sealed or previous copy (see
@@ -183,11 +183,16 @@ fn replicate_with(source: &Path, scratch: &Path, sparse: &Sparse) -> io::Result<
         }
         return Ok(());
     }
-    // What decides the root's name and which catalog is read afterwards.
+    // Keep the live catalog and the companions recovery checks even if they
+    // did not appear in the original intent.
     for root in ROOTS {
-        for file in ["rekordbox/export.pdb", "rekordbox/exportLibrary.db", "rekordbox/exportLibrary.db-wal", "rekordbox/exportLibrary.db-shm", "DEVSETTING.DAT"] {
-            wanted.push(Path::new(root).join(file));
+        let dir = Path::new(root).join("rekordbox");
+        for file in ["export.pdb", "exportLibrary.db", "exportLibrary.db-wal", "exportLibrary.db-shm"]
+            .into_iter().chain(crate::catalogs::PLAYER_EXPORT_JOURNALS)
+        {
+            wanted.push(dir.join(file));
         }
+        wanted.push(Path::new(root).join("DEVSETTING.DAT"));
     }
     wanted.sort();
     wanted.dedup();
@@ -325,7 +330,7 @@ impl Replica<'_> {
     /// bytes (see the module documentation for the list).
     fn is_read(&self, relative: &Path) -> bool {
         let name = relative.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let catalog = name.starts_with("exportLibrary.db") || name.starts_with("export.pdb") || relative.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) || name.starts_with('.');
+        let catalog = crate::catalogs::FILES.contains(&name) || relative.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) || name.starts_with('.');
         let published = Self::published_name(relative);
         let changed = self.since.is_some_and(|since| {
             fs::metadata(self.source.join(published)).and_then(|m| m.modified()).is_ok_and(|live| live > since)
@@ -531,6 +536,30 @@ mod tests {
         assert_eq!(fs::read(copy.join(relative)).unwrap(), fs::read(source.join(relative)).unwrap(), "{}", relative.display());
     }
 
+    #[test]
+    fn a_recovery_preview_keeps_rollback_journals_omitted_from_older_intents() {
+        for filename in ["exportLibrary.db", "exportSyncCore.db"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = Path::new("PIONEER/rekordbox");
+            let catalog = dir.join(filename);
+            let rollback = catalog.with_extension("db-journal");
+            let journal = root.path().join(PUBLICATION);
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+            fs::create_dir_all(journal.join(dir)).unwrap();
+            fs::write(root.path().join(&catalog), b"live catalog").unwrap();
+            fs::write(root.path().join(&rollback), b"external journal").unwrap();
+            fs::write(journal.join(&catalog), b"staged catalog").unwrap();
+            let entries = serde_json::json!([{ "path": catalog, "present": true, "had_target": true }]);
+            fs::write(journal.join("publication.json"), serde_json::to_vec(&entries).unwrap()).unwrap();
+
+            let scratch = replica(root.path());
+            assert_exact(root.path(), scratch.path(), &rollback);
+            let error = crate::recover_checked(scratch.path(), None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_exact(root.path(), scratch.path(), &catalog);
+        }
+    }
+
     /// A verification still owed parses every ANLZ file `export.pdb` lists, so
     /// those are copied as they are even over 4 MiB, while the audio, which it
     /// only looks for, is a hole of the same length and time. The verification
@@ -693,9 +722,10 @@ mod tests {
     /// The manifest takes `path`'s new bytes as the R1 file's hash.
     fn rehash(root: &Path, relative: &str) {
         let mut manifest = crate::Manifest::load(root).unwrap();
-        let bytes = fs::read(root.join(relative)).unwrap();
+        let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
+        let bytes = fs::read(root.join(&relative)).unwrap();
         let generation = manifest.generation.as_mut().unwrap();
-        generation.r1_files.insert(relative.to_owned(), blake3::hash(&bytes).to_hex().to_string());
+        generation.r1_files.insert(relative, blake3::hash(&bytes).to_hex().to_string());
         manifest.generation.as_mut().unwrap().structure = crate::incremental::manifest_structure(&manifest).unwrap();
         fs::write(crate::Manifest::path(root), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(crate::Manifest::load(root).unwrap().generation.is_some());

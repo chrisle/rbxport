@@ -13,9 +13,13 @@ open the log.
 ## Import from a USB device
 
 Sync Manager has two actions. **SYNC** writes the ticked playlists to the
-ticked USB devices and never brings anything back. **Import** brings back
-from the ticked USB devices what is turned on under **Preferences → USB
-Export**, with no further questions:
+ticked USB devices and can carry supported player ratings and history
+between the two device formats. **Import** brings changes from the ticked
+USB devices into your desktop Collection according to **Preferences → USB
+Export**.
+
+When you click **SYNC**, RBXport preserves the **Automatic synchronization**
+setting recorded for your Collection on each selected device.
 
 | Preference | Default | What Import does |
 | --- | --- | --- |
@@ -80,7 +84,7 @@ RBXport version without history tracking does not gain it from a later sync.
 To have DJ Play Count follow your sets, import the history from such a USB,
 then sync your playlists to an empty USB drive and play from that one.
 
-Like rekordbox, RBXport brings device edits back only when you ask.
+RBXport updates your desktop Collection when you run **Import**.
 In rekordbox, choose **Update Collection** on the device or use the
 device-to-rekordbox arrow in Sync Manager.
 
@@ -90,15 +94,17 @@ replaced by your library's. To keep a player's cues and grids, run **Import**
 before SYNC. If your library has no analysis for a track, SYNC keeps the
 device's waveforms and beat grid for it, edits included.
 
-A cue a player added to a track that SYNC would take off the device would
-just be lost, so SYNC stops before copying anything and names the track.
+A player cue can live in the device library or its analysis files. If SYNC
+would remove the track carrying an added or edited cue, it stops and names
+the track.
 Keep a playlist that holds the track in the sync, or delete the track from
 the device in rekordbox, then sync again. Importing the cue does not clear
 this stop.
 
-A rating changed on the device stops SYNC for that device until it is
-imported ("changed on the USB. Import its changes before syncing."), so a
-sync overwrites neither the device edit nor your library.
+A player rating on a managed export with a verified baseline can carry to
+both device formats when the Collection rating is unchanged. If the player
+and Collection ratings changed to different values, SYNC stops and asks you
+to import the rating before syncing.
 
 ### Track ratings
 
@@ -141,8 +147,8 @@ rating import reads the old values as the same stars.
   Tracks) to export just those tracks, as **Export Track** does, and drop a
   playlist or folder on the stick's row to export it, as **Export Playlist**
   and **Export Folder** do. The tree shows one section at a time, so open the
-  Sub-Browser to have your playlists beside the stick. Tracks dropped on one
-  of the stick's own playlists are not exported there.
+  Sub-Browser to have your playlists beside the stick. Tracks can also be
+  dropped on [a playlist on the stick](#playlists-on-a-stick).
 - A stick with no OneLibrary yet is given your library's track colour names
   (Preferences › Advanced › Browse › Color). After that the stick keeps its
   own; rename them under **Devices** › the stick › **Color**.
@@ -163,6 +169,9 @@ an existing USB, select it under **Devices** and use its corresponding tab.
 When a USB holds both Device Library and OneLibrary, a browse-settings edit
 updates both. If the existing Device Library menus cannot be updated safely,
 the edit is refused and both libraries keep their previous settings.
+If RBXport detects another app changing the settings during a save, reopen
+the device and retry. Display-only saves can proceed while rekordbox holds
+the USB database open.
 
 A USB that already shows a different column, such as COMMENTS carried over from
 rekordbox, keeps it when the Preferences default changes; set **Column** on the
@@ -196,15 +205,104 @@ The USB's display setting is stored separately from those track keys.
 
 ## Playlists on a stick
 
-Open a stick under **Devices** to see the libraries it holds, **Device
-Library** and **OneLibrary**, each with **All Tracks** and its **Playlists**,
-as rekordbox lists them. Select a playlist to see its tracks.
+Open the catalog status in the device panel to see the files RBXport found
+and any differences between Device Library, OneLibrary, and SyncCore.
+For a recognized 7.3 layout, the panel compares both player catalogs with
+SyncCore and summarizes matching edits, conflicts, and rows that need
+review. Expand a playlist conflict to see each catalog's folder path,
+sibling position, and ordered tracks, including repeated entries. Expand a
+track conflict to see the fields that disagree and the value in each
+catalog. **Track paths to review** lists tracks the panel could not match
+across the catalogs. Each track list shows up to 200 entries and says when
+there are more. This 7.3 comparison is read-only. When two catalog paths are spelled differently,
+the review pairs their tracks only if both paths resolve to the same audio
+file.
+
+When you sync a stick that rekordbox 7.3 has set up and the panel shows it
+in sync, rbxport also records its playlist changes, and history sessions
+played on the stick, in SyncCore, so rekordbox does not show them twice the
+next time it opens the stick. If a player or rekordbox changed a rating or a
+playlist on the stick since the last sync, sync stops and asks you to import
+the change or open the stick in rekordbox first.
+Quit rekordbox before syncing: rbxport will not write to a stick while
+rekordbox is running.
+
+The device panel reports different My Tag owners in Device Library and
+OneLibrary. If the source Collection owner is unknown, preview and export
+stop and ask you to reconcile the device in rekordbox.
+
+The device panel also reports Hot Cue Bank differences between OneLibrary
+and SyncCore. A OneLibrary rebuild keeps Hot Cue Banks, including their
+folders and artwork, when the referenced recordings and cues can be carried
+forward. A Collection cue that matches a bank cue keeps the original
+device cue and the bank's link to it. Preview and export stop if a bank
+cue would be removed, changed, or matched to more than one Collection cue.
+
+OneLibrary recommendations stay on the device when both recordings can be
+matched in the new export. Removing either recording removes the link.
+Artwork attached to a retained OneLibrary playlist, folder, or album stays
+on the device. If its file is missing, verification reports it and export
+stops before replacing the catalog.
+
+For a dual-format device without SyncCore, **Review playlist conflicts**
+shows same-name playlists in the same folder and their track order.
+The review starts with both versions selected. Preview the resulting names
+or go back to change your choices. On compatible older devices with
+matching track catalogs, **Apply playlist changes** saves a dated catalog
+backup and writes the reviewed playlists to both player catalogs. Matching
+recordings can have different track IDs in each catalog. If Sync Manager or
+a direct playlist, folder, or track export opened the review, RBXport checks
+the original library and device again before resuming the export.
+
+**Back up device catalogs** saves a dated snapshot in RBXport's local app
+data, including committed changes in the SQLite write-ahead logs. Close
+rekordbox and finish any other device operations before taking the backup.
+To undo a catalog update, choose **Find catalog backups**, select a date,
+and confirm **Restore catalog backup**. RBXport archives the current
+catalogs before restoring the selected snapshot. Restore stops when a
+catalog has a SQLite rollback journal. Finish device recovery in rekordbox
+before retrying. Keep a separate copy of your audio and analysis files when
+you need to recover the entire device.
+If the device was removed during publication, reconnect it and use
+**Recover interrupted device update** before trying the operation again.
+
+### Device library backup and replacement
+
+Open **Device library backup** under the device’s **General** tab. Choose
+**Back up device library** to save its player catalogs, analysis, artwork
+and supported player settings to RBXport’s local app data. RBXport keeps
+the latest verified backup for each device. **Back up before ejecting in
+RBXport** also runs the backup when you use RBXport’s eject command,
+including eject after sync. Leave the device connected until eject
+finishes. An empty device can eject without a backup. If backup of an
+existing library fails, RBXport leaves the device connected and keeps
+the previous backup.
+
+To restore on a replacement device, use the original filesystem, select
+the backup by device name and date, and confirm **Restore device library**.
+Keep your original audio files available. If RBXport cannot find them at
+their original paths, **Choose audio folder** can use a copy of the old
+device’s folder structure. RBXport verifies the audio against the backup
+and stops before publishing if files are missing or different.
+
+### Device playlists
+
+Right-click the device and choose **Find duplicate playlists** to list nonempty playlists in the same folder
+with exactly the same name and track order. Choose the copies to remove
+and keep at least one playlist in each group. Removal is available on
+pre-7.3 devices when the two player catalogs agree.
+
+Open a stick under **Devices** to see **All Tracks** and **Playlists**.
+Open **Catalog diagnostics** to browse the physical Device Library and
+OneLibrary catalogs individually.
 
 Right-click the Playlists heading or a folder to create a playlist or folder
 on the stick; right-click a playlist or folder to delete it. To rename one,
 click it again once it is selected, as in rekordbox. Over the stick's
 tracks, **Add To Playlist** lists that library's playlists, and inside a
-playlist **Remove from Playlist** takes tracks out. A new playlist goes at
+playlist **Remove from Playlist** takes tracks out. Drag a playlist or folder
+to move it or change its order. Drag tracks in the playlist's original
+order to reorder them. A new playlist goes at
 the top, as in rekordbox. When some of the tracks are already in the
 playlist, rbxport asks first, as rekordbox does: **Add duplicates** puts them
 on the end again, **Skip duplicates** adds only the others. The choice in
@@ -212,11 +310,20 @@ Preferences > Advanced > Playlists applies here too. When a playlist lists a tra
 either copy selects both, and Remove from Playlist takes both out (rekordbox
 selects and removes each row on its own).
 
-Each change is written to the library it was made in and not the other, as
-rekordbox does. Deleting a playlist leaves its tracks on the stick. These
-edits are refused while rekordbox is running, and greyed while the stick is
-being synced, exported or ejected. Adding tracks from the collection to a
-stick's playlist is an export: use Export Playlist or Sync Manager.
+Edits on compatible media with both catalogs publish to both together.
+Deleting a playlist leaves its tracks on the stick. Connected media that
+requires catalog review opens for browsing. Close rekordbox and let any
+current device operation finish before editing. Dropping collection tracks
+onto a device playlist publishes any needed audio with the playlist change.
+
+If that playlist is one you sync, later syncs keep the tracks you dropped for
+as long as the playlist in your collection stays the same. Once you change it
+there, the next sync rewrites the stick's copy from your collection. The
+dropped tracks then leave the playlist but stay on the stick.
+
+Dropping tracks does not accept other changes made on the stick. If a synced
+playlist was renamed, reordered or trimmed there first, the next sync still
+stops and reports it.
 
 ### Import a stick's playlist into the collection
 

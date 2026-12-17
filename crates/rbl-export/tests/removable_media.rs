@@ -290,6 +290,78 @@ fn leftovers(root: &Path) -> Vec<String> {
 }
 
 #[test]
+fn a_full_fat32_mount_preserves_the_reviewed_playlists_and_allows_retry() {
+    use rbl_export::device_library::{self, Edit, Format};
+    use std::io::Write;
+
+    let Some(volume) = Volume::image("MS-DOS FAT32") else {
+        eprintln!("skipping: could not mount a FAT32 image here");
+        return;
+    };
+    let root = &volume.mount;
+    let sources = tempfile::tempdir().unwrap();
+    let backups = tempfile::tempdir().unwrap();
+    volume.export(root, &tracks(sources.path()), &[playlist(10, "Set", vec![0, 1, 2, 0])]);
+    let one = device_library::read(root, Format::OneLibrary).unwrap();
+    let set = one.nodes.iter().find(|node| node.name == "Set").unwrap();
+    let mut player_order = set.tracks.clone();
+    player_order.swap(0, 1);
+    device_library::apply(root, Format::OneLibrary, &Edit::Reorder {
+        playlist: set.id,
+        tracks: player_order.clone(),
+    }).unwrap();
+
+    let identity = VolumeIdentity::capture(root).unwrap();
+    let preview = device_library::review_playlist_migration(root, &identity).unwrap();
+    assert_eq!(preview.conflicts.len(), 1);
+    let paths = [Format::DeviceLibrary, Format::OneLibrary].map(|format| {
+        root.join(volume.library_dir()).join("rekordbox").join(format.file_name())
+    });
+    let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+
+    // Write actual blocks on the image after review. Leave room for creating
+    // the publication stage, but less than either catalog needs to be staged.
+    let ballast_path = root.join("test-fill");
+    let mut ballast = std::fs::File::create(&ballast_path).unwrap();
+    let block = vec![0x5a; 1024 * 1024];
+    let mut remaining = fs2::available_space(root).unwrap().checked_sub(16 * 1024).unwrap();
+    while remaining != 0 {
+        let chunk = usize::try_from(remaining.min(block.len() as u64)).unwrap();
+        ballast.write_all(&block[..chunk]).unwrap();
+        remaining -= chunk as u64;
+    }
+    ballast.sync_all().unwrap();
+    drop(ballast);
+    let free = fs2::available_space(root).unwrap();
+    assert!(before.iter().all(|bytes| free < bytes.len() as u64), "{free} bytes free");
+
+    let apply = || device_library::apply_playlist_migration(
+        root, backups.path(), "full-fat32", &identity, &preview.revision, &Default::default(),
+    );
+    let error = apply().err().expect("staging on the full image must fail");
+    assert!(matches!(&error, rbl_export::ExportError::Io(error)
+        if error.kind() == std::io::ErrorKind::StorageFull), "{error:?}");
+    assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before);
+    assert_eq!(device_library::catalog_revision(root).unwrap(), preview.revision);
+    assert!(leftovers(root).is_empty(), "{:?}", leftovers(root));
+    assert_eq!(std::fs::read_dir(backups.path()).unwrap().count(), 1);
+
+    std::fs::remove_file(ballast_path).unwrap();
+    let applied = apply().unwrap();
+    let legacy = device_library::read(root, Format::DeviceLibrary).unwrap();
+    let one = device_library::read(root, Format::OneLibrary).unwrap();
+    assert_eq!(legacy.nodes, one.nodes);
+    assert_eq!(one.nodes.iter().filter(|node| !node.folder).count(), 2);
+    assert!(one.nodes.iter().any(|node| node.tracks == player_order));
+    let backup = applied.backup.unwrap();
+    rbl_export::catalogs::restore_quiescent(
+        &backup, root, backups.path(), "full-fat32", &identity,
+    ).unwrap();
+    assert_eq!(paths.each_ref().map(|path| std::fs::read(path).unwrap()), before);
+    assert!(leftovers(root).is_empty(), "{:?}", leftovers(root));
+}
+
+#[test]
 fn a_stick_takes_an_export_and_its_resync() {
     for volume in &volumes() {
         let name = &volume.label;
@@ -353,6 +425,245 @@ fn an_interrupted_export_left_by_the_earlier_version_is_recovered() {
     }
 }
 
+#[test]
+fn a_writer_during_finalization_leaves_a_generation_to_verify_after_retry() {
+    let volume = Volume::image("MS-DOS FAT32").expect("could not mount a disposable FAT32 image");
+    let root = volume.mount.join("export");
+    std::fs::create_dir_all(&root).unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let tracks = tracks(src.path());
+    volume.export(&root, &tracks[..1], &[playlist(10, "Set", vec![0])]);
+    let catalog = root.join("PIONEER/rekordbox/exportLibrary.db");
+    let rollback = catalog.with_extension("db-journal");
+    let publication = root.join(".rbxport-publication");
+    let sync = SyncSource {
+        db_id: 123,
+        tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }],
+        automatic: false,
+        cloud_db_id: 0,
+    };
+    let mut writer = None;
+    let result = export_with_options(
+        &root, &tracks[..2], &[playlist(10, "Set", vec![0, 1])], &[],
+        &ExportOptions { sync: Some(&sync), root: volume.root, ..Default::default() },
+        &mut |progress| {
+            if progress.stage == "finalizing" {
+                let connection = rbl_onelibrary::playlists::open_read_write(&catalog).unwrap();
+                connection.execute_batch(
+                    "PRAGMA journal_mode=DELETE;
+                     PRAGMA cache_spill=OFF;
+                     BEGIN IMMEDIATE;
+                     UPDATE property SET deviceName='External edit';",
+                ).unwrap();
+                writer = Some((connection, std::fs::read(&catalog).unwrap(), std::fs::read(&rollback).unwrap()));
+            }
+        },
+    );
+
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("rollback journal"), "{error:?}");
+    assert!(publication.join(".verification-required").exists());
+    assert!(!publication.join(".rollback").exists());
+    assert_eq!(rbl_export::recover(&root).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let (writer, catalog_bytes, journal_bytes) = writer.unwrap();
+    assert_eq!(std::fs::read(&catalog).unwrap(), catalog_bytes);
+    assert_eq!(std::fs::read(&rollback).unwrap(), journal_bytes);
+
+    writer.execute_batch("ROLLBACK").unwrap();
+    drop(writer);
+    rbl_export::recover(&root).unwrap();
+    assert!(!publication.exists());
+    let check = verify(&root).unwrap();
+    assert!(check.is_ok(), "{:?}", check.errors);
+    assert_eq!(check.tracks, 2);
+}
+
+#[test]
+fn a_disconnect_during_finalization_leaves_a_generation_to_verify_after_remount() {
+    let volume = Volume::image("MS-DOS FAT32").expect("mount disposable FAT32 image");
+    let mount = &volume.mount;
+    let source = tempfile::tempdir().unwrap();
+    let tracks = tracks(source.path());
+    volume.export(mount, &tracks[..1], &[playlist(10, "Set", vec![0])]);
+    let identity = VolumeIdentity::capture(mount).unwrap();
+    let sync = SyncSource {
+        db_id: 123,
+        tree: vec![SyncNode { id: 10, parent: 0, attribute: 0 }],
+        automatic: false,
+        cloud_db_id: 0,
+    };
+    let options = ExportOptions {
+        sync: Some(&sync), root: volume.root, expected_volume: Some(&identity), ..Default::default()
+    };
+    let verification = mount.join(".rbxport-publication/.verification-required");
+    let catalogs = ["export.pdb", "exportLibrary.db"].map(|name| {
+        mount.join(volume.library_dir()).join("rekordbox").join(name)
+    });
+    let mut published = None;
+    let error = export_with_options(
+        mount, &tracks[..2], &[playlist(10, "Set", vec![0, 1])], &[], &options,
+        &mut |event| {
+            if event.stage == "finalizing" {
+                assert!(verification.is_file());
+                published = Some(catalogs.each_ref().map(|file| std::fs::read(file).unwrap()));
+                detach(mount);
+                std::fs::create_dir_all(mount).unwrap();
+            }
+        },
+    ).unwrap_err();
+    let published = published.expect("the export published before the disconnect");
+    assert_eq!(std::fs::read_dir(mount).unwrap().count(), 0);
+
+    let image = volume.image.as_ref().unwrap().path().join("stick.dmg");
+    let attached = Command::new("hdiutil").args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+        .arg(mount).arg(image).status().unwrap();
+    assert!(attached.success(), "could not remount the FAT32 fixture");
+    assert!(verification.is_file());
+    let reconnected = VolumeIdentity::capture(mount).unwrap();
+    rbl_export::recover_bound(mount, &reconnected).unwrap();
+    assert!(!rbl_export::recovery_pending(mount));
+    let check = verify(mount).unwrap();
+    assert!(check.is_ok(), "{:?}", check.errors);
+    assert_eq!(check.tracks, 2);
+    assert_eq!(catalogs.each_ref().map(|file| std::fs::read(file).unwrap()), published);
+    assert!(matches!(&error,
+        rbl_export::ExportError::Publication(rbl_export::PublicationError::VerificationRecoveryRequired { cause, .. })
+            if cause.to_string().contains("destination volume changed during publication")
+    ), "{error:?}");
+}
+
+#[test]
+fn coordinated_playlist_edits_verify_audio_aliases_on_mounted_filesystems() {
+    use rbl_export::device_library::{self, Edit, Format};
+    use unicode_normalization::UnicodeNormalization;
+
+    for format in IMAGE_FORMATS.into_iter().chain(["Case-sensitive HFS+"]) {
+        let volume = Volume::image(format).unwrap_or_else(|| panic!("could not mount a disposable {format} image"));
+        let root = volume.mount.join("export");
+        let sources = tempfile::tempdir().unwrap();
+        let tracks = tracks(sources.path());
+        let playlists = [playlist(8, "Set", vec![0, 1, 0, 2])];
+        let owner = SyncSource {
+            db_id: 123,
+            tree: vec![SyncNode { id: 8, parent: 0, attribute: 0 }],
+            ..Default::default()
+        };
+        let options = ExportOptions { root: volume.root, sync: Some(&owner), ..Default::default() };
+        let publish = || export_with_options(&root, &tracks, &playlists, &[], &options, &mut |_| {});
+        assert!(publish().unwrap_or_else(|error| panic!("{format}: {error}")).verified);
+        let classic = device_library::read(&root, Format::DeviceLibrary).unwrap();
+        let first = classic.track(1).unwrap();
+        let original = root.join(first.path.trim_start_matches('/'));
+        let alias = original.with_file_name(original.file_name().unwrap().to_str().unwrap().to_uppercase().nfd().collect::<String>());
+        let alias_path = format!("/{}", alias.strip_prefix(&root).unwrap().to_str().unwrap());
+        assert_ne!(first.path, alias_path);
+
+        let dir = root.join(volume.library_dir()).join("rekordbox");
+        let one_path = dir.join("exportLibrary.db");
+        let writer = rbl_onelibrary::playlists::open_read_write(&one_path).unwrap();
+        writer.execute("UPDATE content SET path=?1 WHERE content_id=1", [&alias_path]).unwrap();
+        writer.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             UPDATE content SET content_id=content_id+200;
+             UPDATE playlist_content SET content_id=content_id+200;",
+        ).unwrap();
+        drop(writer);
+
+        let catalogs = || [std::fs::read(dir.join("export.pdb")).unwrap(), std::fs::read(&one_path).unwrap()];
+        let before = catalogs();
+        let edit = Edit::Add { playlist: classic.nodes[0].id, tracks: vec![201, 201], duplicates: true };
+        let revision = device_library::paired_edit_revision(&root).unwrap_or_else(|error| panic!("{format}: {error}")).unwrap();
+        assert_eq!(catalogs(), before);
+        if format == "Case-sensitive HFS+" {
+            assert!(!alias.exists(), "fixture must distinguish the two spellings");
+            std::fs::write(&alias, b"a different recording").unwrap();
+            assert!(device_library::apply_paired(&root, &revision, &edit).is_err());
+            assert!(rbl_export::plan::preview(&root, &tracks, &playlists, &[], &options).is_err());
+            assert_eq!(catalogs(), before);
+            std::fs::remove_file(&alias).unwrap();
+        }
+
+        assert_eq!(device_library::apply_paired(&root, &revision, &edit).unwrap().changed, 2);
+        assert_eq!(device_library::read(&root, Format::OneLibrary).unwrap().track(201).unwrap().path, alias_path);
+        let preview = rbl_export::plan::preview(&root, &tracks, &playlists, &[], &options).unwrap();
+        assert_eq!((preview.estimate.tracks_kept, preview.estimate.copy_bytes), (3, 0), "{format}");
+        let report = publish().unwrap_or_else(|error| panic!("{format}: {error}"));
+        assert!(report.verified);
+        assert_eq!(report.bytes_copied, 0, "{format}");
+        for catalog in [Format::DeviceLibrary, Format::OneLibrary] {
+            let after = device_library::read(&root, catalog).unwrap();
+            assert_eq!(after.nodes[0].tracks, [201, 202, 201, 203, 201, 201], "{format}");
+        }
+        assert_eq!(std::fs::read(original).unwrap(), std::fs::read(&tracks[0].source_path).unwrap(), "{format}");
+        assert!(publish().unwrap().up_to_date, "{format}");
+        eprintln!("verified audio aliases on {format}");
+    }
+}
+
+#[test]
+fn duplicate_playlist_cleanup_keeps_order_and_media_on_fat32() {
+    use rbl_export::device_library::{remove_duplicates, review_duplicates};
+    use rbl_export::snapshot::Snapshot;
+
+    let volume = Volume::image("MS-DOS FAT32").expect("could not mount a disposable FAT32 image");
+    let root = volume.mount.join("export");
+    let source = tempfile::tempdir().unwrap();
+    let tracks = tracks(source.path());
+    let folder = |id, name: &str| SourcePlaylist { folder: true, ..playlist(id, name, Vec::new()) };
+    let list = |id, parent_id, name, indices| SourcePlaylist { parent_id, ..playlist(id, name, indices) };
+    let playlists = [
+        folder(1, "Upstairs"),
+        folder(2, "Downstairs"),
+        list(3, 1, "Élan", vec![0, 1, 0]),
+        list(4, 1, "Élan", vec![0, 1, 0]),
+        list(5, 2, "Élan", vec![0, 1, 0]),
+        list(6, 1, "Élan", vec![0, 0, 1]),
+        list(7, 1, "élan", vec![0, 1, 0]),
+        list(8, 1, "E\u{301}lan", vec![0, 1, 0]),
+        list(9, 1, "Empty", vec![]),
+        list(10, 1, "Empty", vec![]),
+    ];
+    rbl_export::export(&root, &tracks, &playlists).unwrap();
+    let identity = VolumeIdentity::capture(&root).unwrap();
+    let review = review_duplicates(&root, &identity).unwrap();
+    assert!(review.can_remove);
+    assert_eq!(review.groups.len(), 1);
+    let group = &review.groups[0];
+    assert_eq!(group.parent, ["Upstairs"]);
+    assert_eq!(group.tracks, ["Track 1", "Track 2", "Track 1"]);
+    let [retained, deleted] = group.playlists.as_slice() else { panic!("expected two duplicate copies"); };
+    let before = Snapshot::read(&root).unwrap().one.unwrap();
+    let assets: Vec<_> = before.tracks.iter().flat_map(|track| {
+        let audio = root.join(track.path.trim_start_matches('/'));
+        let dat = root.join(track.analysis.trim_start_matches('/'));
+        let ext = dat.with_extension("EXT");
+        [audio, dat, ext].map(|path| {
+            let contents = std::fs::read(&path).unwrap();
+            (path, contents)
+        })
+    }).collect();
+
+    let selected = [deleted.id].into_iter().collect();
+    assert_eq!(remove_duplicates(&root, &identity, &review.revision, &selected).unwrap(), 1);
+    assert!(remove_duplicates(&root, &identity, &review.revision, &selected).is_err());
+    let snapshot = Snapshot::read(&root).unwrap();
+    assert_eq!(snapshot.legacy, snapshot.one);
+    let after = snapshot.one.unwrap();
+    assert_eq!(before.tracks, after.tracks);
+    let projection = |library: &rbl_export::snapshot::Library| library.playlists.iter()
+        .filter(|playlist| playlist.id != deleted.id)
+        .map(|playlist| (playlist.id, playlist.parent, playlist.name.clone(), playlist.folder, playlist.tracks.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(after.playlists.len() + 1, before.playlists.len());
+    assert!(after.playlists.iter().any(|playlist| playlist.id == retained.id));
+    assert_eq!(projection(&before), projection(&after));
+    for (path, contents) in assets {
+        assert_eq!(std::fs::read(path).unwrap(), contents);
+    }
+    assert!(review_duplicates(&root, &identity).unwrap().groups.is_empty());
+    assert!(verify(&root).unwrap().is_ok());
+}
+
 /// #283: a stick synced once takes a second sync that adds a playlist of
 /// tracks it does not hold yet, at the volume's root as the Sync Manager
 /// writes it.
@@ -375,6 +686,51 @@ fn a_stick_takes_another_playlist_on_a_later_sync() {
         assert_eq!(check.tracks, 3, "{name}");
         assert!(root.join(volume.library_dir()).is_dir(), "{name}: wrong rekordbox root");
         assert!(leftovers(root).is_empty(), "{name}: {:?}", leftovers(root));
+    }
+}
+
+#[test]
+fn device_library_backup_restores_to_a_new_mount() {
+    use rbl_export::catalogs::{device_backup, restore_target_revision};
+
+    for format in IMAGE_FORMATS {
+        let Some(source) = Volume::image(format) else {
+            eprintln!("skipping {format}: could not mount the source image");
+            continue;
+        };
+        let replacement = Volume::image(format).unwrap_or_else(|| panic!("{format}: replacement image"));
+        let originals = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let tracks = tracks(originals.path());
+        source.export(&source.mount, &tracks, &[playlist(10, "Set", vec![2, 0, 1])]);
+        let asset = format!("{}/Artwork/Caf\u{e9}.jpg", source.library_dir());
+        let artwork = source.mount.join(&asset);
+        std::fs::create_dir_all(artwork.parent().unwrap()).unwrap();
+        std::fs::write(artwork, b"fixture artwork").unwrap();
+
+        let source_identity = VolumeIdentity::capture(&source.mount).unwrap();
+        let file_system = mounted_type(&source.mount);
+        device_backup::capture(&source.mount, backups.path(), &source_identity, "fixture", format, &file_system)
+            .unwrap_or_else(|error| panic!("{format}: capture: {error}"));
+        let (archive, _) = device_backup::latest(backups.path()).unwrap().unwrap();
+        drop(source);
+
+        let target = &replacement.mount;
+        let target_identity = VolumeIdentity::capture(target).unwrap();
+        let revision = restore_target_revision(target).unwrap();
+        let replacement_audio = Default::default();
+        assert!(
+            device_backup::restore(&archive, target, &file_system, &source_identity, &revision, &replacement_audio).is_err(),
+            "{format}: accepted the detached source identity for the replacement"
+        );
+        assert!(!target.join(replacement.library_dir()).exists(), "{format}");
+        device_backup::restore(&archive, target, &file_system, &target_identity, &revision, &replacement_audio)
+            .unwrap_or_else(|error| panic!("{format}: restore: {error}"));
+        assert_eq!(std::fs::read(target.join(&asset)).unwrap(), b"fixture artwork", "{format}");
+        let restored = verify(target).unwrap();
+        assert!(restored.is_ok(), "{format}: {:?}", restored.errors);
+        assert_eq!(restored.tracks, 3, "{format}");
+        assert!(leftovers(target).is_empty(), "{format}: {:?}", leftovers(target));
     }
 }
 

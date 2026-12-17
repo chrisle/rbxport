@@ -81,7 +81,7 @@ it("a confirmed Create New Intelligent Playlist selects the made node, with no r
   const renames = vi.spyOn(backend.edits, "renamePlaylist");
   await vi.waitFor(() => expect(row("Anchor")).toBeDefined());
   act(() => { expect(runCommand("createIntelligentPlaylist", { scope: "main" })).toBe(true); }); await settle();
-  expect(dialog()).not.toBeNull();
+  await vi.waitFor(() => expect(dialog()).not.toBeNull());
   type("Fresh Smart");
   // Typing and clicking inside the dialog answers the command; it is not moving on.
   act(() => { nameField()?.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true })); });

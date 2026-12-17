@@ -29,8 +29,8 @@ pub use mounts::MountWatcher;
 
 use std::path::{Path, PathBuf};
 
-/// Set to a `:`-separated list of directories to use those instead of the real
-/// volumes. Tests and `pnpm dev` use it; nothing else should.
+/// Set to a platform path list of directories to use those instead of the
+/// real volumes. Used by tests and `pnpm dev`.
 pub const FAKE_VOLUMES: &str = "RB_LITE_FAKE_VOLUMES";
 
 /// A volume an export could be written to.
@@ -73,11 +73,9 @@ pub struct DeviceExport {
 #[must_use]
 pub fn list() -> Vec<Device> {
     if let Some(fake) = std::env::var_os(FAKE_VOLUMES) {
-        return fake
-            .to_string_lossy()
-            .split(':')
-            .filter(|path| !path.is_empty())
-            .map(|path| fake_device(Path::new(path)))
+        return std::env::split_paths(&fake)
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| fake_device(&path))
             .collect();
     }
 
@@ -149,9 +147,14 @@ fn fake_device(path: &Path) -> Device {
 /// device list taken after the rename can be matched to the one before it.
 /// It is not stable across an unplug, which is right — a stick that was
 /// pulled and pushed back in is looked at afresh. On Windows a rename
-/// changes only the label; the drive letter stays and is the identity.
+/// changes only the label; the mounted volume GUID distinguishes a new disk
+/// assigned the same drive letter.
 #[must_use]
 pub fn volume_id(mount_point: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    if let Some(id) = persistent_volume_id(mount_point) {
+        return id;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

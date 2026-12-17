@@ -198,6 +198,75 @@ afterEach(() => {
 });
 
 describe("SyncManager", () => {
+  it.each(["continue", "cancel", "swapped"] as const)("revalidates the original export after playlist review (%s)", async (outcome) => {
+    const path = "/Volumes/USB A";
+    STATES[path] = { ...UNRECORDED[path]!, catalogState: "beforeSyncCore", catalogDifferences: ["playerPlaylists"] };
+    const backend = await getBackend();
+    const apply = vi.fn(() => {
+      if (outcome === "swapped") {
+        listDevices.mockResolvedValue([{ ...DEVICES[0], volumeId: "replacement" }, DEVICES[1]]);
+      }
+      return Promise.resolve("published-catalogs");
+    });
+    __setBackend({
+      ...backend,
+      playlistTreeSnapshot: () => Promise.resolve({ context: "fixture", nodes: TREE }),
+      inspectDeviceCatalogs: () => Promise.resolve({
+        state: "beforeSyncCore", files: [{ name: "export.pdb", bytes: 1, coordination: false }],
+        syncCore: null,
+        oneLibrary: { dbVersion: "1000", appName: null, appVersion: null, recognized73: false, tracks: 1, playlists: 1 },
+        differences: ["playerPlaylists"], proposedRenames: [], migrationRevision: "reviewed",
+        migrationConflicts: [{
+          name: "Closing", parent: [], versions: [
+            { catalog: "oneLibrary", id: 1, keepAllName: "Closing", tracks: [] },
+            { catalog: "deviceLibrary", id: 3, keepAllName: "Closing (2)", tracks: [] },
+          ],
+        }],
+      }),
+      applyDevicePlaylistMigration: apply,
+    });
+    click(box("Closing"));
+    click(box("USB A"));
+    await settle();
+    click(syncButton());
+    await settle();
+    const inReview = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("dialog button")].find(button => button.textContent === label);
+    expect(syncDevices).not.toHaveBeenCalled();
+    if (outcome === "cancel") {
+      click(inReview("Cancel export"));
+      await settle();
+      expect(apply).not.toHaveBeenCalled();
+    } else {
+      click(inReview("Preview selected playlists"));
+      await settle();
+      click(inReview("Apply playlist changes"));
+      await settle();
+      expect(apply).toHaveBeenCalledExactlyOnceWith(path, "dev:1", "reviewed", []);
+    }
+    if (outcome === "continue") {
+      const call = syncDevices.mock.calls[0];
+      expect(call?.[0]).toEqual(["p3"]);
+      expect(call?.[1]).toEqual([path]);
+      expect(call?.at(-2)).toEqual({ [path]: "dev:1" });
+      expect(call?.at(-1)).toEqual({ libraryContext: "fixture", catalogRevisions: { [path]: "published-catalogs" } });
+    } else {
+      expect(syncDevices).not.toHaveBeenCalled();
+    }
+  });
+
+  it("shows catalog differences and rechecks them on Refresh", async () => {
+    const path = "/Volumes/USB A";
+    STATES[path] = { ...STATES[path]!, catalogState: "beforeSyncCore", catalogDifferences: ["playerHistory"] };
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Expand USB A"]'));
+    await settle();
+    expect(host.textContent).toContain("Device catalogs have pending differences");
+    STATES[path] = { ...STATES[path], catalogState: "inSync", catalogDifferences: [] };
+    click([...host.querySelectorAll("button")].find(button => button.textContent === "Refresh"));
+    await settle();
+    expect(host.textContent).toContain("Device catalog check passed");
+    expect(host.textContent).not.toContain("Device catalogs have pending differences");
+  });
+
   it.each(["missed", "received"] as const)("finds a newly mounted external SSD when the startup notification is %s", async (notification) => {
     const backend = await getBackend();
     let register!: () => void;
@@ -426,7 +495,7 @@ describe("SyncManager", () => {
     const eject = host.querySelector<HTMLButtonElement>('button[aria-label="Eject USB A"]');
     click(eject);
     await settle();
-    expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A");
+    expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A", DEVICES[0]?.volumeId);
     expect(eject?.disabled).toBe(true);
     expect(status()).toBe("Ejecting USB A…");
     expect(host.querySelector('button[aria-label="SYNC"]')).toHaveProperty("disabled", true);
@@ -999,10 +1068,10 @@ describe("SyncManager", () => {
     act(() => finish([report("/Volumes/USB A", 30), report("/Volumes/USB B", 30)]));
     await settle();
     expect(syncDevices).toHaveBeenCalledTimes(1);
-    const [playlists, destinations, , automatic] = syncDevices.mock.calls[0] as [string[], string[], unknown, boolean];
+    const [playlists, destinations, , automatic] = syncDevices.mock.calls[0] as [string[], string[], unknown, boolean | undefined];
     expect(playlists).toEqual(["p1", "p2", "s1", "p3"]);
     expect(destinations).toEqual(["/Volumes/USB A", "/Volumes/USB B"]);
-    expect(automatic).toBe(false);
+    expect(automatic).toBeUndefined();
     expect(syncDevices.mock.calls[0]?.[4]).toBe(false);
     expect(box("Automatic synchronization for USB A")).toBeNull();
     expect(box("Automatic synchronization for USB B")).toBeNull();
@@ -1242,6 +1311,20 @@ it("names a USB history skipped for ambiguous play order", async () => {
   await settle();
   expect(status()).toContain("USB A: imported 2 play-history entries.");
   expect(status()).toContain("USB A: History ‘Damaged history’ was left on the USB because the selected USB database has invalid play positions.");
+});
+
+it("names a USB history with different new plays in each catalog", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: true, importButtonSettings: false });
+  click(box("USB A"));
+  await settle();
+  importUsb.mockResolvedValueOnce({
+    tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 8,
+    conflictingHistories: ["Friday set"],
+  });
+  click(importButton());
+  await settle();
+  expect(status()).toContain("USB A: History ‘Friday set’ was left on the USB because Device Library and OneLibrary contain different new plays.");
+  expect(status()).not.toContain("no new play-history entries");
 });
 
 it("says when imported USB history left DJ Play Count unchanged", async () => {

@@ -3,11 +3,13 @@
  *
  * A stick's libraries are read the first time it is opened and kept; they
  * are read again after an edit to them, and whenever the device list
- * changes (an export, a stick plugged in or out), since either can have
- * rewritten them. A stick that is gone is forgotten. Nothing is polled.
+ * changes (an export, a stick plugged in or out). Reopening the logical tree
+ * also reads it again so an externally edited catalog can be reopened.
+ * A stick that is gone is forgotten. Nothing is polled.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { useTranslation } from "@/i18n";
 import { getBackend } from "@/ipc/client";
 import type { Device, DeviceFormat, DeviceLibrary, DevicePlaylistEdit, DevicePlaylistEditResult, TreeNode } from "@/ipc/types";
 import { withDeviceLibraries } from "@/lib/deviceLibrary";
@@ -19,13 +21,15 @@ export interface DeviceLibraries {
   nodes: TreeNode[];
   /** Current library-read failures, by device tree node ID. */
   errors: ReadonlyMap<string, string>;
-  /** Read the stick once, retrying a failure when the user opens it again. */
+  /** Mounts with a successful read for the current volume, including empty sticks. */
+  loadedPaths: ReadonlySet<string>;
+  /** Load a stick, or refresh its logical tree when explicitly reopened. */
   expand: (node: TreeNode, retryFailed?: boolean) => void;
   /**
    * Changes one library's playlists on a stick, then reads the stick again.
    * Rejects with the backend's reason, having changed nothing.
    */
-  edit: (path: string, format: DeviceFormat, edit: DevicePlaylistEdit) => Promise<DevicePlaylistEditResult>;
+  edit: (path: string, format: DeviceFormat, edit: DevicePlaylistEdit, revision?: string) => Promise<DevicePlaylistEditResult>;
   refresh: (path: string) => Promise<void>;
   /** Bumped after every edit, so a view of a stick's library opens again. */
   revision: number;
@@ -40,6 +44,7 @@ interface LoadedLibraries {
 }
 
 export function useDeviceLibraries(devices: readonly Device[], onError: (message: string) => void): DeviceLibraries {
+  const t = useTranslation();
   const [loaded, setLoaded] = useState<ReadonlyMap<string, LoadedLibraries>>(() => new Map());
   const [owners, setOwners] = useState<ReadonlyMap<string, DeviceOwner>>(() =>
     new Map(devices.map(device => [device.path, { volumeId: device.volumeId }])));
@@ -101,17 +106,24 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
     return published;
   }, [onError]);
 
+  const refresh = useCallback(async (path: string) => {
+    if (await read(path)) setRevision((revision) => revision + 1);
+  }, [read]);
+
   const expand = useCallback(
-    (node: TreeNode, retryFailed = false) => {
+    (node: TreeNode, openedByUser = false) => {
       const path = devicePath(node.id);
       if (path === null) return;
       const owner = current.current?.get(path);
       if (!owner || pending.current.get(path)?.owner === owner) return;
       const previous = known.current.get(path);
-      if (previous?.owner === owner && (previous.libraries !== null || !retryFailed)) return;
-      void read(path);
+      if (previous?.owner !== owner) {
+        void read(path);
+      } else if (openedByUser && (previous.libraries === null || previous.libraries.some((library) => library.logical))) {
+        void refresh(path);
+      }
     },
-    [read],
+    [read, refresh],
   );
 
   // A stick that left is forgotten; one still here is read again, since the
@@ -133,33 +145,36 @@ export function useDeviceLibraries(devices: readonly Device[], onError: (message
   }, [devices, read]);
 
   const edit = useCallback(
-    async (path: string, format: DeviceFormat, change: DevicePlaylistEdit) => {
+    async (path: string, format: DeviceFormat, change: DevicePlaylistEdit, revision?: string) => {
       const owner = current.current?.get(path);
       const backend = await getBackend();
-      const result = await backend.devicePlaylistEdit(path, format, change);
+      if (revision && current.current?.get(path) !== owner) throw new Error(t("That device is no longer connected."));
+      const result = revision
+        ? await backend.devicePlaylistEdit(path, format, change, revision)
+        : await backend.devicePlaylistEdit(path, format, change);
       if (result.changed > 0 && current.current?.get(path) === owner) {
         if (await read(path)) setRevision((r) => r + 1);
       }
       return result;
     },
-    [read],
+    [read, t],
   );
 
-  const refresh = useCallback(async (path: string) => {
-    if (await read(path)) setRevision((revision) => revision + 1);
-  }, [read]);
-
-  const { nodes, errors } = useMemo(() => {
+  const { nodes, errors, loadedPaths } = useMemo(() => {
     const visible = new Map<string, readonly DeviceLibrary[]>();
     const errors = new Map<string, string>();
     for (const device of devices) {
       const found = loaded.get(device.path);
       if (!found || found.owner !== owners.get(device.path) || found.owner.volumeId !== device.volumeId) continue;
-      if (found.libraries !== null) visible.set(device.path, found.libraries);
+      if (found.libraries !== null) {
+        visible.set(device.path, device.busy || device.accessDenied || device.unreadable
+          ? found.libraries.map((library) => ({ ...library, editRevision: null }))
+          : found.libraries);
+      }
       if (found.error !== undefined) errors.set(deviceId(device), found.error);
     }
-    return { nodes: withDeviceLibraries(deviceNodes(devices), visible), errors };
-  }, [devices, loaded, owners]);
+    return { nodes: withDeviceLibraries(deviceNodes(devices), visible, t), errors, loadedPaths: new Set(visible.keys()) };
+  }, [devices, loaded, owners, t]);
 
-  return useMemo(() => ({ nodes, errors, expand, edit, refresh, revision }), [nodes, errors, expand, edit, refresh, revision]);
+  return useMemo(() => ({ nodes, errors, loadedPaths, expand, edit, refresh, revision }), [nodes, errors, loadedPaths, expand, edit, refresh, revision]);
 }

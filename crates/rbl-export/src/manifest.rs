@@ -86,6 +86,9 @@ pub struct ManifestTrack {
     pub export_id: u32,
     /// `djmdContent.ID`, or 0 when the track did not come from the library.
     pub library_id: u64,
+    /// Collection stars supplied for this owned row, independent of player stars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_rating: Option<u8>,
     /// Where the audio was read from.
     pub source: String,
     /// Where it was written, relative to the stick root.
@@ -289,6 +292,7 @@ mod tests {
                 audio_hash: 0,
                 export_id: 7,
                 library_id: 42,
+                collection_rating: None,
                 source: "/music/one.mp3".to_owned(),
                 audio: "/Contents/A/B/one.mp3".to_owned(),
                 anlz_dir: "/PIONEER/USBANLZ/P000/00000007".to_owned(),

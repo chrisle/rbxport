@@ -37,6 +37,7 @@ import { TreeView, type TreeViewProps } from "@/views/tree/TreeView";
 import { useColumns } from "@/store/useColumns";
 import { clampWidth, subBounds, subHeightBounds, subTreeBounds } from "@/lib/splitter";
 import { nextSort, specForNode, type SortState, DEFAULT_SORT } from "@/lib/viewSpec";
+import { deviceNodeId, parseDeviceNodeId } from "@/lib/deviceLibrary";
 import styles from "./SubBrowser.module.css";
 
 /** What the sub-browser's tree does that the shell has to do for it. */
@@ -85,6 +86,9 @@ export interface SubBrowserProps {
   onTreeWidthChange: (width: number) => void;
   tree: SubTreeProps;
   list: SubListProps;
+  deviceRevision?: number;
+  deviceMenuFor?: (node: TreeNode | null) => TrackTableProps["deviceMenu"];
+  onReorderDevice?: (node: TreeNode, order: readonly string[]) => void;
   /**
    * `side` (the default) puts it beside the main list; `below` is the
    * Horizontal Sub-Browser: it spans the main browser's width under it, and
@@ -220,6 +224,7 @@ export const SubBrowser = memo(function SubBrowser({
   nodes, libraryGeneration, width, treeWidth, onWidthChange, onTreeWidthChange, tree, list,
   artworkMode = "partial", onArtworkMode, initialSummarySort = null, onSummarySortChange,
   layout = "side", height = 0, onHeightChange,
+  deviceRevision = 0, deviceMenuFor, onReorderDevice,
 }: SubBrowserProps) {
   const below = layout === "below";
   const self = useRef<HTMLElement>(null);
@@ -232,6 +237,13 @@ export const SubBrowser = memo(function SubBrowser({
     [nodes, selectedId],
   );
   const onSelect = useCallback((node: TreeNode) => setSelectedId(node.id), []);
+  useEffect(() => {
+    if (selected || !selectedId) return;
+    const ref = parseDeviceNodeId(selectedId);
+    if (!ref?.logical) return;
+    const parent = deviceNodeId({ ...ref, role: "playlists", id: "0" });
+    setSelectedId(nodes.some((node) => node.id === parent) ? parent : null);
+  }, [nodes, selected, selectedId]);
   const [query, setQuery] = useState("");
   const [searchField, setSearchField] = useState<TrackSearchField>("all");
   const [sort, setSort] = useState<SortState | null>(initialSummarySort);
@@ -250,8 +262,8 @@ export const SubBrowser = memo(function SubBrowser({
 
   const { keyDisplay, keySort } = usePreferences().view;
   const spec: ViewSpec = useMemo(
-    () => ({ ...specForNode(selected, query, sort, keyDisplay, keySort), searchField }),
-    [selected, query, sort, keyDisplay, keySort, searchField],
+    () => ({ ...specForNode(selected, query, sort, keyDisplay, keySort, null, deviceRevision), searchField }),
+    [selected, query, sort, keyDisplay, keySort, searchField, deviceRevision],
   );
 
   const onSortChange = useCallback((column: SortColumn, summary = false) => {
@@ -271,8 +283,9 @@ export const SubBrowser = memo(function SubBrowser({
   const reorderPlaylist = useCallback(
     (order: readonly string[]) => {
       if (spec.source.kind === "playlist") list.onReorderPlaylist(spec.source.id, order);
+      else if (selected?.kind === "devicePlaylist") onReorderDevice?.(selected, order);
     },
-    [list, spec.source],
+    [list, spec.source, selected, onReorderDevice],
   );
   const dropFilesIntoPlaylist = useCallback(
     (files: File[]) => {
@@ -361,6 +374,7 @@ export const SubBrowser = memo(function SubBrowser({
         onColumnAutoSizeAll={cols.autoSizeEvery}
         libraryGeneration={libraryGeneration}
         {...list}
+        deviceMenu={deviceMenuFor?.(selected)}
         onDropTracks={selected?.kind === "playlist" ? list.onDropTracks : undefined}
         onDropFiles={
           tree.onDropFiles && !list.readOnly &&
@@ -370,7 +384,8 @@ export const SubBrowser = memo(function SubBrowser({
         onRemoveFromPlaylist={removeFromPlaylist}
         onRemoveFromHistory={removeFromHistory}
         onReorder={
-          !list.readOnly && spec.source.kind === "playlist" &&
+          !list.readOnly && (spec.source.kind === "playlist" ||
+            (selected?.kind === "devicePlaylist" && selected.deviceAccess === "editable" && !tree.deviceBusy && !(sort ?? DEFAULT_SORT).descending)) &&
           (sort ?? DEFAULT_SORT).column === "trackNo" && query === ""
             ? reorderPlaylist
             : undefined

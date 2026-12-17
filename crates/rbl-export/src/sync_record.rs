@@ -192,18 +192,24 @@ pub fn read_for_owner(mount: &Path, db_id: u64) -> Option<SyncRecord> {
 /// `selected`, proves nothing.
 #[must_use]
 pub fn resynced_from(mount: &Path, selected: u64, previous: u64) -> bool {
+    read_after_resync(mount, selected, previous).is_some()
+}
+
+/// Return the receipt that proves a later sync from the selected library.
+#[must_use]
+pub fn read_after_resync(mount: &Path, selected: u64, previous: u64) -> Option<SyncRecord> {
     if selected == 0 || previous == 0 || selected == previous {
-        return false;
+        return None;
     }
-    let mut named = false;
+    let mut selected_record = None;
     for record in records(mount) {
         if record.db_id == selected {
-            named = true;
+            selected_record.get_or_insert(record);
         } else if record.db_id != previous {
-            return false;
+            return None;
         }
     }
-    named
+    selected_record
 }
 
 fn records(mount: &Path) -> impl Iterator<Item = SyncRecord> {

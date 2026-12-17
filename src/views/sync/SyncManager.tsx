@@ -23,7 +23,8 @@ import { ArrowLeft, ArrowRight, LoaderCircle, Search, Settings2, X } from "lucid
 
 import { EjectIcon, FolderIcon, ListIcon, SmartListIcon } from "@/components/icons";
 import { getBackend } from "@/ipc/client";
-import type { Device, DeviceSyncState, ExportReport, FormatLayout, ItunesLibrary, MissingExportFile, SyncDeviceReport, SyncEstimate, TreeNode } from "@/ipc/types";
+import type { CatalogInspection, Device, DeviceSyncState, ExportReport, FormatLayout, ItunesLibrary, MissingExportFile, SyncDeviceReport, SyncEstimate, SyncMigrationBinding, TreeNode } from "@/ipc/types";
+import { deviceCatalogStatus } from "@/lib/deviceCatalogStatus";
 import { formatSpace } from "@/lib/devices";
 import { errorMessage } from "@/lib/errorMessage";
 import { detectPlatform } from "@/lib/shortcuts";
@@ -37,8 +38,40 @@ import { canStopExport, isExportActive } from "@/lib/exportProgress";
 import { ExportProgressDetails } from "@/components/ExportProgressDetails";
 import { FormatDeviceDialog } from "./FormatDeviceDialog";
 import { MissingFilesDialog } from "./MissingFilesDialog";
+import { PlaylistMigrationDialog } from "./PlaylistMigrationDialog";
 import { useTranslation } from "@/i18n";
 import styles from "./SyncManager.module.css";
+
+const REPAIR_SELECTION = "rbl.sync.repairSelection";
+
+interface RepairSelection {
+  context: string;
+  playlists: string[];
+  devices: { path: string; volumeId: string }[];
+  ejectAfterSync: boolean;
+  catalogRevisions?: Record<string, string>;
+}
+
+function repairSelection(): RepairSelection | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(REPAIR_SELECTION) ?? "null") as RepairSelection | null;
+    if (saved && typeof saved.context === "string" && typeof saved.ejectAfterSync === "boolean"
+      && Array.isArray(saved.playlists) && saved.playlists.every(id => typeof id === "string")
+      && Array.isArray(saved.devices) && saved.devices.every(device => device && typeof device.path === "string" && typeof device.volumeId === "string")
+      && (saved.catalogRevisions === undefined || (saved.catalogRevisions && typeof saved.catalogRevisions === "object"
+        && Object.values(saved.catalogRevisions).every(revision => typeof revision === "string")))) {
+      return saved;
+    }
+  } catch { /* The manager still opens if browser storage is unavailable. */ }
+  return null;
+}
+
+function storeRepairSelection(selection: RepairSelection | null) {
+  try {
+    if (selection) localStorage.setItem(REPAIR_SELECTION, JSON.stringify(selection));
+    else localStorage.removeItem(REPAIR_SELECTION);
+  } catch { /* Handoff can still open the missing-file manager. */ }
+}
 
 /** Where Sync Manager's settings buttons open Preferences: USB Export's Sync or Import section. */
 export type UsbExportTarget = "usbExportSync" | "usbExportImport";
@@ -65,7 +98,7 @@ type Tick = "on" | "off" | "some";
 
 interface MountedVolume {
   volumeId: Device["volumeId"];
-  /** The latest read token, or true if it failed. */
+  /** The latest read token, or true if Refresh should retry the read. */
   read?: object | true;
 }
 
@@ -227,7 +260,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [itunesLoading, setItunesLoading] = useState(showItunes);
   const [itunesError, setItunesError] = useState("");
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
-  const [missingPrompt, setMissingPrompt] = useState<{ files: MissingExportFile[]; resolve: (proceed: boolean) => void } | null>(null);
+  const [missingPrompt, setMissingPrompt] = useState<{ files: MissingExportFile[]; resolve: (proceed: boolean) => void; resume: RepairSelection | null } | null>(null);
+  const [migrationPrompt, setMigrationPrompt] = useState<{ device: Device; inspection: CatalogInspection; resolve: (catalogRevision: string | null) => void } | null>(null);
+  const [pendingRepair, setPendingRepair] = useState(repairSelection);
+  const resumedRepair = useRef<RepairSelection | null>(null);
   const [formatTarget, setFormatTarget] = useState<Device | null>(null);
   const busy = operation !== null || [...exportJobs.values()].some(isExportActive);
   const [ejectAfterSync, setEjectAfterSync] = useState(false);
@@ -441,6 +477,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       const read = await backend.deviceSyncState(path);
       if (!isCurrent()) return;
       if (owner.read === request) {
+        if (read.catalogState === "busy" || read.catalogState === "unreadable" || read.catalogState === "pendingDifferences" || read.catalogDifferences?.length) {
+          owner.read = true;
+        }
         setDeviceReads(current => new Map(current).set(path, { state: read }));
       }
       onRead?.(read);
@@ -475,7 +514,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       setDevices(found);
       // A chooser can consume only the accepted list its render sees.
       if (choosePending.current) choosePending.current = found;
-      // Manual Refresh also retries failed catalog reads of unchanged mounts.
+      // Manual Refresh retries catalog reads that need another check.
       for (const [path, owner] of next) {
         if (previous.get(path) === owner) {
           if (!scan.retryEstimate || owner.read !== true) continue;
@@ -546,6 +585,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   }, [byId]);
 
   const tickDevice = useCallback((path: string, on: boolean) => {
+    resumedRepair.current = null;
     setTickedDevices((current) => {
       const next = new Set(current);
       if (on) next.add(path);
@@ -567,6 +607,37 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // ticking it would only make it a destination. Nothing is chosen once a
   // stick is already ticked.
   useEffect(() => {
+    if (!pendingRepair || loadingTree || loadingDevices || treeError || devicesError) return;
+    let active = true;
+    void getBackend().then(backend => backend.playlistTreeSnapshot()).then(({ context }) => {
+      if (!active) return;
+      const complete = context === pendingRepair.context
+        && pendingRepair.playlists.every(id => byId.has(id))
+        && pendingRepair.devices.every(saved => devices.some(device => device.path === saved.path && device.volumeId === saved.volumeId));
+      choosePending.current = null;
+      if (complete) {
+        resumedRepair.current = pendingRepair;
+        setTicked(new Set(pendingRepair.playlists));
+        setTickedDevices(new Set(pendingRepair.devices.map(device => device.path)));
+        setEjectAfterSync(pendingRepair.ejectAfterSync);
+        setStatus([t("Your export selection was restored. Select SYNC to check the files again.")]);
+      } else {
+        setStatus([t("The library or a selected USB device changed. Select your playlists and devices again.")]);
+      }
+    }).catch(() => {
+      if (!active) return;
+      choosePending.current = null;
+      setStatus([t("Could not restore the export selection. Select your playlists and devices again.")]);
+    }).finally(() => {
+      if (!active) return;
+      storeRepairSelection(null);
+      setPendingRepair(null);
+    });
+    return () => { active = false; };
+  }, [pendingRepair, loadingTree, loadingDevices, treeError, devicesError, byId, devices, t]);
+
+  useEffect(() => {
+    if (pendingRepair) return;
     if (choosePending.current !== devices || loadingTree || loadingDevices || busy) return;
     if (devices.some((d) => !deviceReads.has(d.path))) return;
     choosePending.current = null;
@@ -578,7 +649,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       restoreSelection(read);
       break;
     }
-  }, [loadingTree, loadingDevices, busy, devices, deviceReads, tickedDevices, byId, restoreSelection]);
+  }, [pendingRepair, loadingTree, loadingDevices, busy, devices, deviceReads, tickedDevices, byId, restoreSelection]);
 
   // The iTunes column: the same tree machinery as the rekordbox column, over
   // its own flat list of folders and playlists.
@@ -675,7 +746,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     })();
   }, [itunes, canImportItunes, itunesNodes, itunesTicked, t]);
 
-  const canSync = rekordboxOpen === false && selectedCount > 0 && tickedDevices.size > 0 && !busy && !loadingDevices;
+  const canSync = rekordboxOpen === false && selectedCount > 0 && tickedDevices.size > 0 && !busy && !loadingDevices && !pendingRepair;
 
   /** Formatting needs diskutil, so only macOS offers it. */
   const canFormat = useMemo(() => detectPlatform().mac, []);
@@ -712,7 +783,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     setStatus([`Ejecting ${device.name}…`]);
     try {
       const backend = await getBackend();
-      await backend.ejectDevice(device.path);
+      await backend.ejectDevice(device.path, device.volumeId);
       setDevices(current => current.filter(d => d.path !== device.path));
       setExpandedDevices(current => new Set([...current].filter(path => path !== device.path)));
       invalidateDeviceRead(device.path);
@@ -730,6 +801,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     if (!canSync) return;
     // In tree order, so the playlists land on the stick as they are filed.
     const playlists = nodes.filter((n) => isExportablePlaylist(n) && ticked.has(n.id)).map((n) => n.id);
+    const resumed = resumedRepair.current;
     setOperation("sync");
     setCompletedReports(new Map());
     setStatus([t("Preparing for export…")]);
@@ -741,7 +813,13 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         // this click. Read it immediately before any import or export so a
         // stale /Volumes/name path cannot be handed to the sync workers.
         const currentDevices = await refreshDevices();
-        const destinations = currentDevices.filter((d) => tickedDevices.has(d.path)).map((d) => d.path);
+        const selectedDevices = currentDevices.filter(device => tickedDevices.has(device.path));
+        const destinations = selectedDevices.map(device => device.path);
+        if (resumed && resumed.devices.some(saved => !selectedDevices.some(current =>
+          current.path === saved.path && current.volumeId === saved.volumeId))) {
+          setStatus([t("The selected USB device changed. Select it again.")]);
+          return;
+        }
         const nameOf = (path: string) => currentDevices.find((d) => d.path === path)?.name ?? path;
         if (destinations.length === 0) {
           setStatus(["The selected USB device is no longer connected. Refresh and select it again."]);
@@ -755,12 +833,69 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           setStatus([t("Quit rekordbox to enable synchronization.")]);
           return;
         }
+        if (resumed && (await backend.playlistTreeSnapshot()).context !== resumed.context) {
+          setStatus([t("The library changed. Reopen Sync Manager and select your playlists again.")]);
+          return;
+        }
+        const catalogRevisions = new Map(Object.entries(resumed?.catalogRevisions ?? {}));
+        let migrationContext = catalogRevisions.size ? resumed?.context : undefined;
+        for (const device of selectedDevices) {
+          if (catalogRevisions.has(device.path)) continue;
+          const catalog = deviceReads.get(device.path)?.state;
+          if (catalog?.catalogState !== "beforeSyncCore" || !catalog.catalogDifferences?.includes("playerPlaylists")) continue;
+          const inspection = await backend.inspectDeviceCatalogs(device.path, true, device.volumeId);
+          if (!inspection.migrationRevision || !inspection.migrationConflicts?.length) continue;
+          const snapshot = await backend.playlistTreeSnapshot();
+          if (!snapshot.context || !playlists.every(id => snapshot.nodes.some(node => node.id === id))
+            || (migrationContext !== undefined && migrationContext !== snapshot.context)) {
+            setStatus([t("The library changed. Reopen Sync Manager and select your playlists again.")]);
+            return;
+          }
+          migrationContext = snapshot.context;
+          const catalogRevision = await new Promise<string | null>(resolve => setMigrationPrompt({ device, inspection, resolve }));
+          setMigrationPrompt(null);
+          if (catalogRevision === null) {
+            setStatus([t("Export cancelled during playlist review.")]);
+            return;
+          }
+          catalogRevisions.set(device.path, catalogRevision);
+          const connected = await refreshDevices();
+          if (selectedDevices.some(saved => !connected.some(current => current.path === saved.path && current.volumeId === saved.volumeId))) {
+            setStatus([t("The selected USB device changed. Refresh and select it again.")]);
+            return;
+          }
+        }
         const missing = await backend.validateExportFiles(playlists);
         if (missing.length > 0) {
-          const proceed = await new Promise<boolean>(resolve => setMissingPrompt({ files: missing, resolve }));
+          const snapshot = await Promise.resolve().then(() => backend.playlistTreeSnapshot()).catch(() => null);
+          const resume = snapshot?.context && playlists.every(id => snapshot.nodes.some(node => node.id === id)) ? {
+            context: snapshot.context, playlists, ejectAfterSync,
+            devices: selectedDevices.filter(device => destinations.includes(device.path)).map(({ path, volumeId }) => ({ path, volumeId })),
+            ...(catalogRevisions.size ? { catalogRevisions: Object.fromEntries(catalogRevisions) } : {}),
+          } : null;
+          const proceed = await new Promise<boolean>(resolve => setMissingPrompt({ files: missing, resolve, resume }));
           setMissingPrompt(null);
           if (!proceed) {
             setStatus([t("Export cancelled because files are missing.")]);
+            return;
+          }
+          const connected = await refreshDevices();
+          if (selectedDevices.some(saved => destinations.includes(saved.path) && !connected.some(current =>
+            current.path === saved.path && current.volumeId === saved.volumeId))) {
+            setStatus([t("The selected USB device changed. Refresh and select it again.")]);
+            return;
+          }
+        }
+        if (migrationContext !== undefined) {
+          const currentLibrary = await backend.librarySummary();
+          setRekordboxOpen(currentLibrary.readOnly);
+          if (currentLibrary.readOnly) {
+            setStatus([t("Quit rekordbox to enable synchronization.")]);
+            return;
+          }
+          const snapshot = await backend.playlistTreeSnapshot();
+          if (snapshot.context !== migrationContext || !playlists.every(id => snapshot.nodes.some(node => node.id === id))) {
+            setStatus([t("The library changed. Reopen Sync Manager and select your playlists again.")]);
             return;
           }
         }
@@ -792,7 +927,12 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         });
         let writtenReports: SyncDeviceReport[];
         try {
-          writtenReports = await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support);
+          const boundDevices = resumed?.devices ?? (migrationContext !== undefined ? selectedDevices : null);
+          const expectedVolumes = boundDevices ? Object.fromEntries(boundDevices.map(device => [device.path, device.volumeId])) : undefined;
+          const binding: [expectedVolumes?: Record<string, string> | undefined, migration?: SyncMigrationBinding] = migrationContext !== undefined
+            ? [expectedVolumes, { libraryContext: migrationContext, catalogRevisions: Object.fromEntries(catalogRevisions) }]
+            : expectedVolumes ? [expectedVolumes] : [];
+          writtenReports = await backend.syncDevices(playlists, eligible, stickDefaults, undefined, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support, ...binding);
         } finally {
           // A queued notification can arrive even after unsubscribing.
           acceptingProgress = false;
@@ -847,7 +987,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         setOperation(null);
       }
     })();
-  }, [canSync, nodes, ticked, tickedDevices, estimates, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support, refreshDevices, readDevice, onSynced, t]);
+  }, [canSync, nodes, ticked, tickedDevices, deviceReads, estimates, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, xdjR1Support, refreshDevices, readDevice, onSynced, t]);
 
   /** One line for a cue import: what changed, and what already matched. */
   const cuesResult = (device: string, result: { tracks: number; skipped: number; unchanged?: number; warnings?: string[] }) => {
@@ -887,11 +1027,13 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             try {
               const result = await backend.importUsb(device.path, kind === "cues", kind === "history", kind === "settings", kind === "ratings");
               if (kind === "cues") results.push(cuesResult(device.name, result));
-              else if (kind === "history") results.push(result.histories === 1
-                ? t("{device}: imported {count} play-history entry.", { device: device.name, count: result.histories })
-                : result.histories
-                  ? t("{device}: imported {count} play-history entries.", { device: device.name, count: result.histories })
-                  : t("{device}: no new play-history entries.", { device: device.name }));
+              else if (kind === "history") {
+                if (result.histories || !result.conflictingHistories?.length) results.push(result.histories === 1
+                  ? t("{device}: imported {count} play-history entry.", { device: device.name, count: result.histories })
+                  : result.histories
+                    ? t("{device}: imported {count} play-history entries.", { device: device.name, count: result.histories })
+                    : t("{device}: no new play-history entries.", { device: device.name }));
+              }
               else if (kind === "ratings") {
                 if (result.ratings || !result.warnings?.length) results.push(result.ratings === 1
                   ? t("{device}: imported {count} track rating.", { device: device.name, count: result.ratings })
@@ -914,6 +1056,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               if (result.warnings?.length) results.push(...result.warnings.map(warning => `${device.name}: ${warning}`));
               for (const history of result.ambiguousHistoryOrder ?? []) {
                 results.push(t("{device}: History ‘{history}’ was left on the USB because the selected USB database has invalid play positions.", { device: device.name, history }));
+              }
+              for (const history of result.conflictingHistories ?? []) {
+                results.push(t("{device}: History ‘{history}’ was left on the USB because Device Library and OneLibrary contain different new plays.", { device: device.name, history }));
               }
             } catch (e) {
               setImportFailed(true);
@@ -1170,6 +1315,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                 </div>
                 <div className={styles.storage}>
                   <p className={styles.capacity}>{fileSystem}{device.totalBytes > 0 ? ` · ${formatSpace(device.totalBytes)} total` : ""}</p>
+                  {read?.catalogState && !readError && !busy ? <p className={styles.capacity} role="status">
+                    {t(deviceCatalogStatus(read.catalogState, Boolean(read.catalogDifferences?.length)))}
+                  </p> : null}
                   <div className={styles.spaceBar} role={freePercent === null ? "img" : "meter"}
                     aria-label={`${device.name} storage used`} aria-valuemin={usedPercent === null ? undefined : 0}
                     aria-valuemax={usedPercent === null ? undefined : 100} aria-valuenow={retainedPercent === null ? undefined : Math.min(100, retainedPercent + addPercent)}
@@ -1258,6 +1406,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   );
 
   const dialogs = <>
+    {migrationPrompt ? <PlaylistMigrationDialog
+      key={migrationPrompt.device.volumeId}
+      device={migrationPrompt.device} inspection={migrationPrompt.inspection} onChoose={migrationPrompt.resolve} /> : null}
     {missingPrompt ? <MissingFilesDialog files={missingPrompt.files} onChoose={missingPrompt.resolve} onRepair={async () => {
       const backend = await getBackend();
       if (!await backend.openMissingFiles()) {
@@ -1265,6 +1416,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         await onOpenMissingFiles();
       }
       if (!window_.current) return;
+      storeRepairSelection(missingPrompt.resume);
       missingPrompt.resolve(false);
       onClose();
     }} /> : null}

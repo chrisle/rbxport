@@ -65,6 +65,7 @@ export function MissingFilesDialog({ files, onChoose, onRepair }: {
         </li>)}
       </ul>
       <p className={styles.summary}>{t("Display All Missing Files opens all missing collection files in the main window and stops this sync.")}</p>
+      <p className={styles.summary}>{t("After repairing the files, reopen Sync Manager to resume with your selection.")}</p>
       {failed ? <p role="alert">{t("Could not open Display All Missing Files. Try again, or use File in the main window.")}</p> : null}
       <div className={styles.buttons}>
         <button type="button" autoFocus disabled={opening} onClick={() => { if (!held.current) onChoose(false); }}>{t("Cancel")}</button>

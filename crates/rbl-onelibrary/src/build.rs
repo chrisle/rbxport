@@ -309,10 +309,11 @@ impl Builder {
             return Ok(0);
         }
         let (table, id_column) = (table.name(), table.id_column());
+        let unillustrated = if table == "album" { " AND image_id IS NULL" } else { "" };
         let existing: Option<i64> = self
             .conn
             .query_row(
-                &format!("SELECT {id_column} FROM {table} WHERE name = ?1"),
+                &format!("SELECT {id_column} FROM {table} WHERE name = ?1{unillustrated}"),
                 params![name],
                 |r| r.get(0),
             )
@@ -413,6 +414,17 @@ impl Builder {
         Ok(())
     }
 
+    pub fn set_playlist_image(&mut self, playlist: u32, image: u32) -> Result<()> {
+        self.conn.execute("UPDATE playlist SET image_id=?2 WHERE playlist_id=?1", params![playlist, image])?;
+        Ok(())
+    }
+
+    /// Add a distinct album row for a retained cover, even if another album shares its name.
+    pub fn add_album_with_image(&mut self, name: &str, image: u32) -> Result<i64> {
+        self.conn.execute("INSERT INTO album (name, image_id) VALUES (?1, ?2)", params![name, image])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
     /// Places a track in a playlist. `seq` is one-based.
     pub fn add_to_playlist(&mut self, playlist: i64, content: i64, seq: i64) -> Result<()> {
         self.conn.execute(
@@ -457,13 +469,14 @@ impl Builder {
     /// Carry format-specific cue fields without guessing their encoding. Track IDs
     /// remain stable; records for deliberately removed tracks are omitted.
     ///
-    /// Opening, querying and decoding the old database is a read of the
-    /// device ([`CarryCuesError::Read`]); checking the new database and
-    /// inserting a carried row is a write ([`CarryCuesError::Write`]).
-    pub fn preserve_cues(&mut self, source: &Path) -> std::result::Result<(), CarryCuesError> {
+    /// Querying and decoding the old database is a read of the device
+    /// ([`CarryCuesError::Read`]); checking the new database and inserting a
+    /// carried row is a write ([`CarryCuesError::Write`]). The caller opens
+    /// `source` from a private copy: opening a WAL-mode catalog in place lets
+    /// SQLite create `-wal` and `-shm` files on the device.
+    pub fn preserve_cues(&mut self, source: &crate::ExportLibrary) -> std::result::Result<(), CarryCuesError> {
         use CarryCuesError::{Read, Write};
-        let db = crate::ExportLibrary::open_read_only(source).map_err(Read)?;
-        let mut stmt = db.connection().prepare("SELECT * FROM cue ORDER BY cue_id").map_err(|e| Read(e.into()))?;
+        let mut stmt = source.connection().prepare("SELECT * FROM cue ORDER BY cue_id").map_err(|e| Read(e.into()))?;
         let columns = stmt.column_names().iter().map(|n| format!("\"{}\"", n.replace('"', "\"\""))).collect::<Vec<_>>();
         let placeholders = vec!["?"; columns.len()].join(",");
         let insert = format!("INSERT INTO cue ({}) VALUES ({placeholders})", columns.join(","));
@@ -487,7 +500,22 @@ impl Builder {
 
     /// Replace this selected track's cues after carrying device-only rows.
     pub fn replace_cues(&mut self, content: i64, cues: &[rbl_anlz::cues::ExportCue]) -> Result<()> {
-        self.conn.execute("DELETE FROM cue WHERE content_id=?1", [content])?;
+        self.replace_cues_preserving(content, cues.iter(), &std::collections::BTreeSet::new())
+    }
+
+    /// Keep the original rows used by Hot Cue Banks and write the remaining
+    /// Collection cues. The caller has already matched each protected row.
+    pub fn replace_cues_preserving<'a>(
+        &mut self, content: i64, cues: impl Iterator<Item = &'a rbl_anlz::cues::ExportCue>,
+        retained: &std::collections::BTreeSet<i64>,
+    ) -> Result<()> {
+        if retained.is_empty() {
+            self.conn.execute("DELETE FROM cue WHERE content_id=?1", [content])?;
+        } else {
+            let placeholders = vec!["?"; retained.len()].join(",");
+            let params = rusqlite::params_from_iter(std::iter::once(content).chain(retained.iter().copied()));
+            self.conn.execute(&format!("DELETE FROM cue WHERE content_id=? AND cue_id NOT IN ({placeholders})"), params)?;
+        }
         for cue in cues {
             self.conn.execute(
                 "INSERT INTO cue (content_id,kind,colorTableIndex,cueComment,isActiveLoop,beatLoopNumerator,beatLoopDenominator,inUsec,outUsec,in150FramePerSec,out150FramePerSec)
@@ -506,6 +534,31 @@ impl Builder {
     }
     pub fn add_history_track(&mut self, history: i64, content: i64, seq: i64) -> Result<()> {
         self.conn.execute("INSERT INTO history_content VALUES (?1,?2,?3)", params![history,content,seq])?;
+        Ok(())
+    }
+
+    pub fn add_recommendation(&mut self, first: u32, second: u32, rating: Option<i64>, created: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO recommendedLike (content_id_1, content_id_2, rating, createdDate) VALUES (?1,?2,?3,?4)",
+            params![first, second, rating, created],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_hot_cue_bank(&mut self, id: u32, position: Option<i64>, name: Option<&str>, image: Option<i64>, attribute: Option<i64>, parent: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hotCueBankList (hotCueBankList_id, sequenceNo, name, image_id, attribute, hotCueBankList_id_parent)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id, position, name, image, attribute, parent],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_hot_cue_bank_entry(&mut self, bank: u32, cue: i64, position: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hotCueBankList_cue (hotCueBankList_id, cue_id, sequenceNo) VALUES (?1,?2,?3)",
+            params![bank, cue, position],
+        )?;
         Ok(())
     }
 

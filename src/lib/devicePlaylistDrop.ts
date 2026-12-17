@@ -19,6 +19,7 @@ export async function prepareDevicePlaylistDrop(
   askDuplicates: (held: number, total: number, name: string) => Promise<boolean | null>,
   name: string,
   xdjR1Support = false,
+  publishTracksAndPlaylist?: (duplicates: boolean) => Promise<void>,
 ): Promise<Extract<DevicePlaylistEdit, { kind: "add" }> | null> {
   if (ids.length === 0) return null;
 
@@ -30,6 +31,10 @@ export async function prepareDevicePlaylistDrop(
   if (duplicates === null) return null;
 
   const missing = ids.filter((_, index) => before[index] === null);
+  if (missing.length > 0 && publishTracksAndPlaylist) {
+    await publishTracksAndPlaylist(duplicates);
+    return null;
+  }
   if (missing.length > 0) await backend.exportTracksToDevice([...missing], path, defaults, compatibility, xdjR1Support);
 
   const after = await backend.devicePlaylistCollectionTracks(path, format, [...ids]);

@@ -2709,7 +2709,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
           }
           reports.push({ path, report, ejected });
           if (automatic) autoSync.add(path);
-          else autoSync.delete(path);
+          else if (automatic === false) autoSync.delete(path);
           tell("done");
           tellExport(path, "done", 100);
         } else {
@@ -2742,8 +2742,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     validateExportFiles: () => wait([]),
     smartRule: (playlist) => wait(smartRules.get(playlist) ?? { logic: "all", conditions: [] }),
     importUsb: () => Promise.resolve({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0, unchanged: 0 }),
-    ejectDevice: async (path) => {
-      const index = devices.findIndex(device => device.path === path);
+    ejectDevice: async (path, volumeId) => {
+      const index = devices.findIndex(device => device.path === path && (!volumeId || device.volumeId === volumeId));
       if (index < 0) throw new Error("That device is no longer connected.");
       devices.splice(index, 1);
       await wait(undefined);
@@ -3851,6 +3851,26 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // The device tabs. Held per stick so a change survives switching tabs
     // and devices, the way a written file would.
     deviceSettings: (path) => wait(copySettings(settingsOf(path))),
+    inspectDeviceCatalogs: (path) => wait({
+      state: settingsOf(path).hasDeviceLibrary || settingsOf(path).hasOneLibrary ? "beforeSyncCore" : "empty",
+      files: [],
+      oneLibrary: null,
+      syncCore: null,
+      differences: [],
+      proposedRenames: [],
+    }),
+    recoverDeviceCatalogs: () => wait(undefined),
+    applyDevicePlaylistMigration: () => Promise.reject(new Error("Device catalog writes require the desktop app.")),
+    reviewDeviceDuplicates: () => wait({ revision: "", canRemove: false, groups: [] }),
+    removeDeviceDuplicates: () => Promise.reject(new Error("Device catalog writes require the desktop app.")),
+    deviceCatalogBackups: () => wait([]),
+    backupDeviceCatalogs: () => Promise.reject(new Error("Device catalog backups require the desktop app.")),
+    previewDeviceCatalogRestore: () => Promise.reject(new Error("Device catalog restore requires the desktop app.")),
+    restoreDeviceCatalogs: () => Promise.reject(new Error("Device catalog restore requires the desktop app.")),
+    deviceLibraryBackups: () => wait({ onEject: false, backups: [] }),
+    setDeviceLibraryBackupOnEject: () => Promise.reject(new Error("Automatic device backup requires the desktop app.")),
+    backupDeviceLibrary: () => Promise.reject(new Error("Device library backups require the desktop app.")),
+    restoreDeviceLibrary: () => Promise.reject(new Error("Device library restore requires the desktop app.")),
     jogImage: (path, volumeId, action, source) => {
       if (path !== null && !devices.some(device => device.path === path && device.volumeId === volumeId)) {
         return Promise.reject(new Error("That device is no longer connected."));
@@ -3904,20 +3924,28 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // The mock's sticks carry their settings from the start, so there is
     // nothing to give; what the stick holds comes back.
     writeDeviceDefaults: (path) => wait(copySettings(settingsOf(path))),
-    saveDeviceSettings: (path, settings) => {
+    saveDeviceSettings: (path, settings, observed) => {
       const current = settingsOf(path);
-      // Only owned menus can change without a OneLibrary settings owner.
-      const next: DeviceSettings = current.hasLibrarySettings
-        ? { ...copySettings(settings), hasDevSetting: true }
-        : {
-            ...current,
-            ...(current.hasMenuSettings ? { categories: settings.categories, sorts: settings.sorts, subColumn: settings.subColumn } : {}),
-            hasDevSetting: true,
-            waveformColor: settings.waveformColor,
-            waveformPosition: settings.waveformPosition,
-            overviewWaveform: settings.overviewWaveform,
-            keyDisplay: settings.keyDisplay,
-          };
+      const display = ["waveformColor", "waveformPosition", "overviewWaveform", "keyDisplay"] as const;
+      const menus = ["categories", "sorts", "subColumn"] as const;
+      const library = ["deviceName", "backgroundColorType", "colors"] as const;
+      const changed = (field: keyof DeviceSettings) => JSON.stringify(observed[field]) !== JSON.stringify(settings[field]);
+      const conflict = () => Promise.reject(Object.assign(
+        new Error("The device settings changed. Reopen the device and try again."),
+        { kind: "conflict" },
+      ));
+      if ((menus.some(changed) && (!current.hasMenuSettings || current.hasOneLibrary !== observed.hasOneLibrary))
+        || (library.some(changed) && !current.hasLibrarySettings)
+        || (changed("deviceLibraryBackgroundColorType") && current.deviceLibraryBackgroundColorType == null)) return conflict();
+
+      const next = copySettings(current);
+      for (const field of [...display, ...menus, ...library, "deviceLibraryBackgroundColorType"] as const) {
+        if (!changed(field)) continue;
+        const latest = JSON.stringify(current[field]);
+        if (latest !== JSON.stringify(observed[field]) && latest !== JSON.stringify(settings[field])) return conflict();
+        Object.assign(next, { [field]: settings[field] });
+      }
+      next.hasDevSetting ||= display.some(changed);
       deviceSettings.set(path, next);
       return wait(copySettings(next));
     },
@@ -3997,6 +4025,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     devicePlaylistAddFiles: (path, format, playlist, tracks) => {
       try {
         return wait(stickLibraries.addFiles(path, format, playlist, tracks));
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    },
+    devicePlaylistAddCollection: (path, format, playlist, tracks, { duplicates }) => {
+      try {
+        const rows = stickLibraries.collectionTracks(path, format, [...tracks], tracks);
+        if (rows.some((row) => row === null)) throw new Error("A track is no longer in the collection.");
+        const edit = { kind: "add" as const, playlist, tracks: rows as string[], duplicates };
+        const result = stickLibraries.edit(path, format, edit);
+        for (const library of stickLibraries.libraries(path)) {
+          if (library.format !== format) stickLibraries.edit(path, library.format, edit);
+        }
+        return wait(result);
       } catch (error) {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }

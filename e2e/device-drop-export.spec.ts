@@ -18,9 +18,10 @@ const exported = (page: Page) => page.getByText(/^TEST: Updated/);
  * `dragTo` aims at the row's middle, which a stick's row gives to its Eject
  * button.
  */
-async function dropRow(page: Page, row: Locator, target: Locator) {
+async function dropRow(page: Page, row: Locator, target: Locator, beforeDrop?: () => Promise<void>) {
   const transfer = await page.evaluateHandle(() => new DataTransfer());
   await row.dispatchEvent("dragstart", { dataTransfer: transfer });
+  await beforeDrop?.();
   await target.dispatchEvent("dragenter", { dataTransfer: transfer });
   await target.dispatchEvent("dragover", { dataTransfer: transfer });
   await target.dispatchEvent("drop", { dataTransfer: transfer });
@@ -104,6 +105,119 @@ test("a collection playlist track dropped onto a USB playlist in the sub-browser
   await onStick.click();
   await expect(panel.getByRole("grid").locator('[role="row"]:has([role="gridcell"])')).toHaveCount(3);
 });
+
+for (const missingRank of [false, true]) {
+  test(`a logical USB playlist drop waits for the source catalog order (missing=${missingRank})`, async ({ page }) => {
+    await page.route("**/src/main.tsx*", async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: `
+        import { getBackend as loadRankedDropFixture } from "/src/ipc/client.ts";
+        await (async () => {
+          const backend = await loadRankedDropFixture();
+          const path = "/Volumes/TEST";
+          const formats = ["deviceLibrary", "oneLibrary"];
+          const list = backend.deviceLibraries.bind(backend);
+          const open = backend.openView.bind(backend);
+          const idsInRange = backend.viewIdsInRange.bind(backend);
+          const edit = backend.devicePlaylistEdit.bind(backend);
+          const view = await open({ source: { kind: "device", path, format: formats[0], playlist: "0" }, sort: "trackNo", descending: false, query: "" });
+          const sample = await idsInRange(view.viewId, 0, 2);
+          const expected = Array.from({ length: 320 }, (_, index) => sample[[2, 0, 2, 1][index % 4]]);
+          let sourceId, targetId, revision = 1;
+          for (const format of formats) {
+            const source = await edit(path, format, { kind: "create", name: "Ranked USB source", parent: "0", folder: false });
+            await edit(path, format, { kind: "add", playlist: source.id, tracks: expected, duplicates: true });
+            const target = await edit(path, format, { kind: "create", name: "Ranked USB target", parent: "0", folder: false });
+            await edit(path, format, { kind: "add", playlist: target.id, tracks: [sample[0]], duplicates: false });
+            sourceId = source.id;
+            targetId = target.id;
+          }
+          backend.deviceLibraries = async mount => (await list(mount)).map(library => library.format === "oneLibrary"
+            ? { ...library, logical: true, editRevision: String(revision) }
+            : library);
+          const sourceViews = new Set();
+          backend.openView = async spec => {
+            const handle = await open(spec);
+            if (spec.source.kind === "device" && spec.source.format === formats[0] && spec.source.playlist === sourceId) {
+              sourceViews.add(handle.viewId);
+            }
+            return handle;
+          };
+          let reads = 0, release;
+          backend.viewIdsInRange = async (...args) => {
+            const ordered = await idsInRange(...args);
+            if (sourceViews.has(args[0]) && args[1] === 0 && args[2] >= 319 && ++reads === 2) {
+              return new Promise(resolve => { release = () => resolve(${missingRank} ? ordered.filter(id => id !== sample[1]) : ordered); });
+            }
+            return ordered;
+          };
+          const writes = [];
+          backend.devicePlaylistEdit = async (mount, format, change, expectedRevision) => {
+            if (mount !== path || format !== formats[1] || change.playlist !== targetId || expectedRevision !== String(revision)) {
+              throw new Error("Unexpected logical playlist edit.");
+            }
+            writes.push(change.tracks);
+            const result = await edit(mount, format, change);
+            await edit(mount, formats[0], change);
+            revision++;
+            return result;
+          };
+          window.rankedUsbDrop = {
+            expected, writes, held: () => typeof release === "function", release: () => release(),
+            read: async () => Promise.all(formats.map(async format => {
+              const handle = await open({ source: { kind: "device", path, format, playlist: targetId }, sort: "trackNo", descending: false, query: "" });
+              return idsInRange(handle.viewId, 0, handle.len - 1);
+            })),
+            initial: sample[0],
+          };
+        })();
+      ` + await response.text() });
+    });
+    await page.goto("/?writable=1");
+    await expect(page.getByTestId("browser-title")).toContainText("Tracks)");
+    await page.getByRole("button", { name: "Sub-Browser Window" }).click();
+    const panel = page.getByRole("region", { name: "Sub-Browser" });
+    const main = page.locator('nav[data-browser-side="main"]');
+    for (const area of [main, panel]) {
+      await area.getByRole("tab", { name: "Devices" }).click();
+      await area.getByRole("button", { name: "Expand TEST" }).click();
+    }
+    await main.getByRole("button", { name: "Expand Catalog diagnostics" }).dispatchEvent("mousedown");
+    await main.locator('[data-kind="devicePlaylist"]').filter({ hasText: "Ranked USB source" }).nth(1).click();
+    await expect(page.getByTestId("browser-title").first()).toContainText("Ranked USB source (320 Tracks)");
+    const rows = page.getByRole("grid").first().locator('[role="row"]:has([role="gridcell"])');
+    const row = rows.first();
+    await row.locator('[data-col="title"]').click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await expect(rows.nth(1)).toHaveAttribute("aria-selected", "true");
+    type Fixture = { expected: string[]; writes: string[][]; initial: string; held(): boolean; release(): void; read(): Promise<string[][]> };
+    const read = () => page.evaluate(async () => {
+      const fixture = (window as unknown as { rankedUsbDrop: Fixture }).rankedUsbDrop;
+      return { writes: fixture.writes, actual: await fixture.read(), expected: fixture.expected, initial: fixture.initial };
+    });
+    const target = panel.locator('[data-kind="devicePlaylist"]').filter({ hasText: "Ranked USB target" });
+    await dropRow(page, row, target, async () => {
+      await expect.poll(() => page.evaluate(() => (window as unknown as { rankedUsbDrop: Fixture }).rankedUsbDrop.held())).toBe(true);
+    });
+    const dialog = page.getByRole("alertdialog", { name: "Duplicate tracks" });
+    await expect(dialog).toHaveCount(0);
+    expect((await read()).writes).toEqual([]);
+    await page.evaluate(() => (window as unknown as { rankedUsbDrop: Fixture }).rankedUsbDrop.release());
+    if (missingRank) {
+      await expect(page.getByRole("contentinfo")).toContainText("The track list changed. Start the drag again.");
+      const result = await read();
+      expect(result.writes).toEqual([]);
+      expect(result.actual).toEqual([[result.initial], [result.initial]]);
+    } else {
+      await dialog.getByRole("button", { name: "Add duplicates" }).click();
+      await expect(page.getByRole("contentinfo")).toContainText("Added to Ranked USB target.");
+      const result = await read();
+      expect(result.writes).toEqual([result.expected]);
+      const membership = [result.initial, ...result.expected];
+      expect(result.actual).toEqual([membership, membership]);
+    }
+  });
+}
 
 for (const side of ["main", "sub"] as const) {
   test(`a real HTML drag is accepted by the ${side} USB playlist in split view`, async ({ page }) => {

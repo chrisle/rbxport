@@ -1,14 +1,6 @@
 /**
- * A USB stick's own libraries in the Devices tree.
- *
- * rekordbox lists each library a stick holds under the stick, Device Library
- * (`export.pdb`) and OneLibrary (`exportLibrary.db`), and under each its All
- * Tracks and its Playlists [static, rekordbox 7.2.11 macOS:
- * `BrowseProperty::isDeviceLibraryRoot` / `isDeviceLibraryPlusRoot` at tree
- * depth 3, `isDeviceAllTracks` and `isDevicePlaylistsRoot` at depth 4]. An
- * edit there changes the library it was made in and not the other [DOC:
- * rekordbox FAQ "Device Library Plus"]. Hot Cue Bank Lists and Histories,
- * which rekordbox also lists there, are not shown.
+ * Device views share one primary playlist tree and expose the two physical
+ * catalogs under Diagnostics. Track reads still name a physical format.
  *
  * Pure functions over plain data, so the shape is testable without a backend.
  */
@@ -25,28 +17,31 @@ export interface DeviceNodeRef {
   role: DeviceNodeRole;
   /** The playlist or folder's id in that library; `"0"` for the headings. */
   id: string;
+  logical?: boolean;
 }
 
 const PREFIX = "devlib:";
 const ROLES: Record<DeviceNodeRole, string> = { library: "lib", allTracks: "all", playlists: "root", node: "node" };
 const FORMATS: Record<DeviceFormat, string> = { deviceLibrary: "pdb", oneLibrary: "one" };
-const ID = /^devlib:(pdb|one):(lib|all|root|node):(\d+):([^]*)$/;
+const ID = /^devlib:(logical-)?(pdb|one):(lib|all|root|node):(\d+):([^]*)$/;
+const DIAGNOSTICS = "device-diagnostics:";
 
 /** A node's id: what it is, in which library, on which stick. The path goes last, since it may hold colons. */
 export function deviceNodeId(ref: DeviceNodeRef): string {
-  return `${PREFIX}${FORMATS[ref.format]}:${ROLES[ref.role]}:${ref.id}:${ref.path}`;
+  return `${PREFIX}${ref.logical ? "logical-" : ""}${FORMATS[ref.format]}:${ROLES[ref.role]}:${ref.id}:${ref.path}`;
 }
 
 /** The parts of a node id, or null for an id that is not one. */
 export function parseDeviceNodeId(id: string): DeviceNodeRef | null {
   const match = ID.exec(id);
   if (!match) return null;
-  const [, format = "", role = "", node = "", path = ""] = match;
+  const [, logical, format = "", role = "", node = "", path = ""] = match;
   return {
     path,
     format: format === "pdb" ? "deviceLibrary" : "oneLibrary",
     role: (Object.keys(ROLES) as DeviceNodeRole[]).find((r) => ROLES[r] === role) ?? "node",
     id: node,
+    ...(logical ? { logical: true } : {}),
   };
 }
 
@@ -84,6 +79,7 @@ export const LIBRARY_NAMES: Record<DeviceFormat, string> = {
 export function withDeviceLibraries(
   devices: readonly TreeNode[],
   loaded: ReadonlyMap<string, readonly DeviceLibrary[]>,
+  t: (label: string) => string = (label) => label,
 ): TreeNode[] {
   const out: TreeNode[] = [];
   for (const device of devices) {
@@ -91,22 +87,45 @@ export function withDeviceLibraries(
     const path = devicePath(device.id);
     const libraries = path === null ? undefined : loaded.get(path);
     if (path === null || !libraries) continue;
-    for (const library of libraries) {
-      const ref = (role: DeviceNodeRole, id = "0") => deviceNodeId({ path, format: library.format, role, id });
-      out.push({ id: ref("library"), name: LIBRARY_NAMES[library.format], kind: "deviceLibrary", depth: device.depth + 1 });
-      out.push({ id: ref("allTracks"), name: "All Tracks", kind: "deviceAllTracks", depth: device.depth + 2, childCount: library.tracks });
-      out.push({ id: ref("playlists"), name: "Playlists", kind: "devicePlaylists", depth: device.depth + 2 });
+    const mount = path;
+    const primary = libraries.find((library) => library.logical);
+    const pushLibrary = (library: DeviceLibrary, depth: number, logical: boolean, access: TreeNode["deviceAccess"]) => {
+      const ref = (role: DeviceNodeRole, id = "0") => deviceNodeId({ path: mount, format: library.format, role, id, logical });
+      const state = {
+        ...(access ? { deviceAccess: access } : {}),
+        ...(logical && library.editRevision ? { deviceEditRevision: library.editRevision } : {}),
+      };
+      if (!logical) {
+        out.push({ id: ref("library"), name: t(LIBRARY_NAMES[library.format]), kind: "deviceLibrary", depth, ...state });
+      }
+      const headings = logical ? depth : depth + 1;
+      out.push({ id: ref("allTracks"), name: t("All Tracks"), kind: "deviceAllTracks", depth: headings, childCount: library.tracks, ...state });
+      out.push({ id: ref("playlists"), name: t("Playlists"), kind: "devicePlaylists", depth: headings, ...state });
       for (const node of library.nodes) {
         out.push({
           id: ref("node", node.id),
           name: node.name,
           kind: node.folder ? "deviceFolder" : "devicePlaylist",
-          depth: device.depth + 3 + node.depth,
+          depth: headings + 1 + node.depth,
           childCount: node.count,
+          ...state,
           // Folders arrive closed, as the collection's do in a fresh tree.
           ...(node.folder ? { expanded: false } : {}),
         });
       }
+    };
+    if (primary) {
+      if (!primary.editRevision) out.push({
+        id: `${DIAGNOSTICS}review:${path}`, name: t("Review device catalogs before editing"), kind: "note", depth: device.depth + 1,
+      });
+      pushLibrary(primary, device.depth + 1, true, primary.editRevision ? "editable" : "review");
+      out.push({
+        id: `${DIAGNOSTICS}${path}`, name: t("Catalog diagnostics"), kind: "deviceLibrary",
+        depth: device.depth + 1, expanded: false, deviceAccess: "diagnostic",
+      });
+    }
+    for (const library of libraries) {
+      pushLibrary(library, device.depth + (primary ? 2 : 1), false, primary ? "diagnostic" : undefined);
     }
   }
   return out;
@@ -120,6 +139,7 @@ export function withDeviceLibraries(
  * own heading and a folder open empty [UNKNOWN: not captured].
  */
 export function deviceSource(node: TreeNode, revision = 0): ViewSpec["source"] | null {
+  if (node.id.startsWith(DIAGNOSTICS)) return { kind: "folder", path: "" };
   const ref = parseDeviceNodeId(node.id);
   if (!ref) return null;
   const playlist = node.kind === "deviceAllTracks" || node.kind === "devicePlaylists" ? "0" : node.kind === "devicePlaylist" ? ref.id : null;
@@ -132,12 +152,17 @@ export function devicePlaylistsOf(
   nodes: readonly TreeNode[],
   path: string,
   format: DeviceFormat,
+  logical = false,
 ): { id: string; name: string }[] {
   return nodes.flatMap((node) => {
     if (node.kind !== "devicePlaylist") return [];
     const ref = parseDeviceNodeId(node.id);
-    return ref && ref.path === path && ref.format === format ? [{ id: ref.id, name: node.name }] : [];
+    return ref && ref.path === path && ref.format === format && Boolean(ref.logical) === logical ? [{ id: ref.id, name: node.name }] : [];
   });
+}
+
+export function canEditDeviceNode(node: TreeNode): boolean {
+  return node.deviceAccess !== "diagnostic" && node.deviceAccess !== "review";
 }
 
 /**
@@ -176,6 +201,7 @@ export function deviceParentFor(node: TreeNode): string | null {
  */
 export function deviceDropPath(node: TreeNode, carrying: "tracks" | "playlist"): string | null {
   if (node.kind === "device") return devicePath(node.id);
+  if (!canEditDeviceNode(node)) return null;
   if (carrying === "playlist") return null;
   if (node.kind !== "deviceLibrary" && node.kind !== "deviceAllTracks") return null;
   return parseDeviceNodeId(node.id)?.path ?? null;

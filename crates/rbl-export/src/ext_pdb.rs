@@ -102,6 +102,39 @@ use crate::SourceMyTag;
 /// The page size, `export.pdb`'s.
 const PAGE_SIZE: usize = 4096;
 
+/// Read the owner only when a single type-7 row has the observed layout.
+fn my_tag_owner(path: &std::path::Path) -> std::io::Result<Option<u32>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {},
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let bytes = std::fs::read(path)?;
+    Ok(decode_my_tag_owner(&bytes))
+}
+
+pub(crate) fn my_tag_owner_differs(path: &std::path::Path, one_owner: Option<u32>) -> std::io::Result<bool> {
+    let Some(owner) = one_owner else { return Ok(false) };
+    Ok(my_tag_owner(path)?.is_some_and(|legacy| legacy != owner))
+}
+
+fn decode_my_tag_owner(bytes: &[u8]) -> Option<u32> {
+    use rbl_pdb::{PageType, Pdb};
+    let pdb = Pdb::parse(bytes).ok()?;
+    let rows = pdb.rows(pdb.table(PageType::PlaylistTree)?);
+    let [row] = rows.as_slice() else { return None };
+    let end = row.offset.checked_add(0x1c)?;
+    if end > row.page_offset.checked_add(pdb.page_size as usize)? {
+        return None;
+    }
+    let property = bytes.get(row.offset..end)?;
+    if !property.starts_with(&[0x00, 0x07, 0x00, 0x00]) {
+        return None;
+    }
+    Some(pdb.u4_at(*row, 0x18))
+}
+
 /// The file, for these tags and the tracks that carry them: each entry of
 /// `tagged` is a track's id in `export.pdb` and the library's ids of its
 /// tags. Ids of tags not in `my_tags` are left out, as `exportLibrary.db`

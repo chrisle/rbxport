@@ -31,11 +31,12 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
     let mut previous = Manifest::load(destination).filter(|m| !m.superseded_by(destination, db_id));
     crate::r1::protect(destination, previous.as_ref())?;
-    let signatures = incremental::databases(destination)?;
+    let signatures = incremental::databases_at(destination, crate::export_root_name_with(destination, options.root)?)?;
+    let generation_matches = incremental::generation_matches(previous.as_ref(), &signatures);
     if let Some(manifest) = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| {
-        !g.needs_source_analysis_recovery() && g.databases == signatures
+        generation_matches && !g.needs_source_analysis_recovery()
             && incremental::inputs(tracks).is_ok_and(|inputs| {
-                inputs == g.inputs && incremental::request_for_sources(tracks, playlists, tags, options, &inputs)
+                g.inputs_match(&inputs) && incremental::request_for_sources(tracks, playlists, tags, options, &inputs)
                     .is_ok_and(|request| request == g.request)
             })
             && incremental::receipts_match(destination, g).unwrap_or(false)
@@ -46,18 +47,16 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
             approximate: false, unknown_size: false, kept_existing: manifest.generation.as_ref().map_or(0, |g| g.kept_existing),
             device_additions: std::collections::BTreeSet::new() });
     }
-    let mut before = if previous.is_none() {
-        Snapshot::read_for_first_sync(destination, db_id)?
-    } else {
-        previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| g.databases == signatures))
-            .and_then(|m| m.baseline.clone()).map_or_else(|| Snapshot::read(destination), Ok)?
-    };
+    let pre_sync_core = incremental::pre_sync_core(&signatures);
+    let requested_ratings = crate::rating_sync::requested(tracks, db_id);
+    let mut before = Snapshot::read_for_export(destination, previous.as_mut(), db_id, generation_matches, pre_sync_core, &requested_ratings)?;
     if let Some(old) = &mut previous {
         old.verify_legacy_owner(destination, db_id);
     }
     let playlist_record = crate::reconcile::playlist_namespace(destination, &mut before, previous.as_ref(), db_id);
     let rewritten = crate::reconcile::rewritten(playlist_record.as_ref(), &before, previous.as_ref(), tracks, playlists, db_id);
     before.check_baseline_except_at(previous.as_ref(), db_id, &rewritten, Some(destination))?;
+    crate::rating_sync::reconcile(&before, previous.as_ref(), db_id, &requested_ratings, generation_matches, pre_sync_core)?;
     from_baseline(destination, &before, previous.as_ref(), tracks, playlists, options, playlist_record.as_ref())
 }
 
@@ -69,9 +68,14 @@ pub(crate) fn from_baseline(destination: &Path, before: &Snapshot, previous: Opt
 #[allow(clippy::too_many_arguments, reason = "from_baseline's inputs and the allocation unit it measured")]
 fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Manifest>, tracks: &[SourceTrack], playlists: &[SourcePlaylist], options: &ExportOptions<'_>, record: Option<&crate::sync_record::SyncRecord>, unit: u64) -> Result<SyncPlan> {
     crate::r1::protect(destination, previous)?;
+    crate::check_carried_my_tag_owner(destination, before, options)?;
     let on_disk = |bytes: u64| allocation(bytes, unit);
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
     let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options, record)?;
+    if !before.hot_cue_banks.is_empty() {
+        before.hot_cue_banks.protect(&tracks, &crate::assign_ids(&tracks, previous))?;
+        crate::retained_bank_artwork(destination, &before.hot_cue_banks)?;
+    }
     let estimate = crate::estimate::estimate_inspected(
         destination, db_id, &tracks, false, options.compatibility, previous, Some(before), options.cache, unit,
     );

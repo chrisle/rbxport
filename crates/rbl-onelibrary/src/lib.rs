@@ -11,6 +11,7 @@ pub mod content;
 pub mod key;
 pub mod playlists;
 pub mod settings;
+pub mod sync_core;
 
 use std::{collections::BTreeMap, fmt, path::Path};
 
@@ -28,6 +29,8 @@ pub enum Error {
     Open { path: String, source: rusqlite::Error },
     #[error("{0} already exists; an export is never written over one")]
     Exists(String),
+    #[error("{0}")]
+    Schema(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

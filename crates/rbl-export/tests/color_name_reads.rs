@@ -17,6 +17,12 @@ fn selected_database_names_remain_independent_and_reads_change_no_bytes() {
     settings.colors[7].name = String::new();
     rbl_onelibrary::build::Builder::create_with(&one_path, &settings).unwrap()
         .finish("Fixture", "2026-11-24", 0).unwrap();
+    let writer = rbl_onelibrary::playlists::open_read_write(&one_path).unwrap();
+    let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    drop(writer);
+    let sidecars = [one_path.with_extension("db-wal"), one_path.with_extension("db-shm")];
+    assert!(sidecars.iter().all(|path| !path.exists()));
     let before_pdb = std::fs::read(&pdb_path).unwrap();
     let before_one = std::fs::read(&one_path).unwrap();
     let pdb_names = color_names_without_recovery(root.path(), Format::DeviceLibrary).unwrap();
@@ -28,6 +34,7 @@ fn selected_database_names_remain_independent_and_reads_change_no_bytes() {
     assert_eq!(one_names[7], "Purple");
     assert_eq!(std::fs::read(&pdb_path).unwrap(), before_pdb);
     assert_eq!(std::fs::read(&one_path).unwrap(), before_one);
+    assert!(sidecars.iter().all(|path| !path.exists()));
     // An older PDB-only stick does not need OneLibrary or master names.
     std::fs::remove_file(one_path).unwrap();
     assert_eq!(color_names_without_recovery(root.path(), Format::DeviceLibrary).unwrap(), pdb_names);

@@ -163,7 +163,8 @@ impl StickSettings {
         Self::read_from(&conn)
     }
 
-    fn read_from(conn: &Connection) -> Result<Self> {
+    /// Reads settings from the caller's current SQLite snapshot.
+    pub fn read_from(conn: &Connection) -> Result<Self> {
         let (device_name, background_color_type): (String, i64) = conn
             .query_row(
                 "SELECT COALESCE(deviceName, ''), COALESCE(backGroundColorType, 0)

@@ -133,6 +133,9 @@ pub struct Generation {
     pub outputs: BTreeMap<String, Option<FileRevision>>,
     pub databases: BTreeMap<String, Option<String>>,
     pub analysis_recipes: BTreeMap<String, String>,
+    /// Decoded cues published in each analysis file, including an empty cue list.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub analysis_cues: BTreeMap<String, Vec<u64>>,
     pub artwork_recipes: BTreeMap<String, String>,
     pub transform_version: u32,
 }
@@ -143,6 +146,14 @@ impl Generation {
             matches!(warning.reason.as_str(), "analysis-kept" | "analysis-unavailable")
                 && warning.detail.as_deref().is_some_and(|detail| detail.starts_with("Invalid analysis "))
         })
+    }
+
+    /// Whether every source a request reads is as this generation read it. The
+    /// same request names the same sources, so a receipt it does not name is
+    /// one a device edit kept from the sync before it
+    /// (`reconcile::keep_library_record`).
+    pub(crate) fn inputs_match(&self, now: &BTreeMap<String, Option<FileRevision>>) -> bool {
+        now.iter().all(|(path, revision)| self.inputs.get(path) == Some(revision))
     }
 
     pub(crate) fn has_source_analysis_warning(&self, track_id: u64) -> bool {
@@ -168,6 +179,10 @@ pub fn manifest_structure(manifest: &Manifest) -> Result<String> {
         manifest.generation.as_ref().map(|g| &g.device_sources)))?;
     let normal = match manifest.generation.as_ref().map(|g| &g.r1_files).filter(|files| !files.is_empty()) {
         Some(files) => digest(&("xdj-r1-v1", normal, files)),
+        None => Ok(normal),
+    }?;
+    let normal = match manifest.generation.as_ref().map(|g| &g.analysis_cues).filter(|files| !files.is_empty()) {
+        Some(files) => digest(&("usb-analysis-cues-v1", normal, files)),
         None => Ok(normal),
     }?;
     match manifest.generation.as_ref().and_then(|generation| generation.history_epoch.as_ref()) {
@@ -265,12 +280,31 @@ fn asset_paths(track: &SourceTrack) -> Vec<PathBuf> {
 }
 
 pub fn databases(root: &Path) -> Result<BTreeMap<String, Option<String>>> {
-    let name = crate::export_root_name(root)?;
+    databases_at(root, crate::export_root_name(root)?)
+}
+
+pub(crate) fn databases_at(root: &Path, name: &str) -> Result<BTreeMap<String, Option<String>>> {
+    database_signatures(root, name, true)
+}
+
+fn database_signatures(root: &Path, name: &str, include_wal_index: bool) -> Result<BTreeMap<String, Option<String>>> {
     let paths = ["export.pdb", "exportExt.pdb", "exportLibrary.db", "exportLibrary.db-wal", "exportLibrary.db-shm"];
     let mut out = BTreeMap::new();
     for path in paths {
+        if !include_wal_index && path.ends_with("-shm") { continue; }
         let relative = format!("{name}/rekordbox/{path}");
         out.insert(relative.clone(), content_digest(&root.join(relative))?);
+    }
+    // A rollback writer can create a journal before the database changes.
+    // These optional images are part of the external-writer guard when present.
+    // Absent files keep existing generation receipts compatible.
+    // SQLite's regenerable SHM and an empty WAL carry no database state.
+    for file in [crate::catalogs::ONE_ROLLBACK_JOURNAL, "exportSyncCore.db", "exportSyncCore.db-wal", crate::catalogs::CORE_ROLLBACK_JOURNAL] {
+        let relative = format!("{name}/rekordbox/{file}");
+        let digest = content_digest(&crate::checked_under(root, &relative)?)?;
+        if let Some(hash) = digest.filter(|hash| !file.ends_with("-wal") || hash != blake3::hash(&[]).to_hex().as_str()) {
+            out.insert(relative, Some(hash));
+        }
     }
     for family_root in ["PIONEER", ".PIONEER"] {
         for file in crate::cbm::FILES {
@@ -289,6 +323,56 @@ pub fn databases(root: &Path) -> Result<BTreeMap<String, Option<String>>> {
         out.insert(relative.clone(), content_digest(&root.join(relative))?);
     }
     Ok(out)
+}
+
+/// Catalog writers can checkpoint an observed WAL, and readers can rebuild
+/// its index. Compare committed content while treating those cases separately.
+pub(crate) fn normalize_publication_signatures(signatures: &mut BTreeMap<String, Option<String>>, one: &str) {
+    signatures.remove(&format!("{one}-shm"));
+    let empty = blake3::hash(&[]).to_hex();
+    if let Some(wal) = signatures.get_mut(&format!("{one}-wal")) {
+        if wal.as_deref() == Some(empty.as_str()) { *wal = None; }
+    }
+}
+
+pub(crate) fn check_publication_catalogs(
+    root: &Path, name: &str, preferred_root: Option<crate::ExportRoot>, initial: &BTreeMap<String, Option<String>>,
+    expected_checkpoint: Option<&str>, cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let one = format!("{name}/rekordbox/exportLibrary.db");
+    let mut current = database_signatures(root, name, false)?;
+    normalize_publication_signatures(&mut current, &one);
+    let wal = format!("{one}-wal");
+    let outside_one_library = |(path, _): &(&String, &Option<String>)| path.as_str() != one && path.as_str() != wal;
+    let same_after_checkpoint = || -> Option<bool> {
+        let expected = expected_checkpoint?;
+        let observed_main = current.get(&one)?.as_ref()?;
+        let observed_wal = current.get(&wal)?;
+        if observed_wal.is_some() && (initial.get(&wal) != Some(observed_wal)
+            || initial.get(&one).and_then(Option::as_ref) == Some(observed_main))
+        {
+            return None;
+        }
+        let equivalent = observed_main == expected || (observed_wal.is_some()
+            && checkpointed_digest(root, &one, &wal, &current, cancelled).as_deref() == Some(expected));
+        Some(equivalent && checkpoint_still_matches(root, &one, &wal, observed_main, observed_wal.as_deref()))
+    };
+    let unchanged = current == *initial || (current.iter().filter(outside_one_library)
+        .eq(initial.iter().filter(outside_one_library)) && same_after_checkpoint() == Some(true));
+    if cancelled() { return Err(crate::ExportError::Cancelled); }
+    if unchanged && crate::export_root_name_with(root, preferred_root)? == name { return Ok(()); }
+    tracing::warn!(input_role = "databases", "USB sync input changed");
+    Err(crate::ExportError::Conflict("The device changed during sync. Close other writers and retry.".into()))
+}
+
+pub(crate) fn generation_matches(previous: Option<&Manifest>, databases: &BTreeMap<String, Option<String>>) -> bool {
+    previous.and_then(|manifest| manifest.generation.as_ref()).is_some_and(|generation| {
+        generation.transform_version == TRANSFORM_VERSION && &generation.databases == databases
+    })
+}
+
+pub(crate) fn pre_sync_core(databases: &BTreeMap<String, Option<String>>) -> bool {
+    !databases.keys().any(|path| path.contains("/rekordbox/exportSyncCore.db"))
 }
 
 pub fn content_digest(path: &Path) -> std::io::Result<Option<String>> {

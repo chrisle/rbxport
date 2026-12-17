@@ -179,3 +179,249 @@ fn an_oversized_history_from_the_current_writer_keeps_its_order() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
+
+fn set_player_history(
+    root: &std::path::Path,
+    format: rbl_export::device_library::Format,
+    sessions: &[(u32, &[u32])],
+) {
+    use rbl_export::device_library::Format;
+    let dir = root.join("PIONEER/rekordbox");
+    match format {
+        Format::DeviceLibrary => {
+            let path = dir.join("export.pdb");
+            let originals = std::fs::read(&path).unwrap();
+            let names: Vec<_> = sessions.iter().map(|(id, _)| rbl_pdb::rows::simple_named_row(*id, "Player set")).collect();
+            let pdb = rbl_pdb::build::replace_table(&originals, 11, &names).unwrap();
+            let plays: Vec<_> = sessions.iter().flat_map(|(id, tracks)| {
+                tracks.iter().enumerate().map(move |(position, track)| {
+                    let mut row = track.to_le_bytes().to_vec();
+                    row.extend_from_slice(&id.to_le_bytes());
+                    row.extend_from_slice(&u32::try_from(position + 1).unwrap().to_le_bytes());
+                    row
+                })
+            }).collect();
+            std::fs::write(path, rbl_pdb::build::replace_table(&pdb, 12, &plays).unwrap()).unwrap();
+        }
+        Format::OneLibrary => {
+            let db = rbl_onelibrary::playlists::open_read_write(&dir.join("exportLibrary.db")).unwrap();
+            db.execute_batch("DELETE FROM history_content; DELETE FROM history;").unwrap();
+            for &(id, tracks) in sessions {
+                db.execute("INSERT INTO history VALUES(?1,?1,'Player set',0,0)", [id]).unwrap();
+                for (index, track) in tracks.iter().enumerate() {
+                    db.execute("INSERT INTO history_content(history_id,content_id,sequenceNo) VALUES (?1,?2,?3)",
+                        rusqlite::params![id, track, i64::try_from(index + 1).unwrap()]).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn independently_numbered_player_histories_are_compared_and_imported_by_recording() {
+    use rbl_export::catalogs::{inspect, CatalogDifference};
+    use rbl_export::device_library::Format;
+    use rbl_export::snapshot::Snapshot;
+
+    let source = tempfile::tempdir().unwrap();
+    let stick = tempfile::tempdir().unwrap();
+    let root = stick.path();
+    rbl_export::export(root, &history_tracks(source.path()), &[]).unwrap();
+    let database = root.join("PIONEER/rekordbox/exportLibrary.db");
+    let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+    writer.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         UPDATE content SET content_id=content_id+100;
+         UPDATE content SET rating=153 WHERE content_id=101;",
+    ).unwrap();
+    drop(writer);
+
+    set_player_history(root, Format::OneLibrary, &[(8, &[101, 102, 101])]);
+    assert!(inspect(root).differences.contains(&CatalogDifference::PlayerHistory));
+    set_player_history(root, Format::DeviceLibrary, &[(7, &[1, 2, 1])]);
+    assert!(!inspect(root).differences.contains(&CatalogDifference::PlayerHistory));
+
+    let imports = Snapshot::read_history_import(root).unwrap();
+    assert_eq!(imports.len(), 1);
+    let mirrored = &imports[0];
+    assert_eq!(mirrored.source.session_id, 8);
+    assert_eq!(mirrored.history.tracks, [101, 102, 101]);
+    assert_eq!(mirrored.aliases.len(), 1);
+    assert_eq!(mirrored.aliases[0].session_id, 7);
+    assert_eq!(
+        mirrored.aliases[0].plays.iter().map(|play| play.content_id).collect::<Vec<_>>(),
+        [1, 2, 1],
+    );
+
+    set_player_history(root, Format::DeviceLibrary, &[(7, &[1, 1, 2])]);
+    assert!(inspect(root).differences.contains(&CatalogDifference::PlayerHistory));
+    assert_eq!(Snapshot::read_history_import(root).unwrap().len(), 2);
+
+    let writer = rbl_onelibrary::playlists::open_read_write(&database).unwrap();
+    writer.execute("UPDATE content SET content_id=1 WHERE content_id=103", []).unwrap();
+    drop(writer);
+    set_player_history(root, Format::DeviceLibrary, &[(7, &[1])]);
+    set_player_history(root, Format::OneLibrary, &[(7, &[1]), (8, &[101])]);
+    let imports = Snapshot::read_history_import(root).unwrap();
+    assert_eq!(imports.len(), 2);
+    assert_eq!(imports[0].aliases, []);
+    assert_eq!(imports[1].source.session_id, 8);
+    assert_eq!(imports[1].aliases.len(), 1);
+    assert_eq!(imports[1].aliases[0].session_id, 7);
+}
+
+fn history_tracks(folder: &std::path::Path) -> Vec<rbl_export::SourceTrack> {
+    (1..=3).map(|id: u8| {
+        let source_path = folder.join(format!("player-{id}.mp3"));
+        std::fs::write(&source_path, [id; 1024]).unwrap();
+        rbl_export::SourceTrack { id: u64::from(id), source_path, title: format!("Player {id}"), ..Default::default() }
+    }).collect()
+}
+
+fn renumber_history_fixture(root: &std::path::Path, legacy_offset: u32, one_offset: u32) {
+    use rbl_export::device_library::Format;
+    use rbl_pdb::PageType;
+    let dir = root.join("PIONEER/rekordbox");
+    let classic = dir.join("export.pdb");
+    let mut bytes = std::fs::read(&classic).unwrap();
+    let pdb = rbl_pdb::Pdb::parse(&bytes).unwrap();
+    let positions: Vec<_> = [(PageType::Tracks, 0x48), (PageType::Other(12), 0)]
+        .into_iter().flat_map(|(kind, field)| {
+            pdb.rows(pdb.table(kind).unwrap()).into_iter().map(move |row| row.offset + field)
+        }).collect();
+    for position in positions {
+        let id = u32::from_le_bytes(bytes[position..position + 4].try_into().unwrap());
+        bytes[position..position + 4].copy_from_slice(&(id + legacy_offset).to_le_bytes());
+    }
+    std::fs::write(classic, bytes).unwrap();
+    let writer = rbl_onelibrary::playlists::open_read_write(&dir.join(Format::OneLibrary.file_name())).unwrap();
+    writer.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    writer.execute("UPDATE content SET content_id=content_id+?1", [one_offset]).unwrap();
+    writer.execute("UPDATE history_content SET content_id=content_id+?1", [one_offset]).unwrap();
+}
+
+#[test]
+fn export_mirrors_player_history_after_the_catalogs_assign_different_track_ids() {
+    use rbl_export::device_library::Format;
+    for player in [Format::DeviceLibrary, Format::OneLibrary] {
+        for offsets in [(0, 100), (100, 100), (100, 200)] {
+            mirror_renumbered_history(player, offsets);
+        }
+    }
+}
+
+fn mirror_renumbered_history(player: rbl_export::device_library::Format, offsets: (u32, u32)) {
+    use rbl_export::{device_library::Format, snapshot::Snapshot, ExportOptions, SyncSource};
+    let source = tempfile::tempdir().unwrap();
+    let stick = tempfile::tempdir().unwrap();
+    let root = stick.path();
+    let tracks = history_tracks(source.path());
+    let owner = SyncSource { db_id: 123, ..Default::default() };
+    let options = ExportOptions { sync: Some(&owner), ..Default::default() };
+    let run = || rbl_export::export_with_options(root, &tracks, &[], &[], &options, &mut |_| {});
+    run().unwrap();
+    set_player_history(root, Format::OneLibrary, &[(7, &[1, 2, 1])]);
+    run().unwrap();
+
+    renumber_history_fixture(root, offsets.0, offsets.1);
+    let player_offset = match player {
+        Format::DeviceLibrary => offsets.0,
+        Format::OneLibrary => offsets.1,
+    };
+    let extended = [1, 2, 1, 3, 3].map(|id| id + player_offset);
+    set_player_history(root, player, &[(7, &extended)]);
+
+    let plan = rbl_export::plan::preview(root, &tracks, &[], &[], &options).unwrap();
+    assert_eq!(plan.tracks.len(), tracks.len(), "{player:?}");
+    assert_eq!(plan.estimate.copy_bytes, 0, "{player:?}");
+    let report = run().unwrap();
+    assert!(report.verified);
+    assert_eq!(report.bytes_copied, 0);
+    let histories = Snapshot::read_history_import(root).unwrap();
+    assert_eq!(histories.len(), 1, "{player:?}, {offsets:?}");
+    assert_eq!(histories[0].history.id, 7);
+    assert_eq!(histories[0].history.tracks, [1, 2, 1, 3, 3].map(|id| id + offsets.1));
+    assert_eq!(histories[0].aliases.len(), 1);
+    assert_eq!(histories[0].aliases[0].plays.len(), 5);
+    assert!(run().unwrap().up_to_date);
+}
+
+#[test]
+fn redistributing_an_append_to_a_shared_session_keeps_its_id_and_repeated_plays() {
+    use rbl_export::{device_library::Format, snapshot::Snapshot, ExportOptions, SyncSource};
+    for format in [Format::DeviceLibrary, Format::OneLibrary] {
+        let folder = tempfile::tempdir().unwrap();
+        let usb = tempfile::tempdir().unwrap();
+        let root = usb.path();
+        let tracks = history_tracks(folder.path());
+        let ownership = SyncSource { db_id: 123, ..Default::default() };
+        let options = ExportOptions { sync: Some(&ownership), ..Default::default() };
+        let run = || rbl_export::export_with_options(root, &tracks, &[], &[], &options, &mut |_| {});
+        run().unwrap();
+        assert!(rbl_export::Manifest::load(root).unwrap().history_epoch(123).is_some());
+        set_player_history(root, format, &[(7, &[1, 2, 1])]);
+        run().unwrap();
+        let shared = Snapshot::read(root).unwrap();
+        assert_eq!(shared.history[0].tracks, [1, 2, 1]);
+        assert_eq!(shared.legacy_history[0].tracks, [1, 2, 1]);
+
+        set_player_history(root, format, &[(7, &[1, 2, 1, 3, 3])]);
+        let report = run().unwrap();
+        assert_eq!(report.bytes_copied, 0);
+        let histories = Snapshot::read_history_import(root).unwrap();
+        assert_eq!(histories.len(), 1);
+        assert_eq!(histories[0].history.id, 7);
+        assert_eq!(histories[0].history.tracks, [1, 2, 1, 3, 3]);
+        assert_eq!(histories[0].source.plays.len(), 5);
+        assert_eq!(histories[0].aliases.len(), 1);
+        assert_eq!(histories[0].aliases[0].plays.len(), 5);
+        assert!(run().unwrap().up_to_date);
+    }
+}
+
+#[test]
+fn independent_identical_sessions_each_keep_a_copy_in_both_catalogs() {
+    use rbl_export::{device_library::Format, snapshot::Snapshot};
+    let folder = tempfile::tempdir().unwrap();
+    let usb = tempfile::tempdir().unwrap();
+    let root = usb.path();
+    let tracks = history_tracks(folder.path());
+    let run = || rbl_export::export(root, &tracks, &[]);
+    run().unwrap();
+    let plays = &[2, 2, 1];
+    set_player_history(root, Format::OneLibrary, &[(8, plays)]);
+    set_player_history(root, Format::DeviceLibrary, &[(7, plays), (8, plays)]);
+    let before = Snapshot::read_history_import(root).unwrap();
+    assert_eq!(before.len(), 2);
+    let same_id = before.iter().find(|session| session.history.id == 8).unwrap();
+    assert_eq!(same_id.source.session_id, 8);
+    assert_eq!(same_id.aliases[0].session_id, 8);
+    run().unwrap();
+    let after = Snapshot::read_history_import(root).unwrap();
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().all(|session| session.history.tracks == plays && session.aliases.len() == 1));
+    assert!(run().unwrap().up_to_date);
+}
+
+#[test]
+fn concurrently_appended_shared_histories_leave_the_original_catalogs_as_the_players_wrote_them() {
+    use rbl_export::{device_library::Format, ExportOptions, SyncSource};
+    let folder = tempfile::tempdir().unwrap();
+    let usb = tempfile::tempdir().unwrap();
+    let root = usb.path();
+    let tracks = history_tracks(folder.path());
+    let owner = SyncSource { db_id: 123, ..Default::default() };
+    let options = ExportOptions { sync: Some(&owner), ..Default::default() };
+    let run = || rbl_export::export_with_options(root, &tracks, &[], &[], &options, &mut |_| {});
+    run().unwrap();
+    set_player_history(root, Format::OneLibrary, &[(7, &[1, 2])]);
+    run().unwrap();
+    set_player_history(root, Format::OneLibrary, &[(7, &[1, 2, 1])]);
+    set_player_history(root, Format::DeviceLibrary, &[(7, &[1, 2, 3])]);
+    let dir = root.join("PIONEER/rekordbox");
+    let bytes = || ["export.pdb", "exportLibrary.db"].map(|name| std::fs::read(dir.join(name)).unwrap());
+    let before = bytes();
+    let error = run().unwrap_err();
+    assert!(error.to_string().contains("different edits to play history"), "{error}");
+    assert_eq!(bytes(), before);
+}

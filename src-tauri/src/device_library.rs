@@ -39,6 +39,8 @@ pub struct DeviceLibraryDto {
     pub tracks: u32,
     /// Playlists and folders in tree order.
     pub nodes: Vec<DeviceNodeDto>,
+    pub logical: bool,
+    pub edit_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +66,8 @@ pub enum DeviceEditDto {
     Create { parent: String, name: String, folder: bool },
     #[serde(rename = "rename")]
     Rename { id: String, name: String },
+    #[serde(rename = "move")]
+    Move { id: String, parent: String, index: usize },
     #[serde(rename = "delete")]
     Delete { id: String },
     /// `duplicates` is the answer to rekordbox's question about tracks the
@@ -77,6 +81,8 @@ pub enum DeviceEditDto {
     },
     #[serde(rename = "remove")]
     Remove { playlist: String, tracks: Vec<String> },
+    #[serde(rename = "reorder")]
+    Reorder { playlist: String, tracks: Vec<String> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -266,7 +272,9 @@ pub async fn device_libraries(path: String) -> AppResult<Vec<DeviceLibraryDto>> 
 fn readable_libraries(mount: &Path) -> rbl_export::Result<Vec<DeviceLibraryDto>> {
     let mut libraries = Vec::new();
     let mut first_error = None;
-    for format in device::playlist_formats(mount)? {
+    let formats = device::playlist_formats(mount)?;
+    let initial = device::catalog_revision(mount).ok();
+    for format in formats {
         match device::read_playlist(mount, format) {
             Ok(library) => libraries.push(library_dto(&library)),
             Err(error) => {
@@ -275,10 +283,15 @@ fn readable_libraries(mount: &Path) -> rbl_export::Result<Vec<DeviceLibraryDto>>
             }
         }
     }
-    match first_error {
-        Some(error) if libraries.is_empty() => Err(error),
-        _ => Ok(libraries),
+    if libraries.is_empty() {
+        return first_error.map_or(Ok(libraries), Err);
     }
+    let revision = first_error.is_none().then(|| device::logical_edit_revision(mount).ok().flatten()).flatten();
+    if let Some(primary) = libraries.last_mut() {
+        primary.logical = true;
+        primary.edit_revision = revision.filter(|revision| Some(revision) == initial.as_ref());
+    }
+    Ok(libraries)
 }
 
 fn library_dto(library: &device::Library) -> DeviceLibraryDto {
@@ -289,6 +302,8 @@ fn library_dto(library: &device::Library) -> DeviceLibraryDto {
     DeviceLibraryDto {
         format: format_name(library.format),
         tracks: u32::try_from(library.tracks.len()).unwrap_or(u32::MAX),
+        logical: false,
+        edit_revision: None,
         nodes: library
             .nodes
             .iter()
@@ -306,8 +321,15 @@ fn library_dto(library: &device::Library) -> DeviceLibraryDto {
 
 /// Applies one edit to one library on the stick at `path`.
 #[tauri::command]
-pub async fn device_playlist_edit(path: String, format: String, edit: DeviceEditDto) -> AppResult<DeviceEditResultDto> {
-    blocking("device_playlist_edit", move || apply_edit(&path, &format, edit, rbl_db::is_rekordbox_app_running())).await
+pub async fn device_playlist_edit(path: String, format: String, edit: DeviceEditDto, revision: Option<String>) -> AppResult<DeviceEditResultDto> {
+    blocking("device_playlist_edit", move || {
+        let running = rbl_db::is_rekordbox_app_running();
+        if let Some(revision) = revision.as_deref() {
+            apply_edit_at_revision(&path, &format, edit, running, Some(revision))
+        } else {
+            apply_edit(&path, &format, edit, running)
+        }
+    }).await
 }
 
 /// Analyse loose audio already on this stick and add it to its playlist.
@@ -320,6 +342,7 @@ pub async fn device_playlist_add_files(
     tracks: Vec<String>,
     xdj_r1_support: Option<bool>,
     key_display: Option<crate::key_tag::KeyNotation>,
+    revision: Option<String>,
 ) -> AppResult<DeviceEditResultDto> {
     let key_display = key_display.unwrap_or(crate::key_tag::KeyNotation::Classic);
     blocking("device_playlist_add_files", move || {
@@ -373,7 +396,11 @@ pub async fn device_playlist_add_files(
             });
         }
         volume.check(&mount).map_err(|error| AppError::new(ErrorKind::NotFound, error.to_string()))?;
-        rbl_export::add_in_place_to_playlist_with_options(&mount, format, playlist_id, &sources, &rbl_export::ExportOptions { xdj_r1_support: xdj_r1_support.unwrap_or(false), ..Default::default() })
+        rbl_export::add_in_place_to_playlist_with_options(&mount, format, playlist_id, &sources, &rbl_export::ExportOptions {
+            xdj_r1_support: xdj_r1_support.unwrap_or(false),
+            expected_catalog_revision: revision.as_deref(),
+            ..Default::default()
+        })
             .map_err(|error| device_error(&error))?;
         let after = device::read(&mount, format).map_err(|error| device_error(&error))?;
         let after_count = after.node(playlist_id).map_or(0, |node| node.tracks.len());
@@ -383,6 +410,61 @@ pub async fn device_playlist_add_files(
         })
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionDropOptions {
+    revision: String,
+    duplicates: bool,
+    compatibility_format: Option<rbl_export::CompatibilityFormat>,
+    xdj_r1_support: bool,
+}
+
+/// Exports missing collection audio and updates both catalogs in one publication.
+#[tauri::command]
+pub async fn device_playlist_add_collection(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    format: String,
+    playlist: String,
+    tracks: Vec<String>,
+    options: CollectionDropOptions,
+) -> AppResult<DeviceEditResultDto> {
+    let state = Arc::clone(&state);
+    blocking("device_playlist_add_collection", move || {
+        if let Some(refused) = edit_refusal(rbl_db::is_rekordbox_app_running()) {
+            return Err(refused);
+        }
+        let mount = connected(&path)?;
+        let format = format_from(&format)?;
+        let id = id_from(&playlist)?;
+        let before = device::read_playlist(&mount, format).map_err(|error| device_error(&error))?;
+        let before_count = before.node(id).filter(|node| !node.folder).map(|node| node.tracks.len())
+            .ok_or_else(|| AppError::new(ErrorKind::NotFound, "That playlist is no longer on the device."))?;
+        let track_ids = tracks.iter().map(|track| track.parse::<u64>()
+            .map_err(|_| AppError::new(ErrorKind::Malformed, "A track is no longer in the collection.")))
+            .collect::<AppResult<Vec<_>>>()?;
+        let library = state.library()?;
+        let share = state.share_root();
+        let selection = crate::commands::ExportSelection::from_playlists_and_tracks(&state, &library, &share, &[], &track_ids, false)?;
+        let by_id: std::collections::BTreeMap<_, _> = selection.tracks.into_iter().map(|track| (track.id, track)).collect();
+        let sources = track_ids.iter().map(|id| by_id.get(id).cloned()
+            .ok_or_else(|| AppError::new(ErrorKind::NotFound, "A track is no longer in the collection.")))
+            .collect::<AppResult<Vec<_>>>()?;
+        rbl_export::add_collection_to_device_playlist(&mount, format, id, &sources, selection.sync.db_id, options.duplicates, &rbl_export::ExportOptions {
+            expected_catalog_revision: Some(&options.revision),
+            compatibility: options.compatibility_format,
+            xdj_r1_support: options.xdj_r1_support,
+            ..Default::default()
+        }).map_err(|error| device_error(&error))?;
+        let after = device::read_playlist(&mount, format).map_err(|error| device_error(&error))?;
+        let after_count = after.node(id).map_or(0, |node| node.tracks.len());
+        Ok(DeviceEditResultDto {
+            id: playlist,
+            changed: u32::try_from(after_count.saturating_sub(before_count)).unwrap_or(u32::MAX),
+        })
+    }).await
 }
 
 /// Maps collection ids to their rows in one device library. Missing rows are
@@ -458,6 +540,10 @@ pub fn edit_refusal(rekordbox_running: bool) -> Option<AppError> {
 }
 
 fn apply_edit(path: &str, format: &str, edit: DeviceEditDto, rekordbox_running: bool) -> AppResult<DeviceEditResultDto> {
+    apply_edit_at_revision(path, format, edit, rekordbox_running, None)
+}
+
+fn apply_edit_at_revision(path: &str, format: &str, edit: DeviceEditDto, rekordbox_running: bool, revision: Option<&str>) -> AppResult<DeviceEditResultDto> {
     if let Some(refused) = edit_refusal(rekordbox_running) {
         return Err(refused);
     }
@@ -466,13 +552,19 @@ fn apply_edit(path: &str, format: &str, edit: DeviceEditDto, rekordbox_running: 
     let edit = match edit {
         DeviceEditDto::Create { parent, name, folder } => Edit::Create { parent: id_from(&parent)?, name, folder },
         DeviceEditDto::Rename { id, name } => Edit::Rename { id: id_from(&id)?, name },
+        DeviceEditDto::Move { id, parent, index } => Edit::Move { id: id_from(&id)?, parent: id_from(&parent)?, index },
         DeviceEditDto::Delete { id } => Edit::Delete { id: id_from(&id)? },
         DeviceEditDto::Add { playlist, tracks, duplicates } => {
             Edit::Add { playlist: id_from(&playlist)?, tracks: track_ids(&mount, format, &tracks)?, duplicates }
         }
         DeviceEditDto::Remove { playlist, tracks } => Edit::Remove { playlist: id_from(&playlist)?, tracks: track_ids(&mount, format, &tracks)? },
+        DeviceEditDto::Reorder { playlist, tracks } => Edit::Reorder { playlist: id_from(&playlist)?, tracks: track_ids(&mount, format, &tracks)? },
     };
-    let applied = device::apply(&mount, format, &edit).map_err(|e| device_error(&e))?;
+    let applied = if let Some(revision) = revision.filter(|_| device::formats(&mount).len() > 1) {
+        device::apply_paired(&mount, revision, &edit)
+    } else {
+        device::apply_checked(&mount, format, &edit, revision)
+    }.map_err(|e| device_error(&e))?;
     tracing::info!(format = format_name(format), changed = applied.changed, "device playlist edit");
     Ok(DeviceEditResultDto { id: applied.id.to_string(), changed: u32::try_from(applied.changed).unwrap_or(u32::MAX) })
 }
@@ -1699,18 +1791,51 @@ fn track_ids(mount: &Path, format: Format, rows: &[String]) -> AppResult<Vec<u32
 }
 
 fn track_ids_in(library: &device::Library, mount: &Path, rows: &[String]) -> AppResult<Vec<u32>> {
-    let by_path: std::collections::HashMap<PathBuf, u32> =
-        library.tracks.iter().map(|t| (audio_path(mount, &t.path), t.id)).collect();
+    let mut by_path = HashMap::with_capacity(library.tracks.len());
+    for track in &library.tracks {
+        by_path.entry(audio_path(mount, &track.path)).and_modify(|id| *id = None).or_insert(Some(track.id));
+    }
+    let mut aliases = None;
+    let mut resolved = HashMap::new();
+    let mut files = device::StickFiles::new(mount);
     rows.iter()
         .map(|row| {
-            row.strip_prefix(rbl_index::folder::LOOSE_PREFIX)
-                .and_then(|path| by_path.get(Path::new(path)).copied())
+            let lookup = || {
+                let path = Path::new(row.strip_prefix(rbl_index::folder::LOOSE_PREFIX)?);
+                let relative = path.strip_prefix(mount).ok()?.to_str()?;
+                crate::protocol::resolve_under(mount, relative)?;
+                if let Some(id) = by_path.get(path) {
+                    return *id;
+                }
+                let key = audio_alias_key(mount, relative)?;
+                let aliases = aliases.get_or_insert_with(|| {
+                    let mut by_alias = HashMap::new();
+                    for track in &library.tracks {
+                        if let Some(key) = audio_alias_key(mount, &track.path) {
+                            by_alias.entry(key).and_modify(|entry| *entry = None).or_insert(Some((track.path.as_str(), track.id)));
+                        }
+                    }
+                    by_alias
+                });
+                let (catalog_path, id) = aliases.get(&key).copied().flatten()?;
+                // A similar name is only a candidate. Both spellings must
+                // open the same plain audio file below this mount.
+                let on_disk = files.plain_file_identity(relative)?;
+                (files.plain_file_identity(catalog_path) == Some(on_disk)).then_some(id)
+            };
+            (*resolved.entry(row).or_insert_with(lookup))
                 .ok_or_else(|| {
                     AppError::new(ErrorKind::Malformed, "Only tracks of this library on the device can go into its playlists.")
                         .with_detail(format!("row {row:?}"))
                 })
         })
         .collect()
+}
+
+fn audio_alias_key(mount: &Path, relative: &str) -> Option<String> {
+    let path = crate::protocol::resolve_under(mount, relative)?;
+    let below = path.strip_prefix(mount).ok()?;
+    rbl_core::durable::nfc_path(below).to_str().filter(|path| !path.is_empty()).map(str::to_lowercase)
 }
 
 /// Opens a library on a stick as a view: one playlist's tracks in its
@@ -1981,8 +2106,8 @@ fn one_library_cues(mount: &Path) -> HashMap<u32, Vec<rbl_index::Cue>> {
     let read = || -> rbl_onelibrary::Result<HashMap<u32, Vec<rbl_index::Cue>>> {
         let path = device::playlist_catalog_path(mount, Format::OneLibrary)
             .map_err(|error| rbl_onelibrary::Error::Io(std::io::Error::other(error)))?;
-        let db = rbl_onelibrary::ExportLibrary::open_read_only(&path)?;
-        let mut stmt = db.connection().prepare(
+        let copy = rbl_export::snapshot::open_catalog_copy(&path).map_err(std::io::Error::other)?;
+        let mut stmt = copy.database().connection().prepare(
             "SELECT content_id, kind, colorTableIndex, inUsec, outUsec FROM cue ORDER BY cue_id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2193,7 +2318,7 @@ mod tests {
         let path = root.to_str().unwrap().to_owned();
         let id = playlist.id.to_string();
         let row = rbl_index::folder::loose_id(&wav);
-        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()], None, None));
+        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()], None, None, None));
         assert_eq!(add().unwrap().changed, 1);
         let legacy = device::read(root, Format::DeviceLibrary).unwrap();
         let one = device::read(root, Format::OneLibrary).unwrap();
@@ -2296,7 +2421,7 @@ mod tests {
             assert_eq!(catalog_links(), (initial_link, (initial_link != 0).then_some(initial_link)));
             let add = || tauri::async_runtime::block_on(device_playlist_add_files(
                 root.to_str().unwrap().into(), "deviceLibrary".into(), playlist.to_string(),
-                vec![rbl_index::folder::loose_id(&wav)], None, None,
+                vec![rbl_index::folder::loose_id(&wav)], None, None, None,
             ));
             assert_eq!(add().unwrap().changed, 0);
             assert_eq!(catalog_links(), if owned { (0xc0700, Some(0xc0700)) } else { (0, None) });
@@ -2337,7 +2462,7 @@ mod tests {
             let before = std::fs::read(&wav).unwrap();
             let result = tauri::async_runtime::block_on(device_playlist_add_files(
                 root.to_str().unwrap().into(), "deviceLibrary".into(), playlist.to_string(),
-                vec![rbl_index::folder::loose_id(&wav)], enabled, None,
+                vec![rbl_index::folder::loose_id(&wav)], enabled, None, None,
             )).unwrap();
             assert_eq!(result.changed, 1);
             for name in rbl_export::cbm::FILES {
@@ -2512,6 +2637,29 @@ mod tests {
         let all = list().unwrap_err();
         assert_eq!(all.kind, first.kind);
         assert_eq!(all.message, first.message);
+    }
+
+    #[test]
+    fn device_browser_identifies_one_logical_tree_and_binds_its_edits() {
+        let (_sources, stick) = stick();
+        let mount = stick.path();
+        let path = mount.to_str().unwrap();
+        let found = readable_libraries(mount).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(!found[0].logical);
+        assert!(found[1].logical);
+        let revision = found[1].edit_revision.as_deref().unwrap();
+        let friday = found[1].nodes.iter().find(|node| node.name == "Friday").unwrap();
+        let edit = |name: &str| DeviceEditDto::Rename { id: friday.id.clone(), name: name.into() };
+        assert_eq!(apply_edit_at_revision(path, "oneLibrary", edit("Sunday"), false, Some(revision)).unwrap().changed, 1);
+        assert!(apply_edit_at_revision(path, "oneLibrary", edit("Stale"), false, Some(revision)).is_err());
+        let reopened = readable_libraries(mount).unwrap();
+        assert!(reopened.iter().all(|library| library.nodes.iter().any(|node| node.id == friday.id && node.name == "Sunday")));
+        let dir = mount.join("PIONEER/rekordbox");
+        std::fs::copy(dir.join("exportLibrary.db"), dir.join("exportSyncCore.db")).unwrap();
+        let migrated = readable_libraries(mount).unwrap();
+        assert!(migrated[1].logical);
+        assert!(migrated[1].edit_revision.is_none());
     }
 
     fn interrupted_classic_publication() -> (tempfile::TempDir, Vec<u8>) {
@@ -2755,6 +2903,65 @@ mod tests {
         assert_eq!(ids, vec![library.tracks[2].id, library.tracks[0].id]);
         assert!(track_ids(mount, Format::OneLibrary, &["file:/elsewhere/x.mp3".into()]).is_err());
         assert!(track_ids(mount, Format::OneLibrary, &["7".into()]).is_err(), "a library track id is not a device track");
+    }
+
+    #[test]
+    fn device_playlist_rows_resolve_verified_audio_aliases_and_refuse_ambiguous_rows() {
+        let (_src, dest) = stick();
+        let mount = dest.path();
+        let mut catalog = device::read_playlist(mount, Format::OneLibrary).unwrap();
+        let track = catalog.tracks[0].clone();
+        let row = rbl_index::folder::loose_id(&audio_path(mount, &track.path));
+        catalog.tracks[0].path = track.path.to_uppercase();
+        catalog.tracks[0].id = 101;
+        assert_eq!(
+            track_ids_in(&catalog, mount, &[row.clone(), row.clone()]).unwrap(),
+            [101, 101],
+        );
+
+        let mut duplicate = catalog.tracks[0].clone();
+        duplicate.id = 102;
+        let catalog_row = rbl_index::folder::loose_id(&audio_path(mount, &duplicate.path));
+        catalog.tracks.push(duplicate);
+        for ambiguous in [row, catalog_row] {
+            assert!(track_ids_in(&catalog, mount, &[ambiguous]).is_err());
+        }
+    }
+
+    #[test]
+    fn paired_playlist_add_resolves_a_diagnostic_row_by_its_audio_file() {
+        let (_src, dest) = stick();
+        let mount = dest.path();
+        let path = mount.to_str().unwrap();
+        let classic = device::read_playlist(mount, Format::DeviceLibrary).unwrap();
+        let source = &classic.tracks[0];
+        let row = rbl_index::folder::loose_id(&audio_path(mount, &source.path));
+        let db = mount.join("PIONEER/rekordbox/exportLibrary.db");
+        let conn = rbl_onelibrary::playlists::open_read_write(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        conn.execute(
+            "UPDATE content SET path=upper(path), content_id=101 WHERE content_id=?1",
+            [source.id],
+        ).unwrap();
+        conn.execute(
+            "UPDATE playlist_content SET content_id=101 WHERE content_id=?1",
+            [source.id],
+        ).unwrap();
+        drop(conn);
+
+        let libraries = readable_libraries(mount).unwrap();
+        let logical = libraries.iter().find(|library| library.logical).unwrap();
+        let revision = logical.edit_revision.as_deref().unwrap();
+        let friday = classic.nodes.iter().find(|node| node.name == "Friday").unwrap();
+        let edit = DeviceEditDto::Add {
+            playlist: friday.id.to_string(), tracks: vec![row.clone(), row], duplicates: true,
+        };
+        let applied = apply_edit_at_revision(path, "oneLibrary", edit, false, Some(revision)).unwrap();
+        assert_eq!(applied.changed, 2);
+        let classic = device::read_playlist(mount, Format::DeviceLibrary).unwrap();
+        let one = device::read_playlist(mount, Format::OneLibrary).unwrap();
+        assert!(classic.node(friday.id).unwrap().tracks.ends_with(&[source.id, source.id]));
+        assert!(one.node(friday.id).unwrap().tracks.ends_with(&[101, 101]));
     }
 
     #[test]
@@ -4402,7 +4609,16 @@ mod tests {
             }
         });
         let mount = rig.stick.path();
+        let one_path = mount.join("PIONEER/rekordbox/exportLibrary.db");
+        let writer = rbl_onelibrary::playlists::open_read_write(&one_path).unwrap();
+        let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        drop(writer);
+        assert!(!one_path.with_extension("db-wal").exists());
+        assert!(!one_path.with_extension("db-shm").exists());
         let before = contents_under(mount);
+        let import_libraries = crate::usb_import::library_trees(mount).unwrap();
+        assert!(import_libraries.iter().any(|library| library.name == "OneLibrary" && !library.nodes.is_empty()));
         let probe = device::read(mount, Format::DeviceLibrary).unwrap();
         let probe_track = probe.tracks.iter().find(|track| track.title == "Track 0").unwrap();
         let probe_ext = assets_of(mount, Format::DeviceLibrary, probe_track).1.analysis_dat().unwrap().with_extension("EXT");
