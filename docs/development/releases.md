@@ -3,8 +3,7 @@
 [Documentation](../README.md) · [Contributing](../../CONTRIBUTING.md)
 
 The release entry point is `npm run deploy` from a clean, pushed `dev` checkout.
-Set `KESTRACTL_HOST` to the RBXport Kestra instance and configure authentication
-in `kestractl`. A normal push does not publish a release.
+It needs the Hatchet CLI with a `development` profile (`hatchet login`). A normal push does not publish a release.
 
 ## Versions and release notes
 
@@ -30,19 +29,19 @@ before committing them. Existing release tags are immutable.
 
 ## Validation and release sequence
 
-Same-repository PRs to `dev` and `main` use `projects.rbxport.validate_pr`.
-The shared webhook receiver forwards signed GitHub events. PRs to `dev` run
-affected unit suites by default. A manual PR run with `unit_only: false` enables
-the other checks selected by the changed paths. Kestra reports
-`Kestra / Validate` on the exact commit. Fork PRs do not run on the self-hosted
+Same-repository PRs to `dev` and `main` use the `validate-pr` Hatchet workflow.
+GitHub sends it signed events. PRs to `dev` run
+affected unit suites by default. A manual PR run with `full: true` enables
+the other checks selected by the changed paths. Hatchet reports
+`Hatchet / Validate` on the exact commit. Fork PRs do not run on the self-hosted
 fleet.
 
-The manual release flow, `projects.rbxport.release`, requires full validation
+The manual release workflow, `rbxport-release`, requires full validation
 on the exact release commit, including desktop checks, before it fast-forwards
 `main`. See [Testing](testing.md) for local checks and their evidence boundaries.
 
 The deployment script checks that the local `dev` tip is clean and pushed,
-and that `main` is its ancestor. It sends that SHA to Kestra. The release
+and that `main` is its ancestor. It sends that SHA to Hatchet. The release
 runner uses Codex to curate notes. To add instructions for one release, run
 `npm run deploy -- --notes-instructions "…"` or set `RELEASE_NOTES_INSTRUCTIONS`.
 
@@ -60,7 +59,7 @@ is configured, publication checks the live feeds' versions and installer URLs.
 Only after publication succeeds does it prune old versioned artifacts, keeping
 the five newest versions, and announce the notes on Discord.
 
-After publication is verified, a separate Kestra task writes
+After publication is verified, a separate task writes
 `packaging/nix/pin.json` (the published Linux AppImage's version and SRI hash,
 preserving the source-build hashes) and pushes `chore(nix): seed <version>` to
 `dev`, so the Nix package ships that release. That pin is the only way a Nix
@@ -76,7 +75,7 @@ in [Homebrew packaging](homebrew.md).
 
 `scripts/publish-apt-repo.sh` republishes the release `.deb` as a signed APT
 repository under `apt/` in the download bucket (user steps:
-[APT](../user/apt.md)). Add it as the last task in the Kestra release flow, after feed verification
+[APT](../user/apt.md)). Add it as the last task in the release workflow, after feed verification
 and the Nix pin update. A failure in that task leaves the feed and announcement
 available. See the release-owner steps below.
 
@@ -110,9 +109,9 @@ skips the signed APT case when `dpkg-deb`, `apt-get`, or `gpg` is missing.
 
 Release-owner steps before the first publication (not done by automation):
 create a dedicated signing key offline; store its armored secret as
-`APT_SIGNING_KEY` (and `APT_SIGNING_PASSPHRASE` if protected) in Kestra's
-protected secrets; publish the key fingerprint; add a final task to
-`projects.rbxport.release` that runs the script with the release's version,
+`APT_SIGNING_KEY` (and `APT_SIGNING_PASSPHRASE` if protected) in the release
+runner's protected environment; publish the key fingerprint; add a final task to
+`rbxport-release` that runs the script with the release's version,
 `.deb`, bucket and credentials and the two secrets; make sure the worker has
 the tools above; and confirm `apt/` is served at `download.rbxport.com`.
 Rotating the key means publishing the new public key and re-running a release;
@@ -145,14 +144,15 @@ check fail.
 
 ## Microsoft Store
 
-After R2 publication and verification, Kestra submits the verified MSIX to
+After R2 publication and verification, the release workflow submits the verified MSIX to
 Microsoft Partner Center in parallel with the Nix pin update. The release
 runner uses the Microsoft Store Developer CLI to submit the package for
 certification and query its status. Certification is asynchronous.
 
 ## Operation and verification
 
-Read `node scripts/deploy.mjs --help` for supported inputs.
+Read `node scripts/deploy.mjs --help` for supported inputs. `--build-only` builds
+and signs every installer without publishing or changing a branch or tag.
 `SKIP_VERSION_BUMP=true` reuses the current tagged version.
 
 Report local checks, CI, public-download verification, and Store certification

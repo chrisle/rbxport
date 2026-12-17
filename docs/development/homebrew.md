@@ -49,7 +49,7 @@ node scripts/homebrew-cask.mjs check --remote
 `--dmg-dir DIR` computes the checksums from local release DMGs instead, and
 `--arm-sha`/`--intel-sha` accept them directly. `check --remote` downloads
 the published DMGs and compares checksums. Commit the cask with
-`chore(homebrew): X.Y.Z`. Wiring this into the post-publication Kestra task
+`chore(homebrew): X.Y.Z`. Wiring this into the post-publication release tasks
 (as the Nix pin is) is a release-owner follow-up outside this repository.
 
 ## External submission (release owner)

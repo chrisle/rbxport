@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 
 /**
- * Verify a clean, pushed dev tip and submit it to the manual Kestra release flow.
+ * Verify a clean, pushed dev tip and start the release workflow in Hatchet.
  */
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 function notesInstructions(argv) {
   const index = argv.indexOf("--notes-instructions");
@@ -41,14 +44,16 @@ function requireCondition(condition, message) {
 function usage() {
   return `Usage: npm run deploy [-- --notes-instructions "TEXT"]
 
-Starts projects.rbxport.release in Kestra from the exact clean, pushed dev tip.
+Starts the rbxport-release workflow in Hatchet from the exact clean, pushed dev tip.
 
 Options:
+  --build-only               Build and sign the installers, then stop. Publishes
+                             nothing and changes no branch or tag
   --notes-instructions TEXT  Extra instructions for the release-notes curator,
                              for this release only (or RELEASE_NOTES_INSTRUCTIONS)
 
 Environment:
-  KESTRACTL_HOST            URL of the RBXport Kestra instance
+  HATCHET_PROFILE          Hatchet CLI profile to use (default: development)
   SKIP_VERSION_BUMP=true   Reuse the current version`;
 }
 
@@ -56,6 +61,7 @@ function deploy() {
   const instructions = notesInstructions(process.argv.slice(2));
   requireCondition(setting("SKIP_TESTS") !== "true", "Full validation is required before fast-forwarding main.");
   const skipVersionBump = setting("SKIP_VERSION_BUMP");
+  const buildOnly = process.argv.includes("--build-only");
 
   command("git", ["fetch", "origin", "dev", "main", "--tags"]);
   requireCondition(command("git", ["branch", "--show-current"], true) === "dev", "npm run deploy must run from dev");
@@ -69,19 +75,23 @@ function deploy() {
   if (ancestry.error) throw ancestry.error;
   requireCondition(ancestry.status === 0, "main is not an ancestor of dev");
 
-  requireCondition(!instructions || skipVersionBump !== "true",
-    "--notes-instructions cannot be used with SKIP_VERSION_BUMP=true");
-  requireCondition(process.env.KESTRACTL_HOST, "set KESTRACTL_HOST to the RBXport Kestra instance");
+  requireCondition(!instructions || (skipVersionBump !== "true" && !buildOnly),
+    "--notes-instructions needs a new version, so it cannot be used with SKIP_VERSION_BUMP=true or --build-only");
 
-  const args = [
-    "executions", "run", "projects.rbxport", "release",
-    "--input", "publish_release=true",
-    "--input", `expected_dev_sha=${head}`,
-    "--input", `skip_version_bump=${skipVersionBump}`,
-  ];
-  if (instructions) args.push("--input", `notes_instructions=${instructions}`);
-  command("kestractl", args);
-  console.log(`Kestra release started from ${head.slice(0, 7)}.`);
+  const input = { publish: !buildOnly, expectedDevSha: head, skipVersionBump: skipVersionBump === "true" };
+  if (instructions) input.notesInstructions = instructions;
+  const directory = mkdtempSync(join(tmpdir(), "rbxport-deploy-"));
+  try {
+    const file = join(directory, "input.json");
+    writeFileSync(file, JSON.stringify(input));
+    const started = command("hatchet", [
+      "trigger", "manual", "--workflow", "rbxport-release", "--json", file,
+      "--profile", process.env.HATCHET_PROFILE || "development", "--output", "json",
+    ], true);
+    console.log(`${buildOnly ? "Build-only run" : "Release"} started from ${head.slice(0, 7)}: ${JSON.parse(started).runId}`);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
