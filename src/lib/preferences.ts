@@ -148,10 +148,15 @@ export interface ViewPreferences {
   browseBold: boolean;
   /** Browse › Line Space, as a slider stop 0 to 4. */
   browseLineSpace: number;
+  /** Scroll with the selection cursor around the middle of the track list. */
+  centerSelectedTrack: boolean;
+  resetLinkColorsOnExit: boolean;
   /** Browse › Sidebar Icon Size, in CSS pixels. */
   browseIconSize: (typeof BROWSE_ICON_SIZES)[number];
   /** Key display format: `Ebm` or `2A`. */
   keyDisplay: KeyDisplay;
+  /** Use the stored key label for browser and local deck display. */
+  databaseKeyDisplay: boolean;
   /** How the browser's Key column is ordered. */
   keySort: "alphabetical" | "musical";
   /** Full/Preview Waveform: the deck's overview, single-sided or mirrored. */
@@ -426,8 +431,11 @@ export const DEFAULT_PREFERENCES: Preferences = {
     browseFontSize: BROWSE_SCALE_DEFAULT,
     browseBold: false,
     browseLineSpace: BROWSE_SCALE_DEFAULT,
+    centerSelectedTrack: false,
+    resetLinkColorsOnExit: true,
     browseIconSize: 16,
     keyDisplay: "classic",
+    databaseKeyDisplay: false,
     keySort: "alphabetical",
     overviewWaveform: "half",
     explorer: true,
@@ -507,6 +515,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   },
 };
 
+export type BrowserKeyDisplay = KeyDisplay | "database";
+
 /** UTF-16 units in the LINK identity reply, excluding its NUL terminator. */
 export const LINK_EXPORT_NAME_LIMIT = 127;
 
@@ -520,9 +530,13 @@ function storedExportName(value: unknown): string | null {
   return name.trim() ? name : null;
 }
 
-/** Show either notation regardless of how the library stored the key. */
-export function formatKey(key: string, display: KeyDisplay): string {
-  if (key === "") return key;
+export function browserKeyDisplay(view: Pick<ViewPreferences, "keyDisplay" | "databaseKeyDisplay">): BrowserKeyDisplay {
+  return view.databaseKeyDisplay ? "database" : view.keyDisplay;
+}
+
+/** Show the stored label or convert it to the selected notation. */
+export function formatKey(key: string, display: BrowserKeyDisplay): string {
+  if (display === "database" || key === "") return key;
   if (display === "classic") return fromCamelot(key) || key;
   // A key the wheel does not know — a blank, "Unknown", a typo — is shown as
   // it is rather than hidden.
@@ -626,10 +640,13 @@ export function sanitisePreferences(value: unknown): Preferences {
       browseFontSize: step(view.browseFontSize, d.view.browseFontSize),
       browseBold: bool(view.browseBold, d.view.browseBold),
       browseLineSpace: step(view.browseLineSpace, d.view.browseLineSpace),
+      centerSelectedTrack: bool(view.centerSelectedTrack, d.view.centerSelectedTrack),
+      resetLinkColorsOnExit: bool(view.resetLinkColorsOnExit, d.view.resetLinkColorsOnExit),
       browseIconSize: BROWSE_ICON_SIZES.find((size) => size === view.browseIconSize)
         ?? LEGACY_BROWSE_ICON_SIZES[step(view.browseIconSize, -1)]
         ?? d.view.browseIconSize,
       keyDisplay: oneOf(view.keyDisplay, KEY_DISPLAYS, d.view.keyDisplay),
+      databaseKeyDisplay: bool(view.databaseKeyDisplay, d.view.databaseKeyDisplay),
       keySort: oneOf(
         view.keySort,
         ["alphabetical", "musical"] as const,

@@ -626,6 +626,7 @@ async function realBackend(): Promise<Backend> {
     loadedRows: (rows, tracks) => invoke<string[]>("loaded_rows", { rows, tracks }),
     playedTracks: () => invoke<string[]>("played_tracks"),
     resetPlayedTracks: () => invoke<void>("reset_played_tracks"),
+    setResetLinkColorsOnExit: (reset) => invoke<void>("set_reset_link_colors_on_exit", { reset }),
     onPlayedChanged: (listener) => subscribe("played:changed", () => listener()),
     missingTracks: (offset, limit, rescan, keepOrder, snapshot) => invoke<MissingTracks>("missing_tracks", { offset, limit, rescan, keepOrder, snapshot }),
     trackMissing: (trackId) => invoke<boolean | null>("track_missing", { track: trackId }),

@@ -761,6 +761,17 @@ function AppBody() {
   const [playerError, setPlayerError] = useState<string | null>(null);
   const report = useCallback((text: string) => setNote({ text, failed: false }), []);
   const refuse = useCallback((text: string) => setNote({ text, failed: true }), []);
+  const linkColorPreference = useRef(Promise.resolve());
+  useEffect(() => {
+    let current = true;
+    linkColorPreference.current = linkColorPreference.current.then(async () => {
+      const backend = await getBackend();
+      if (current) await backend.setResetLinkColorsOnExit(viewPrefs.resetLinkColorsOnExit);
+    }).catch((error: unknown) => {
+      if (current) refuse(errorMessage(error));
+    });
+    return () => { current = false; };
+  }, [viewPrefs.resetLinkColorsOnExit, refuse]);
   const changeLayout = useCallback((next: PlayerLayout) => {
     if (hidesSecondDeck(layout, next)) {
       // Pausing in the engine retains deck B's track and position while its

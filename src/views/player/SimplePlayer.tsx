@@ -29,7 +29,7 @@ import { WaveformDetail } from "./WaveformDetail";
 import { RatingStar } from "@/components/RatingStar";
 import styles from "./SimplePlayer.module.css";
 import { usePreferences, useTooltip } from "@/store/usePreferences";
-import { formatKey } from "@/lib/preferences";
+import { browserKeyDisplay, formatKey } from "@/lib/preferences";
 
 export interface SimplePlayerProps {
   track: RowDto | null;
@@ -79,7 +79,7 @@ export const SimplePlayer = memo(function SimplePlayer({
 }: SimplePlayerProps) {
 
   const tip = useTooltip();
-  const { keyDisplay } = usePreferences().view;
+  const keyDisplay = browserKeyDisplay(usePreferences().view);
   return (
     <section
       ref={shell}

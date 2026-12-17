@@ -6,6 +6,7 @@ import {
   browseListVars,
   browseScale,
   browseRowScale,
+  browserKeyDisplay,
   BROWSE_SCALE_DEFAULT,
   DEFAULT_PREFERENCES,
   formatKey,
@@ -293,6 +294,15 @@ describe("formatKey", () => {
     // A key the wheel does not know is shown as it is, not hidden.
     expect(formatKey("Unknown", "alphanumeric")).toBe("Unknown");
     expect(formatKey("", "alphanumeric")).toBe("");
+  });
+
+  it("preserves the stored label and remembers the notation when the override is disabled", () => {
+    const view = sanitisePreferences({ view: { keyDisplay: "alphanumeric", databaseKeyDisplay: true } }).view;
+    for (const key of ["Ebm", "2A", "Unrecognized Label", ""]) {
+      expect(formatKey(key, browserKeyDisplay(view))).toBe(key);
+    }
+    expect(formatKey("Ebm", browserKeyDisplay({ ...view, databaseKeyDisplay: false }))).toBe("2A");
+    expect(sanitisePreferences({}).view.databaseKeyDisplay).toBe(false);
   });
 });
 
