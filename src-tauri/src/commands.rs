@@ -2290,6 +2290,7 @@ impl ExportSelection {
         let sync = rbl_export::SyncSource { db_id, tree, automatic, cloud_db_id };
         let my_tags: Vec<rbl_export::SourceMyTag> = my_tags.iter().map(source_my_tag).collect();
 
+        let hot_cue_colour = state.hot_cue_colour();
         let mut tracks: Vec<rbl_export::SourceTrack> = Vec::new();
         let mut position: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let mut source_playlists = Vec::with_capacity(named.len());
@@ -2302,7 +2303,7 @@ impl ExportSelection {
                 let at = if let Some(at)=position.get(&row) { *at } else {
                     let content = library.ids.get(row as usize).copied().unwrap_or(0).to_string();
                     let extra = extras.get(&content).cloned().unwrap_or_default();
-                    tracks.push(source_track(library, share, row, &extra));
+                    tracks.push(source_track(library, share, row, &extra, hot_cue_colour));
                     let at=tracks.len()-1; position.insert(row,at); at
                 };
                 track_indices.push(at);
@@ -2314,7 +2315,7 @@ impl ExportSelection {
             if let std::collections::hash_map::Entry::Vacant(entry) = position.entry(row) {
                 let content = library.ids.get(row as usize).copied().unwrap_or(0).to_string();
                 let extra = extras.get(&content).cloned().unwrap_or_default();
-                tracks.push(source_track(library, share, row, &extra));
+                tracks.push(source_track(library, share, row, &extra, hot_cue_colour));
                 entry.insert(tracks.len() - 1);
             }
         }
@@ -2423,12 +2424,14 @@ impl ExportSelection {
 }
 
 /// One library row as the export wants it, analysis read from the share
-/// tree, and what the index does not hold from `extra`.
+/// tree, and what the index does not hold from `extra`. Its uncoloured hot
+/// cues take `hot_cue_colour`'s colours, as rekordbox's export does.
 fn source_track(
     library: &rbl_index::Library,
     share: &std::path::Path,
     row: u32,
     extra: &rbl_db::export_info::TrackExtras,
+    hot_cue_colour: rbl_anlz::cues::HotCueColourType,
 ) -> rbl_export::SourceTrack {
     let i = row as usize;
     // What analysis wrote, from the row as it is now: an analysis run
@@ -2454,7 +2457,10 @@ fn source_track(
         .filter(|p| !p.is_empty() && !remote_spotify_artwork)
         .map(|p| share.join(p.trim_start_matches(['/', '\\'])));
     rbl_export::SourceTrack {
-        cues: Some(extra.cues.clone()),
+        cues: Some(extra.cues.iter().map(|cue| rbl_anlz::cues::ExportCue {
+            default_colour: hot_cue_colour.export_default(cue),
+            ..cue.clone()
+        }).collect()),
         metadata: extra.metadata.clone(),
         device: None,
         master_origin: extra.master_origin,
@@ -5840,6 +5846,36 @@ mod tests {
     }
 
     #[test]
+    fn uncoloured_hot_cues_take_the_hot_cue_color_of_the_export() {
+        // rekordbox 7.3 in CDJ wrote an uncoloured A and B green to a stick,
+        // and a CDJ-3000 drew them green; in COLORFUL B is blue.
+        let share = tempfile::tempdir().unwrap();
+        let mut library = rbl_index::Library::default();
+        library.ids.push(1);
+        library.title.push("Cued");
+        library.folder_path.push("/music/cued.mp3");
+        let extra = rbl_db::export_info::TrackExtras {
+            cues: vec![
+                rbl_anlz::cues::ExportCue { kind: 2, time_ms: 1_000, ..Default::default() },
+                rbl_anlz::cues::ExportCue { kind: 3, time_ms: 2_000, color_code: 42, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let colours = |colour| {
+            super::source_track(&library, share.path(), 0, &extra, colour).cues.unwrap().iter().map(|cue| cue.default_colour).collect::<Vec<_>>()
+        };
+        assert_eq!(colours(rbl_anlz::cues::HotCueColourType::Cdj), [Some(22), None]);
+        assert_eq!(colours(rbl_anlz::cues::HotCueColourType::Colorful), [None, None]);
+    }
+
+    #[test]
+    fn the_window_hot_cue_color_wins_over_rekordbox() {
+        let state = crate::state::AppState::new();
+        state.set_hot_cue_colour(rbl_anlz::cues::HotCueColourType::Cold2);
+        assert_eq!(state.hot_cue_colour(), rbl_anlz::cues::HotCueColourType::Cold2);
+    }
+
+    #[test]
     fn usb_export_excludes_only_spotify_remote_artwork() {
         const SPOTIFY: &str = "spotify:track:6rqhFgbbKwnb9MLmUQDhG6";
         const REMOTE: &str = "https://i.scdn.co/image/ab67616d0000b2730123456789abcdef01234567";
@@ -5855,13 +5891,13 @@ mod tests {
         library.folder_path.push(&local_audio.to_string_lossy());
         library.artwork_path.push(REMOTE);
 
-        let streaming = super::source_track(&library, share.path(), 0, &rbl_db::export_info::TrackExtras::default());
+        let streaming = super::source_track(&library, share.path(), 0, &rbl_db::export_info::TrackExtras::default(), rbl_anlz::cues::HotCueColourType::default());
         assert_eq!(streaming.source_path, std::path::Path::new(SPOTIFY));
         assert_eq!(streaming.artwork, None);
         let inputs = rbl_export::incremental::inputs(std::slice::from_ref(&streaming)).unwrap();
         assert_eq!(inputs.get(SPOTIFY), Some(&None));
         assert_eq!(inputs.len(), 1);
-        let local = super::source_track(&library, share.path(), 1, &rbl_db::export_info::TrackExtras::default());
+        let local = super::source_track(&library, share.path(), 1, &rbl_db::export_info::TrackExtras::default(), rbl_anlz::cues::HotCueColourType::default());
         let playlist = rbl_export::SourcePlaylist {
             id: 1,
             name: "Set".into(),
@@ -5896,7 +5932,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let track = super::source_track(&library, share.path(), row, &extra);
+            let track = super::source_track(&library, share.path(), row, &extra, rbl_anlz::cues::HotCueColourType::default());
             assert_eq!(track.artwork, expected.map(|relative| share.path().join(relative)));
         }
     }

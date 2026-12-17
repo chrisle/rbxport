@@ -17,6 +17,82 @@ pub struct ExportCue {
     pub active_loop: bool,
     pub loop_numerator: u16,
     pub loop_denominator: u16,
+    /// The `ColorTableIndex` whose device RGB an uncoloured hot cue is
+    /// written with, from the HOT CUE color type in use
+    /// ([`HotCueColourType::default_index`]). `None` keeps COLORFUL's, as
+    /// every export before it did. The colour code itself stays 0, "no
+    /// colour", either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_colour: Option<u8>,
+}
+
+/// rekordbox's Preferences › View › Color › HOT CUE color, which decides
+/// what colour a hot cue with no colour of its own is drawn and exported in.
+///
+/// [OBS rekordbox 7.3.0, M2 test login, 17 Dec 2026] Choosing CDJ there
+/// changed `rekordbox3.settings`'s `HotCueColorType` from 4 to 1 at once.
+/// With CDJ chosen, Export Track wrote two uncoloured hot cues (A and B) to
+/// the stick's EXT with colour code 0 and RGB `1AFF00`, index 22's, and no
+/// cue row to `exportLibrary.db`; a CDJ-3000 3.20 (`AtEmu`) drew both green.
+/// [OBS static, rekordbox 7.2.19 arm64] The values are the four
+/// `hotCueColorIndex*` tables `ListViewer` picks for 1-4, 17 bytes each at
+/// `0x10375dc28` (see `src/lib/hotCueColours.ts`): slots A-P, then a hot
+/// loop's. [ASSUME] The export uses the same table for every slot as the
+/// screen does; only A and B in CDJ were observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HotCueColourType {
+    Cdj,
+    Cold1,
+    Cold2,
+    #[default]
+    Colorful,
+}
+
+impl HotCueColourType {
+    /// The type for a `HotCueColorType` value, `None` outside 1-4.
+    pub fn from_setting(value: i64) -> Option<Self> {
+        match value {
+            1 => Some(Self::Cdj),
+            2 => Some(Self::Cold1),
+            3 => Some(Self::Cold2),
+            4 => Some(Self::Colorful),
+            _ => None,
+        }
+    }
+
+    /// The `ColorTableIndex` an uncoloured hot cue in `slot` (1 for A, to 16
+    /// for P) takes, or a hot loop's, 36 in every table. `None` outside A-P.
+    pub fn default_index(self, slot: u32, hot_loop: bool) -> Option<u8> {
+        const CDJ: [u8; 8] = [22; 8];
+        const CDJ_LOWER: [u8; 8] = [26; 8];
+        const COLD1: [u8; 8] = [4, 18, 58, 8, 12, 60, 14, 1];
+        const COLD2: [u8; 8] = [14, 11, 8, 5, 3, 1, 61, 59];
+        const COLORFUL: [u8; 8] = [43, 8, 23, 60, 19, 38, 1, 32];
+        if !(1..=16).contains(&slot) {
+            return None;
+        }
+        if hot_loop {
+            return Some(36);
+        }
+        let at = usize::try_from(slot - 1).ok()?;
+        let (upper, lower) = match self {
+            Self::Cdj => (CDJ, CDJ_LOWER),
+            Self::Cold1 => (COLD1, COLD1),
+            Self::Cold2 => (COLD2, COLD2),
+            Self::Colorful => (COLORFUL, COLORFUL),
+        };
+        if at < 8 { upper.get(at) } else { lower.get(at - 8) }.copied()
+    }
+
+    /// The colour an uncoloured hot cue is exported with under this type,
+    /// for [`ExportCue::default_colour`]: `None` for COLORFUL, whose colours
+    /// the export already writes, so its files stay as they were.
+    pub fn export_default(self, cue: &ExportCue) -> Option<u8> {
+        let hot_loop = cue.loop_time_ms.is_some_and(|out| out > cue.time_ms);
+        (self != Self::Colorful && !cue.is_memory() && cue.color_code == 0 && !hot_loop)
+            .then(|| self.default_index(cue.slot(), false))
+            .flatten()
+    }
 }
 
 impl ExportCue {
@@ -136,9 +212,12 @@ pub fn sections(cues: &[ExportCue], extended: bool) -> Vec<Section> {
                     );
                     entry[44..44 + comment.len()].copy_from_slice(&comment);
                     entry[44 + comment.len()] = cue.color_code;
-                    entry[45 + comment.len()..48 + comment.len()]
-                        .copy_from_slice(&export_cue_colour(cue.color_code, cue.slot(),
-                            cue.loop_time_ms.is_some_and(|out| out > cue.time_ms)));
+                    let rgb = match cue.default_colour.filter(|_| cue.color_code == 0) {
+                        Some(index) => export_colour(index, cue.slot()),
+                        None => export_cue_colour(cue.color_code, cue.slot(),
+                            cue.loop_time_ms.is_some_and(|out| out > cue.time_ms)),
+                    };
+                    entry[45 + comment.len()..48 + comment.len()].copy_from_slice(&rgb);
                 } else {
                     put32(&mut entry, 16, if cue.active_loop { 4 } else { 0 });
                     put32(&mut entry, 20, 0x10000);
@@ -300,6 +379,44 @@ mod tests {
         assert_eq!(export_colour(0, 1), [255, 0, 23]);
         assert_eq!(export_colour(62, 1), [26, 0, 255]);
     }
+    #[test]
+    fn an_uncoloured_hot_cue_takes_the_hot_cue_color_types_default_in_pcp2() {
+        let rgb = |cue: &ExportCue| {
+            let lists = sections(std::slice::from_ref(cue), true);
+            let at = 44 + cue.comment.len();
+            (lists[2].payload[at], <[u8; 3]>::try_from(&lists[2].payload[at + 1..at + 4]).unwrap())
+        };
+        // A and B in CDJ, as rekordbox 7.3 exported them: code 0, 1AFF00.
+        for kind in [1, 2] {
+            let mut cue = ExportCue { kind, time_ms: 1_000, ..Default::default() };
+            cue.default_colour = HotCueColourType::Cdj.export_default(&cue);
+            assert_eq!(cue.default_colour, Some(22));
+            assert_eq!(rgb(&cue), (0, [0x1a, 0xff, 0x00]));
+        }
+        // I in CDJ takes the second half of its table.
+        let i = ExportCue { kind: 10, ..Default::default() };
+        assert_eq!(HotCueColourType::Cdj.export_default(&i), Some(26));
+        // COLD1's B.
+        let b = ExportCue { kind: 2, ..Default::default() };
+        assert_eq!(HotCueColourType::Cold1.export_default(&b), Some(18));
+        // COLORFUL, a coloured cue, a hot loop and a memory cue are left alone.
+        assert_eq!(HotCueColourType::Colorful.export_default(&b), None);
+        let coloured = ExportCue { kind: 2, color_code: 42, ..Default::default() };
+        assert_eq!(HotCueColourType::Cdj.export_default(&coloured), None);
+        let hot_loop = ExportCue { kind: 2, time_ms: 1, loop_time_ms: Some(2), ..Default::default() };
+        assert_eq!(HotCueColourType::Cdj.export_default(&hot_loop), None);
+        let memory = ExportCue { kind: 0, ..Default::default() };
+        assert_eq!(HotCueColourType::Cdj.export_default(&memory), None);
+        // No default leaves COLORFUL's RGB, byte for byte.
+        assert_eq!(rgb(&b), (0, [0x00, 0xc4, 0xff]));
+        // An explicit colour wins over a stale default.
+        let stale = ExportCue { kind: 2, color_code: 42, default_colour: Some(22), ..Default::default() };
+        assert_eq!(rgb(&stale), (42, [0xff, 0x00, 0x00]));
+        assert_eq!(HotCueColourType::from_setting(1), Some(HotCueColourType::Cdj));
+        assert_eq!(HotCueColourType::from_setting(4), Some(HotCueColourType::Colorful));
+        assert_eq!(HotCueColourType::from_setting(0), None);
+    }
+
     #[test]
     fn every_hot_slot_gets_its_full_colour_default_in_pcp2() {
         let colours=[[255,0,23],[0,196,255],[51,255,0],[77,0,255],

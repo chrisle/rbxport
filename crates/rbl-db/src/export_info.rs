@@ -494,6 +494,8 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
                         active_loop: kind == 4 || number(r.get_ref(7)?).is_some_and(|on| on != 0),
                         loop_numerator: u16::try_from(beats >> 16).unwrap_or(0),
                         loop_denominator: u16::try_from(beats & 0xffff).unwrap_or(0),
+                        // Set for the export's HOT CUE color type later.
+                        default_colour: None,
                     },
                 ))
             })?;
