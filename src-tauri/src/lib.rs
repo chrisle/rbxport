@@ -609,6 +609,7 @@ pub fn run() {
             commands::open_view,
             commands::fetch_rows,
             commands::view_ids_in_range,
+            commands::selection_seconds,
             commands::track_waveform,
             commands::track_pcm_waveform,
             analysis::analyse_track,

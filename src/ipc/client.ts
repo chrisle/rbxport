@@ -287,6 +287,7 @@ async function realBackend(): Promise<Backend> {
     openView: (spec) => invoke<ViewHandle>("open_view", { spec }),
     fetchRows: (viewId, offset, len, extraColumns) => invoke<RowDto[]>("fetch_rows", { viewId, offset, len, extraColumns }),
     viewIdsInRange: (viewId, from, to) => invoke<string[]>("view_ids_in_range", { viewId, from, to }),
+    selectionSeconds: (viewId, ids) => invoke<number>("selection_seconds", { viewId, ids }),
     trackWaveform: async (trackId, kind, window) => {
       // Raw bytes rather than a JSON number array: the three-band detail tag
       // is 158 KB on a five-minute track and JSON would multiply that.
