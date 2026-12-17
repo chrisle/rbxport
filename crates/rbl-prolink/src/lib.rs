@@ -440,6 +440,9 @@ pub fn connect_greeting(name: &str, device_number: u8) -> Vec<u8> {
 
 /// Byte length of the device-identity reply.
 pub const CONNECT_IDENTITY_LEN: usize = 296;
+const CONNECT_IDENTITY_NAME_AT: usize = 11 + NAME_LEN + 9;
+/// UTF-16 code units available to the computer label, reserving its NUL.
+pub const CONNECT_IDENTITY_NAME_UNITS: usize = (CONNECT_IDENTITY_LEN - CONNECT_IDENTITY_NAME_AT) / 2 - 1;
 
 /// The kind a player sends its own identity with, on port 50002 (`10`,
 /// 36 bytes: magic, the byte, the player's name). rekordbox answers it and
@@ -466,11 +469,22 @@ pub fn connect_identity(name: &str, device_number: u8, computer_name: &str) -> V
         0x00,
         0x00,
     ]);
-    for unit in computer_name.encode_utf16() {
-        out.extend_from_slice(&unit.to_be_bytes());
-    }
-    out.resize(CONNECT_IDENTITY_LEN, 0);
+    append_utf16_label(&mut out, computer_name, CONNECT_IDENTITY_LEN - CONNECT_IDENTITY_NAME_AT);
     out
+}
+
+/// Writes a padded field and reserves a complete UTF-16 NUL terminator.
+fn append_utf16_label(out: &mut Vec<u8>, label: &str, field_bytes: usize) {
+    let end = out.len() + field_bytes;
+    for character in label.chars().take_while(|character| *character != '\0') {
+        if out.len() + character.len_utf16() * 2 > end - 2 {
+            break;
+        }
+        for unit in character.encode_utf16(&mut [0; 2]) {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+    }
+    out.resize(end, 0);
 }
 
 /// The startup ladder rekordbox 7.2.11 broadcasts before it settles into
@@ -816,6 +830,11 @@ pub const MEDIA_RESPONSE_LEN: usize = 0xc0;
 
 impl MediaResponse {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_label(&self.name)
+    }
+
+    /// Encode the player-facing media label independently of the LINK header name.
+    pub fn encode_with_label(&self, label: &str) -> Vec<u8> {
         let mut out = Vec::with_capacity(MEDIA_RESPONSE_LEN);
         write_status_header(&mut out, 0x06, &self.name);
         out.extend_from_slice(&[0x01, 0x01, self.device_number]);
@@ -827,14 +846,7 @@ impl MediaResponse {
         out.extend_from_slice(&u32::from(self.device_number).to_be_bytes());
         out.extend_from_slice(&u32::from(self.slot).to_be_bytes());
         // The name as the player shows it, UTF-16BE in a 64-byte field.
-        let mut utf16: Vec<u8> = self
-            .name
-            .encode_utf16()
-            .take(31)
-            .flat_map(u16::to_be_bytes)
-            .collect();
-        utf16.resize(0x40, 0);
-        out.extend_from_slice(&utf16);
+        append_utf16_label(&mut out, label, 0x40);
         // Creation date and the rest: zero for rekordbox.
         // [OBS static] rekordbox 7.2.19 setDeviceProperty @0x1008629b0
         // writes full BE32 counts at A4/AC, as the CDJ-3000X 1.40

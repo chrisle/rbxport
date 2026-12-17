@@ -168,6 +168,17 @@ describe("usePress", () => {
     expect(up).not.toHaveBeenCalled();
   });
 
+  it("can start a new uncaptured press after the window lost focus", () => {
+    const overview = render(false);
+    pointer(overview, "pointerdown", 10);
+    act(() => { window.dispatchEvent(new Event("blur")); });
+    pointer(overview, "pointerup", 10);
+    pointer(overview, "pointerdown", 20);
+    pointer(overview, "pointerup", 20);
+    expect(down).toHaveBeenCalledTimes(2);
+    expect(up.mock.calls.map(([, cancelled]) => cancelled)).toEqual([true, false]);
+  });
+
   it("follows a declined press with nothing", () => {
     down.mockReturnValue(false);
     const overview = render();

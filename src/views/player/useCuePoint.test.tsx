@@ -68,10 +68,12 @@ it("preserves deliberate CUE changes before metadata and during same-owner refre
 
 it("resets an explicit same-row reload without reusing the prior temporary cue", async () => {
   const track = row("reload");
-  await show(track); act(() => point.setCuePoint(7));
+  await show(track); act(() => point.setCuePoint(7, "#123456"));
   await show(track); expect(point.cuePoint).toBe(7);
+  expect(point.cueColour).toBe("#123456");
   const finish = deferred();
   await show(track, 1); expect(point.cuePoint).toBe(0);
+  expect(point.cueColour).toBeUndefined();
   await finish(3); expect(point.cuePoint).toBe(3);
 });
 

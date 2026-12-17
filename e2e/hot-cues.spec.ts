@@ -262,8 +262,7 @@ test("with rekordbox holding the library, setting and clearing are refused and c
 test("calling a set hot cue from pause plays from the cue", async ({ page }) => {
   // rekordbox 7 manual, EXPORT mode, "Calling and playing saved hot cue
   // points" (p.102): "Select a hot cue point. Playback starts from the
-  // selected hot cue point." Only the Gate Cue preference, which rbx does
-  // not have, makes a call from pause hold rather than play.
+  // selected hot cue point." Gate Cue is off in this test.
   await load(page);
   await expect(playButton(page)).toBeVisible();
   const time = await cueSeconds(page, "B");
@@ -286,6 +285,51 @@ test("calling a set hot cue from pause plays from the cue", async ({ page }) => 
   await expect(playButton(page)).toBeVisible();
   await listRow(page, "B").click();
   await expect(pauseButton(page)).toBeVisible();
+});
+
+test("Gate Cue holds pads, list rows and keys and Smart Cue updates the target", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("rbl.preferences", JSON.stringify({
+    advanced: { gateCue: true, smartCue: true },
+  })));
+  await load(page);
+  const cueButton = player(page).getByRole("button", { name: "Cue", exact: true });
+  const atB = await cueSeconds(page, "B");
+  await pad(page, "B").hover();
+  await page.mouse.down();
+  await expect(pauseButton(page)).toBeVisible();
+  await expect(cueButton).toHaveCSS("border-top-color", "rgb(60, 235, 80)");
+  await page.mouse.up();
+  await expect(playButton(page)).toBeVisible();
+  await expect.poll(() => elapsedSeconds(page).then(Math.floor)).toBe(atB);
+  const restoredAt = await elapsedSeconds(page);
+
+  await listRow(page, "B").hover();
+  await page.mouse.down();
+  await expect(pauseButton(page)).toBeVisible();
+  await page.mouse.up();
+  await expect(playButton(page)).toBeVisible();
+
+  await page.keyboard.down("1");
+  await expect(pauseButton(page)).toBeVisible();
+  await page.keyboard.down("2");
+  await page.keyboard.up("1");
+  await expect(pauseButton(page)).toBeVisible();
+  await page.keyboard.up("2");
+  await expect(playButton(page)).toBeVisible();
+  await expect.poll(() => elapsedSeconds(page)).toBe(restoredAt);
+
+  await page.keyboard.down("2");
+  await expect(pauseButton(page)).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(playButton(page)).toBeVisible();
+  await page.keyboard.up("2");
+
+  await page.keyboard.down("2");
+  await expect(pauseButton(page)).toBeVisible();
+  await page.locator('[role="gridcell"][data-col="title"]').nth(4).dblclick();
+  await expect(playButton(page)).toBeVisible();
+  await page.keyboard.up("2");
+  await expect.poll(() => elapsedSeconds(page)).toBeLessThan(atB);
 });
 
 test("setting an empty pad from pause leaves the deck stopped", async ({ page }) => {

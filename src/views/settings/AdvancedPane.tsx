@@ -325,6 +325,18 @@ export function AdvancedPane({ tab, summary }: {
             onChange={(recordHistory) => set({ recordHistory })}
           />
         </Section>
+        <Section title={t("Hot Cue")}>
+          <Toggle
+            label={t("Overwrite the current Cue with a Hot Cue (Smart Cue)")}
+            checked={advanced.smartCue}
+            onChange={(smartCue) => set({ smartCue })}
+          />
+          <Toggle
+            label={t("Gate playback during Pause (Gate Cue)")}
+            checked={advanced.gateCue}
+            onChange={(gateCue) => set({ gateCue })}
+          />
+        </Section>
         <Section title="QUANTIZE BEAT VALUE">
           <Select
             label="Quantize beat value"

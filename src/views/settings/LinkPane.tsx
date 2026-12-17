@@ -10,6 +10,7 @@ import { useTranslation } from "@/i18n";
 import { getBackend } from "@/ipc/client";
 import type { LinkStatus } from "@/ipc/types";
 import { listedLinkDevices } from "@/lib/linkDevices";
+import { LINK_EXPORT_NAME_LIMIT } from "@/lib/preferences";
 import { usePreferencesContext } from "@/store/usePreferences";
 import styles from "./Preferences.module.css";
 import { Button, Section, Toggle } from "./controls";
@@ -105,6 +106,7 @@ export function LinkPane() {
             keyDisplay: preferences.djSystem.keyDisplay,
           },
           preferences.djSystem.linkKeySort,
+          preferences.djSystem.exportName ?? undefined,
         );
         revision.current += 1;
         setLink(next);
@@ -139,7 +141,7 @@ export function LinkPane() {
               : "Share your library with players on your network."}
           </p>
           {link?.on && link.state === "up" ? (
-            <p className={styles.linkHelp}>On your player, open <b>LINK</b> and select <b>rekordbox</b>.</p>
+            <p className={styles.linkHelp}>{t("On your player, open LINK and select your library.")}</p>
           ) : null}
         </div>
         {link !== null && !link.on && link.problem ? null : (
@@ -156,6 +158,25 @@ export function LinkPane() {
           <p className={styles.linkHelp}>{t("Turn on PRO DJ LINK automatically when a player or mixer is detected.")}</p>
         </div>
       </div>
+      <fieldset className={styles.linkKeySort} disabled={!canChoose}>
+        <legend>{t("Export Name")}</legend>
+        <label className={styles.row}>
+          <input
+            type="text"
+            aria-label={t("Export Name")}
+            placeholder={t("Automatic")}
+            maxLength={LINK_EXPORT_NAME_LIMIT}
+            value={preferences.djSystem.exportName ?? ""}
+            onChange={(event) => update("djSystem", { exportName: event.target.value || null })}
+          />
+          <Button onClick={() => update("djSystem", { exportName: null })} disabled={!preferences.djSystem.exportName}>
+            {t("Reset")}
+          </Button>
+        </label>
+        <p className={styles.linkHelp}>{t(link?.on
+          ? "Disconnect to change the Export Name."
+          : "Uses the default name when empty.")}</p>
+      </fieldset>
       <fieldset className={styles.linkKeySort} disabled={!canChoose}>
         <legend>Key sorting</legend>
         <label><input type="radio" name="link-key-sort" checked={preferences.djSystem.linkKeySort === "alphabetical"}

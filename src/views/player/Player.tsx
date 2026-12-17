@@ -98,7 +98,7 @@ import { loadDeckQuantize, saveDeckQuantize } from "@/lib/deckQuantize";
 import {
   beatNudgeFor, beatWait, inPhaseAt, MAX_TEMPO, MIN_TEMPO, syncTo, tempoFor, type Deck as SyncDeck,
 } from "@/lib/sync";
-import { detectPlatform, dispatchBinding, FIXED_JUMPS, matchBinding, type Action } from "@/lib/shortcuts";
+import { detectPlatform, dispatchBinding, FIXED_JUMPS, matchBinding, OWN_ACTIVATION, type Action } from "@/lib/shortcuts";
 import { bendKeyOf, endBend, startBend, steadyTempo, type Bend } from "@/lib/pitchBend";
 import { runCommand, type CommandHandler, type CommandHandlers, type CommandInput } from "@/lib/commands";
 import { useCommands } from "@/store/useCommands";
@@ -363,7 +363,7 @@ export function cueStyle(
  * Exported for the simple player's overview, which is the same strip.
  */
 export const CueMarkers = memo(function CueMarkers({
-  cues, totalMs, band = "overview", window, loop = null,
+  cues, totalMs, band = "overview", window, loop = null, smartCue,
 }: {
   cues: readonly Cue[];
   totalMs: number;
@@ -379,6 +379,7 @@ export const CueMarkers = memo(function CueMarkers({
   window?: { from: number; to: number };
   /** The deck's own loop, drawn as a band; lit while it plays. */
   loop?: DeckLoop | null;
+  smartCue?: { seconds: number; colour: string } | undefined;
 }) {
   const tip = useTooltip();
   const hotCueColor = usePreferences().view.hotCueColor;
@@ -395,6 +396,7 @@ export const CueMarkers = memo(function CueMarkers({
     return { left: `${((a - from) / span) * 100}%`, width: `${((b - a) / span) * 100}%` };
   };
   const deckLoop = loop ? bandStyle(loop.inSeconds * 1000, loop.outSeconds * 1000) : null;
+  const cuePosition = smartCue ? smartCue.seconds * 1000 / totalMs : null;
   return (
     <>
       {/* Stored loops, memory and hot, as bands from their in point to their
@@ -409,6 +411,13 @@ export const CueMarkers = memo(function CueMarkers({
       })}
       {deckLoop ? (
         <span className={styles.loopBand} data-active={loop?.active || undefined} style={deckLoop} aria-hidden />
+      ) : null}
+      {smartCue && cuePosition !== null && cuePosition >= from && cuePosition <= to ? (
+        <i
+          className={styles.smartCueMarker}
+          style={{ left: `${((cuePosition - from) / span) * 100}%`, backgroundColor: smartCue.colour }}
+          aria-hidden
+        />
       ) : null}
       {cues.map((cue) => {
         const at = cue.positionMs / totalMs;
@@ -1028,7 +1037,8 @@ export const Player = memo(function Player({
    * where rekordbox and a CDJ both put the playhead, and CUE moves it from
    * there the way the deck does.
    */
-  const { cuePoint, setCuePoint, initialiseCuePoint } = useCuePoint(`${gridSource}:${loadIntent}`);
+  const { cuePoint, cueColour, setCuePoint, initialiseCuePoint } = useCuePoint(`${gridSource}:${loadIntent}`);
+  const smartCue = useMemo(() => cueColour ? { seconds: cuePoint, colour: cueColour } : undefined, [cuePoint, cueColour]);
   // Kept current by the backend: an edit from any deck refetches. The cue
   // point is settled from the first fetch only — see `useTrackCues`.
   const cues = useTrackCues(track, (loaded) => {
@@ -1472,7 +1482,6 @@ export const Player = memo(function Player({
   // Uncaptured, so leaving the button lets go of it as a release does.
   const cuePress = usePress({ down: holdCue, up: dropCue }, { capture: false });
 
-  const seek = seekInPhase;
   const positionSeconds = useCallback(() => positionRef.current, [positionRef]);
   // A called hot cue plays from its point, as rekordbox does from pause. It
   // goes through PLAY, so a synced deck starts on the master's beat too.
@@ -1490,6 +1499,10 @@ export const Player = memo(function Player({
     globalThis.clearTimeout(pendingCall.current);
     pendingCall.current = undefined;
   }, []);
+  const seek = useCallback((seconds: number) => {
+    cancelCall();
+    seekInPhase(seconds);
+  }, [cancelCall, seekInPhase]);
   /**
    * Plays on to `at` and jumps to `to` there. The jump is a move from the
    * engine's own head, so a timer that fires a few milliseconds late lands
@@ -1499,16 +1512,18 @@ export const Player = memo(function Player({
    * that left a loop of `wrap` seconds reads the head modulo the loop: see
    * `callLeavesFrom`.
    */
-  const jumpAt = useEventCallback((at: number, to: number, from: number, wrap: number, loop?: DeckLoopRange | null) => {
+  const jumpAt = useEventCallback((at: number, to: number, from: number, wrap: number, loop?: DeckLoopRange | null, onLaunch?: () => void) => {
     cancelCall();
+    const load = playback.currentLoadId();
     const rate = playback.tempo > 0 ? playback.tempo : 1;
     const wait = Math.max(0, ((at - from) * 1000) / rate);
     pendingCall.current = globalThis.setTimeout(() => {
       pendingCall.current = undefined;
-      if (!playingNow.current) return;
+      if (!playingNow.current || load !== playback.currentLoadId()) return;
       const head = playback.positionNow();
       const leave = callLeavesFrom(head, at, wrap, CALL_DRIFT);
       if (leave === null) return;
+      onLaunch?.();
       if (!loop) {
         playback.moveBy(to - leave);
         return;
@@ -1552,7 +1567,7 @@ export const Player = memo(function Player({
   useEffect(() => {
     if (!playback.playing) cancelCall();
   }, [playback.playing, cancelCall]);
-  useEffect(() => cancelCall, [track?.id, cancelCall]);
+  useEffect(() => cancelCall, [track?.id, loadIntent, cancelCall]);
   const deckPlaying = useCallback(() => playback.playing, [playback.playing]);
   // The hot cue list's drag: the slot being dragged, and the one it is over.
   const [dragSlot, setDragSlot] = useState<string | null>(null);
@@ -1560,12 +1575,94 @@ export const Player = memo(function Player({
   // The Auto Beat Loop's length while it is the loop playing (#411); read at
   // press time, so `beatLoopOn` and `loopBeats`, declared below, are set by then.
   const beatLoopBeats = useEventCallback(() => (beatLoopOn ? loopBeats : null));
+  const updateSmartCue = useEventCallback((cue: Cue) => {
+    if (!advancedPrefs.smartCue) return;
+    setCuePoint(cue.positionMs / 1000, hotCueColour(cue.colour, cue.letter, cue.outMs > cue.positionMs, viewPrefs.hotCueColor));
+  });
   const hot = useHotCues({
     trackId: playback.idle ? null : track?.id ?? null,
     cues, positionSeconds, seek, play: playFromCue, playing: deckPlaying, jumpAt, setLoop: playback.setLoop,
     activeLoop: playingLoop, beatLoopBeats, exitLoop: leaveLoop,
+    onLaunch: advancedPrefs.smartCue ? updateSmartCue : undefined,
     quantiseTo: quantize ? quantizeGrid : null, readOnly, onError,
   });
+  const heldGate = useRef<{ input: string | HTMLElement; load: number; seconds: number } | null>(null);
+  const pressHotCue = useEventCallback((letter: string, input: string | HTMLElement) => {
+    const cue = hot.at(letter);
+    if (advancedPrefs.gateCue && cue) {
+      const seconds = cue.positionMs / 1000;
+      const load = playback.startGatePreview(() => {
+        cancelCall();
+        alignAfterLoad.current = null;
+        globalThis.clearTimeout(alignTimer.current);
+        if (cue.outMs > cue.positionMs) playback.setLoop(seconds, cue.outMs / 1000);
+        else playback.setLoopActive(false);
+        playback.seek(seconds);
+        updateSmartCue(cue);
+      });
+      if (load !== null) {
+        heldGate.current = { input, load, seconds };
+        setCuePreviewLoadId(load);
+        return;
+      }
+    }
+    hot.press(letter);
+  });
+  const releaseGate = useEventCallback((input?: string | HTMLElement) => {
+    const held = heldGate.current;
+    if (!held || (input !== undefined && held.input !== input)) return;
+    heldGate.current = null;
+    if (playback.endGatePreview(held.load)) {
+      playback.setLoopActive(false);
+      playback.seek(held.seconds);
+    }
+    setCuePreviewLoadId((current) => current === held.load ? null : current);
+  });
+  const hotCuePress = usePress({
+    down: ({ currentTarget }) => {
+      const letter = currentTarget.dataset.holdHotCue;
+      if (!letter) return false;
+      pressHotCue(letter, currentTarget);
+      return true;
+    },
+    up: ({ currentTarget }) => releaseGate(currentTarget),
+  }, { capture: false });
+  useEffect(() => {
+    if (!advancedPrefs.gateCue) releaseGate();
+  }, [advancedPrefs.gateCue, releaseGate]);
+  useEffect(() => () => releaseGate(), [panel, padMode, releaseGate]);
+  const hotCueHandlers = (letter: string, saved: boolean, row = false) => {
+    const gate = advancedPrefs.gateCue && saved;
+    const rowInput = (event: React.SyntheticEvent<HTMLElement>) => {
+      const control = (event.target as HTMLElement).closest("button, input, textarea, [contenteditable]");
+      return !control || event.currentTarget === control;
+    };
+    return {
+      ...(gate ? {
+        ...hotCuePress,
+        "data-hold-hot-cue": letter,
+        [OWN_ACTIVATION]: "",
+        onPointerDown: (event: React.PointerEvent<HTMLElement>) => {
+          if (rowInput(event)) hotCuePress.onPointerDown(event);
+        },
+        onMouseDown: (event: React.MouseEvent<HTMLElement>) => {
+          if (rowInput(event)) hotCuePress.onMouseDown(event);
+        },
+        onBlur: (event: React.FocusEvent<HTMLElement>) => releaseGate(event.currentTarget),
+        onKeyUp: (event: React.KeyboardEvent<HTMLElement>) => {
+          if (event.key === "Enter" || event.key === " ") releaseGate(event.currentTarget);
+        },
+      } : {}),
+      onClick: (event: React.MouseEvent<HTMLElement>) => {
+        if ((!gate || event.detail === 0) && rowInput(event)) hot.press(letter);
+      },
+      onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => {
+        if ((!gate && !row) || !rowInput(event) || (event.key !== "Enter" && event.key !== " ")) return;
+        event.preventDefault();
+        if (!event.repeat) pressHotCue(letter, event.currentTarget);
+      },
+    };
+  };
   // The hooks own editability, so the disabled state and its explanation
   // must come from that same result. Keeping a second readOnly-only branch
   // let a cached WebKit render show an enabled-action tooltip on a control
@@ -2320,6 +2417,12 @@ export const Player = memo(function Player({
     // Player A's keys are Player A's and Player B's, with shift, Player B's:
     // a row for the other deck is not this one's business.
     if (hit.deck !== undefined && hit.deck !== deck) return;
+    const gateLetter = advancedPrefs.gateCue && PADS.find((letter) => hit.action === `hotCue${letter}`);
+    if (gateLetter && !playback.idle) {
+      event.preventDefault();
+      if (!event.repeat) pressHotCue(gateLetter, bendKeyOf(event));
+      return;
+    }
     // A command that applies takes its key: Space would scroll the page,
     // command + digit switch tabs, option + \ type a character.
     if (runCommand(hit.action, { scope: deck, repeat: event.repeat })) {
@@ -2330,11 +2433,13 @@ export const Player = memo(function Player({
     }
   });
   const onDeckKeyUp = useEventCallback((event: KeyboardEvent) => {
+    releaseGate(bendKeyOf(event));
     if (bendKey.current !== null && bendKey.current === bendKeyOf(event)) releaseBend();
     const hit = matchBinding(event, platform, keyOverrides);
     if (hit?.action === "cue" && hit.deck === deck) dropCue();
   });
   const onDeckBlur = useEventCallback(() => {
+    releaseGate();
     releaseBend();
     dropCue();
   });
@@ -2400,6 +2505,7 @@ export const Player = memo(function Player({
         cues={cues}
         grid={grid}
         cuePoint={cuePoint}
+        cueColour={cueColour}
         overviewRef={overviewRef}
         overview={overview}
         overviewHead={overviewHead}
@@ -2473,6 +2579,7 @@ export const Player = memo(function Player({
           type="button"
           className={styles.cue}
           aria-label="Cue"
+          style={cueColour ? { color: cueColour, borderColor: cueColour } : undefined}
           // Held, not clicked: on the cue point the deck plays for as long as
           // the button is down and snaps back when it comes up.
           {...cuePress}
@@ -2604,7 +2711,7 @@ export const Player = memo(function Player({
                   half={viewPrefs.overviewWaveform === "half"}
                 />
               ) : null}
-              <CueMarkers cues={cues} totalMs={total * 1000} loop={playback.loop} />
+              <CueMarkers cues={cues} totalMs={total * 1000} loop={playback.loop} smartCue={smartCue} />
               <OverviewTempoMarkers grid={grid} totalMs={total * 1000} />
               <HoverTarget identity={`${track?.id}:${overview.width}:${total}`} enabled={track !== null && total > 0} />
             </div>
@@ -2816,7 +2923,7 @@ export const Player = memo(function Player({
               {gridEditor.fromMs !== null && total > 0 ? (
                 <GridEditBoundary fromMs={gridEditor.fromMs} totalMs={total * 1000} window={window} />
               ) : null}
-              <CueMarkers cues={cues} totalMs={total * 1000} band="detail" window={window} loop={playback.loop} />
+              <CueMarkers cues={cues} totalMs={total * 1000} band="detail" window={window} loop={playback.loop} smartCue={smartCue} />
             </div>
             {/* Bars elapsed, printed to the left of the playhead. Its text and
                 its position are both the frame loop's, so React renders it
@@ -2921,7 +3028,7 @@ export const Player = memo(function Player({
                       ? undefined
                       : tip(hotCueEditReason ?? `Set Hot Cue ${letter}${key ? ` (${key})` : ""}`)}
                     disabled={!cue && !hot.canEdit}
-                    onClick={() => hot.press(letter)}
+                    {...hotCueHandlers(letter, cue !== null)}
                     onContextMenu={cue && hot.canEdit ? (event) => {
                       // Rekordbox: right-click a set hot cue button to pick its colour.
                       event.preventDefault(); event.stopPropagation();
@@ -3199,6 +3306,7 @@ export const Player = memo(function Player({
                   data-drop={dragSlot !== null && dropSlot === letter && dragSlot !== letter ? "" : undefined}
                   draggable={movable}
                   onDragStart={movable ? (event) => {
+                    releaseGate(event.currentTarget);
                     event.dataTransfer.effectAllowed = "move";
                     event.dataTransfer.setData("text/plain", `hot-cue:${letter}`);
                     setDragSlot(letter);
@@ -3216,17 +3324,11 @@ export const Player = memo(function Player({
                     setDragSlot(null);
                     setDropSlot(null);
                   } : undefined}
-                  onClick={live ? () => hot.press(letter) : undefined}
+                  {...(live ? hotCueHandlers(letter, cue !== null, true) : {})}
                   onContextMenu={cue && hot.canEdit ? (event) => {
                     event.preventDefault(); event.stopPropagation();
                     setCueColorMenu({x: event.clientX, y: event.clientY, cue});
                   } : undefined}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      hot.press(letter);
-                    }
-                  }}
                 >
                   <span
                     className={styles.cueChip}

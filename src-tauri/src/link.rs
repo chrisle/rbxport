@@ -457,6 +457,7 @@ impl Session {
         interface: Option<&str>,
         device_settings: rbl_prolink::DeviceSettings,
         key_order: rbl_link::KeyOrder,
+        export_name: Option<&str>,
         report: F,
         library_changed: LibraryEvents,
     ) -> Result<Self, String>
@@ -526,6 +527,7 @@ impl Session {
             Ports::REKORDBOX,
             Some(unsupported_command_reporter),
             state.link_played(),
+            export_name,
         )
         .map_err(|e| e.to_string())?;
         let rx3_activation = match rx3 {

@@ -241,6 +241,20 @@ describe("calling a set pad with Q on", () => {
     expect(transport).toEqual(["seek:0.5", "play"]);
   });
 
+  it("updates Smart Cue at launch, including a quantized call", () => {
+    const onLaunch = vi.fn();
+    let commit: (() => void) | undefined;
+    mount({
+      cues, positionSeconds: () => 1.2, quantiseTo: GRID, playing: () => true, onLaunch,
+      jumpAt: (_at, _to, _from, _wrap, _loop, launch) => { commit = launch; },
+    });
+    act(() => pads.press("A"));
+    expect(onLaunch).not.toHaveBeenCalled();
+    act(() => commit?.());
+    expect(onLaunch).toHaveBeenCalledExactlyOnceWith(cues[0]);
+    expect(sent).toEqual([]);
+  });
+
   describe("inside a playing one-beat loop", () => {
     // rekordbox 7.2.19: doHotCueLaunch leaves the loop at the press
     // (CueBehavior::doExitLoop @0x102b1b9bc) and WithWait fires no later
@@ -298,6 +312,14 @@ describe("calling a hot cue saved as a loop", () => {
     act(() => pads.press("B"));
     await settle();
     expect(transport).toEqual(["loop:22.312-22.997", "seek:22.312", "play"]);
+  });
+
+  it("updates Smart Cue for a saved loop without changing its record", () => {
+    const onLaunch = vi.fn();
+    mount({ cues: [loopB], setLoop, onLaunch });
+    act(() => pads.press("B"));
+    expect(onLaunch).toHaveBeenCalledExactlyOnceWith(loopB);
+    expect(sent).toEqual([]);
   });
 
   it("does the same on a playing deck with Q off", async () => {
