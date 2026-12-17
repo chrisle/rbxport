@@ -1,5 +1,17 @@
 [
   {
+    "version": "1.13.0",
+    "date": "2026-12-17",
+    "changes": [
+      "(New) Choose which folders Auto Relocate searches in Preferences → Advanced → Database. Add your own music folders and choose whether to include Music, Movies or Video, and Desktop.",
+      "(Fixed) The Missing File Manager stops you from removing tracks if it detects a disconnected drive in your selection. Streaming tracks and cloud tracks that haven’t been downloaded stay out of the missing files list.",
+      "(Fixed) Relocate and Auto Relocate skip files already linked to another track. Relocating a renamed file updates its analysis references, and Undo restores them along with the original path.",
+      "(Fixed) Relocate and Auto Relocate check your entire browser selection for missing tracks, including rows you haven’t scrolled to yet.",
+      "(Improved) Follow search progress in the browser and Missing File Manager. Cancel a long search and keep completed repairs, or see how many locations couldn’t be searched.",
+      "(Improved) Right-click a missing track to remove it from a playlist, History session, or Tag List while keeping it in your collection."
+    ]
+  },
+  {
     "version": "1.12.0",
     "date": "2026-12-10",
     "changes": [
