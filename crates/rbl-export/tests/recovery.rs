@@ -1030,3 +1030,51 @@ fn creating_a_library_refuses_a_journal_that_would_publish_an_overlong_tag() {
     }
     assert_eq!(tree_of(rig.root()), before);
 }
+
+/// The export stopped after writing its journal and before publishing any
+/// of it, while the publication still awaited its own verification. rekordbox
+/// 7.3 then opened the stick and rewrote its catalogs [OBS phase 15 case U4,
+/// RBXTEST force-unmounted at the journal]. Every later sync failed with
+/// `DeviceChanged` on `export.pdb` and the stick stayed busy.
+#[test]
+fn a_stick_rekordbox_wrote_to_before_an_interrupted_sync_was_verified_syncs_again() {
+    let stick = common::stick();
+    let root = stick.path();
+    let src = tempfile::tempdir().unwrap();
+    let tracks = tracks(src.path());
+    sync(root, &tracks).unwrap();
+    let read = |p: &str| std::fs::read(root.join(p)).unwrap();
+    let manifest = "PIONEER/rbxport/manifest.json";
+    let pdb = "PIONEER/rekordbox/export.pdb";
+    let db = "PIONEER/rekordbox/exportLibrary.db";
+    let manifest_before = read(manifest);
+
+    journal(
+        root,
+        serde_json::json!([
+            {"path": manifest, "present": true, "had_target": true, "exact": true},
+            {"path": pdb, "present": true, "had_target": true, "exact": true},
+            {"path": db, "present": true, "had_target": true, "exact": true},
+        ]),
+        &[(manifest, b"{\"the\": \"new manifest\"}"), (pdb, b"the new export.pdb"), (db, b"the new database")],
+        &[],
+    );
+    std::fs::write(root.join(".rbxport-publication/.verification-required"), b"1").unwrap();
+    rewrite_later(&root.join(pdb));
+    rewrite_later(&root.join(db));
+    let (pdb_rewritten, db_rewritten) = (read(pdb), read(db));
+    assert!(rbl_export::recovery_pending(root));
+
+    rbl_export::recover(root).unwrap();
+
+    assert!(!rbl_export::recovery_pending(root), "the journal is settled");
+    assert_eq!(read(pdb), pdb_rewritten, "rekordbox's catalogs are left as they are");
+    assert_eq!(read(db), db_rewritten);
+    assert_eq!(read(manifest), manifest_before, "the unpublished manifest stays as before");
+    assert_eq!(recovered(root).len(), 1);
+
+    let again = sync(root, &tracks).unwrap();
+    assert_eq!(again.tracks, 3);
+    let check = verify(root).unwrap();
+    assert!(check.is_ok(), "{:?} {:?}", check.missing_audio, check.errors);
+}

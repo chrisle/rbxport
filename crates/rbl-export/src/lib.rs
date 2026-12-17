@@ -4327,7 +4327,9 @@ fn recover_checked(destination: &Path, bound: Option<&rbl_core::durable::VolumeI
         rbl_core::durable::Publication::recover_bound(destination, PUBLICATION, bound)
     };
     match recovered {
-        Err(error) if rbl_core::durable::is_device_changed(&error) && (rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) || destination.join(PUBLICATION).join(".moves.json").exists()) => return Err(error),
+        // Settling does not cover relocated audio, so that journal is
+        // still refused.
+        Err(error) if rbl_core::durable::is_device_changed(&error) && destination.join(PUBLICATION).join(".moves.json").exists() => return Err(error),
         Err(error) if rbl_core::durable::is_device_changed(&error) => {
             let root_name = export_root_name(destination).unwrap_or("PIONEER");
             let keep = destination.join(root_name).join(format!("rbxport/recovered-{}", rbl_core::time::unix_millis()));
