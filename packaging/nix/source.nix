@@ -104,7 +104,10 @@ rustPlatform.buildRustPackage {
 
   doCheck = false;
 
+  # nixpkgs' cargo hook tells libsqlite3-sys to link the system library, but
+  # rekordbox databases need the SQLCipher that rusqlite bundles.
   preBuild = ''
+    export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
     pnpm build
   '';
 
