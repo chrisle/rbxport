@@ -198,6 +198,24 @@ fn adding_a_cue_moves_the_content_version() {
 }
 
 #[test]
+fn a_text_update_number_neither_fails_nor_freezes_the_content_version() {
+    // A non-numeric `rb_local_usn` is kept as text and sorts above every
+    // number, which failed the read outright (#1369) and, read as text, would
+    // have hidden every later numeric change.
+    let mut f = open();
+    let version = |f: &Fixture| {
+        let db = Db::open(f.writer.library().location().clone(), OpenMode::ReadOnly).unwrap();
+        rbl_index::content_version(&db).unwrap()
+    };
+    let conn = f.writer.library().connection();
+    conn.execute("UPDATE djmdContent SET rb_local_usn = '' WHERE ID = ?1", [track_id(2)]).unwrap();
+    conn.execute("UPDATE djmdCue SET rb_local_usn = 'x' WHERE rowid = (SELECT MIN(rowid) FROM djmdCue)", []).unwrap();
+    let before = version(&f);
+    f.writer.set_comment(&track_id(0), "moved").unwrap();
+    assert_ne!(before, version(&f));
+}
+
+#[test]
 fn a_track_s_hot_letters_read_in_letter_order_whatever_order_they_sit_in() {
     use rbl_index::testing::{library_from, TestTrack};
     let lib = library_from(&[

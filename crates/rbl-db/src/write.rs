@@ -4021,7 +4021,7 @@ impl Writer {
         let mut left = Vec::new();
         for row in rows {
             let current = tx.query_row(
-                "SELECT COALESCE(Rating, 0), rb_local_usn FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
+                "SELECT COALESCE(Rating, 0), CAST(rb_local_usn AS INTEGER) FROM djmdContent WHERE ID = ?1 AND rb_local_deleted = 0",
                 [&row.id],
                 |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<i64>>(1)?)),
             ).optional()?;
@@ -6598,7 +6598,7 @@ fn unused_id_in(conn: &Connection, rng: &mut Rng, table: &str, limit: u64) -> Re
 /// table that [`next_usn`] makes.
 fn registry_counter(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
-        "SELECT COALESCE(int_1, 0) FROM agentRegistry WHERE registry_id = 'localUpdateCount'",
+        "SELECT CAST(COALESCE(int_1, 0) AS INTEGER) FROM agentRegistry WHERE registry_id = 'localUpdateCount'",
         [],
         |r| r.get(0),
     )?)
@@ -8016,7 +8016,7 @@ fn cue_conflict(conn: &Connection, revision: &CueRevision, undo: bool) -> Result
 pub(crate) fn next_usn(conn: &Connection) -> Result<i64> {
     let counter: i64 = conn
         .query_row(
-            "SELECT COALESCE(int_1, 0) FROM agentRegistry WHERE registry_id = 'localUpdateCount'",
+            "SELECT CAST(COALESCE(int_1, 0) AS INTEGER) FROM agentRegistry WHERE registry_id = 'localUpdateCount'",
             [],
             |r| r.get(0),
         )
@@ -8031,12 +8031,7 @@ pub(crate) fn next_usn(conn: &Connection) -> Result<i64> {
         if exists == 0 {
             continue;
         }
-        let max: i64 = conn
-            .query_row(&format!("SELECT COALESCE(MAX(rb_local_usn), 0) FROM {table}"), [], |r| {
-                r.get(0)
-            })
-            ?;
-        highest = highest.max(max);
+        highest = highest.max(crate::usn::highest_usn(conn, table, "1")?);
     }
     highest.checked_add(1).ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))
 }

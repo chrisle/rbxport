@@ -3503,6 +3503,35 @@ fn turning_my_tag_comments_on_and_off_rewrites_every_tagged_track_and_undoes_at_
     assert_eq!(comment_of(&f, &track_id(1)).as_deref(), Some("Bandcamp"));
 }
 
+/// A library with a non-numeric `rb_local_usn` (stored as text, which a
+/// `BIGINT` column keeps when the value is not a number) refused every
+/// write with "Invalid column type Text ... COALESCE(MAX(rb_local_usn), 0)"
+/// (#1369). Text sorts above every number in SQLite, so `MAX` landed on it;
+/// the next number must still come after the highest numeric one.
+#[test]
+fn a_text_update_number_in_the_library_does_not_block_writing() {
+    use rbl_db::fixture::MY_TAG_PEAK;
+    let mut f = fixture();
+    f.writer.set_my_tags(&track_id(1), &[MY_TAG_PEAK.to_owned()]).unwrap();
+    f.writer.set_comment(&track_id(1), "one").unwrap();
+    let highest = f.count(
+        "SELECT MAX(u) FROM (SELECT MAX(rb_local_usn) u FROM djmdContent
+         UNION ALL SELECT MAX(rb_local_usn) FROM djmdPlaylist
+         UNION ALL SELECT MAX(rb_local_usn) FROM djmdSongPlaylist
+         UNION ALL SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount')",
+    );
+    f.conn().execute("UPDATE djmdContent SET rb_local_usn = '' WHERE ID = ?1", [track_id(2)]).unwrap();
+    f.conn().execute("UPDATE djmdPlaylist SET rb_local_usn = 'x' WHERE ID = ?1", [playlist_id(0)]).unwrap();
+    assert_eq!(f.one::<String>("SELECT typeof(rb_local_usn) FROM djmdContent WHERE ID = ?1", &[&track_id(2)]), "text");
+
+    let (changed, edits) = f.writer.write_my_tag_comments_with_undo(true).unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(comment_of(&f, &track_id(1)).as_deref(), Some("one /* Peak */"));
+    assert_eq!(changed.usn, highest + 1);
+    assert_eq!(local_usn_of(&f, &track_id(1)), highest + 1);
+    assert_eq!(counter(&f), highest + 1);
+}
+
 #[test]
 fn undo_of_a_my_tag_comment_run_writes_nothing_when_one_track_changed_since() {
     use rbl_db::fixture::{MY_TAG_PEAK, MY_TAG_WARM_UP};
