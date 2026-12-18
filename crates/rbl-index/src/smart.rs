@@ -48,7 +48,8 @@
 //! `duration` in whole seconds; `rating` in stars, with `ValueRight` `0`
 //! outside a range; `grouping` as the `ColorID`, `0` for No Color; dates as
 //! `YYYY-MM-DD`; "in the last" as a count with `ValueUnit` `day` or `month`,
-//! the only two units rekordbox offers; `myTag` as the tag's id.
+//! the only two units rekordbox offers; `myTag` as the tag's id, printed as
+//! a signed 32-bit integer ([`my_tag_value`]).
 
 use rbl_core::xml::{tags, Tag};
 
@@ -523,11 +524,13 @@ pub fn bpm_for_editor(stored: &str) -> String {
 impl Condition {
     /// A condition from the editor's values, stored as rekordbox's dialog
     /// stores them (see the module notes): a BPM times 100 in all three
-    /// values, and a rating outside a range with `ValueRight` `0`.
+    /// values, a rating outside a range with `ValueRight` `0`, and a My Tag
+    /// as its id in signed 32-bit form ([`my_tag_value`]).
     #[must_use]
     pub fn from_editor(property: Property, operator: Operator, left: &str, right: &str, unit: &str) -> Self {
         let (left, right, unit) = match property {
             Property::Bpm => (bpm_to_stored(left), bpm_to_stored(right), bpm_to_stored(unit)),
+            Property::MyTag => (my_tag_value(left), right.to_owned(), unit.to_owned()),
             // [OBS: rekordbox 7.2.14 stored "more than two stars" as
             // `ValueLeft="2" ValueRight="0"`; static, 7.2.19
             // `ConditionComp::sliderValueChanged` sets `ValueRight` to `0`
@@ -874,12 +877,13 @@ fn relative_count(text: &str) -> i64 {
 /// whitespace skipped, an optional sign, then decimal digits up to the
 /// first non-digit, anything unreadable 0 [OBS: static, rekordbox 7.2.19
 /// reads both the rule's `ValueLeft` and compares the track's tags as
-/// 32-bit integers]. Ids past 2^31 wrap [ASSUME: the compiled loop's
-/// two's-complement overflow; `djmdMyTag.ID` values that large have not
-/// been seen in a captured library, and rekordbox's
-/// `DatabaseMediator::fixMyTagIdsInSmartlistCriteria` rewrites a rule's
-/// `ValueLeft` with `setAttribute(…, int)`, which would write the wrapped
-/// value]. Reading the track's `djmdSongMyTag.MyTagID` the same way is
+/// 32-bit integers]. Ids past 2^31 wrap, as the macOS C library's `atoi`
+/// that rekordbox 7.3.0's JUCE `getIntValue` calls wraps them [OBS: static,
+/// @0x1025bd51c]; on Windows `atoi` saturates them instead, which is why rbx
+/// writes the signed form ([`my_tag_value`], issue #1376). rekordbox's own
+/// dialog and `DatabaseMediator::fixMyTagIdsInSmartlistCriteria`
+/// (@0x1019b0c08) write a rule's `ValueLeft` from an `int`, so the signed
+/// form. Reading the track's `djmdSongMyTag.MyTagID` the same way is
 /// [ASSUME]: where rekordbox fills a track's tag list was not traced.
 #[must_use]
 pub fn my_tag_key(text: &str) -> i32 {
@@ -906,6 +910,36 @@ pub fn my_tag_key(text: &str) -> i32 {
     } else {
         value
     }
+}
+
+/// A My Tag's id as rekordbox's dialog writes it into a rule's
+/// `ValueLeft`: the id as a signed 32-bit integer, so a `djmdMyTag.ID` of
+/// `3000000000` is stored as `-1294967296` (issue #1376).
+///
+/// [OBS: static, rekordbox 7.3.0 arm64.] `AppSyncDBController::addNewMyTag`
+/// (@0x100ab13c4) takes the id from `juce::Random::nextInt` and keeps it as
+/// an `Id(unsigned int)`, so about half of the tags rekordbox makes have an
+/// id at or past 2^31 in `djmdMyTag.ID`. The dialog adds each tag to its
+/// popup under the id as an `int` (`ConditionComp::ConditionComp`
+/// @0x10227a850) and stores the pick with `String(int)` of
+/// `ComboBox::getSelectedId` (`ConditionComp::comboBoxChanged`
+/// @0x10227edd8), which prints such an id negative. It reads `ValueLeft`
+/// back with `juce::String::getIntValue`, which this build of JUCE
+/// implements as the C library's `atoi` (@0x1025bd51c; `getIntAttribute`
+/// @0x102606f50 likewise). On Windows `atoi` returns `INT_MAX` for a value
+/// past the `int` range [Microsoft's `atoi` reference], so an id written
+/// unsigned matches no tag there: the dialog leaves the value empty and
+/// red, and the condition admits no track [ASSUME: the Windows build reads
+/// it through the same `atoi`; consistent with the reporter's screenshot].
+/// The signed form reads the same through every `atoi`. An empty value — no
+/// tag picked — is kept as it is, and [`my_tag_key`] still reads an
+/// unsigned id that an older rbx stored.
+#[must_use]
+pub fn my_tag_value(text: &str) -> String {
+    if text.trim().is_empty() {
+        return text.to_owned();
+    }
+    my_tag_key(text).to_string()
 }
 
 /// A colour's `ColorID` as rekordbox reads it from a rule: the value read
@@ -1350,6 +1384,41 @@ mod tests {
         // Past 2^31 the id wraps, so the wrapped form a rewritten rule holds
         // still names the same tag.
         assert_eq!(my_tag_key("3000000000"), my_tag_key("-1294967296"));
+    }
+
+    #[test]
+    fn a_my_tag_is_stored_as_rekordboxs_dialog_stores_it() {
+        // Issue #1376: rekordbox's dialog writes `String(int)` of the tag's
+        // id, so an id past 2^31 is stored negative; written unsigned,
+        // rekordbox on Windows reads it as INT_MAX and finds no tag.
+        let stored = |left: &str| Condition::from_editor(Property::MyTag, Operator::Contains, left, "", "").left;
+        assert_eq!(stored("3000000000"), "-1294967296");
+        assert_eq!(stored("4294967290"), "-6");
+        assert_eq!(stored("2147483648"), "-2147483648");
+        assert_eq!(stored("2147483647"), "2147483647");
+        assert_eq!(stored("700002"), "700002");
+        // Already in rekordbox's form, or not picked yet: kept.
+        assert_eq!(stored("-1294967296"), "-1294967296");
+        assert_eq!(stored(""), "");
+        // Every stored id is in the `int` range, where all `atoi`s agree,
+        // and still names the tag rbx reads it as.
+        for id in ["3000000000", "2147483648", "4294967290", "5", "700002"] {
+            let left = stored(id);
+            assert_eq!(left.parse::<i32>().ok(), Some(my_tag_key(id)), "{id}");
+        }
+        let rule = SmartRule {
+            root: Group {
+                logic: Logic::All,
+                items: vec![Item::Condition(Condition::from_editor(
+                    Property::MyTag,
+                    Operator::NotContains,
+                    "3000000000",
+                    "",
+                    "",
+                ))],
+            },
+        };
+        assert!(rule.to_xml(7).contains(r#"PropertyName="myTag" Operator="9" ValueUnit="" ValueLeft="-1294967296""#));
     }
 
     #[test]

@@ -109,3 +109,50 @@ fn a_snapshot_keeps_each_tracks_tags() {
     }
     assert_eq!(ids(&restored, &f.peak), [track_id(1), track_id(2)]);
 }
+
+/// Issue #1376: a rule on a tag whose `djmdMyTag.ID` is past 2^31 — about
+/// half the ids rekordbox's `addNewMyTag` draws, and half of rbx's — is
+/// stored as rekordbox's dialog stores it, the id as a signed 32-bit
+/// integer, and still lists the tracks carrying the tag.
+#[test]
+fn a_rule_on_a_tag_with_an_id_past_2_31_is_stored_signed() {
+    use rbl_db::fixture::MY_TAG_CATEGORY;
+    use rbl_index::smart::{Condition, Group, Item, Logic, Operator, Property};
+    use rbl_index::SmartRule;
+
+    let dir = tempfile::tempdir().unwrap();
+    let location = fixture::build(dir.path(), Shape::default()).expect("build the fixture");
+    let mut writer = Writer::open(location.clone(), dir.path().join("backups")).expect("open for writing");
+    // Tag ids are random 32-bit values: add tags until one is past 2^31
+    // (the chance that 48 in a row are not is about 2^-48).
+    let big = (0..48)
+        .map(|_| writer.create_my_tag(MY_TAG_CATEGORY).unwrap().id)
+        .find(|id| id.parse::<u64>().unwrap() >= 1 << 31)
+        .expect("a tag id past 2^31");
+    writer.set_my_tags(&track_id(1), std::slice::from_ref(&big)).unwrap();
+    writer.set_my_tags(&track_id(2), &[big.clone(), MY_TAG_PEAK.to_owned()]).unwrap();
+
+    let rule = SmartRule {
+        root: Group {
+            logic: Logic::All,
+            items: vec![Item::Condition(Condition::from_editor(Property::MyTag, Operator::Contains, &big, "", ""))],
+        },
+    };
+    let playlist = writer
+        .create_smart_playlist("Big tag", "root", |id| rule.to_xml(id.parse().unwrap_or(0)))
+        .unwrap();
+    drop(writer);
+
+    let db = Db::open(location, OpenMode::ReadOnly).expect("open read-only");
+    let (library, _stats) = rbl_index::load(&db).expect("index");
+    let index = library.playlists().index_of(playlist.parse().unwrap()).unwrap();
+    let stored = library.playlists().smart_rule(index).unwrap();
+    let condition = match &stored.root.items[0] {
+        Item::Condition(condition) => condition,
+        Item::Group(_) => unreachable!("a condition"),
+    };
+    let expected = (big.parse::<u64>().unwrap() as u32 as i32).to_string();
+    assert!(expected.starts_with('-'));
+    assert_eq!(condition.left, expected, "ValueLeft is the id as rekordbox's String(int) prints it");
+    assert_eq!(ids(&library, &playlist), [track_id(1), track_id(2)]);
+}
