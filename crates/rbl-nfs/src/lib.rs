@@ -222,6 +222,50 @@ impl Default for Receiver {
     }
 }
 
+/// A file read that took at least this long, from asking for the file lock
+/// to having the bytes, is logged. `[ASSUME]` How long a CDJ waits for a
+/// READ reply before asking again or giving up is not established; this is
+/// well above an SD card's ordinary 1–25 ms read and well below a second.
+pub const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Where the time of one file read went, for the slow-read log line.
+#[derive(Debug, Clone, Copy)]
+struct ReadTiming {
+    /// Waiting for another read to finish: reads are served one at a time.
+    locked: std::time::Duration,
+    /// That, and opening the file.
+    opened: std::time::Duration,
+    /// That, and seeking and reading.
+    total: std::time::Duration,
+}
+
+impl ReadTiming {
+    fn is_slow(&self) -> bool {
+        self.total >= SLOW_READ
+    }
+
+    /// Logs a slow read, split into waiting, opening and reading, so a log
+    /// from a load that failed on the player shows whether the disk or the
+    /// queue held it up. `got` is zero for a read that failed.
+    fn report(self, xid: u32, offset: u32, wanted: usize, got: usize) {
+        if !self.is_slow() {
+            return;
+        }
+        let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        tracing::warn!(
+            xid,
+            offset,
+            wanted,
+            got,
+            total_ms = ms(self.total),
+            waiting_ms = ms(self.locked),
+            open_ms = ms(self.opened.saturating_sub(self.locked)),
+            read_ms = ms(self.total.saturating_sub(self.opened)),
+            "a player's file read was slow"
+        );
+    }
+}
+
 /// How many replies are kept for retransmits.
 const REPLY_CACHE: usize = 20;
 /// The bytes of a call that identify it in the cache.
@@ -328,7 +372,11 @@ impl Server {
         if let Some(key) = &key {
             let replies = self.replies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((_, reply)) = replies.iter().find(|(k, _)| k == key) {
-                tracing::trace!(%from, port, "call seen before; its reply sent again");
+                // A player asks again when an answer did not reach it in
+                // time: a slow read before it, or a datagram lost on the
+                // network. With the slow-read lines this tells which.
+                let xid = key.head.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes);
+                tracing::debug!(%from, port, xid, "a player asked again for a call already answered; its reply sent again");
                 return Some(reply.clone());
             }
         }
@@ -665,7 +713,9 @@ impl Server {
         }
         // A file that vanished between the export and the read is the normal
         // case here, not an I/O fault worth distinguishing.
+        let asked = std::time::Instant::now();
         let guard = self.file_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let locked = asked.elapsed();
         let mut file = match File::open(&source) {
             Ok(file) => file,
             Err(error) => {
@@ -673,10 +723,12 @@ impl Server {
                 return Self::status_only(call.xid, nfs_status::IO);
             }
         };
+        let opened = asked.elapsed();
         let started = std::time::Instant::now();
         let data = match read_at(&mut file, u64::from(offset), wanted) {
             Ok(data) => data,
             Err(error) => {
+                ReadTiming { locked, opened, total: asked.elapsed() }.report(call.xid, offset, wanted, 0);
                 tracing::warn!(xid = call.xid, file = %source.display(), offset, wanted, %error, "read failed");
                 return Self::status_only(call.xid, nfs_status::IO);
             }
@@ -694,6 +746,7 @@ impl Server {
         // closes the file before the RPC reply is constructed.
         drop(file);
         drop(guard);
+        ReadTiming { locked, opened, total: asked.elapsed() }.report(call.xid, offset, wanted, data.len());
         tracing::trace!(xid = call.xid, offset, wanted, got = data.len(), elapsed_us = started.elapsed().as_micros(), "read served");
 
         let mut writer = rpc::accepted(call.xid, rpc::accept::SUCCESS);
@@ -880,4 +933,21 @@ pub fn split_export(path: &str) -> Option<(String, String)> {
         format!("/{}/", drive.to_ascii_uppercase()),
         rest.replace('\\', "/"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_read_is_slow_from_the_threshold_on() {
+        let timing = |total| ReadTiming { locked: Duration::ZERO, opened: Duration::ZERO, total };
+        assert!(!timing(Duration::from_millis(25)).is_slow());
+        assert!(!timing(SLOW_READ.saturating_sub(Duration::from_millis(1))).is_slow());
+        assert!(timing(SLOW_READ).is_slow());
+        // Time spent waiting behind another read counts: the player waits
+        // for it all the same.
+        assert!(ReadTiming { locked: SLOW_READ, opened: SLOW_READ, total: SLOW_READ }.is_slow());
+    }
 }
