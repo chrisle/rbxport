@@ -1288,7 +1288,8 @@ export const TrackTable = memo(function TrackTable({
   // is where in the heading it was taken, so the floating copy stays under
   // the pointer at the same place.
   const reorder = useRef<{ key: ColumnKey; x: number; grab: number; moved: boolean } | null>(null);
-  // Set when a drag finishes, so the click that follows does not also sort.
+  // Set when a drag finishes, so that gesture's own click does not also sort.
+  // Cleared by the next press on a heading.
   const draggedRef = useRef(false);
   const headRef = useRef<HTMLDivElement>(null);
   // The floating copy of the heading being dragged. Moved by its own style
@@ -2453,7 +2454,12 @@ export const TrackTable = memo(function TrackTable({
             // drag-and-drop: marking the heading `draggable` makes the browser
             // treat a plain click as the start of a drag and swallow it, which
             // stopped the heading sorting at all.
-            if (e.button !== 0 || col.fixed) return;
+            if (e.button !== 0) return;
+            // Each press starts a new gesture, as JUCE's header clears its drag
+            // state on mouseDown. A drag let go off its heading fires no click
+            // there to consume the flag, which then swallowed the next click (#1365).
+            draggedRef.current = false;
+            if (col.fixed) return;
             const box = e.currentTarget.getBoundingClientRect();
             reorder.current = { key: col.key, x: e.clientX, grab: e.clientX - box.left, moved: false };
           }}

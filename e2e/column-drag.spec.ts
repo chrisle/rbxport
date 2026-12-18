@@ -44,3 +44,29 @@ test("a dragged heading floats with the pointer and the columns make room as it 
   const reloaded = await headings(page);
   expect(reloaded.indexOf("Key")).toBeGreaterThan(reloaded.indexOf("BPM"));
 });
+
+test("a heading drag let go over the rows does not swallow the next heading click (#1365)", async ({ page }) => {
+  await page.addInitScript(() => {
+    for (const context of ["collection", "playlist"]) {
+      localStorage.setItem(`rbl.columns.v2.${context}`, JSON.stringify({ order: ["title", "artist", "location", "bpm"], widths: {} }));
+    }
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("browser-title")).toContainText("Tracks)", { timeout: 15_000 });
+  const location = page.locator('[role="row"] [role="columnheader"]', { hasText: /^Location$/ });
+  const box = await location.boundingBox();
+  if (!box) throw new Error("the Location heading has no box");
+  // Past the slop, then down onto the list: the release is not on the
+  // heading, so no click follows the drag there.
+  await page.mouse.move(box.x + 40, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 60, box.y + 200, { steps: 5 });
+  await page.mouse.move(box.x + 60, box.y + 300, { steps: 5 });
+  await page.mouse.up();
+  await expect(page.getByTestId("column-drag-ghost")).toHaveCount(0);
+
+  await location.click();
+  await expect(location).toHaveAttribute("data-sorted", "true");
+  const cells = page.getByTestId("track-scroll").locator('[data-col="location"]');
+  await expect(cells.first()).toHaveText("/Users/mock/Music/Anyma/1346.mp3");
+});
