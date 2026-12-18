@@ -151,23 +151,18 @@ pub fn content_version(db: &Db) -> rusqlite::Result<u64> {
     let conn = db.connection();
     let mut mixed: u64 = 0;
     for table in ["djmdContent", "djmdPlaylist", "djmdSongPlaylist"] {
-        let (usn, rows): (i64, i64) = conn.query_row(
-            &format!(
-                "SELECT COALESCE(MAX(rb_local_usn), 0), COUNT(*) FROM {table}
-                 WHERE rb_local_deleted = 0"
-            ),
+        // Read past a non-numeric value rekordbox's column can hold (#1369).
+        let usn = rbl_db::usn::highest_usn(conn, table, "rb_local_deleted = 0")?;
+        let rows: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE rb_local_deleted = 0"),
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
         // Order matters, so a row moving between tables cannot cancel out.
         mixed = mix(mixed, usn, rows);
     }
-    let (usn, last_row): (i64, i64) = conn.query_row(
-        "SELECT (SELECT COALESCE(MAX(rb_local_usn), 0) FROM djmdCue),
-                (SELECT COALESCE(MAX(rowid), 0) FROM djmdCue)",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let usn = rbl_db::usn::highest_usn(conn, "djmdCue", "1")?;
+    let last_row: i64 = conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM djmdCue", [], |r| r.get(0))?;
     Ok(mix(mixed, usn, last_row))
 }
 
