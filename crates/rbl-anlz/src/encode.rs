@@ -522,8 +522,12 @@ fn dat_with_previews_and_pvbr(ppth: &str, beats: &[Beat], pwav: &[u8], pwv2: &[u
     // that lacks it. A real VBR seek table cannot be re-derived from the
     // analysis here, so an existing one is carried through unchanged, and a
     // file that has none gets a validated table when supplied, otherwise the
-    // zero table rekordbox writes for tracks with no VBR frames to index.
-    match existing.and_then(|file| file.section(b"PVBR")).or(pvbr) {
+    // zero table rekordbox writes for tracks with no VBR frames to index. An
+    // existing zero table is no vendor data: earlier RBXport analysis wrote
+    // it for every MP3, and a supplied table replaces it (#1373).
+    let carried = existing.and_then(|file| file.section(b"PVBR"))
+        .filter(|section| pvbr.is_none() || !crate::pvbr::is_empty_table(section));
+    match carried.or(pvbr) {
         Some(pvbr) => { builder.copy_section(pvbr); }
         None => { builder.vbr_table_zero(); }
     }

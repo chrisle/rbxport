@@ -1,6 +1,7 @@
 //! Conservative MP3 frame indexing for the Desktop DAT PVBR seek table.
 //! The sampling rule comes from rekordbox 7.2.19 `vbr_tbl_create` at
-//! 0x10222c440; physical player behavior remains unverified.
+//! 0x10222c440; a constant-bitrate stream gets no offsets, as rekordbox
+//! 7.3.0 writes for one. Physical player behavior remains unverified.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -114,12 +115,14 @@ pub fn from_reader<R: Read + Seek>(reader: &mut R) -> Option<Section> {
     let (shape, _, samples, side_info) = frame_at(reader, first, end)?;
     let mut starts = Vec::new();
     let mut at = first;
+    let (mut smallest, mut largest) = (u64::MAX, 0);
     while at < end {
         let (current, size, _, _) = frame_at(reader, at, end)?;
         if current != shape {
             return None;
         }
         starts.push(u32::try_from(at.checked_sub(first)?).ok()?);
+        (smallest, largest) = (smallest.min(size), largest.max(size));
         at = at.checked_add(size)?;
     }
     if at != end || starts.len() < 3 {
@@ -137,10 +140,15 @@ pub fn from_reader<R: Read + Seek>(reader: &mut R) -> Option<Section> {
     } else {
         count.checked_mul(samples)?
     };
+    // With one bitrate throughout, frames differ only by the padding byte
+    // and a player finds any frame arithmetically. rekordbox 7.3.0 writes no
+    // offsets for such a stream, only the scalar: both 320 kbps demo tracks
+    // it ships have 400 zero entries and `count * 1152` [OBS, #1373].
+    let constant_bitrate = largest - smallest <= 1;
     let mut payload = Vec::with_capacity(401 * 4);
     for k in 1..=400_u32 {
         let product = count.checked_mul(k)?;
-        let offset = if product < 3600 {
+        let offset = if constant_bitrate || product < 3600 {
             0
         } else {
             let index = usize::try_from(product / 400 - 8).ok()?;
@@ -150,6 +158,26 @@ pub fn from_reader<R: Read + Seek>(reader: &mut R) -> Option<Section> {
     }
     payload.extend_from_slice(&scalar.to_be_bytes());
     Some(Section::new(b"PVBR", vec![0; 4], payload))
+}
+
+/// Whether `section` is a `PVBR` with no seek data: every header and table
+/// byte zero, which RBXport wrote for every MP3 it analysed before it could
+/// index one.
+///
+/// [OBS static, XDJ-XZ firmware 1.26] The analysis reader loads the 400 seek
+/// offsets only when the final word is non-zero (`MAnlz_ReadCueFile4`, PVBR
+/// case). The MP3 reader takes a VBR stream's length from a VBRI header, or a
+/// Xing header with a frame count (`FileReadMp3::checkXingVbri`), and a CBR
+/// stream's by arithmetic. Only a VBR stream with neither header has its
+/// frame map and length built from this table (`AbstractFileReadDec::
+/// makeMapFileVbrByDb`), which refuses a table whose final word gives fewer
+/// than nine frames in total. [ASSUME] For that stream an empty table leaves
+/// the length unknown, which matches the missing remaining time in #1373.
+/// rekordbox writes a real table for an MP3 it can index.
+#[must_use]
+pub fn is_empty_table(section: &Section) -> bool {
+    section.tag == rbl_core::FourCc::new(b"PVBR")
+        && section.header.iter().chain(&section.payload).all(|byte| *byte == 0)
 }
 
 pub fn from_path(path: &Path) -> Option<Section> {
@@ -277,5 +305,46 @@ mod tests {
         );
         let updated = crate::parse(&updated.dat).unwrap();
         assert_eq!(updated.section(b"PVBR"), vendor.section(b"PVBR"));
+    }
+
+    /// rekordbox 7.3.0's tables for its two 320 kbps demo tracks: no
+    /// offsets, scalar `count * 1152` (7,604,352 and 5,647,104) [OBS, #1373].
+    #[test]
+    fn constant_bitrate_stream_gets_only_the_scalar() {
+        let mut bytes = Vec::new();
+        for i in 0..6601 {
+            // 320 kbps at 44.1 kHz, the padding bit on every other frame.
+            let raw = [0xff, 0xfb, 0xe0 | if i % 2 == 0 { 2 } else { 0 }, 0];
+            let (_, size, _, _) = header(raw).unwrap();
+            let start = bytes.len();
+            bytes.resize(start + usize::try_from(size).unwrap(), 0);
+            bytes[start..start + 4].copy_from_slice(&raw);
+        }
+        let section = from_reader(&mut Cursor::new(bytes)).unwrap();
+        assert!(section.payload[..1600].iter().all(|b| *b == 0));
+        assert_eq!(word(&section, 400), 7_604_352);
+        assert!(!is_empty_table(&section));
+    }
+
+    #[test]
+    fn reanalysis_replaces_an_earlier_empty_table() {
+        let (bytes, _) = mp3(40);
+        let generated = from_reader(&mut Cursor::new(bytes)).unwrap();
+        let waves = crate::RekordboxWaves::default();
+        let stale = crate::encode::author_with_rekordbox_waves_and_pvbr(
+            "?/test.mp3", &[], &waves, crate::Existing::default(), None,
+        );
+        let stale = crate::parse(&stale.dat).unwrap();
+        assert!(is_empty_table(stale.section(b"PVBR").unwrap()));
+        let author = |pvbr| {
+            let files = crate::encode::author_with_rekordbox_waves_and_pvbr(
+                "?/test.mp3", &[], &waves,
+                crate::Existing { dat: Some(&stale), ..crate::Existing::default() }, pvbr,
+            );
+            crate::parse(&files.dat).unwrap().section(b"PVBR").cloned().unwrap()
+        };
+        assert_eq!(author(Some(&generated)), generated);
+        assert!(is_empty_table(&author(None)));
+        assert!(!is_empty_table(&generated));
     }
 }
