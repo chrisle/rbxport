@@ -345,6 +345,15 @@ function makeTree(playlistFixture: PlaylistFixture): TreeNode[] {
   return nodes;
 }
 
+/** The iTunes column's library, wherever the mock is asked to read it. */
+const MOCK_ITUNES_TREE: TreeNode[] = [
+  { id: "itunes:0", name: "Chill", kind: "folder", depth: 1 },
+  { id: "itunes:1", name: "Airplane x Coding", kind: "playlist", depth: 2 },
+  { id: "itunes:2", name: "SHOWS", kind: "folder", depth: 1 },
+  { id: "itunes:3", name: "Green Day Essentials", kind: "playlist", depth: 2 },
+  { id: "itunes:4", name: "The Police Essentials", kind: "playlist", depth: 1 },
+];
+
 const collator = new Intl.Collator("en", { sensitivity: "base", numeric: true });
 
 /** A detail field as a number, 0 when the row does not carry it. */
@@ -3621,17 +3630,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     },
     exportLoopWav: () => wait(null),
     importItunes: () => wait(null),
-    itunesDefaultLibrary: () => wait({
-      path: "/Users/dj/Music/Music/Library.xml",
-      tree: [
-        { id: "itunes:0", name: "Chill", kind: "folder", depth: 1 },
-        { id: "itunes:1", name: "Airplane x Coding", kind: "playlist", depth: 2 },
-        { id: "itunes:2", name: "SHOWS", kind: "folder", depth: 1 },
-        { id: "itunes:3", name: "Green Day Essentials", kind: "playlist", depth: 2 },
-        { id: "itunes:4", name: "The Police Essentials", kind: "playlist", depth: 1 },
-      ],
-    }),
+    itunesDefaultLibrary: () => wait({ path: "/Users/dj/Music/Music/Library.xml", tree: MOCK_ITUNES_TREE }),
     chooseItunesLibrary: () => wait(null),
+    itunesLibraryAt: (path) => wait({ path, tree: MOCK_ITUNES_TREE }),
     importItunesSelected: (_path, ids) => wait({ imported: ids.length, existing: 0, skipped: [], playlists: ids.length, cues: 0, tracks: [] }),
     // The mock's phrases are drawn from a table, not a file: nothing to cut.
     editPhrase: () => wait(false),

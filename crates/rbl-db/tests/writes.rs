@@ -573,6 +573,56 @@ fn setting_a_playlists_tracks_replaces_them_in_the_order_given() {
     assert_eq!(f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'"), usn);
 }
 
+/// #1375: a repeated sync sets most playlists to what they already hold.
+/// That is answered by a read: no backup, no USN, no write.
+#[test]
+fn setting_a_playlist_to_what_it_holds_takes_no_backup_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = fixture::build(dir.path(), Shape::default()).unwrap();
+    let backups = dir.path().join("backups");
+    let mut writer = Writer::open(location, &backups).unwrap();
+    let list = playlist_id(0);
+    let held: Vec<String> = {
+        let mut stmt = writer.library().connection().prepare(
+            "SELECT ContentID FROM djmdSongPlaylist WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo",
+        ).unwrap();
+        stmt.query_map([&list], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert!(!held.is_empty());
+
+    let (changed, replacement) = writer.set_tracks_with_undo(&list, &held).unwrap();
+    assert_eq!((changed.rows, changed.usn), (0, 0));
+    assert!(replacement.is_none());
+    assert!(!backups.exists(), "nothing was written, so nothing was backed up");
+
+    // A change still goes through the guarded write.
+    let reversed: Vec<String> = held.iter().rev().cloned().collect();
+    assert!(writer.set_tracks(&list, &reversed).unwrap().rows > 0);
+    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
+}
+
+/// #1375: replacing a playlist counts its USNs up from one read; every row
+/// still has its own, in the order written, and the counter ends on the last.
+#[test]
+fn replacing_a_playlists_tracks_numbers_each_row_with_its_own_usn() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2)]).unwrap();
+    let before = f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'");
+
+    let changed = f.writer.set_tracks(&list, &[track_id(4), track_id(3)]).unwrap();
+
+    let usns: Vec<i64> = {
+        let mut stmt = f.conn().prepare(
+            "SELECT rb_local_usn FROM djmdSongPlaylist WHERE PlaylistID = ?1 AND rb_local_usn > ?2 ORDER BY rb_local_usn",
+        ).unwrap();
+        stmt.query_map(params![list, before], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(usns, (before + 1..=before + 5).collect::<Vec<_>>(), "three tombstones, then two new rows");
+    assert_eq!(changed.usn, before + 5);
+    assert_eq!(f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'"), before + 5);
+}
+
 /// #501: the rows `set_tracks_with_undo` tombstoned and wrote, for several
 /// playlists at once, swap back and forth exactly: the same row ids, in the
 /// same order, numbered 1..N, in one transaction for every playlist.
@@ -2642,7 +2692,8 @@ fn a_rekordbox_xml_document_is_imported_with_its_playlists_and_cues() {
     let mut seen = Vec::new();
     let report = xml::import(&mut f.writer, &parsed, &mut |done, total| seen.push((done, total))).unwrap();
     assert_eq!((report.imported, report.existing, report.skipped.len(), report.playlists, report.cues), (2, 0, 1, 2, 3));
-    assert_eq!(seen, vec![(1, 3), (2, 3), (3, 3)]);
+    // Told as each batch of files lands; three tracks are one batch.
+    assert_eq!(seen, vec![(3, 3)]);
     assert!(report.skipped[0].contains("gone.wav"));
 
     let (rating, comment): (i64, String) = f

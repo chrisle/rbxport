@@ -8,7 +8,10 @@
  * Library Protection, Edit Library and the Playback time setting.
  * Others holds BEAT/BPM SYNC, the quantize beat value and play history.
  *
- * Not here: iTunes and rekordbox xml (neither is read), Auto Export and
+ * Database also holds iTunes' Library File, the XML the Sync Manager's
+ * iTunes column reads (#1375).
+ *
+ * Not here: rekordbox xml (not read), Auto Export and
  * Database management's Move Database (neither is built), display
  * speed, the long-press menu and the Tag List (none exist here), the
  * export name (link export is not built), hot cue GATE, loop export,
@@ -388,6 +391,7 @@ export function AdvancedPane({ tab, summary }: {
           </dd>
         </dl>
       </Section>
+      {detectPlatform().linux ? null : <ItunesSection />}
       <DatabaseManagementSection readOnly={summary?.readOnly ?? false} />
       <RelocateSection />
       <PathMappings
@@ -395,6 +399,49 @@ export function AdvancedPane({ tab, summary }: {
         protectedLibrary={advanced.protectLibrary}
       />
     </>
+  );
+}
+
+/**
+ * Database › iTunes › iTunes Library File (#1375). rekordbox 7's
+ * `DetailiTunesLibraryFileComponent` is a combo box of the file in use,
+ * "(no recently selected files)" when none is set, and a "Browse" button
+ * [OBS static, macOS 7.x: ctor literals and `SettingIF::getCurrentitunesLibraryFile`];
+ * its FAQ sends a DJ whose iTunes library does not show here to choose the
+ * XML. The file chosen is read once to check it is an iTunes library, then
+ * kept, and the Sync Manager reads it each time it opens. Empty is the file
+ * at its usual place.
+ */
+function ItunesSection() {
+  const t = useTranslation();
+  const { preferences: { advanced }, update } = usePreferencesContext();
+  const [choosing, setChoosing] = useState(false);
+  const [error, setError] = useState("");
+  const browse = async () => {
+    setChoosing(true);
+    setError("");
+    try {
+      const backend = await getBackend();
+      const library = await backend.chooseItunesLibrary();
+      if (library) update("advanced", { itunesLibrary: library.path });
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setChoosing(false);
+    }
+  };
+  return (
+    <Section title="iTunes">
+      <Sub>{t("iTunes Library File")}</Sub>
+      <div className={styles.actions}>
+        <select className={styles.select} data-plain aria-label={t("iTunes Library File")} title={advanced.itunesLibrary}
+          value={advanced.itunesLibrary} disabled>
+          <option value={advanced.itunesLibrary}>{advanced.itunesLibrary || t("(no recently selected files)")}</option>
+        </select>
+        <Button disabled={choosing} onClick={() => void browse()}>{t("Browse")}</Button>
+      </div>
+      {error && <Note failed>{error}</Note>}
+    </Section>
   );
 }
 

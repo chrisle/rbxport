@@ -31,7 +31,7 @@ import { detectPlatform } from "@/lib/shortcuts";
 import { askToReplaceLists } from "@/lib/xmlImport";
 import { nodesForSource, subtreeIds, toggle, visibleNodes } from "@/lib/tree";
 import { startWindowDrag, toggleWindowMaximise } from "@/lib/windowDrag";
-import { PreferencesProvider, usePreferences, usePreferencesStore } from "@/store/usePreferences";
+import { PreferencesProvider, usePreferences, usePreferencesContext, usePreferencesStore } from "@/store/usePreferences";
 import { useShowWindowWhenReady } from "@/lib/windowReady";
 import { useExportProgress } from "@/store/useExportProgress";
 import { canStopExport, isExportActive } from "@/lib/exportProgress";
@@ -663,24 +663,42 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const seedItunesCollapsed = (tree: readonly TreeNode[]) =>
     new Set(tree.filter((n) => n.kind === "folder" && n.depth > 1).map((n) => n.id));
 
-  // The library at its usual place, read once on open. A miss is normal —
-  // Music.app writes the XML only when sharing is on — and leaves the column
-  // offering a file picker rather than showing an error.
+  // The library is read afresh each time the manager opens, so it shows the
+  // XML as iTunes last wrote it: the file kept as Preferences › Advanced ›
+  // Database › iTunes Library File when one is (#1375), otherwise the file
+  // at its usual place. A miss at the usual place is normal — Music.app
+  // writes the XML only when sharing is on — and leaves the column offering
+  // a file picker rather than showing an error. A kept file that cannot be
+  // read says so, with the picker beside it. A file chosen here is kept, so
+  // it is the one read next time; choosing it in Preferences reads it here.
+  const { update: updatePreferences } = usePreferencesContext();
+  const savedItunes = preferences.advanced.itunesLibrary;
+  const loadedItunesPath = useRef<string | null>(null);
   useEffect(() => {
     if (!showItunes) return;
+    if (savedItunes !== "" && savedItunes === loadedItunesPath.current) return;
     let live = true;
     setItunesLoading(true);
+    setItunesError("");
     void getBackend()
-      .then((backend) => backend.itunesDefaultLibrary())
+      .then((backend) => savedItunes !== "" ? backend.itunesLibraryAt(savedItunes) : backend.itunesDefaultLibrary())
       .then((library) => {
         if (!live || !library) return;
+        loadedItunesPath.current = library.path;
         setItunes(library);
+        setItunesTicked(new Set());
         setItunesCollapsed(seedItunesCollapsed(library.tree));
       })
-      .catch(() => { if (live) setItunesError("Couldn’t read the iTunes library."); })
+      .catch((e: unknown) => {
+        if (!live) return;
+        setItunes(null);
+        setItunesError(savedItunes !== ""
+          ? t("Couldn’t read the iTunes library at {path}: {reason}", { path: savedItunes, reason: errorMessage(e) })
+          : t("Couldn’t read the iTunes library."));
+      })
       .finally(() => { if (live) setItunesLoading(false); });
     return () => { live = false; };
-  }, [showItunes]);
+  }, [showItunes, savedItunes, t]);
 
   const chooseItunes = useCallback(() => {
     if (busy) return;
@@ -691,16 +709,18 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         const backend = await getBackend();
         const library = await backend.chooseItunesLibrary();
         if (!library) return;
+        loadedItunesPath.current = library.path;
         setItunes(library);
         setItunesTicked(new Set());
         setItunesCollapsed(seedItunesCollapsed(library.tree));
+        updatePreferences("advanced", { itunesLibrary: library.path });
       } catch (e) {
         setItunesError(errorMessage(e));
       } finally {
         setItunesLoading(false);
       }
     })();
-  }, [busy]);
+  }, [busy, updatePreferences]);
 
   const canImportItunes = rekordboxOpen === false && itunes !== null && itunesSelectedCount > 0 && !busy;
 

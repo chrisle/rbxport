@@ -2042,8 +2042,8 @@ impl Writer {
         };
 
         let paths: Vec<PathBuf> = files.iter().map(|p| normalized(p)).collect();
-        let tags = read_tags_parallel(&paths);
         let stored_paths = import_paths(&self.library, &paths);
+        let tags = read_tags_unless_held(self.library.connection(), &paths, &stored_paths)?;
         self.prepare()?;
         let id = self.unused_id("djmdPlaylist")?;
         let uuid = self.rng.uuid4();
@@ -2333,6 +2333,12 @@ impl Writer {
     ) -> Result<(Changed, Option<MembershipReplacement>)> {
         let mut seen = std::collections::HashSet::new();
         let wanted: Vec<&String> = contents.iter().filter(|c| seen.insert(c.as_str())).collect();
+        // A playlist that already holds exactly these is the common case of a
+        // repeated sync (#1375): answered by a read, without the process scan
+        // and the write transaction a change needs.
+        if plain_playlist_holds(self.library.connection(), playlist, &wanted)? {
+            return Ok((Changed { rows: 0, usn: 0 }, None));
+        }
         self.prepare()?;
         let stamp = time::now();
         let mut ids: Vec<(String, String)> = Vec::with_capacity(wanted.len());
@@ -2356,23 +2362,23 @@ impl Writer {
             }
             Some(_) => refuse_if_smart(&tx, playlist)?,
         }
-        let current: Vec<(String, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT ID, ContentID FROM djmdSongPlaylist
-                 WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo, ID",
-            )?;
-            let rows = stmt.query_map(params![playlist], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        if current.len() == wanted.len()
-            && current.iter().zip(&wanted).all(|((_, have), want)| have == *want)
-        {
+        let current = playlist_rows(&tx, playlist)?;
+        if same_members(&current, &wanted) {
             return Ok((Changed { rows: 0, usn: 0 }, None));
         }
 
+        // Counted up from one read, as `renumber_from` does: finding the
+        // highest USN again for every row made replacing a long playlist
+        // slow (#1375). Each row still gets its own.
+        let mut next = next_usn(&tx)?;
+        let mut take = || -> Result<i64> {
+            let usn = next;
+            next = next.checked_add(1).ok_or_else(|| DbError::WriteRefused("local update counter overflow".into()))?;
+            Ok(usn)
+        };
         let mut usn = 0;
         for (row_id, _) in &current {
-            usn = next_usn(&tx)?;
+            usn = take()?;
             tx.execute(
                 "UPDATE djmdSongPlaylist SET rb_local_deleted = 1, rb_local_usn = ?1,
                     updated_at = ?2 WHERE ID = ?3",
@@ -2387,7 +2393,7 @@ impl Writer {
             if !content_exists(&tx, content)? {
                 return Err(DbError::WriteRefused(format!("no track {content}")));
             }
-            usn = next_usn(&tx)?;
+            usn = take()?;
             rows += tx.execute(
                 "INSERT INTO djmdSongPlaylist
                     (ID, PlaylistID, ContentID, TrackNo, UUID,
@@ -2547,8 +2553,8 @@ impl Writer {
                 DeviceEntry::Track(_) => None,
             })
             .collect();
-        let tags = read_tags_parallel(&files);
         let stored_paths = import_paths(&self.library, &files);
+        let tags = read_tags_unless_held(self.library.connection(), &files, &stored_paths)?;
         self.prepare()?;
         let id = self.unused_id("djmdPlaylist")?;
         let uuid = self.rng.uuid4();
@@ -3245,8 +3251,8 @@ impl Writer {
 
     fn import_file_rows(&mut self, paths: &[PathBuf]) -> Result<Vec<ImportOutcome>> {
         let paths: Vec<PathBuf> = paths.iter().map(|p| normalized(p)).collect();
-        let tags = read_tags_parallel(&paths);
         let stored_paths = import_paths(&self.library, &paths);
+        let tags = read_tags_unless_held(self.library.connection(), &paths, &stored_paths)?;
         self.prepare()?;
         let stamp = time::now();
 
@@ -6579,6 +6585,80 @@ fn read_tags_parallel(
     })
 }
 
+/// Tags read only for the paths the library does not hold yet: `None` for a
+/// path it already holds, which [`insert_files`] reuses without its tags.
+///
+/// A sync of playlists whose tracks are mostly in the library already
+/// (#1375) would otherwise open and parse every one of those files for
+/// nothing. The look is read-only and made again inside the import's
+/// transaction, where a path found free after all has its tags read then.
+fn read_tags_unless_held(conn: &Connection, paths: &[PathBuf], stored_paths: &[Result<ImportPath>]) -> Result<Vec<Option<ImportTags>>> {
+    let held = held_import_ids(conn, stored_paths)?;
+    let unheld: Vec<usize> = stored_paths
+        .iter()
+        .enumerate()
+        .filter(|(_, stored)| match stored {
+            Ok(stored) => !matches!(held_import_id(stored, &held), Ok(Some(_))),
+            Err(_) => false,
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let read = read_tags_parallel(&unheld.iter().filter_map(|&index| paths.get(index).cloned()).collect::<Vec<_>>());
+    let mut tags: Vec<Option<ImportTags>> = (0..paths.len()).map(|_| None).collect();
+    for (index, tag) in unheld.into_iter().zip(read) {
+        if let Some(slot) = tags.get_mut(index) {
+            *slot = Some(tag);
+        }
+    }
+    Ok(tags)
+}
+
+/// A file's tags as read for an import, or why they could not be.
+type ImportTags = std::result::Result<crate::import::TrackTags, crate::import::ImportError>;
+
+/// Where the library already holds any of these paths, keyed by stored
+/// path: the lowest live id there, and the lowest ordinary (not cloud or
+/// streaming) one, as `track_id_at` answers. One pass over the table.
+fn held_import_ids(conn: &Connection, stored_paths: &[Result<ImportPath>]) -> Result<std::collections::HashMap<String, (String, Option<String>)>> {
+    let wanted: std::collections::HashSet<&str> =
+        stored_paths.iter().filter_map(|p| p.as_ref().ok()).flat_map(|p| p.aliases.iter().map(String::as_str)).collect();
+    let mut held: std::collections::HashMap<String, (String, Option<String>)> = std::collections::HashMap::new();
+    if wanted.is_empty() {
+        return Ok(held);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT FolderPath, ID, (COALESCE(ContentLink, 0) & ?1) = 0 AND COALESCE(ServiceID, 0) = 0
+         FROM djmdContent WHERE rb_local_deleted = 0 ORDER BY ID",
+    )?;
+    let mut rows = stmt.query([SPECIAL_PATH_LINKS])?;
+    while let Some(row) = rows.next()? {
+        let folder: Option<String> = row.get(0)?;
+        if let Some(folder) = folder.filter(|f| wanted.contains(f.as_str())) {
+            let id: String = row.get(1)?;
+            let ordinary: bool = row.get(2)?;
+            let entry = held.entry(folder).or_insert_with(|| (id.clone(), None));
+            if ordinary && entry.1.is_none() {
+                entry.1 = Some(id);
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// The id [`held_import_ids`] has for one path, by the rule
+/// `ImportPath::existing_id` follows: any row at the exact spelling, an
+/// ordinary one at an alias, and a refusal when two aliases disagree.
+fn held_import_id(stored: &ImportPath, held: &std::collections::HashMap<String, (String, Option<String>)>) -> Result<Option<String>> {
+    let mut existing = None;
+    for alias in &stored.aliases {
+        let next = held.get(alias).and_then(|(any, ordinary)| {
+            if alias == &stored.raw { Some(any) } else { ordinary.as_ref() }
+        });
+        merge_import_id(&mut existing, next)?;
+    }
+    Ok(existing)
+}
+
 /// A random id below `limit` that no row of `table` has.
 fn unused_id_in(conn: &Connection, rng: &mut Rng, table: &str, limit: u64) -> Result<String> {
     let sql = format!("SELECT COUNT(*) FROM {table} WHERE ID = ?1");
@@ -6837,7 +6917,7 @@ fn insert_files(
     rng: &mut Rng,
     paths: &[PathBuf],
     stored_paths: &[Result<ImportPath>],
-    tags: Vec<std::result::Result<crate::import::TrackTags, crate::import::ImportError>>,
+    tags: Vec<Option<ImportTags>>,
     stamp: &str,
 ) -> Result<(Vec<ImportOutcome>, Option<i64>)> {
     use std::collections::HashMap;
@@ -6849,29 +6929,8 @@ fn insert_files(
     let (master_db, device) = library_device(tx)?;
 
     // Where the library already holds each path, the lowest id first as
-    // `track_id_at` answers it. One pass over the table, kept for the
-    // paths of this batch only.
-    let wanted: std::collections::HashSet<String> =
-        stored_paths.iter().filter_map(|p| p.as_ref().ok()).flat_map(|p| p.aliases.iter().cloned()).collect();
-    let mut held: HashMap<String, (String, Option<String>)> = HashMap::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT FolderPath, ID, (COALESCE(ContentLink, 0) & ?1) = 0 AND COALESCE(ServiceID, 0) = 0
-             FROM djmdContent WHERE rb_local_deleted = 0 ORDER BY ID",
-        )?;
-        let mut rows = stmt.query([SPECIAL_PATH_LINKS])?;
-        while let Some(row) = rows.next()? {
-            let folder: Option<String> = row.get(0)?;
-            if let Some(folder) = folder.filter(|f| wanted.contains(f)) {
-                let id: String = row.get(1)?;
-                let ordinary: bool = row.get(2)?;
-                let entry = held.entry(folder).or_insert_with(|| (id.clone(), None));
-                if ordinary && entry.1.is_none() {
-                    entry.1 = Some(id);
-                }
-            }
-        }
-    }
+    // `track_id_at` answers it, kept for the paths of this batch only.
+    let mut held = held_import_ids(tx, stored_paths)?;
 
     let mut names: HashMap<(&'static str, String), Option<String>> = HashMap::new();
     let mut next_usn_value: Option<i64> = None;
@@ -6887,22 +6946,19 @@ fn insert_files(
             }
         };
         let folder = &stored.folder;
-        let mut existing = None;
-        let identity = stored.aliases.iter().try_for_each(|alias| {
-            let next = held.get(alias).and_then(|(any, ordinary)| {
-                if alias == &stored.raw { Some(any) } else { ordinary.as_ref() }
-            });
-            merge_import_id(&mut existing, next)
-        });
-        if let Err(error) = identity {
-            outcomes.push(ImportOutcome::Refused(error.to_string()));
-            continue;
+        match held_import_id(stored, &held) {
+            Err(error) => {
+                outcomes.push(ImportOutcome::Refused(error.to_string()));
+                continue;
+            }
+            Ok(Some(id)) => {
+                outcomes.push(ImportOutcome::Existing(id));
+                continue;
+            }
+            Ok(None) => {}
         }
-        if let Some(id) = existing {
-            outcomes.push(ImportOutcome::Existing(id));
-            continue;
-        }
-        let tags = match tags {
+        // Not read beforehand when the path looked held then.
+        let tags = match tags.unwrap_or_else(|| crate::import::read_tags(path)) {
             Ok(tags) => tags,
             Err(e) => {
                 outcomes.push(ImportOutcome::Refused(e.reason()));
@@ -7791,6 +7847,38 @@ fn node_exists(conn: &Connection, id: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// A playlist's live membership rows, `(row id, content id)`, in its order.
+fn playlist_rows(conn: &Connection, playlist: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT ID, ContentID FROM djmdSongPlaylist
+         WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo, ID",
+    )?;
+    let rows = stmt.query_map(params![playlist], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether `current` rows hold exactly `wanted`, in that order.
+fn same_members(current: &[(String, String)], wanted: &[&String]) -> bool {
+    current.len() == wanted.len() && current.iter().zip(wanted).all(|((_, have), want)| have == *want)
+}
+
+/// True only for a live plain playlist (not a folder, not intelligent) that
+/// holds exactly `wanted` in that order. Read-only; anything else, including
+/// a list `set_tracks` must refuse, is false and left to the write path.
+fn plain_playlist_holds(conn: &Connection, playlist: &str, wanted: &[&String]) -> Result<bool> {
+    let attribute: Option<i64> = conn
+        .query_row(
+            "SELECT Attribute FROM djmdPlaylist WHERE ID = ?1 AND rb_local_deleted = 0",
+            params![playlist],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if !matches!(attribute, Some(attribute) if attribute != ATTRIBUTE_FOLDER && attribute != ATTRIBUTE_SMART) {
+        return Ok(false);
+    }
+    Ok(same_members(&playlist_rows(conn, playlist)?, wanted))
+}
+
 /// An intelligent playlist has no membership rows to add to, remove from or
 /// reorder: its tracks are its rule. Writing `djmdSongPlaylist` rows under
 /// one would leave rows rekordbox never reads.
@@ -8461,7 +8549,7 @@ mod analysis_registration_tests {
 mod import_path_tests {
     use std::path::{Path, PathBuf};
 
-    use super::{ImportOutcome, ImportPath, Rng, insert_files};
+    use super::{ImportOutcome, ImportPath, Rng, insert_files, read_tags_unless_held};
     use crate::DriveMapping;
     use crate::import::TrackTags;
     use rusqlite::Connection;
@@ -8631,7 +8719,7 @@ mod import_path_tests {
                 plan.add_unicode_aliases(None, std::sync::Arc::default(), |_| Some((7, 8)));
                 Ok(plan)
             });
-            let tags = vec![Ok(TrackTags::default()), Ok(TrackTags::default())];
+            let tags = vec![Some(Ok(TrackTags::default())), Some(Ok(TrackTags::default()))];
             let (outcomes, _) = insert_files(&conn, &mut Rng::from_seed(7), &paths, &plans, tags, stamp)?;
             assert!(matches!(&outcomes[..], [ImportOutcome::Added(added), ImportOutcome::Existing(existing)] if added == existing));
             let (stored, filename, count): (String, String, u32) = conn.query_row(
@@ -8642,6 +8730,42 @@ mod import_path_tests {
             assert_eq!(Some(filename.as_str()), Path::new(if cfg!(target_os = "macos") { NFC } else { native }).file_name().and_then(|name| name.to_str()));
             assert_eq!(count, 1);
         }
+        Ok(())
+    }
+
+    /// #1375: a path the library already holds is reused without its file
+    /// being opened, and one that a stale look took for held is read inside
+    /// the import instead of being refused.
+    #[test]
+    fn only_paths_the_library_lacks_have_their_tags_read() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        // Neither file exists: a tag read of either fails.
+        let held = dir.path().join("held.wav");
+        let new = dir.path().join("new.wav");
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(include_str!("master_schema.sql"))?;
+        let stamp = "2026-01-01 00:00:00.000 +00:00";
+        conn.execute("INSERT INTO agentRegistry (registry_id, int_1, created_at, updated_at)
+            VALUES ('localUpdateCount', 1, ?1, ?1)", [stamp])?;
+        let plan = |path: &Path| ImportPath::from_native(&path.to_string_lossy(), None, false);
+        conn.execute(
+            "INSERT INTO djmdContent (ID, FolderPath, rb_local_deleted, created_at, updated_at) VALUES ('7', ?1, 0, ?2, ?2)",
+            rusqlite::params![plan(&held)?.folder, stamp],
+        )?;
+        let paths = [held.clone(), new.clone()];
+        let plans = [plan(&held), plan(&new)];
+        let tags = read_tags_unless_held(&conn, &paths, &plans)?;
+        assert!(tags[0].is_none(), "the held file is not opened");
+        assert!(matches!(tags[1], Some(Err(_))), "the missing one was read, and failed");
+
+        let (outcomes, _) = insert_files(&conn, &mut Rng::from_seed(7), &paths, &plans, tags, stamp)?;
+        assert_eq!(outcomes[0], ImportOutcome::Existing("7".to_owned()));
+        assert!(matches!(outcomes[1], ImportOutcome::Refused(_)));
+
+        // Gone from the library between the look and the write: read then.
+        conn.execute("UPDATE djmdContent SET rb_local_deleted = 1 WHERE ID = '7'", [])?;
+        let (outcomes, _) = insert_files(&conn, &mut Rng::from_seed(7), &paths[..1], &plans[..1], vec![None], stamp)?;
+        assert!(matches!(outcomes[0], ImportOutcome::Refused(_)), "{outcomes:?}");
         Ok(())
     }
 }

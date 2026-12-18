@@ -213,6 +213,21 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { relocateFolders: ["/a"] } }).advanced.relocateUserFolders).toBe(true);
   });
 
+  it("keeps the iTunes Library File across restarts, and only a path (#1375)", () => {
+    const path = "D:/Music/iTunes/iTunes Music Library.xml";
+    expect(sanitisePreferences({ advanced: { itunesLibrary: ` ${path} ` } }).advanced.itunesLibrary).toBe(path);
+    expect(sanitisePreferences({ advanced: { itunesLibrary: 7 } }).advanced.itunesLibrary).toBe("");
+    expect(sanitisePreferences({}).advanced.itunesLibrary).toBe("");
+    let saved: string | null = null;
+    vi.stubGlobal("localStorage", { getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; } });
+    try {
+      savePreferences({ ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, itunesLibrary: path } });
+      expect(loadPreferences().advanced.itunesLibrary).toBe(path);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the search-folder list as a list, so a folder with a semicolon stays one folder (#454)", () => {
     // [OBS rekordbox 7.2.19 static] rekordbox joins `AutoRelocateSearchPaths`
     // with `;` and splits it back, so such a name becomes two entries

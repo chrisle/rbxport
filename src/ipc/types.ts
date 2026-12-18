@@ -571,6 +571,12 @@ export interface Backend {
    */
   chooseItunesLibrary(): Promise<ItunesLibrary | null>;
   /**
+   * Reads the iTunes / Music `Library.xml` at `path`: the file saved as
+   * Preferences › Advanced › Database › iTunes Library File, read again each
+   * time the Sync Manager opens. Rejects when it is missing or not one.
+   */
+  itunesLibraryAt(path: string): Promise<ItunesLibrary>;
+  /**
    * Imports the ticked iTunes playlists — `itunes:<index>` ids from an
    * {@link ItunesLibrary} tree — into the library, folders above them kept.
    */

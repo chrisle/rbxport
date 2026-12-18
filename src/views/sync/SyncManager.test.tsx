@@ -2265,3 +2265,48 @@ it("does not claim unavailable cue data matches after a grid-only no-op", async 
   expect(status()).toContain(warning);
   expect(status()).not.toContain("cues and beat grids already match");
 });
+
+describe("SyncManager's iTunes Library File (#1375)", () => {
+  const KEPT = "D:/Music/iTunes/iTunes Music Library.xml";
+  const kept: ItunesLibrary = { path: KEPT, tree: [{ id: "itunes:0", name: "Warm up", kind: "playlist", depth: 1 }] };
+
+  /** The manager again, opened with `itunesLibrary` kept in Preferences. */
+  const reopen = async (itunesLibrary: string, backend: Partial<Backend>, update = vi.fn()) => {
+    __setBackend({ ...(await getBackend()), ...backend });
+    act(() => root.unmount());
+    root = createRoot(host);
+    const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false, itunesLibrary } };
+    act(() => {
+      root.render(<PreferencesProvider value={{ preferences, update, reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>);
+    });
+    await settle();
+    return update;
+  };
+
+  it("reads the kept file each time it opens, rather than looking in the usual place", async () => {
+    const itunesLibraryAt = vi.fn(() => Promise.resolve(kept));
+    itunesDefault.mockClear();
+    await reopen(KEPT, { itunesLibraryAt });
+    expect(itunesLibraryAt).toHaveBeenCalledWith(KEPT);
+    expect(itunesDefault).not.toHaveBeenCalled();
+    expect(host.querySelector('[aria-label="iTunes playlists"]')?.textContent).toContain("Warm up");
+    expect(host.textContent).not.toContain("No iTunes library");
+  });
+
+  it("says the kept file could not be read and still offers the picker", async () => {
+    const itunesLibraryAt = vi.fn(() => Promise.reject(new Error("That file could not be read.")));
+    await reopen(KEPT, { itunesLibraryAt });
+    const alert = host.querySelector('section[aria-label="iTunes"] [role="alert"]');
+    expect(alert?.textContent).toContain(KEPT);
+    expect(alert?.textContent).toContain("That file could not be read.");
+    expect([...host.querySelectorAll("button")].some((button) => button.textContent === "Choose…")).toBe(true);
+  });
+
+  it("keeps a file chosen in the column as the iTunes Library File", async () => {
+    const update = await reopen("", { chooseItunesLibrary: () => Promise.resolve(kept) });
+    click([...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Choose…"));
+    await settle();
+    expect(update).toHaveBeenCalledWith("advanced", { itunesLibrary: KEPT });
+    expect(host.querySelector('[aria-label="iTunes playlists"]')?.textContent).toContain("Warm up");
+  });
+});
