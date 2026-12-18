@@ -5,7 +5,8 @@ use crate::{Manifest, ManifestTrack, SourceTrack, SourcePlaylist, SourceMyTag, E
 
 /// Analysis bytes must be regenerated when an export transform changes.
 /// Revision 6 completes default hot-cue RGB after revision 5 FLAC indexes.
-pub const TRANSFORM_VERSION: u32 = 6;
+/// Revision 7 indexes MP3s whose DAT carries the empty `PVBR` table (#1373).
+pub const TRANSFORM_VERSION: u32 = 7;
 
 /// What `export.pdb`'s rows hold. Part of the request, so a stick written
 /// with an older layout is rebuilt on its next sync even when nothing else

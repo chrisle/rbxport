@@ -1536,6 +1536,20 @@ fn render_export_analysis(
         parsed.sections.retain(|s| s.tag != rbl_core::FourCc::new(b"PVBR"));
         parsed.sections.insert(1, rbl_anlz::write::vbr_table_zero_section());
     }
+    // Earlier RBXport analysis wrote the zero table for every MP3, where
+    // rekordbox writes a real one. [OBS static] XDJ-XZ 1.26 builds the
+    // frame map of a VBR MP3 with no Xing/VBRI header from this table,
+    // and ignores a table whose final word is zero. [ASSUME] That is
+    // the remaining-time symptom of #1373. The copy is byte-for-byte the
+    // source, and the offsets count from its first frame, so index the
+    // source.
+    if extension.eq_ignore_ascii_case("DAT") && !converted {
+        if let Some(at) = parsed.sections.iter().position(rbl_anlz::pvbr::is_empty_table) {
+            if let Some(table) = rbl_anlz::pvbr::from_path(&track.source_path) {
+                parsed.sections[at] = table;
+            }
+        }
+    }
     parsed.sections = parsed.sections.iter().map(rbl_anlz::Section::with_export_phrase_mask).collect();
     // Analysis written before issue #278 put whiteness bits in
     // `PWV2` and zero-height preview columns, neither of which
@@ -4974,6 +4988,48 @@ mod tests {
         assert_eq!((rebuilt.bytes_copied, rebuilt.reused), (0, 2));
         assert_eq!(preview().peak_bytes, 0);
         assert!(publish().up_to_date);
+    }
+
+    /// An XDJ-XZ maps the frames of a VBR MP3 with no Xing/VBRI header
+    /// from the DAT's `PVBR` table [OBS static]; earlier RBXport analysis
+    /// wrote the zero table, which it ignores (#1373).
+    #[test]
+    fn export_indexes_an_mp3_whose_analysis_has_an_empty_seek_table() {
+        use super::{SourceTrack, render_export_analysis};
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("vbr.mp3");
+        // MPEG-1 Layer III, 44.1 kHz, at 128, 160 and 192 kbps in turn.
+        let mut bytes = Vec::new();
+        for i in 0..40 {
+            let (index, size) = [(9_u8, 417_usize), (10, 522), (11, 626)][i % 3];
+            let start = bytes.len();
+            bytes.resize(start + size, 0);
+            bytes[start..start + 4].copy_from_slice(&[0xff, 0xfb, index << 4, 0]);
+        }
+        std::fs::write(&audio, &bytes).unwrap();
+        let expected = rbl_anlz::pvbr::from_path(&audio).unwrap();
+        assert!(!rbl_anlz::pvbr::is_empty_table(&expected));
+
+        let track = SourceTrack { source_path: audio.clone(), ..Default::default() };
+        let table = |converted, dat: &[u8]| {
+            let rendered = render_export_analysis(&track, "/Contents/A/B/vbr.mp3", converted, "DAT", dat).unwrap();
+            rbl_anlz::parse(&rendered).unwrap().section(b"PVBR").cloned().unwrap()
+        };
+        let stale = rbl_anlz::AnlzBuilder::new().path("?/vbr.mp3").vbr_table_zero().beat_grid(&[]).finish();
+        assert_eq!(table(false, &stale), expected);
+        let missing = rbl_anlz::AnlzBuilder::new().path("?/vbr.mp3").beat_grid(&[]).finish();
+        assert_eq!(table(false, &missing), expected);
+        // A compatibility copy is another encoding: no source offsets.
+        assert!(rbl_anlz::pvbr::is_empty_table(&table(true, &stale)));
+        // A table rekordbox wrote passes through unchanged.
+        let mut vendor = expected.clone();
+        vendor.payload[0] = 42;
+        let carried = rbl_anlz::AnlzBuilder::new().path("?/vbr.mp3").copy_section(&vendor).beat_grid(&[]).finish();
+        assert_eq!(table(false, &carried), vendor);
+        // Audio that cannot be indexed keeps the zero table.
+        let wav = SourceTrack { source_path: dir.path().join("track.wav"), ..Default::default() };
+        let rendered = render_export_analysis(&wav, "/Contents/A/B/track.wav", false, "DAT", &stale).unwrap();
+        assert!(rbl_anlz::pvbr::is_empty_table(rbl_anlz::parse(&rendered).unwrap().section(b"PVBR").unwrap()));
     }
 
     #[test]
