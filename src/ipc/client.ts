@@ -428,6 +428,7 @@ async function realBackend(): Promise<Backend> {
       if (typeof picked !== "string") return null;
       return invoke<ItunesLibrary>("itunes_library_at", { path: picked });
     },
+    itunesLibraryAt: (path) => invoke<ItunesLibrary>("itunes_library_at", { path }),
     importItunesSelected: (path, ids, confirmReplace) =>
       importReplacing("import_itunes_selected", { path, ids: [...ids] }, confirmReplace),
     exportXml: async () => {

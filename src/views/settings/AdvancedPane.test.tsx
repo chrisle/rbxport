@@ -474,3 +474,49 @@ it("rejected rename restores the persisted name", async () => {
   expect(host.textContent).toContain("write refused");
   expect(input.value).toBe("Pink");
 });
+
+describe("iTunes Library File (#1375)", () => {
+  async function mountItunes(itunesLibrary: string, backend: Partial<Backend>) {
+    __setBackend({ listBackups, databaseDrives: vi.fn().mockResolvedValue([]), onDevicesChanged: () => () => {}, ...backend } as unknown as Backend);
+    const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, itunesLibrary } };
+    act(() => root.render(
+      <PreferencesProvider value={{ preferences, update, reset: vi.fn() }}>
+        <AdvancedPane tab="database" summary={null} />
+      </PreferencesProvider>,
+    ));
+    await act(async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); });
+    const section = host.querySelector('section[aria-label="iTunes"]');
+    if (!section) throw new Error("iTunes section missing");
+    return section;
+  }
+
+  it("shows the file kept, or rekordbox's empty text, beside Browse", async () => {
+    let section = await mountItunes("", {});
+    expect(section.querySelector<HTMLSelectElement>('select[aria-label="iTunes Library File"]')?.textContent).toBe("(no recently selected files)");
+    section = await mountItunes("C:/Users/dj/Music/iTunes/iTunes Library.xml", {});
+    expect(section.querySelector<HTMLSelectElement>('select[aria-label="iTunes Library File"]')?.value).toBe("C:/Users/dj/Music/iTunes/iTunes Library.xml");
+  });
+
+  it("keeps the iTunes library chosen with Browse", async () => {
+    const path = "D:/iTunes/iTunes Music Library.xml";
+    const chooseItunesLibrary = vi.fn().mockResolvedValue({ path, tree: [] });
+    const section = await mountItunes("", { chooseItunesLibrary });
+    const browse = [...section.querySelectorAll("button")].find((button) => button.textContent === "Browse");
+    await act(async () => {
+      browse?.click();
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+    expect(chooseItunesLibrary).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith("advanced", { itunesLibrary: path });
+  });
+
+  it("leaves the file as it was when Browse is cancelled or the file is not a library", async () => {
+    const section = await mountItunes("", { chooseItunesLibrary: vi.fn().mockRejectedValue(new Error("That is not an iTunes or Music library file.")) });
+    await act(async () => {
+      [...section.querySelectorAll("button")].find((button) => button.textContent === "Browse")?.click();
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+    expect(update).not.toHaveBeenCalled();
+    expect(section.textContent).toContain("That is not an iTunes or Music library file.");
+  });
+});

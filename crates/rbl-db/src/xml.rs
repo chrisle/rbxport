@@ -7,7 +7,7 @@
 //! whose `TRACK Key="…"` children name tracks by their `TrackID`. Locations
 //! are `file://localhost` URLs, percent-encoded.
 //!
-//! Importing goes through the writer's own paths — [`Writer::import_file`]
+//! Importing goes through the writer's own paths — [`Writer::import_files`]
 //! for the files, [`Writer::create_folder`], [`Writer::create_playlist`] and
 //! [`Writer::add_tracks`] for the tree, [`Writer::add_cue`] and
 //! [`Writer::add_loop`] for the marks — so every row lands in the shape the
@@ -32,13 +32,18 @@
 //! last import are applied. Lists the document does not name are left alone.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rbl_core::xml::{attribute, tags, Tag};
 use rusqlite::params;
 
-use crate::write::{MembershipReplacement, Writer, ATTRIBUTE_FOLDER, ATTRIBUTE_PLAYLIST, ROOT};
+use crate::write::{ImportOutcome, MembershipReplacement, Writer, ATTRIBUTE_FOLDER, ATTRIBUTE_PLAYLIST, ROOT};
 use crate::{Library, Result};
+
+/// How many document tracks [`import`] hands the batch importer at once:
+/// large enough that the one pass over the library's paths each batch makes
+/// is shared by many files, small enough that progress moves.
+const IMPORT_CHUNK: usize = 250;
 
 /// One `POSITION_MARK`.
 #[derive(Debug, Clone, PartialEq)]
@@ -306,45 +311,63 @@ pub fn import(writer: &mut Writer, library: &XmlLibrary, progress: &mut dyn FnMu
     // `TrackID` → the library's content id, for the playlists.
     let mut ids: HashMap<&str, String> = HashMap::with_capacity(library.tracks.len());
     let total = library.tracks.len();
-    for (done, track) in library.tracks.iter().enumerate() {
-        let label = if track.artist.is_empty() { track.title.clone() } else { format!("{} — {}", track.artist, track.title) };
-        let Some(path) = track.path.as_deref() else {
-            report.skipped.push(format!("{label}: not a file"));
-            progress(done + 1, total);
-            continue;
-        };
-        if !path.is_file() {
-            report.skipped.push(format!("{label}: {} is not there", path.display()));
-            progress(done + 1, total);
-            continue;
-        }
-        match writer.import_file(path) {
-            Ok(id) => {
-                report.imported += 1;
-                // What the file's tags do not carry and the document does.
-                if track.rating > 0 {
-                    writer.set_rating(&id, track.rating)?;
-                }
-                if !track.comment.trim().is_empty() {
-                    writer.set_comment(&id, track.comment.trim())?;
-                }
-                report.cues += add_cues(writer, &id, &track.cues)?;
-                report.tracks.push((id.clone(), track.title.clone()));
-                ids.insert(track.id.as_str(), id);
+    let mut done = 0;
+    // The tracks go through the batch importer a chunk at a time (#1375):
+    // one pass over the library's paths and one transaction per chunk, and
+    // no tag read for a file the library already holds. One at a time, each
+    // already-held file was opened and its tags read before the library was
+    // searched for it twice by path, a column with no index, so a sync of
+    // tracks that were mostly there already took minutes per hundred.
+    for chunk in library.tracks.chunks(IMPORT_CHUNK) {
+        // Looked at once, so each present file lines up with its outcome.
+        let present: Vec<bool> = chunk.iter().map(|track| track.path.as_deref().is_some_and(Path::is_file)).collect();
+        let paths: Vec<PathBuf> = chunk
+            .iter()
+            .zip(&present)
+            .filter_map(|(track, &present)| track.path.as_deref().filter(|_| present).map(Path::to_path_buf))
+            .collect();
+        let mut outcomes = writer.import_files(&paths)?.into_iter();
+        let mut ratings: Vec<(String, u8)> = Vec::new();
+        for (track, &present) in chunk.iter().zip(&present) {
+            let label = if track.artist.is_empty() { track.title.clone() } else { format!("{} — {}", track.artist, track.title) };
+            let Some(path) = track.path.as_deref() else {
+                report.skipped.push(format!("{label}: not a file"));
+                continue;
+            };
+            if !present {
+                report.skipped.push(format!("{label}: {} is not there", path.display()));
+                continue;
             }
-            Err(crate::DbError::WriteRefused(reason)) => {
-                // Already in the library: reused, with its own cues kept.
-                match writer.track_id_at(path)? {
-                    Some(id) => {
-                        report.existing += 1;
-                        ids.insert(track.id.as_str(), id);
+            match outcomes.next() {
+                Some(ImportOutcome::Added(id)) => {
+                    report.imported += 1;
+                    // What the file's tags do not carry and the document does.
+                    if track.rating > 0 {
+                        ratings.push((id.clone(), track.rating));
                     }
-                    None => report.skipped.push(format!("{label}: {reason}")),
+                    if !track.comment.trim().is_empty() {
+                        writer.set_comment(&id, track.comment.trim())?;
+                    }
+                    report.cues += add_cues(writer, &id, &track.cues)?;
+                    report.tracks.push((id.clone(), track.title.clone()));
+                    ids.insert(track.id.as_str(), id);
                 }
+                // Already in the library: reused, with its own cues kept.
+                Some(ImportOutcome::Existing(id)) => {
+                    report.existing += 1;
+                    ids.insert(track.id.as_str(), id);
+                }
+                Some(ImportOutcome::Refused(reason)) => report.skipped.push(format!("{label}: {reason}")),
+                // One outcome per path is the importer's contract.
+                None => report.skipped.push(format!("{label}: not imported")),
             }
-            Err(other) => return Err(other),
         }
-        progress(done + 1, total);
+        // Each newly imported track appears once in a chunk (a second
+        // document track at the same file is `Existing`), so one call takes
+        // every rating.
+        writer.set_ratings(&ratings)?;
+        done += chunk.len();
+        progress(done, total);
     }
 
     // The tree, in document order: a node's parent is the nearest open node
