@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
 import { applyRekordboxColours, rekordboxViewColours } from "./rekordboxColors";
+import { hotCueColour } from "./hotCueColours";
 import { loadPreferences, savePreferences } from "./preferences";
 
 describe("rekordbox view colours", () => {
@@ -25,6 +26,15 @@ describe("rekordbox view colours", () => {
 
     applyRekordboxColours({ hotCueColorType: 4, waveformColorType: 0 });
     expect(loadPreferences().view).toMatchObject({ hotCueColor: "colorful", waveformColor: "blue" });
+  });
+
+  it("starts a COLORFUL install in rekordbox's CDJ, so uncoloured cues are green (#1374)", () => {
+    expect(loadPreferences().view.hotCueColor).toBe("colorful");
+    applyRekordboxColours({ hotCueColorType: 1, waveformColorType: null });
+    const mode = loadPreferences().view.hotCueColor;
+    expect(mode).toBe("cdj");
+    expect(["A", "B", "C", "F"].map((letter) => hotCueColour(null, letter, false, mode)))
+      .toEqual(Array<string>(4).fill("#28E214"));
   });
 
   it("keeps other preferences as they are", () => {
