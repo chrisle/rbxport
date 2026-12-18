@@ -22,9 +22,11 @@ pub trait Sink: Send + Sync {
     fn health(&self) -> AudioHealth { AudioHealth::default() }
     /// The rate everything downstream of the resampler runs at.
     fn sample_rate(&self) -> u32;
-    /// Starts pulling. Called when a deck starts playing.
+    /// Starts rendering. Called when a deck starts playing.
     fn start(&self) -> Result<()>;
-    /// Stops pulling, so an idle app costs nothing.
+    /// Stops rendering once a deck's fade has had time to play out. A device
+    /// keeps its stream running on silence (see `serve`); only the mixing
+    /// stops.
     fn stop(&self) -> Result<()>;
     /// Whether the output has gone away under the stream: a device change,
     /// an unplugged or re-routed device. A stream in that state is bound to
@@ -172,7 +174,10 @@ fn device_thread(
     lost: Arc<AtomicBool>,
 ) {
     let probe = Arc::new(SignalProbe::default());
-    let stream = match build_stream(render, wanted, wish, health, Arc::clone(&probe), lost) {
+    let rendering = Arc::new(AtomicBool::new(false));
+    let taps = Taps { health, probe: Arc::clone(&probe), rendering: Arc::clone(&rendering) };
+    let built = build_stream(render, wanted, wish, taps, lost);
+    let stream = match built {
         Ok((stream, rate)) => {
             if ready.send(Ok(rate)).is_err() {
                 return;
@@ -184,10 +189,64 @@ fn device_thread(
             return;
         }
     };
+    serve(&stream, &rendering, ask, &probe);
+    // Dropping the stream here, on the thread that built it.
+    drop(stream);
+}
 
-    // A stop is not taken at once: see `LINGER`. Until it is due, the thread
-    // waits on the channel rather than on the clock, so a start that arrives
-    // in the meantime simply cancels it.
+/// What the callback shares with the rest of the sink.
+struct Taps {
+    health: Arc<HealthMeter>,
+    probe: Arc<SignalProbe>,
+    /// Whether the decks are rendered; silence is written while it is clear.
+    rendering: Arc<AtomicBool>,
+}
+
+/// What the device thread needs of a stream: cpal's, or a test's.
+///
+/// There is deliberately no pause: see `serve`.
+trait Transport {
+    fn play(&self) -> std::result::Result<(), String>;
+}
+
+impl Transport for cpal::Stream {
+    fn play(&self) -> std::result::Result<(), String> {
+        StreamTrait::play(self).map_err(|e| e.to_string())
+    }
+}
+
+/// Starts the stream, saying whether it did.
+fn begin(stream: &impl Transport) -> bool {
+    match stream.play() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(error = %e, "the audio device would not start");
+            false
+        }
+    }
+}
+
+/// Runs the stream from the moment it is open until it is dropped, and turns
+/// rendering on and off underneath it.
+///
+/// The stream is started at once and never paused: a stop only clears
+/// `rendering`, after which the callback writes silence without rendering the
+/// decks. A stream that would not start is tried again on the next start.
+///
+/// Never paused because a stream that stops lets the operating system stop
+/// the device, and many USB DACs mute their outputs while their audio stream
+/// is stopped and ramp back up when it returns: every Play or CUE then fades
+/// in and loses its first transient (#1372). rekordbox keeps its output
+/// running for as long as the device is open, closing it only on a device or
+/// settings change, sleep or quit, and the same DAC does not mute behind it.
+/// So the stream here stops only when the sink is dropped: on a device
+/// change, a lost device or quit.
+///
+/// A stop is not taken at once: see `LINGER`. Until it is due, the thread
+/// waits on the channel rather than on the clock, so a start that arrives in
+/// the meantime simply cancels it.
+fn serve(stream: &impl Transport, rendering: &AtomicBool, ask: &Receiver<Ask>, probe: &SignalProbe) {
+    let mut playing = begin(stream);
     let mut due: Option<Instant> = None;
     loop {
         let next = match due {
@@ -195,10 +254,8 @@ fn device_thread(
                 Ok(next) => next,
                 Err(RecvTimeoutError::Timeout) => {
                     due = None;
-                    if let Err(e) = stream.pause() {
-                        tracing::error!(error = %e, "the audio device would not stop");
-                    }
-                    log_signal("audio output stopped", probe.take());
+                    rendering.store(false, Ordering::Release);
+                    log_signal("audio output idle", probe.take());
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -212,16 +269,29 @@ fn device_thread(
             Ask::Start => {
                 due = None;
                 probe.take();
-                if let Err(e) = stream.play() {
-                    tracing::error!(error = %e, "the audio device would not start");
+                rendering.store(true, Ordering::Release);
+                if !playing {
+                    playing = begin(stream);
                 }
             }
             Ask::Stop => due = Some(Instant::now() + LINGER),
             Ask::Quit => break,
         }
     }
-    // Dropping the stream here, on the thread that built it.
-    drop(stream);
+}
+
+/// Fills a callback's buffer with silence when nothing is rendering, saying
+/// whether it did. The decks are not asked for anything while idle, exactly
+/// as when the stream used to be paused; the device just keeps receiving
+/// samples.
+fn idle_fill<T: cpal::SizedSample + cpal::FromSample<f32>>(rendering: &AtomicBool, out: &mut [T]) -> bool {
+    if rendering.load(Ordering::Acquire) {
+        return false;
+    }
+    for sample in out.iter_mut() {
+        *sample = T::from_sample(0.0_f32);
+    }
+    true
 }
 
 /// The callback's stereo mixer signal before output channel mapping and
@@ -322,8 +392,7 @@ fn build_stream(
     render: Render,
     wanted: Option<&str>,
     wish: StreamWish,
-    health: Arc<HealthMeter>,
-    probe: Arc<SignalProbe>,
+    taps: Taps,
     lost: Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, u32)> {
     let host = cpal::default_host();
@@ -371,10 +440,10 @@ fn build_stream(
         }
     };
     let stream = match format {
-        cpal::SampleFormat::F32 => build::<f32, _>(&device, config, channels, render, error, health, probe),
-        cpal::SampleFormat::I16 => build::<i16, _>(&device, config, channels, render, error, health, probe),
-        cpal::SampleFormat::U16 => build::<u16, _>(&device, config, channels, render, error, health, probe),
-        cpal::SampleFormat::I32 => build::<i32, _>(&device, config, channels, render, error, health, probe),
+        cpal::SampleFormat::F32 => build::<f32, _>(&device, config, channels, render, error, taps),
+        cpal::SampleFormat::I16 => build::<i16, _>(&device, config, channels, render, error, taps),
+        cpal::SampleFormat::U16 => build::<u16, _>(&device, config, channels, render, error, taps),
+        cpal::SampleFormat::I32 => build::<i32, _>(&device, config, channels, render, error, taps),
         other => Err(DeckError::Device(format!("this device wants {other} samples, which we do not write"))),
     }?;
     Ok((stream, rate))
@@ -390,8 +459,7 @@ fn build<T, E>(
     channels: u16,
     mut render: Render,
     error: E,
-    health: Arc<HealthMeter>,
-    probe: Arc<SignalProbe>,
+    taps: Taps,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -402,11 +470,15 @@ where
     let mut scratch = vec![0.0_f32; SCRATCH_FRAMES * 2];
     let lanes = channels.max(1) as usize;
     let rate = config.sample_rate;
+    let Taps { health, probe, rendering } = taps;
 
     device
         .build_output_stream(
             config,
             move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+                if idle_fill(&rendering, out) {
+                    return;
+                }
                 let started = Instant::now();
                 for chunk in out.chunks_mut(SCRATCH_FRAMES * lanes) {
                     let frames = chunk.len() / lanes;
@@ -570,6 +642,123 @@ mod tests {
         assert!(!sink.lost());
         sink.lose();
         assert!(sink.lost());
+    }
+
+    /// A stream that counts how often it was started, and can refuse the
+    /// first start the way a busy device does.
+    struct FakeStream {
+        plays: Arc<AtomicUsize>,
+        refuse_first: bool,
+    }
+
+    impl Transport for FakeStream {
+        fn play(&self) -> std::result::Result<(), String> {
+            let before = self.plays.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_first && before == 0 { Err("busy".to_owned()) } else { Ok(()) }
+        }
+    }
+
+    struct Served {
+        ask: Sender<Ask>,
+        plays: Arc<AtomicUsize>,
+        rendering: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    fn serve_fake(refuse_first: bool) -> Served {
+        let (ask, rx) = std::sync::mpsc::channel();
+        let plays = Arc::new(AtomicUsize::new(0));
+        let rendering = Arc::new(AtomicBool::new(false));
+        let stream = FakeStream { plays: Arc::clone(&plays), refuse_first };
+        let gate = Arc::clone(&rendering);
+        let thread = std::thread::spawn(move || serve(&stream, &gate, &rx, &SignalProbe::default()));
+        Served { ask, plays, rendering, thread }
+    }
+
+    fn eventually(what: &str, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_stream_starts_when_opened_and_keeps_running_while_idle() {
+        let served = serve_fake(false);
+        eventually("the stream to start", || served.plays.load(Ordering::SeqCst) == 1);
+        assert!(!served.rendering.load(Ordering::SeqCst), "nothing renders before a deck plays");
+
+        served.ask.send(Ask::Start).unwrap();
+        eventually("rendering to start", || served.rendering.load(Ordering::SeqCst));
+        served.ask.send(Ask::Stop).unwrap();
+        // The fade still renders for `LINGER`, then the stream goes idle.
+        assert!(served.rendering.load(Ordering::SeqCst));
+        eventually("rendering to stop", || !served.rendering.load(Ordering::SeqCst));
+        std::thread::sleep(LINGER * 2);
+
+        // Play or CUE again: rendering resumes on a stream that never
+        // stopped, so a USB DAC has had no reason to mute.
+        served.ask.send(Ask::Start).unwrap();
+        eventually("rendering to resume", || served.rendering.load(Ordering::SeqCst));
+        assert_eq!(served.plays.load(Ordering::SeqCst), 1, "the stream was restarted, so it had stopped");
+
+        served.ask.send(Ask::Quit).unwrap();
+        served.thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_start_inside_the_linger_keeps_rendering() {
+        let served = serve_fake(false);
+        served.ask.send(Ask::Start).unwrap();
+        served.ask.send(Ask::Stop).unwrap();
+        served.ask.send(Ask::Start).unwrap();
+        eventually("rendering to start", || served.rendering.load(Ordering::SeqCst));
+        std::thread::sleep(LINGER * 3);
+        assert!(served.rendering.load(Ordering::SeqCst), "a cancelled stop still silenced the decks");
+        served.ask.send(Ask::Quit).unwrap();
+        served.thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_stream_that_would_not_start_is_tried_again_on_play() {
+        let served = serve_fake(true);
+        eventually("the first attempt", || served.plays.load(Ordering::SeqCst) == 1);
+        served.ask.send(Ask::Start).unwrap();
+        eventually("the second attempt", || served.plays.load(Ordering::SeqCst) == 2);
+        served.ask.send(Ask::Stop).unwrap();
+        served.ask.send(Ask::Start).unwrap();
+        served.ask.send(Ask::Quit).unwrap();
+        served.thread.join().unwrap();
+        assert_eq!(served.plays.load(Ordering::SeqCst), 2, "a running stream was started again");
+    }
+
+    #[test]
+    fn the_server_ends_when_the_sink_is_dropped() {
+        let served = serve_fake(false);
+        drop(served.ask);
+        served.thread.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "silence and untouched samples are exact")]
+    fn an_idle_callback_writes_silence_without_rendering() {
+        let rendering = AtomicBool::new(false);
+        let mut float = [0.7_f32; 8];
+        assert!(idle_fill(&rendering, &mut float));
+        assert_eq!(float, [0.0; 8]);
+        let mut pcm = [123_i16; 8];
+        assert!(idle_fill(&rendering, &mut pcm));
+        assert_eq!(pcm, [0; 8]);
+        // Unsigned samples are silent at the midpoint, not at zero.
+        let mut unsigned = [0_u16; 4];
+        assert!(idle_fill(&rendering, &mut unsigned));
+        assert_eq!(unsigned, [32_768; 4]);
+
+        rendering.store(true, Ordering::SeqCst);
+        let mut playing = [0.7_f32; 8];
+        assert!(!idle_fill(&rendering, &mut playing));
+        assert_eq!(playing, [0.7; 8], "a rendering callback must be left to the mixer");
     }
 
     #[test]

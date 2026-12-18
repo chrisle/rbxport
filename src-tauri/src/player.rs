@@ -253,8 +253,9 @@ impl Player {
     /// The engine, opening the audio device on first use.
     ///
     /// Opening it is what makes noise possible, so it happens when a deck is
-    /// asked to do something and not before. The stream itself stays paused
-    /// until something plays.
+    /// asked to do something and not before. From then on the stream runs on
+    /// silence while nothing plays, as rekordbox's does, so a USB DAC that
+    /// mutes when its stream stops does not fade the next Play in.
     ///
     /// An engine whose output was lost — the default device changed, a
     /// Bluetooth route or rate was renegotiated — is bound to a stream that
