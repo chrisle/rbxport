@@ -133,6 +133,8 @@ export function poolFileName(control) {
   const version = field(control, "Version");
   const arch = field(control, "Architecture");
   if (!name || !version || !arch) throw new Error("the .deb lacks Package, Version or Architecture");
+  // dpkg orders X.Y.Z-nightly.N above X.Y.Z, so one must never get in.
+  if (version.includes("nightly")) throw new Error(`${version} is a nightly; the repository carries stable releases only`);
   // The epoch is not part of a pool file name.
   return `${name}_${version.replace(/^\d+:/, "")}_${arch}.deb`;
 }

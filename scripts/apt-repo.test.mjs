@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import {
-  addDeb, buildRepository, compareDebVersions, gpgSignArgs, packagesStanza, parseControl, resolveDate, retained,
+  addDeb, buildRepository, compareDebVersions, gpgSignArgs, packagesStanza, parseControl, poolFileName, resolveDate, retained,
 } from "./apt-repo.mjs";
 
 const have = (cmd, args = ["--version"]) => !spawnSync(cmd, args, { stdio: "ignore" }).error;
@@ -90,6 +90,13 @@ test("the Release date is never taken from the clock", () => {
   assert.throws(() => resolveDate(undefined, {}), /never read from the clock/);
   assert.equal(resolveDate(undefined, { SOURCE_DATE_EPOCH: "1796558400" }).toISOString(), DATE.toISOString());
   assert.throws(() => resolveDate("nonsense", {}), /valid date/);
+});
+
+test("a nightly .deb never enters the pool", () => {
+  const control = version => parseControl(`Package: rbxport\nVersion: ${version}\nArchitecture: amd64\n`);
+  assert.equal(poolFileName(control("1.9.0")), "rbxport_1.9.0_amd64.deb");
+  assert.throws(() => poolFileName(control("1.9.0-nightly.202612190300")), /stable releases only/);
+  assert.ok(compareDebVersions("1.9.0-nightly.202612190300", "1.9.0") > 0, "dpkg would never move on to the release");
 });
 
 test("retention keeps the newest versions per architecture", () => {

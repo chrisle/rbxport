@@ -19,6 +19,10 @@
 set -euo pipefail
 
 : "${RELEASE_VERSION:?RELEASE_VERSION is required}"
+if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "The APT repository carries stable releases only, not $RELEASE_VERSION" >&2
+  exit 1
+fi
 deb="${DEB:-out/rbxport-${RELEASE_VERSION}-linux-x86_64.deb}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
