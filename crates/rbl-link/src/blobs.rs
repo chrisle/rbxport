@@ -3,7 +3,7 @@
 //! (measured against a CDJ-3000 where captured fixtures are available).
 //! Missing VBR analysis retains the existing zero-filled compatibility reply.
 
-use rbl_anlz::cues::export_cue_colour;
+use rbl_anlz::cues::{export_colour, HotCueColourType};
 use rbl_anlz::{Anlz, Beat, Section};
 use rbl_index::Cue;
 
@@ -127,14 +127,15 @@ impl From<&Cue> for ExtendedCue {
 /// cues in the order given (rekordbox sends them in table order, not by
 /// position, and chains each to its neighbours in that order). Returns the
 /// blob and the entry count, which the reply repeats as its last argument.
-pub fn extended_cues_blob(cues: &[ExtendedCue]) -> (Vec<u8>, u32) {
+/// Uncoloured hot cues take `colours`' RGB.
+pub fn extended_cues_blob(cues: &[ExtendedCue], colours: HotCueColourType) -> (Vec<u8>, u32) {
     let mut hot: Vec<&ExtendedCue> = cues.iter().filter(|c| c.hot_slot != 0).collect();
     hot.sort_by_key(|c| c.hot_slot);
     let memory: Vec<&ExtendedCue> = cues.iter().filter(|c| c.hot_slot == 0).collect();
 
     let mut out = Vec::with_capacity((hot.len() + memory.len()) * 0x90);
     for cue in &hot {
-        out.extend_from_slice(&extended_cue_entry(cue, None, None));
+        out.extend_from_slice(&extended_cue_entry(cue, None, None, colours));
     }
     let count = memory.len();
     for (index, cue) in memory.iter().enumerate() {
@@ -142,7 +143,7 @@ pub fn extended_cues_blob(cues: &[ExtendedCue]) -> (Vec<u8>, u32) {
             .checked_sub(1)
             .map(|i| u16::try_from(i).unwrap_or(u16::MAX));
         let next = (index + 1 < count).then(|| u16::try_from(index + 1).unwrap_or(u16::MAX));
-        out.extend_from_slice(&extended_cue_entry(cue, previous, next));
+        out.extend_from_slice(&extended_cue_entry(cue, previous, next, colours));
     }
     (
         out,
@@ -199,10 +200,17 @@ const LAST_COLOUR_CODE: u8 = 64;
 /// after its comment, from the same palette as the USB export. [OBS] The
 /// capture's hot cues carry `15 00 ff 00` here, code 21 and palette entry
 /// 21's RGB, and its memory cues zeros; its source colours were not kept.
-/// [ASSUME] Uncoloured hot cues use the USB default RGB: their slot's colour
-/// for points, orange for valid loops. Default-colour LINK packets remain
-/// uncaptured. A code past the palette is treated as uncoloured.
-fn extended_cue_entry(cue: &ExtendedCue, previous: Option<u16>, next: Option<u16>) -> Vec<u8> {
+/// [OBS static, rekordbox 7.3.0 arm64] `PSvDBMain::GetUsbCueExtSharedContent`
+/// @`0x101931bb4` writes the cue's own `ColorTableIndex` as the code, 0 for
+/// none, then the RGB `ReceiveGetHotCueEvent` gives for the HOT CUE color in
+/// use ([`HotCueColourType::link_default_index`]). Default-colour LINK
+/// packets remain uncaptured. [ASSUME] A code past the palette is sent as 0.
+fn extended_cue_entry(
+    cue: &ExtendedCue,
+    previous: Option<u16>,
+    next: Option<u16>,
+    colours: HotCueColourType,
+) -> Vec<u8> {
     let comment: Vec<u8> = if cue.comment.is_empty() {
         Vec::new()
     } else {
@@ -253,7 +261,9 @@ fn extended_cue_entry(cue: &ExtendedCue, previous: Option<u16>, next: Option<u16
             cue.colour
         };
         e[at] = code;
-        e[at + 1..at + 4].copy_from_slice(&export_cue_colour(code, u32::from(cue.hot_slot), is_loop));
+        let slot = u32::from(cue.hot_slot);
+        let index = if code == 0 { colours.link_default_index(slot, is_loop).unwrap_or(0) } else { code };
+        e[at + 1..at + 4].copy_from_slice(&export_colour(index, slot));
     }
     e
 }

@@ -10,6 +10,7 @@
 
 use rbl_anlz::Anlz;
 use rbl_index::Cue;
+use rbl_anlz::cues::HotCueColourType;
 use rbl_link::blobs::{self, Analysis, ExtendedCue};
 
 const DAT: &[u8] = include_bytes!("fixtures/ANLZ0001.DAT");
@@ -116,7 +117,7 @@ fn the_extended_cue_list_matches_the_capture() {
         cue(3, 23521),
         cue(4, 201803),
     ];
-    let (blob, count) = blobs::extended_cues_blob(&cues);
+    let (blob, count) = blobs::extended_cues_blob(&cues, HotCueColourType::Colorful);
     assert_eq!(count, 8);
     assert_eq!(blob, include_bytes!("fixtures/captured-extended-cues.bin"));
 }
@@ -141,7 +142,7 @@ fn an_index_cue_becomes_an_extended_cue_by_its_hot_letter() {
     let e = ExtendedCue::from(&memory);
     assert_eq!((e.hot_slot, e.out_ms), (0, 900));
     // A loop is marked 02 and carries its end.
-    let (blob, _) = blobs::extended_cues_blob(&[e]);
+    let (blob, _) = blobs::extended_cues_blob(&[e], HotCueColourType::Colorful);
     assert_eq!(blob[6], 2);
     assert_eq!(&blob[16..20], &900_u32.to_le_bytes());
 }
@@ -160,11 +161,11 @@ fn a_memory_cues_colour_is_sent_one_row_up() {
         memory_colour: colour,
     };
     for (colour, row) in [(Some(0), 1), (Some(1), 2), (Some(7), 8), (None, 0)] {
-        let (blob, _) = blobs::extended_cues_blob(&[ExtendedCue::from(&memory(colour))]);
+        let (blob, _) = blobs::extended_cues_blob(&[ExtendedCue::from(&memory(colour))], HotCueColourType::Colorful);
         assert_eq!(blob[0x3a], row, "Color {colour:?}");
     }
     let hot = Cue { kind: 1, colour: 42, memory_colour: Some(3), ..memory(None) };
-    let (blob, _) = blobs::extended_cues_blob(&[ExtendedCue::from(&hot)]);
+    let (blob, _) = blobs::extended_cues_blob(&[ExtendedCue::from(&hot)], HotCueColourType::Colorful);
     assert_eq!(blob[0x3a], 0, "a hot cue's colour is its code, after the comment");
 }
 
@@ -205,16 +206,40 @@ fn a_hot_cue_carries_its_own_colour() {
         (3, 30, [30, 0xe6, 0xff, 0x00]),
         (5, 56, [56, 0xb3, 0x00, 0xff]),
     ] {
-        let (blob, _) = blobs::extended_cues_blob(&[hot(kind, colour)]);
+        let (blob, _) = blobs::extended_cues_blob(&[hot(kind, colour)], HotCueColourType::Colorful);
         assert_eq!(colour_of(&blob), expected, "kind {kind}, colour {colour}");
     }
     // Without a colour, the code is 0 and the RGB the slot's default, as
     // the USB export writes it: A is palette entry 43.
-    let (blob, _) = blobs::extended_cues_blob(&[hot(1, 0)]);
+    let (blob, _) = blobs::extended_cues_blob(&[hot(1, 0)], HotCueColourType::Colorful);
     assert_eq!(colour_of(&blob), [0, 0xff, 0x00, 0x17]);
     // A code past the 65-entry palette is sent the same way.
-    let (blob, _) = blobs::extended_cues_blob(&[hot(1, 65)]);
+    let (blob, _) = blobs::extended_cues_blob(&[hot(1, 65)], HotCueColourType::Colorful);
     assert_eq!(colour_of(&blob), [0, 0xff, 0x00, 0x17]);
+}
+
+/// rekordbox 7.3's `ReceiveGetHotCueEvent`: an uncoloured hot cue follows
+/// HOT CUE color, a coloured one and a hot loop do not. The track is a
+/// player's report of green A-C, light blue G and red H.
+#[test]
+fn uncoloured_hot_cues_follow_the_hot_cue_color_in_link() {
+    let colour = |kind: u8, colour: u8, out_ms: u32, kind_of: HotCueColourType| {
+        let cue = ExtendedCue::from(&Cue { id: 1, position_ms: 100, out_ms, kind, colour, memory_colour: None });
+        let (blob, _) = blobs::extended_cues_blob(&[cue], kind_of);
+        <[u8; 4]>::try_from(colour_of(&blob)).unwrap()
+    };
+    for kind in [1, 2, 3, 5, 9] {
+        assert_eq!(colour(kind, 0, 0, HotCueColourType::Cdj), [0, 0x00, 0xff, 0x00], "kind {kind}");
+    }
+    for mode in [HotCueColourType::Cdj, HotCueColourType::Cold1, HotCueColourType::Cold2, HotCueColourType::Colorful] {
+        assert_eq!(colour(8, 9, 0, mode), [9, 0x00, 0xe0, 0xff]);
+        assert_eq!(colour(9, 42, 0, mode), [42, 0xff, 0x00, 0x00]);
+        assert_eq!(colour(2, 0, 200, mode), [0, 255, 140, 0]);
+    }
+    // B: COLD1's index 18 and COLD2's 11, as each looks when set by hand.
+    for (mode, index) in [(HotCueColourType::Cold1, 18), (HotCueColourType::Cold2, 11)] {
+        assert_eq!(colour(2, 0, 0, mode)[1..], colour(2, index, 0, mode)[1..]);
+    }
 }
 
 #[test]
@@ -225,7 +250,7 @@ fn every_hot_slot_gets_its_full_colour_default_in_link() {
         let kind=if slot<=3 {slot} else {slot+1};
         for (colour,rgb) in [(0,colours[usize::from(slot-1)%8]),(42,[255,0,0])] {
             let cue=ExtendedCue::from(&Cue{id:1,position_ms:100,out_ms:0,kind,colour,memory_colour:None});
-            let (blob,count)=blobs::extended_cues_blob(&[cue]);
+            let (blob,count)=blobs::extended_cues_blob(&[cue], HotCueColourType::Colorful);
             assert_eq!(count,1);
             assert_eq!(colour_of(&blob),[colour,rgb[0],rgb[1],rgb[2]],"slot {slot}, colour {colour}");
         }
@@ -238,7 +263,7 @@ fn uncoloured_hot_loops_get_the_loop_default_in_link() {
         let kind=if slot<=3 {slot} else {slot+1};
         for (colour,rgb) in [(0,[255,140,0]),(42,[255,0,0])] {
             let cue=ExtendedCue::from(&Cue{id:1,position_ms:1000,out_ms:2000,kind,colour,memory_colour:None});
-            let (blob,count)=blobs::extended_cues_blob(&[cue]);assert_eq!(count,1);
+            let (blob,count)=blobs::extended_cues_blob(&[cue], HotCueColourType::Colorful);assert_eq!(count,1);
             assert_eq!(colour_of(&blob),[colour,rgb[0],rgb[1],rgb[2]],"slot {slot}, colour {colour}");
             assert_eq!(blob[4],slot);assert_eq!(blob[6],2);
             assert_eq!(&blob[0x0c..0x10],1000_u32.to_le_bytes());
@@ -249,18 +274,18 @@ fn uncoloured_hot_loops_get_the_loop_default_in_link() {
     // then follow the appropriate point or loop default for hot slot E.
     for (out_ms,rgb) in [(0,[0,255,48]),(2000,[255,140,0])] {
         let cue=ExtendedCue::from(&Cue{id:1,position_ms:1000,out_ms,kind:6,colour:65,memory_colour:None});
-        let (blob,_)=blobs::extended_cues_blob(&[cue]);
+        let (blob,_)=blobs::extended_cues_blob(&[cue], HotCueColourType::Colorful);
         assert_eq!(colour_of(&blob),[0,rgb[0],rgb[1],rgb[2]]);
         assert_eq!(blob[6],if out_ms>1000 {2} else {1});
     }
     for out_ms in [0,1000] {
         let cue=ExtendedCue::from(&Cue{id:1,position_ms:1000,out_ms,kind:6,colour:0,memory_colour:None});
-        let (blob,_)=blobs::extended_cues_blob(&[cue]);
+        let (blob,_)=blobs::extended_cues_blob(&[cue], HotCueColourType::Colorful);
         assert_eq!(colour_of(&blob),[0,0,255,48]);assert_eq!(blob[6],1);
         assert_eq!(&blob[0x10..0x14],u32::MAX.to_le_bytes());
     }
     let memory=ExtendedCue{position_ms:1000,out_ms:2000,hot_slot:0,comment:String::new(),colour:0,memory_colour:Some(5)};
-    let (blob,_)=blobs::extended_cues_blob(&[memory]);
+    let (blob,_)=blobs::extended_cues_blob(&[memory], HotCueColourType::Colorful);
     assert_eq!(blob[4],0);assert_eq!(blob[6],2);assert_eq!(blob[0x3a],6);
     assert_eq!(colour_of(&blob),[0,0,0,0]);
 }
@@ -275,6 +300,6 @@ fn a_memory_cue_carries_no_colour() {
         colour: 42,
         memory_colour: None,
     });
-    let (blob, _) = blobs::extended_cues_blob(&[memory]);
+    let (blob, _) = blobs::extended_cues_blob(&[memory], HotCueColourType::Colorful);
     assert_eq!(colour_of(&blob), [0; 4]);
 }

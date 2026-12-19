@@ -812,6 +812,10 @@ so those files are unchanged. [ASSUME] Slots past B and
 the COLD tables follow rekordbox's on-screen tables; only A and B in CDJ were
 exported by rekordbox.
 
+Over LINK the same choice applies with one difference: CDJ sends an uncoloured
+hot cue index 21's RGB (`00FF00`), not 22's [OBS static, rekordbox 7.2.19 and
+7.3.0, `UiProDJLink::ReceiveGetHotCueEvent`].
+
 A complete 88-byte PCP2 example: hot cue A at 83,032 ms, no loop or comment,
 color code 46 (RGB `FF005C`):
 

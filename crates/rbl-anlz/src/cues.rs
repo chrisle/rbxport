@@ -84,6 +84,22 @@ impl HotCueColourType {
         if at < 8 { upper.get(at) } else { lower.get(at - 8) }.copied()
     }
 
+    /// The `ColorTableIndex` whose device RGB an uncoloured hot cue in
+    /// `slot` (1 for A, to 8 for H) is sent with over LINK. CDJ sends index
+    /// 21 there, not the 22 it draws and exports; the other types and a hot
+    /// loop are [`Self::default_index`]'s.
+    ///
+    /// [OBS static, rekordbox 7.2.19 @0x1015fbfa4 and 7.3.0 @0x10165ae58,
+    /// arm64] `UiProDJLink::ReceiveGetHotCueEvent` keeps an index of 1-64,
+    /// takes 36 for a loop, the COLD1, COLD2 or COLORFUL table for types 2-4
+    /// and slots 1-8, and 21 otherwise.
+    pub fn link_default_index(self, slot: u32, hot_loop: bool) -> Option<u8> {
+        match self {
+            Self::Cdj if !hot_loop && (1..=8).contains(&slot) => Some(21),
+            _ => self.default_index(slot, hot_loop),
+        }
+    }
+
     /// The colour an uncoloured hot cue is exported with under this type,
     /// for [`ExportCue::default_colour`]: `None` for COLORFUL, whose colours
     /// the export already writes, so its files stay as they were.
