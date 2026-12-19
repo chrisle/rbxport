@@ -722,17 +722,42 @@ pub(super) fn batch(
     for layout in &layouts {
         *audio_reservations.entry(audio_reservation_key(&layout.audio)).or_insert(0_usize) += 1;
     }
-    let mut written_analysis_paths = tracks
+    let mut written_analysis_paths: BTreeSet<String> = tracks
         .iter()
         .zip(&layouts)
         .filter(|(t, _)| t.device.as_ref().is_some_and(|d| d.preserve))
         .map(|(_, place)| analysis_slot_key(&place.anlz_dir, &place.anlz_name))
         .collect();
+    // The analysis directory is a hash of the audio path with only 200003
+    // values, so two paths can share one (#1378). A track the stick already
+    // holds keeps its slot: a newly selected track prepared before it is
+    // the one renamed. Otherwise the earlier track was moved to a numbered
+    // name on every sync that added a colliding track ahead of it. Each
+    // reservation is released when its own track is prepared.
+    let mut reserved_analysis: Vec<Option<String>> = vec![None; tracks.len()];
+    for (index, (track, place)) in tracks.iter().zip(&layouts).enumerate() {
+        if track.device.as_ref().is_some_and(|d| d.preserve) || track.preparation_error.is_some() {
+            continue;
+        }
+        let Some(old) = recorded.get(&super::track_key(track.id, &track.source_path.to_string_lossy())) else {
+            continue;
+        };
+        if old.preserved == Some(true) || old.source != track.source_path.to_string_lossy() {
+            continue;
+        }
+        let slot = analysis_slot_key(&analysis_directory(&old.audio, root_name), &place.anlz_name);
+        if written_analysis_paths.insert(slot.clone()) {
+            reserved_analysis[index] = Some(slot);
+        }
+    }
     let mut ready = Vec::with_capacity(tracks.len());
     for (index, (track, place)) in tracks.iter().zip(layouts).enumerate() {
         check_root(index, track)?;
         if cancelled() {
             return Err(ExportError::Cancelled);
+        }
+        if let Some(slot) = reserved_analysis.get_mut(index).and_then(Option::take) {
+            written_analysis_paths.remove(&slot);
         }
         let key = audio_reservation_key(&place.audio);
         if let Some(count) = audio_reservations.get_mut(&key) {
@@ -1539,6 +1564,85 @@ mod tests {
         let saved = crate::Manifest::load(root).unwrap();
         assert_eq!(saved.tracks[0].audio, "/Contents/Ànne _ &/UnknownAlbum/tone-1.wav");
         assert_eq!(std::fs::read(&planned).unwrap(), b"arrived after planning");
+    }
+
+    /// #1378: a track added ahead of an already-synced track whose audio
+    /// path shares its analysis directory is the one numbered. The synced
+    /// file keeps its name instead of moving to `<name>-<id>-1`.
+    #[test]
+    fn analysis_collision_numbers_the_new_track_not_the_synced_one() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path();
+        let make_track = |id, name: &str, seconds| {
+            let path = source.path().join(name);
+            generated_wave(&path, 44_100, seconds);
+            SourceTrack {
+                id,
+                source_path: path,
+                title: name.into(),
+                artist: "Ànne / &".into(),
+                analysis: vec![("DAT".into(), rbl_anlz::AnlzBuilder::new().path("/original.wav").finish())],
+                ..Default::default()
+            }
+        };
+        let synced = make_track(20, "Après.wav", 3);
+        let added = make_track(10, "Carried-326278.wav", 1);
+        let prefix = "/Contents/Ànne _ &/UnknownAlbum/";
+        // The two default paths share one analysis directory.
+        assert_eq!(
+            analysis_directory(&format!("{prefix}Après.wav"), "PIONEER"),
+            analysis_directory(&format!("{prefix}Carried-326278.wav"), "PIONEER"),
+        );
+        let publish = |tracks: &[SourceTrack]| {
+            let playlist = crate::SourcePlaylist {
+                id: 1,
+                name: "List".into(),
+                track_indices: (0..tracks.len()).collect(),
+                ..Default::default()
+            };
+            crate::export_with_options(root, tracks, &[playlist], &[], &crate::ExportOptions::default(), &mut |_| {})
+        };
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(root.join("Contents/Ànne _ &/UnknownAlbum"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let audio_of = |library_id: u64| {
+            crate::Manifest::load(root).unwrap().tracks.iter()
+                .find(|track| track.library_id == library_id).unwrap().audio.clone()
+        };
+        assert!(publish(std::slice::from_ref(&synced)).unwrap().verified);
+        assert_eq!(audio_of(20), format!("{prefix}Après.wav"));
+
+        // The added track comes first in this sync's order.
+        let report = publish(&[added.clone(), synced.clone()]).unwrap();
+        assert!(report.verified);
+        assert_eq!(audio_of(20), format!("{prefix}Après.wav"), "the synced file was renamed");
+        let added_audio = audio_of(10);
+        assert_eq!(added_audio, format!("{prefix}Carried-326278-2-1.wav"));
+        assert_eq!(names(), ["Après.wav", "Carried-326278-2-1.wav"]);
+        assert_eq!(report.bytes_copied, std::fs::metadata(&added.source_path).unwrap().len());
+        for (audio, library_id) in [(format!("{prefix}Après.wav"), 20_u64), (added_audio.clone(), 10)] {
+            let entry = crate::Manifest::load(root).unwrap().tracks.into_iter()
+                .find(|track| track.library_id == library_id).unwrap();
+            assert_eq!(entry.anlz_dir, analysis_directory(&audio, "PIONEER"));
+            let dat = under(root, &entry.anlz_dir).join("ANLZ0000.DAT");
+            assert_eq!(rbl_anlz::Anlz::read(&dat).unwrap().path().as_deref(), Some(audio.as_str()));
+        }
+
+        // Either order afterwards leaves both files where they are.
+        for order in [[synced.clone(), added.clone()], [added.clone(), synced.clone()]] {
+            let repeat = publish(&order).unwrap();
+            assert!(repeat.verified);
+            assert_eq!(repeat.bytes_copied, 0);
+            assert_eq!(names(), ["Après.wav", "Carried-326278-2-1.wav"]);
+            assert_eq!(audio_of(20), format!("{prefix}Après.wav"));
+            assert_eq!(audio_of(10), added_audio);
+        }
     }
 
     #[test]
