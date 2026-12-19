@@ -78,6 +78,10 @@ pub trait Source: Send + Sync {
     fn key_order(&self) -> KeyOrder {
         KeyOrder::Musical
     }
+    /// The HOT CUE color a player is sent uncoloured hot cues in.
+    fn hot_cue_colour(&self) -> rbl_anlz::cues::HotCueColourType {
+        rbl_anlz::cues::HotCueColourType::default()
+    }
     /// The date relative Smart Playlist conditions count back from.
     fn today(&self) -> Date {
         Date::today()
@@ -1660,7 +1664,7 @@ impl Catalog for IndexCatalog {
             Wanted::ExtendedCueList => {
                 let cues: Vec<ExtendedCue> =
                     library.cues_of(row).iter().map(ExtendedCue::from).collect();
-                Some(blobs::extended_cues_blob(&cues).0)
+                Some(blobs::extended_cues_blob(&cues, self.source.hot_cue_colour()).0)
             }
             _ => {
                 let parsed = self.parsed(&library, row, preview, captured)?;
