@@ -1998,5 +1998,7 @@
   "the track disappeared during relocation": "Spåret försvann under omlokaliseringen.",
   "unsafe analysis file location": "Analysfilens plats är inte säker.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Det gick inte heller att återställa analysen: {restore}",
-  "{path} is not an absolute file path": "{path} är inte en absolut filsökväg."
+  "{path} is not an absolute file path": "{path} är inte en absolut filsökväg.",
+  "Line Space (Tree View)": "Radutrymme (Trädvisning)",
+  "Line Space (Track List)": "Radutrymme (Spårlista)"
 }

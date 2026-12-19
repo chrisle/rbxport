@@ -2002,5 +2002,7 @@
   "the track disappeared during relocation": "La pista desapareció durante la relocalización.",
   "unsafe analysis file location": "La ubicación del archivo de análisis no es segura.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Tampoco se pudo restaurar el análisis: {restore}",
-  "{path} is not an absolute file path": "{path} no es una ruta de archivo absoluta."
+  "{path} is not an absolute file path": "{path} no es una ruta de archivo absoluta.",
+  "Line Space (Tree View)": "Espacio de línea (Vista de árbol)",
+  "Line Space (Track List)": "Espacio de línea (Lista de pistas)"
 }

@@ -1997,5 +1997,7 @@
   "the track disappeared during relocation": "Het nummer is tijdens het opnieuw toewijzen verdwenen.",
   "unsafe analysis file location": "De locatie van het analysebestand is onveilig.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Het terugzetten van de analyse is ook mislukt: {restore}",
-  "{path} is not an absolute file path": "{path} is geen absoluut bestandspad."
+  "{path} is not an absolute file path": "{path} is geen absoluut bestandspad.",
+  "Line Space (Tree View)": "Regelspatie (Structuurweergave)",
+  "Line Space (Track List)": "Regelspatie (Lijst met muziekstukken)"
 }

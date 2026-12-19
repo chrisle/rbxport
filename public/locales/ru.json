@@ -2003,5 +2003,7 @@
   "the track disappeared during relocation": "Трек исчез во время перемещения.",
   "unsafe analysis file location": "Небезопасное расположение файла анализа.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Восстановить данные анализа также не удалось: {restore}",
-  "{path} is not an absolute file path": "{path} не является абсолютным путём к файлу."
+  "{path} is not an absolute file path": "{path} не является абсолютным путём к файлу.",
+  "Line Space (Tree View)": "Расстояние между строками (Представление в виде дерева)",
+  "Line Space (Track List)": "Расстояние между строками (Список дорожек)"
 }

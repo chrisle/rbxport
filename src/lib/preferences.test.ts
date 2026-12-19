@@ -157,6 +157,17 @@ describe("sanitisePreferences", () => {
     },
   );
 
+  it("gives the tree the stored Line Space until it has its own", () => {
+    const lineSpaces = (view: unknown) => {
+      const out = sanitisePreferences({ view }).view;
+      return [out.treeLineSpace, out.browseLineSpace];
+    };
+    expect(lineSpaces({ browseLineSpace: 4 })).toEqual([4, 4]);
+    expect(lineSpaces({ browseLineSpace: 4, treeLineSpace: 0 })).toEqual([0, 4]);
+    expect(lineSpaces({ treeLineSpace: 0 })).toEqual([0, BROWSE_SCALE_DEFAULT]);
+    expect(lineSpaces({})).toEqual([BROWSE_SCALE_DEFAULT, BROWSE_SCALE_DEFAULT]);
+  });
+
   it("keeps every valid choice and replaces each bad one on its own", () => {
     const stored = {
       view: {
@@ -361,7 +372,7 @@ it("defaults compatibility conversion to off and WAV, and preserves AIFF and MP3
 
 describe("browseListVars", () => {
   it("scales row height and font size from the Browse sliders", () => {
-    const v = { browseFontSize: 4, browseLineSpace: 0, browseBold: true };
+    const v = { browseFontSize: 4, treeLineSpace: 0, browseBold: true };
     const vars = browseListVars(v, 25);
     expect(vars["--s-row-height"]).toBe("20px");
     expect(vars["--f-size-ui"]).toBe("calc(1.3 * var(--f-size-ui-base))");
@@ -369,7 +380,7 @@ describe("browseListVars", () => {
   });
   it("is the measured size at the default stops", () => {
     const vars = browseListVars(
-      { browseFontSize: BROWSE_SCALE_DEFAULT, browseLineSpace: BROWSE_SCALE_DEFAULT, browseBold: false },
+      { browseFontSize: BROWSE_SCALE_DEFAULT, treeLineSpace: BROWSE_SCALE_DEFAULT, browseBold: false },
       25,
     );
     expect(vars["--s-row-height"]).toBe("25px");

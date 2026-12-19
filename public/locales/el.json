@@ -2002,5 +2002,7 @@
   "the track disappeared during relocation": "Το κομμάτι εξαφανίστηκε κατά τον νέο εντοπισμό.",
   "unsafe analysis file location": "Η τοποθεσία του αρχείου ανάλυσης δεν είναι ασφαλής.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Απέτυχε και η επαναφορά της ανάλυσης: {restore}",
-  "{path} is not an absolute file path": "Η διαδρομή {path} δεν είναι απόλυτη διαδρομή αρχείου."
+  "{path} is not an absolute file path": "Η διαδρομή {path} δεν είναι απόλυτη διαδρομή αρχείου.",
+  "Line Space (Tree View)": "Κενό γραμμής (Προβολή δέντρου)",
+  "Line Space (Track List)": "Κενό γραμμής (Λίστα κομματιών)"
 }

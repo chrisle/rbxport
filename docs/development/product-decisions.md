@@ -15,6 +15,13 @@ RBXport also aims to provide a useful foundation for others to fork and create
 their own DJ software. Forks may pursue broader features and different goals
 while the core stays focused and fast.
 
+## Separate Line Space for the tree and the track list
+
+On 2026-12-19, Chris asked for the tree and the track list to have independent
+line heights. Rekordbox has a single Line Space setting for both, so this is an
+intentional RBXport difference. Settings stored before the split apply the old
+value to both lists.
+
 ## Auto Relocate search-folder preferences
 
 On 2026-11-08, Chris accepted completing the Rekordbox-style Auto Relocate

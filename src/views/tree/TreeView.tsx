@@ -505,7 +505,7 @@ export const TreeView = memo(function TreeView({
 }: TreeViewProps) {
   const t = useTranslation();
   const { advanced: { doubleClickToEdit }, view } = usePreferences();
-  // Browse › FontSize and Line Space apply to the tree as they do the list.
+  // Browse › FontSize is shared with the track list; Line Space is the tree's own.
   const listVars = browseListVars(view, TREE_ROW_H);
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<TreeSearchScope>("all");

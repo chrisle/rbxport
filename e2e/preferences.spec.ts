@@ -534,6 +534,32 @@ test("Browse › FontSize and Line Space apply to the playlist tree", async ({ p
   if (base) expect(size).toBeCloseTo(base * 1.3, 1);
 });
 
+test("Browse › Line Space sizes the tree and the track list independently", async ({ page }) => {
+  await open(page);
+  const heightOf = (role: "treeitem" | "row") => () =>
+    page.locator(role === "row" ? "[role=row][aria-selected]" : "[role=treeitem]").first()
+      .evaluate((el) => parseFloat(getComputedStyle(el).height));
+  const tree = heightOf("treeitem");
+  const list = heightOf("row");
+  const treeDefault = await tree();
+  const listDefault = await list();
+
+  const browse = (await prefs(page)).getByRole("region", { name: "Browse", exact: true });
+  await browse.getByRole("slider", { name: "Line Space (Tree View)" }).press("End");
+  await expect.poll(tree).toBeGreaterThan(treeDefault);
+  expect(await list()).toBe(listDefault);
+  const treeLarge = await tree();
+
+  await browse.getByRole("slider", { name: "Line Space (Track List)" }).press("Home");
+  await expect.poll(list).toBeLessThan(listDefault);
+  expect(await tree()).toBe(treeLarge);
+  const listSmall = await list();
+
+  await page.reload();
+  await expect.poll(tree).toBe(treeLarge);
+  await expect.poll(list).toBe(listSmall);
+});
+
 test("Browse › Sidebar Icon Size resizes the rail immediately and persists", async ({ page }) => {
   await open(page);
   const rail = page.getByRole("tablist", { name: "Library sources" });

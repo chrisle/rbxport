@@ -187,9 +187,17 @@ export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) 
         />
         <Toggle label="Bold" nested checked={view.browseBold} onChange={(browseBold) => set({ browseBold })} />
         <Separator />
-        <Sub>Line Space</Sub>
+        <Sub>{t("Line Space (Tree View)")}</Sub>
         <Slider
-          label="Line Space"
+          label={t("Line Space (Tree View)")}
+          value={view.treeLineSpace}
+          steps={BROWSE_SCALE_STEPS}
+          onChange={(treeLineSpace) => set({ treeLineSpace })}
+        />
+        <Separator />
+        <Sub>{t("Line Space (Track List)")}</Sub>
+        <Slider
+          label={t("Line Space (Track List)")}
           value={view.browseLineSpace}
           steps={BROWSE_SCALE_STEPS}
           onChange={(browseLineSpace) => set({ browseLineSpace })}
