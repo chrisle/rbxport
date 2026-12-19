@@ -172,11 +172,13 @@ fn tracks_of(rows: &[(String, i64, String)]) -> Vec<String> {
     rows.iter().map(|(track, _, _)| track.clone()).collect()
 }
 
-/// #1377: as rekordbox's merge does, the representative takes a removed
-/// copy's place in every playlist that held the copy and not the
-/// representative, put on the end once however many copies that playlist
-/// held; a playlist that already holds the representative gets no second
-/// entry; and Undo and Redo replay all of it as one step, onto the same rows.
+/// #1377: as rekordbox's merge does [OBS static], the representative is
+/// added to every playlist that held a removed copy and not the
+/// representative, and a playlist that already holds it gets no second
+/// entry. rbx puts it on the end ([ASSUME] rekordbox does too) and adds it
+/// once however many copies that playlist held; that is rbx's own choice
+/// ([UNKNOWN] what rekordbox does there). Undo and Redo replay all of it as
+/// one step, onto the same rows.
 #[test]
 fn merge_puts_the_representative_into_the_copies_playlists() {
     // The fixture's playlist 1 holds tracks 5-9 and playlist 2 tracks 10-14.

@@ -5063,6 +5063,8 @@ pub async fn find_duplicates(state: State<'_, Arc<AppState>>, limit: u32) -> App
 /// information from the merged files will be replaced by the information of
 /// the representative file". For the playlists see
 /// [`rbl_db::write::Writer::merge_duplicates_with_undo`].
+/// [UNKNOWN] what rekordbox does to the removed tracks' history entries;
+/// here the merge leaves those rows untouched.
 #[tauri::command]
 pub async fn merge_duplicates<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
