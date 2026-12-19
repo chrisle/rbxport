@@ -833,3 +833,30 @@ describe("track colour names", () => {
     await expect(backend.edits.setColorName(9, "X")).rejects.toThrow();
   });
 });
+
+describe("Merge Duplicate Files (#1377)", () => {
+  it("puts the representative on the end of each playlist that held a copy and not it, once, and undoes it", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    await backend.edits.createPlaylist("Copies", TREE_ROOT);
+    await backend.edits.createPlaylist("Both", TREE_ROOT);
+    const tree = await backend.playlistTree();
+    const copies = tree.find((node) => node.name === "Copies")!.id;
+    const both = tree.find((node) => node.name === "Both")!.id;
+    const order = async (id: string) => (await backend.fetchRows(
+      (await backend.openView({ source: { kind: "playlist", id }, sort: "trackNo", descending: false, query: "" })).viewId,
+      0, 20,
+    )).map((row) => row.id);
+    await backend.edits.addTracksToPlaylist(copies, ["100001", "100002", "100003", "100004"]);
+    await backend.edits.addTracksToPlaylist(both, ["100000", "100001"]);
+
+    await backend.edits.mergeDuplicates("100000", ["100001", "100003"]);
+    expect(await order(copies)).toEqual(["100002", "100004", "100000"]);
+    expect(await order(both)).toEqual(["100000"]);
+
+    await backend.edits.undoEdit();
+    expect(await order(copies)).toEqual(["100001", "100002", "100003", "100004"]);
+    expect(await order(both)).toEqual(["100000", "100001"]);
+    await backend.edits.redoEdit();
+    expect(await order(copies)).toEqual(["100002", "100004", "100000"]);
+  });
+});
