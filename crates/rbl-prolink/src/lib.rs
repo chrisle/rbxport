@@ -1156,8 +1156,16 @@ pub const TRACK_TYPE_REKORDBOX: u8 = 0x01;
 /// machine it does nothing at all (measured 2026-09-13 on a CDJ-3000).
 ///
 /// `from_device` is our device number (`0x11` as rekordbox), `to_device` the
-/// player number to load onto, `track_id` the library ID.
-pub fn load_track_command(name: &str, from_device: u8, to_device: u8, track_id: u32) -> Vec<u8> {
+/// player number to load onto, `to_model` the name that player announces,
+/// and `track_id` the library ID. The deck byte at `0x40` comes from
+/// [`load_track_deck_index`].
+pub fn load_track_command(
+    name: &str,
+    from_device: u8,
+    to_device: u8,
+    to_model: &str,
+    track_id: u32,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(LOAD_TRACK_LEN);
     write_status_header(&mut out, LOAD_TRACK_KIND, name);
     // 0x1f..0x24: 01, subtype, our number, then the length of what follows.
@@ -1177,12 +1185,41 @@ pub fn load_track_command(name: &str, from_device: u8, to_device: u8, track_id: 
     out.extend_from_slice(&track_id.to_be_bytes());
     out.resize(LOAD_TRACK_LEN, 0);
     out[0x33] = 0x32;
-    // The player to load onto, counted from zero here; a player accepts the
-    // command by address regardless.
-    out[0x40] = to_device.saturating_sub(1);
+    // The deck to load onto. A CDJ accepts the command by address alone, but
+    // a unit whose decks share one address picks the deck from this byte.
+    out[0x40] = load_track_deck_index(to_device, to_model);
     out[0x4b] = 0x32;
     debug_assert_eq!(out.len(), LOAD_TRACK_LEN);
     out
+}
+
+/// The model name rekordbox gives the four-deck index encoding.
+const OPUS_QUAD_MODEL: &str = "OPUS-QUAD";
+
+/// The deck index a Load Track command carries at `0x40` for player
+/// `to_device`, as rekordbox encodes it.
+///
+/// [OBS] rekordbox 7.2.19 `PSvLinkNetworkAccess::instPlayMusic`
+/// (`0x101b8c0a0`) reads the destination's model name and, for exactly
+/// `OPUS-QUAD`, calls `PSvLinkDDIndicationInfo::setDeckAIO` (`0x100179038`):
+/// players 9-12 become 0-3. For every other model it calls `setDeck`
+/// (`0x100178fe4`): players 1-4 become 0-3, and the two-deck pairs 9-10 and
+/// 11-12 each become 0-1. An XDJ-RX announces itself as player 11 and holds
+/// 12 for its second deck, both at one address, and its firmware 2.21 parses
+/// this byte into the load request (`parseWideKindBody`, `0x2dccdc`, body
+/// offset `0x1c`). [ASSUME] The 10 and 11 that `player - 1` gave there
+/// name neither of its decks; how the firmware treats them is not traced.
+///
+/// [UNKNOWN] For players 5, 6 and any other number `setDeck` leaves the byte
+/// at its constructor zero (and `0x4b` at zero); this keeps the earlier
+/// `player - 1` until a capture settles what those players need.
+pub fn load_track_deck_index(to_device: u8, to_model: &str) -> u8 {
+    match to_device {
+        9..=12 if to_model == OPUS_QUAD_MODEL => to_device - 9,
+        9 | 10 => to_device - 9,
+        11 | 12 => to_device - 11,
+        _ => to_device.saturating_sub(1),
+    }
 }
 
 /// A device-number claim, sent three times in each of three stages at startup.

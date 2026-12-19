@@ -509,15 +509,21 @@ impl Beacon {
                 "not on the link yet: no device number",
             ));
         };
-        let address = player_address(&self.shared.lock().players, player_number);
-        let Some(address) = address else {
+        let target = {
+            let players = &self.shared.lock().players;
+            player_address(players, player_number)
+                .zip(players.get(&player_number).map(|player| player.name.clone()))
+        };
+        let Some((address, model)) = target else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("player {player_number} is not on the link"),
             ));
         };
-        let packet =
-            rbl_prolink::load_track_command(REKORDBOX_NAME, number, player_number, track_id);
+        // The model picks the deck encoding, as rekordbox does: a unit whose
+        // decks share one address tells them apart only by that byte.
+        let packet = rbl_prolink::load_track_command(
+            REKORDBOX_NAME, number, player_number, &model, track_id);
         let to = SocketAddr::V4(SocketAddrV4::new(address, self.player_port));
         let sent = self.commands.send_to(&packet, to)?;
         tracing::debug!(player_number, track_id, %address, sent, "load track sent");
@@ -1742,7 +1748,48 @@ mod all_in_one_tests {
         let mut bytes = [0; 256];
         let (length, source) = receiver.recv_from(&mut bytes).unwrap();
         assert_eq!(source, command_source);
-        assert_eq!(bytes[..length], rbl_prolink::load_track_command(REKORDBOX_NAME, 17, 1, 0x1234));
+        assert_eq!(bytes[..length],
+            rbl_prolink::load_track_command(REKORDBOX_NAME, 17, 1, "CDJ-3000", 0x1234));
+    }
+
+    /// #1391: an XDJ-RX is player 11 with its second deck as 12, both at one
+    /// address. Each deck's load must name that deck the way rekordbox does
+    /// (`setDeck`: 11 -> 0, 12 -> 1), or both loads land on one deck.
+    #[test]
+    fn each_deck_of_an_xdj_rx_gets_its_own_load_command() {
+        let now = Instant::now();
+        let mut fixture = members(&[], now);
+        fixture.join = Some(Join::new([0; 6], Ipv4Addr::LOCALHOST, now)
+            .test_state(join::State::Running { number: 17 }));
+        let shared = Arc::new(Mutex::new(fixture));
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let commands = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let beacon = Beacon {
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            shared: Arc::clone(&shared),
+            announce_port: 0,
+            status_port: commands.local_addr().unwrap().port(),
+            commands,
+            player_port: receiver.local_addr().unwrap().port(),
+            number: Arc::new(AtomicU8::new(17)),
+        };
+        let mut xdj_rx = keep_alive(11, Ipv4Addr::LOCALHOST);
+        xdj_rx.name = "XDJ-RX".into();
+        xdj_rx.device_type = DeviceType::AllInOne;
+        assert!(hear_announce(&xdj_rx.encode(), SocketAddr::from((Ipv4Addr::LOCALHOST, 50000)),
+            &config(), &shared, now).is_none());
+        assert_eq!(beacon.players().iter().map(|player| player.number).collect::<Vec<_>>(),
+            vec![11, 12]);
+        for (player, deck) in [(11, 0), (12, 1)] {
+            beacon.load_track(player, 0x1234).unwrap();
+            let mut bytes = [0; 256];
+            let (length, _) = receiver.recv_from(&mut bytes).unwrap();
+            assert_eq!(bytes[..length],
+                rbl_prolink::load_track_command(REKORDBOX_NAME, 17, player, "XDJ-RX", 0x1234));
+            assert_eq!(bytes[0x40], deck, "player {player}");
+        }
     }
 
     #[test]
