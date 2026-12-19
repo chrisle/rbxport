@@ -41,6 +41,7 @@ test("the cask never trashes user libraries or app data beyond logs and caches",
 
 test("invalid versions and checksums are rejected", () => {
   assert.throws(() => renderCask({ ...input, version: "v2.3.4" }), /Invalid release version/);
+  assert.throws(() => renderCask({ ...input, version: "2.3.4-nightly.202612190300" }), /Invalid release version/);
   assert.throws(() => renderCask({ ...input, arm: "abc" }), /Invalid arm SHA-256/);
   assert.throws(() => renderCask({ ...input, intel: ARM.toUpperCase() }), /Invalid intel SHA-256/);
   assert.match(checkCask(renderCask(input).replace(ARM, "z")).join(), /Invalid arm/);
