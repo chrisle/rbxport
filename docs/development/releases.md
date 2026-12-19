@@ -5,6 +5,75 @@
 The release entry point is `npm run deploy` from a clean, pushed `dev` checkout.
 It needs the Hatchet CLI with a `development` profile (`hatchet login`). A normal push does not publish a release.
 
+## Channels
+
+| | Stable | Nightly |
+| --- | --- | --- |
+| Command | `npm run deploy` | `npm run deploy -- --channel nightly` |
+| Hatchet workflow | `rbxport-release` | `rbxport-release-nightly` |
+| Version | `X.Y.Z` | `X.Y.Z-nightly.YYYYMMDDHHMM` (UTC) |
+| Update feed | `latest.json` | `nightly/latest.json` |
+| Installers | bucket root | `nightly/` and a GitHub prerelease |
+| `dev` and `main` | cut commit on `dev`, `main` fast-forwarded | unchanged |
+| APT, Homebrew, Nix, Microsoft Store, Discord | yes | never |
+
+Everything below this section describes the stable channel unless it says
+otherwise.
+
+Status: the nightly workflow does not exist in Hatchet yet, so the nightly
+command fails and `nightly/latest.json` is not served. Until it is, a copy set
+to Nightly gets stable updates, and its check fails when there is none. The
+Hatchet cron `rbxport-nightly` predates the channels: it publishes a **stable**
+release. It must start the nightly workflow instead.
+
+### Versions
+
+`X.Y.Z` in a nightly is the version its commits would be released as. SemVer
+then orders `1.13.0` < `1.14.0-nightly.202612190300` <
+`1.14.0-nightly.202612200300` < `1.14.0`, which is the updater's order.
+
+- NSIS and the Windows file version keep only `X.Y.Z`. The updater and the
+  protected Windows update helper compare the full version. No MSI is built,
+  so its numeric-only version rule does not apply.
+- MSIX also keeps only `X.Y.Z`, so a nightly MSIX must not go to the Store.
+- dpkg orders `X.Y.Z-nightly.N` above `X.Y.Z`. The in-app updater installs with
+  `dpkg -i`, which still moves on to `X.Y.Z`, but `apt` would not.
+  `publish-apt-repo.sh` and `apt-repo.mjs` refuse nightlies.
+
+### What the nightly workflow runs
+
+It shares the stable release's concurrency limit, and validates the `dev`
+commit it was given. All the scripts are in this repository:
+
+1. `node scripts/nightly.mjs status` prints `publish=true` when `dev` has a
+   change that no nightly or stable release has. The cron stops on `false`; an
+   explicit run ignores it.
+2. In a clean checkout of the `dev` commit, `node scripts/nightly.mjs cut`
+   commits the version and generated notes and prints `source_sha` and
+   `release_tag`. After validation, push only the tag. The commit never goes to
+   `dev` or `main`, so stable versions and notes are unaffected.
+3. The normal installer builds run on that commit.
+4. `scripts/publish-nightly.sh`, with the installers in `out/`, uploads them,
+   creates the GitHub prerelease with `--latest=false`, then writes and checks
+   the feed and keeps the five newest nightlies in the bucket. Its inputs are
+   listed at the top of the script. It refuses a stable version and a nightly
+   older than the published one.
+
+### In the app
+
+Preferences › About › Update channel is Stable unless the user changes it.
+`src-tauri/src/update.rs` decides what is offered:
+
+- Stable asks `latest.json` and refuses any prerelease, even from that feed.
+- Nightly asks both feeds and takes the newer version, so nightly users also
+  get each stable release that passes their build.
+- Neither channel installs an older version. A nightly switched to Stable stays
+  installed until a newer stable version is out, and the app says so. A nightly
+  that was downloaded but not yet installed is dropped. A library may already
+  have been opened by the newer build, and the Windows helper refuses
+  downgrades. Someone who wants to go back sooner can install the stable
+  download by hand.
+
 ## Versions and release notes
 
 The version is recorded in `Cargo.toml` (`[workspace.package]`), `package.json`,
@@ -53,8 +122,8 @@ later `dev` commits for the next release. Installer jobs build from that
 promoted commit. Validation failure creates no tag; the next release reverts
 the untagged cut before choosing its version.
 
-Installers and update feeds are published to R2; the workflow does not create
-a GitHub Release. Payloads precede the `latest.json` update. When `CDN_BASE_URL`
+Installers and update feeds are published to R2; the stable workflow does not
+create a GitHub Release. Payloads precede the `latest.json` update. When `CDN_BASE_URL`
 is configured, publication checks the live feeds' versions and installer URLs.
 Only after publication succeeds does it prune old versioned artifacts, keeping
 the five newest versions, and announce the notes on Discord.
