@@ -8,6 +8,9 @@ Hatchet runs RBXport PR validation and releases.
 - `rbxport-release` is the manual release workflow. On a clean, pushed
   `dev` checkout, `npm run deploy` submits the current SHA to it, using the
   Hatchet CLI's `development` profile. See [Releases](../../docs/development/releases.md).
+- `rbxport-release-nightly` will publish the nightly channel
+  (`npm run deploy -- --channel nightly`). It is not set up yet; see
+  [Channels](../../docs/development/releases.md#channels).
 
 - `rbxport-nix-update` refreshes the flake lock and source-build
   hashes at 06:00 UTC on the first day of each month. It smoke-tests the pinned
