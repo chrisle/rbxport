@@ -464,6 +464,24 @@ pub async fn view_ids_in_range(
     .await
 }
 
+/// The time of the tracks picked in a list, for the status bar's
+/// `Selected: 5 Tracks, 18 minutes`.
+///
+/// Summed here rather than from the rows the UI holds: it keeps a few pages
+/// of a list, and a selection can be all of it.
+#[tauri::command]
+pub async fn selection_seconds(state: State<'_, Arc<AppState>>, view_id: u32, ids: Vec<String>) -> AppResult<u64> {
+    if let Some(device) = state.device_view(view_id) {
+        return Ok(device.seconds_of(&ids));
+    }
+    let library = state.library()?;
+    let folder = state.folder_view(view_id);
+    blocking("selection_seconds", move || {
+        Ok(library.seconds_of(&ids) + folder.map_or(0, |folder| folder.loose_seconds_of(&ids)))
+    })
+    .await
+}
+
 /// Waveform bytes for a track, as raw bytes rather than JSON.
 ///
 /// A colour waveform is a few kilobytes of numbers; sending it as a JSON array

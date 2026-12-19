@@ -896,6 +896,11 @@ export interface TrackTableProps {
    * status bar says what is selected rather than the list's tally.
    */
   onSelectionChange?: (count: number, picked: boolean) => void;
+  /**
+   * The summed length of two or more picked tracks, for the status bar's
+   * `Selected: 5 Tracks, 18 minutes`; undefined when it could not be summed.
+   */
+  onSelectionSeconds?: (seconds: number | undefined) => void;
   /** The open playlist's tally for the status bar; undefined for other lists. */
   onTotalsChange?: (totals: ListTotals | undefined) => void;
   title: string;
@@ -1173,7 +1178,7 @@ const SUMMARY_SORT_CHOICES = [
 ] as const;
 
 export const TrackTable = memo(function TrackTable({
-  loadedTracks = [], deckTrackIds = NO_DECKS, onShowCollection, onOpenPlaylist, spec, onSortChange, summarySort = false, onSelectionChange, onTotalsChange, title, query, onQueryChange, searchRef, searchField = "all", onSearchFieldChange,
+  loadedTracks = [], deckTrackIds = NO_DECKS, onShowCollection, onOpenPlaylist, spec, onSortChange, summarySort = false, onSelectionChange, onSelectionSeconds, onTotalsChange, title, query, onQueryChange, searchRef, searchField = "all", onSearchFieldChange,
   columns: layoutColumns, onColumnMove, onColumnResize, onColumnToggle, onColumnAutoSize,
   onColumnAutoSizeAll, onFocusedRow, onDragTracks, dragging = false, onDropTracks, onDropFiles, onDragError, onRate, onComment, onReorder, onRenumber, subBrowser = false, onEditField, onEditColor, onRenameColors, onEditBlocked, seed, onFirstRows,
   libraryGeneration, pendingEdits, pendingRows = 0, onSelectedTracks, onAnalyse,
@@ -2069,6 +2074,24 @@ export const TrackTable = memo(function TrackTable({
     counted.current = { ids: selection.ids, source: view.sourceKey };
     onSelectionChange?.(selection.ids.size, pickedIn.current === view.sourceKey);
   }, [selection.ids, view.sourceKey, onSelectionChange]);
+
+  // The selection's time comes from the backend: the rows held here are a
+  // few pages of the list, and a selection can be all of it. Fewer than two
+  // tracks are no selection to the bar, so nothing is asked. The time shown
+  // stays until the new one answers, so the label does not shrink and grow
+  // on every step of a held Shift + Down.
+  // ponytail: one request with every picked id per change of selection; sum
+  // the cached rows here first if that ever shows up in a profile.
+  const secondsOf = view.secondsOf;
+  useEffect(() => {
+    if (!onSelectionSeconds || selection.ids.size < 2) return;
+    let current = true;
+    secondsOf([...selection.ids]).then(
+      (seconds) => { if (current) onSelectionSeconds(seconds); },
+      () => { if (current) onSelectionSeconds(undefined); },
+    );
+    return () => { current = false; };
+  }, [selection.ids, secondsOf, onSelectionSeconds]);
 
   useEffect(() => {
     onTotalsChange?.(view.totals);

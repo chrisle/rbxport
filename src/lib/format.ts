@@ -126,13 +126,23 @@ export function formatListTotals(totals: { tracks: number; seconds: number; byte
  *   the tree again; two or more read `Selected: N Tracks`.
  *
  * rekordbox goes on with the selection's time and size
- * (`common::selectedTracksInfo`); rbx does not sum the selection yet.
+ * (`common::selectedTracksInfo`); rbx goes on with its time, `seconds`, once
+ * the backend has summed it, and leaves the size out.
  */
 export function statusBarListText(
-  state: { picked: boolean; selected: number; totals: { tracks: number; seconds: number; bytes: number } | undefined },
+  state: {
+    picked: boolean;
+    selected: number;
+    seconds?: number | undefined;
+    totals: { tracks: number; seconds: number; bytes: number } | undefined;
+  },
   t: Translate,
   locale = "en",
 ): string {
-  if (state.picked) return state.selected >= 2 ? `${t("Selected")}: ${state.selected} ${t("Tracks")}` : "";
+  if (state.picked) {
+    if (state.selected < 2) return "";
+    const count = `${t("Selected")}: ${state.selected} ${t("Tracks")}`;
+    return state.seconds === undefined ? count : `${count}, ${formatStatusTime(state.seconds, t)}`;
+  }
   return state.totals ? formatListTotals(state.totals, t, locale) : "";
 }

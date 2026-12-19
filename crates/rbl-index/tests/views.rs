@@ -536,6 +536,23 @@ fn an_intelligent_playlist_totals_the_tracks_its_rule_admits() {
     assert_eq!(view.totals().map(|t| (t.tracks, t.seconds)), Some((2, 201 + 204)));
 }
 
+/// The status bar's time for the tracks picked in a list: their stored
+/// lengths, whichever list they were picked in.
+#[test]
+fn a_selections_time_is_its_tracks_stored_lengths() {
+    let lib = library_from(&[
+        TestTrack { id: 10, title: "A", length_sec: 330, ..TestTrack::default() },
+        TestTrack { id: 20, title: "B", length_sec: 0, ..TestTrack::default() },
+        TestTrack { id: 30, title: "C", length_sec: 3600, ..TestTrack::default() },
+    ]);
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    assert_eq!(lib.seconds_of(&ids(&["30", "10"])), 3930);
+    // A track with no length adds nothing; nor does an id the library does
+    // not hold, such as a loose file's.
+    assert_eq!(lib.seconds_of(&ids(&["10", "20", "99", "file:/loose/one.mp3"])), 330);
+    assert_eq!(lib.seconds_of(&[]), 0);
+}
+
 /// rekordbox clears the bar for the collection and for a history rather
 /// than tallying them.
 #[test]

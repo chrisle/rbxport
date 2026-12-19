@@ -315,6 +315,8 @@ function AppBody() {
   const [listTotals, setListTotals] = useState<ListTotals | undefined>(undefined);
   // Whether the tracks were picked in the list now open; see `TrackTable`.
   const [barShowsSelection, setBarShowsSelection] = useState(false);
+  // The picked tracks' summed length, once the backend has answered.
+  const [selectedSeconds, setSelectedSeconds] = useState<number | undefined>(undefined);
   const changeSelectedCount = useCallback((count: number, picked: boolean) => {
     setSelectedCount(count);
     setBarShowsSelection(picked);
@@ -3667,7 +3669,7 @@ function AppBody() {
   // One place on the bar, written by whichever changed last, as in
   // rekordbox: the tracks picked in the open list, else its tally.
   const selectionText = statusBarListText(
-    { picked: barShowsSelection, selected: selectedCount, totals: listTotals },
+    { picked: barShowsSelection, selected: selectedCount, seconds: selectedSeconds, totals: listTotals },
     t,
     viewPrefs.locale,
   );
@@ -3988,6 +3990,7 @@ function AppBody() {
           onSortChange={handleSort}
           summarySort={sortState.summary === true}
           onSelectionChange={changeSelectedCount}
+          onSelectionSeconds={setSelectedSeconds}
           onTotalsChange={setListTotals}
           onSelectedTracks={reportMainSelection}
           onAnalyse={analyseSelection}
