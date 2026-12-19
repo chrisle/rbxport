@@ -6190,6 +6190,55 @@ fn track_deletion_undoes_and_redoes_with_playlist_order() {
     assert_eq!(live(&f, &track_id(1)), 0, "nothing written");
 }
 
+/// #1377: a merge puts the keeper on the end of each ordinary playlist that
+/// held a removed copy and not the keeper, once, with a USN of its own and
+/// the counter moved; an intelligent playlist gets nothing; Undo and Redo
+/// replay the whole merge in one transaction each, onto the same rows.
+#[test]
+fn a_merge_puts_the_keeper_into_the_copies_playlists() {
+    let mut f = fixture();
+    let set = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&set, &[track_id(20), track_id(21), track_id(22), track_id(23)]).unwrap();
+    let held = f.writer.create_playlist("Held", ROOT).unwrap();
+    f.writer.add_tracks(&held, &[track_id(24), track_id(21)]).unwrap();
+    // A stray membership under an intelligent playlist is not a list the
+    // keeper can be added to.
+    let smart = f.writer.create_smart_playlist("Smart", ROOT, |_| "<NODE/>".to_owned()).unwrap();
+    f.conn().execute(
+        "INSERT INTO djmdSongPlaylist (ID, PlaylistID, ContentID, TrackNo, UUID, rb_local_deleted, created_at, updated_at)
+         VALUES ('stray-1377', ?1, ?2, 1, 'stray-1377-uuid', 0, '2026-01-01', '2026-01-01')",
+        params![smart, track_id(21)],
+    ).unwrap();
+    let counter = |f: &Fixture| f.count("SELECT int_1 FROM agentRegistry WHERE registry_id = 'localUpdateCount'");
+    let start = counter(&f);
+    let before = (members_of(&f, &set), members_of(&f, &held));
+
+    let (_, merge) = f.writer.merge_duplicates_with_undo(&track_id(24), &[track_id(21), track_id(23), track_id(21)]).unwrap();
+    assert_eq!(merge.tracks(), [track_id(21), track_id(23)]);
+    assert_eq!(merge.playlists().collect::<Vec<_>>(), [set.as_str()], "only the playlist without the keeper");
+    let set_after = members_of(&f, &set);
+    let tracks = |rows: &[(String, String, i64)]| rows.iter().map(|(_, track, number)| (track.clone(), *number)).collect::<Vec<_>>();
+    assert_eq!(tracks(&set_after), [(track_id(20), 1), (track_id(22), 2), (track_id(24), 3)], "once, on the end, closed up");
+    assert_eq!(tracks(&members_of(&f, &held)), [(track_id(24), 1)], "a playlist with the keeper gets no second entry");
+    let added = &set_after[2].0;
+    let added_usn: i64 = f.one("SELECT rb_local_usn FROM djmdSongPlaylist WHERE ID = ?1", &[added]);
+    assert!(added_usn > start && counter(&f) > added_usn, "the new row has a USN of its own and the counter moved past it");
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdSongPlaylist WHERE PlaylistID IN (SELECT ID FROM djmdPlaylist WHERE Attribute = 4) AND ContentID = '10024'"), 0);
+
+    f.writer.undo_track_merge(&merge).unwrap();
+    assert_eq!((members_of(&f, &set), members_of(&f, &held)), before, "same rows, same numbers");
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdContent WHERE ID IN ('10021', '10023') AND rb_local_deleted = 0"), 2);
+    f.writer.redo_track_merge(&merge).unwrap();
+    assert_eq!(members_of(&f, &set), set_after, "the same rows again");
+
+    // A playlist changed since refuses the Undo, writing nothing.
+    f.writer.add_tracks(&set, &[track_id(30)]).unwrap();
+    let changed = members_of(&f, &set);
+    assert!(matches!(f.writer.undo_track_merge(&merge), Err(DbError::Conflict(_))));
+    assert_eq!(members_of(&f, &set), changed);
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdContent WHERE ID = '10021' AND rb_local_deleted = 0"), 0);
+}
+
 /// A playlist's live membership rows as (row id, track id, `TrackNo`), in order.
 fn members_of(f: &Fixture, playlist: &str) -> Vec<(String, String, i64)> {
     let mut stmt = f.conn().prepare(

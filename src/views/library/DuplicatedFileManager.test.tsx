@@ -83,14 +83,15 @@ it("says so when nothing is duplicated", async () => {
   expect(host.textContent).toContain("No duplicated files.");
 });
 
-it("merges the other selected copies into the chosen representative after a confirmation that says the files stay", async () => {
+it("merges the other selected copies into the chosen representative after a confirmation that says what happens to the playlists and files", async () => {
   const { onWrote } = await render();
   backend.findDuplicates.mockResolvedValue({ groups: 0, extra: 0, shown: [] });
   act(() => button("Merge")!.click());
   await settle();
   const asked = backend.confirm.mock.calls[0]![0] as string;
   expect(asked).toContain("music files stay on disk");
-  expect(asked).toContain("every playlist");
+  expect(asked).toContain("from their playlists");
+  expect(asked).toContain("representative added at the end unless it already holds it");
   expect(asked).toContain("Undo");
   expect(backend.edits.mergeDuplicates).toHaveBeenCalledWith("2", ["1", "3"]);
   expect(onWrote).toHaveBeenCalledWith("Merged 2 duplicates.");

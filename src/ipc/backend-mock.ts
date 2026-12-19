@@ -1389,15 +1389,19 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // (#508); a removal of nothing records nothing.
     removeFromTagList: (tracks) => recordTagListRemoval("Remove from Tag List", (t) => !tracks.includes(t)),
     clearTagList: () => recordTagListRemoval("Clear Tag List", () => false),
-    // The mock's collection is fixed, so a merge takes the copies out of the
-    // playlists and out of the duplicate list; undo puts both back.
+    // The mock's collection is fixed, so a merge puts the representative on
+    // the end of each playlist that held a copy and not it (#1377), takes
+    // the copies out of the playlists and out of the duplicate list; undo
+    // puts all of it back.
     mergeDuplicates: (representative, others) => {
       if (others.length === 0 || others.includes(representative)) {
         return Promise.reject(new Error("Choose a representative and at least one other copy."));
       }
       const before = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
       for (const [playlist, members] of membership) {
-        membership.set(playlist, members.filter((t) => !others.includes(t)));
+        const held = members.some((t) => others.includes(t)) && !members.includes(representative);
+        const kept = members.filter((t) => !others.includes(t));
+        membership.set(playlist, held ? [...kept, representative] : kept);
       }
       const after = new Map([...membership].map(([playlist, members]) => [playlist, [...members]]));
       for (const id of others) mergedAway.add(id);

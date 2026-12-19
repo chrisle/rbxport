@@ -88,7 +88,8 @@ fn copies_group_by_folded_title_and_artist_and_a_missing_one_is_flagged() {
 
 /// Acceptance (3) and (4): Merge keeps the representative, leaves the others'
 /// playlist entries out and closes the order up, Undo and Redo replay it, and
-/// the files named by the tracks are not touched.
+/// the files named by the tracks are not touched. The representative is
+/// already in the copies' playlist, so it is not added again (#1377).
 #[test]
 fn merge_keeps_the_representative_and_undo_restores_the_rest() {
     let (dir, app) = fixture();
@@ -119,6 +120,7 @@ fn merge_keeps_the_representative_and_undo_restores_the_rest() {
     assert!(groups(&app).is_empty(), "nothing left to merge");
     let kept = members(&app);
     assert!(kept.iter().all(|(id, _)| *id != track_id(1) && *id != track_id(2)), "removed from the playlists they were in");
+    assert_eq!(kept.iter().filter(|(id, _)| *id == track_id(0)).count(), 1, "the representative is not entered twice");
     assert!(kept.iter().enumerate().all(|(at, (_, number))| *number == i64::try_from(at + 1).unwrap()), "no gaps");
     assert_eq!(std::fs::read(&real).unwrap(), b"audio", "the music file stays on disk");
 
@@ -151,4 +153,81 @@ fn merge_refuses_tracks_that_are_not_copies_of_the_representative() {
     }
     assert!((0..7).all(|at| live(&app, &track_id(at))));
     assert_eq!(current_history(&state()).undo_label, None);
+}
+
+/// Every live entry of a playlist as (track, number, row), in order.
+fn entries(app: &tauri::App<tauri::test::MockRuntime>, list: &str) -> Vec<(String, i64, String)> {
+    app.state::<Arc<AppState>>()
+        .read_db(|db| {
+            let mut stmt = db.connection().prepare(
+                "SELECT ContentID, TrackNo, ID FROM djmdSongPlaylist WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo, ID",
+            )?;
+            let found = stmt.query_map([list], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(found)
+        })
+        .unwrap()
+}
+
+fn tracks_of(rows: &[(String, i64, String)]) -> Vec<String> {
+    rows.iter().map(|(track, _, _)| track.clone()).collect()
+}
+
+/// #1377: as rekordbox's merge does, the representative takes a removed
+/// copy's place in every playlist that held the copy and not the
+/// representative, put on the end once however many copies that playlist
+/// held; a playlist that already holds the representative gets no second
+/// entry; and Undo and Redo replay all of it as one step, onto the same rows.
+#[test]
+fn merge_puts_the_representative_into_the_copies_playlists() {
+    // The fixture's playlist 1 holds tracks 5-9 and playlist 2 tracks 10-14.
+    let (_dir, app) = fixture();
+    name_tracks(&app, &[(5, "Copy", "DJ"), (6, "Copy", "DJ"), (10, "Copy", "DJ"), (11, "Copy", "DJ")]);
+    let state = || app.state::<Arc<AppState>>();
+    let (zero, one, two) = (playlist_id(0), playlist_id(1), playlist_id(2));
+    let before = [entries(&app, &zero), entries(&app, &one), entries(&app, &two)];
+
+    run(merge_duplicates(app.handle().clone(), state(), track_id(6), vec![track_id(5), track_id(10), track_id(11)])).unwrap();
+    let merged = [entries(&app, &zero), entries(&app, &one), entries(&app, &two)];
+    assert_eq!(merged[0], before[0], "a playlist without a copy is untouched");
+    // Playlist 1 held the representative already: the copy leaves, nothing is added.
+    assert_eq!(tracks_of(&merged[1]), [6, 7, 8, 9].map(track_id));
+    // Playlist 2 held two copies and not the representative: it goes on the end once.
+    assert_eq!(tracks_of(&merged[2]), [track_id(12), track_id(13), track_id(14), track_id(6)]);
+    for rows in &merged {
+        assert!(rows.iter().enumerate().all(|(at, (_, number, _))| *number == i64::try_from(at + 1).unwrap()), "no gaps: {rows:?}");
+    }
+    assert!(merged[1].iter().all(|(_, _, id)| before[1].iter().any(|(_, _, held)| held == id)), "no new row in playlist 1");
+    assert!(live(&app, &track_id(6)) && !live(&app, &track_id(5)) && !live(&app, &track_id(10)) && !live(&app, &track_id(11)));
+
+    run(undo_edit(app.handle().clone(), state())).unwrap();
+    assert_eq!([entries(&app, &zero), entries(&app, &one), entries(&app, &two)], before, "entries, numbers and rows are back");
+    assert!(live(&app, &track_id(5)) && live(&app, &track_id(10)) && live(&app, &track_id(11)));
+    assert_eq!(groups(&app).len(), 1);
+
+    run(redo_edit(app.handle().clone(), state())).unwrap();
+    assert_eq!([entries(&app, &zero), entries(&app, &one), entries(&app, &two)], merged, "the same rows again");
+    assert!(!live(&app, &track_id(10)));
+
+    run(undo_edit(app.handle().clone(), state())).unwrap();
+    assert_eq!([entries(&app, &zero), entries(&app, &one), entries(&app, &two)], before);
+}
+
+/// An Undo refuses, writing nothing, once a playlist the merge changed has
+/// changed again: the representative's added entry is not taken out from
+/// under a later edit.
+#[test]
+fn merge_undo_refuses_after_the_playlist_changed() {
+    let (_dir, app) = fixture();
+    name_tracks(&app, &[(6, "Copy", "DJ"), (10, "Copy", "DJ")]);
+    let state = || app.state::<Arc<AppState>>();
+    let two = playlist_id(2);
+    run(merge_duplicates(app.handle().clone(), state(), track_id(6), vec![track_id(10)])).unwrap();
+    state()
+        .write_then(|w| w.add_tracks(&two, &[track_id(30)]), |db, _| refresh_after_edit(&state(), db, Touched::Playlists))
+        .unwrap();
+    let changed = entries(&app, &two);
+    assert_eq!(tracks_of(&changed), [11, 12, 13, 14, 6, 30].map(track_id));
+    assert!(run(undo_edit(app.handle().clone(), state())).is_err());
+    assert_eq!(entries(&app, &two), changed);
+    assert!(!live(&app, &track_id(10)), "the copy stays merged");
 }

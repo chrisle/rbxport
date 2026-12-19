@@ -9,13 +9,15 @@
  * menu item sits after Display All Missing Files, and the duplicated-file
  * dialogs refresh each row's missing state (:690-695).
  *
- * [UNKNOWN] rekordbox's column layout, its per-row controls beyond
- * selection, and what a merge does to playlist, history and order entries
- * (the FAQ is silent). So the layout here is RBXport's own. A merge takes
- * the other copies out of the collection and every playlist they were in,
- * exactly as Remove from Collection does, as one step of Edit › Undo; it does
- * not put the representative into those playlists, and the confirmation says
- * so. No file on disk is ever deleted.
+ * [OBS rekordbox 7, static, `DuplicatedFileMergeDialog::merge`] every
+ * playlist that holds a merged copy and not the representative gets the
+ * representative added on the end; one that already holds it gets nothing
+ * more; the copies are then deleted from the collection with their entries.
+ * The merge here does the same, as one step of Edit › Undo (#1377), and the
+ * confirmation says so. No file on disk is ever deleted.
+ *
+ * [UNKNOWN] rekordbox's column layout and its per-row controls beyond
+ * selection, so the layout here is RBXport's own.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -101,10 +103,10 @@ export function DuplicatedFileManager({ readOnly, onWrote, onFailed, onClose, on
     try {
       const backend = await getBackend();
       // The confirmation names what leaves and what stays: the tracks go from
-      // the library and every playlist, the representative is not added to
-      // them, the music files stay, and Undo brings it all back.
+      // the library, the representative is added to every playlist that
+      // held them, the music files stay, and Undo brings it all back.
       const sure = await backend.confirm(
-        t("Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from every playlist that holds them, and the playlists close up. The representative is not added to those playlists. The music files stay on disk. Edit > Undo puts the copies back.", {
+        t("Merge {count} into the representative file of \"{title}\"? The other copies are removed from the library and from their playlists, and each of those playlists gets the representative added at the end unless it already holds it. The music files stay on disk. Edit > Undo puts the copies back.", {
           count: others.length,
           title: group.title,
         }),

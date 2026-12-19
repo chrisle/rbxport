@@ -886,7 +886,8 @@ fn touched_by(edit: &LibraryEdit) -> Touched {
         // undo is uncommon and guarantees every view and sort follows it.
         // The index's My Tag list (filters, panel) is read in a full load.
         LibraryEdit::Track(_) | LibraryEdit::KeyEdit { .. } | LibraryEdit::TagEdit { .. } | LibraryEdit::TrackTags { .. } | LibraryEdit::Relocate(_)
-        | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_) | LibraryEdit::DeleteTracks(_) => Touched::Tracks,
+        | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_) | LibraryEdit::DeleteTracks(_)
+        | LibraryEdit::MergeDuplicates(_) => Touched::Tracks,
         LibraryEdit::Cues(revision) => Touched::Cues(revision.content().to_owned()),
         LibraryEdit::ListRemoval(removal) => match removal.list() {
             rbl_db::write::RemovalList::TagList => Touched::TagList,
@@ -921,7 +922,7 @@ fn check_history(writer: &rbl_db::write::Writer, edit: &LibraryEdit, undo: bool)
         | LibraryEdit::ReplacePlaylist(_) | LibraryEdit::SortPlaylists(_) | LibraryEdit::RemovePlaylistTracks(_)
         | LibraryEdit::AddPlaylistTracks { .. } | LibraryEdit::ReorderPlaylist(_)
         // Checked in the one transaction that writes it (#508).
-        | LibraryEdit::ListRemoval(_) | LibraryEdit::DeleteTracks(_)
+        | LibraryEdit::ListRemoval(_) | LibraryEdit::DeleteTracks(_) | LibraryEdit::MergeDuplicates(_)
         // Checked in the transaction that writes it.
         | LibraryEdit::MyTagOrder(_) | LibraryEdit::MyTagMove(_)
         // Every playlist of a replacement is checked in the one transaction
@@ -960,6 +961,7 @@ fn apply_history(writer: &mut rbl_db::write::Writer, edit: &LibraryEdit, undo: b
         }.map(|_| ()),
         LibraryEdit::SortPlaylists(value) => if undo { writer.undo_sort(value) } else { writer.redo_sort(value) }.map(|_| ()),
         LibraryEdit::DeleteTracks(value) => if undo { writer.undo_track_deletion(value) } else { writer.redo_track_deletion(value) }.map(|_| ()),
+        LibraryEdit::MergeDuplicates(value) => if undo { writer.undo_track_merge(value) } else { writer.redo_track_merge(value) }.map(|_| ()),
         LibraryEdit::RemovePlaylistTracks(value) => if undo { writer.undo_track_removal(value) } else { writer.redo_track_removal(value) }.map(|_| ()),
         LibraryEdit::AddPlaylistTracks { addition, .. } => if undo { writer.undo_track_addition(addition) } else { writer.redo_track_addition(addition) }.map(|_| ()),
         LibraryEdit::ReorderPlaylist(value) => if undo { writer.undo_reorder(value) } else { writer.redo_reorder(value) }.map(|_| ()),
@@ -5048,17 +5050,19 @@ pub async fn find_duplicates(state: State<'_, Arc<AppState>>, limit: u32) -> App
     .await
 }
 
-/// Merge in the Duplicated File Manager (#864): `representative` stays and
-/// `others` leave the collection and every playlist they were in, as Remove
-/// from Collection does, but as one step of Edit › Undo. Every track named
-/// must share the representative's folded title and artist, so a stale list
-/// cannot take out a track that is no longer one of its copies. The music
-/// files are never touched.
+/// Merge in the Duplicated File Manager (#864, #1377): `representative`
+/// stays, is put on the end of every playlist that held one of `others` and
+/// not it, and `others` then leave the collection and every playlist they
+/// were in, all as one step of Edit › Undo. Every track named must share the
+/// representative's folded title and artist, so a stale list cannot take out
+/// a track that is no longer one of its copies. The music files are never
+/// touched.
 ///
 /// [OBS rekordbox v7 FAQ, "Merge Duplicate Files"] one selected file stays;
-/// the others are deleted from the library; the files stay on disk.
-/// [UNKNOWN] what rekordbox does to the removed tracks' playlist, history
-/// and order entries; here they leave their playlists and the lists close up.
+/// the others are deleted from the library; the files stay on disk; "all
+/// information from the merged files will be replaced by the information of
+/// the representative file". For the playlists see
+/// [`rbl_db::write::Writer::merge_duplicates_with_undo`].
 #[tauri::command]
 pub async fn merge_duplicates<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -5095,7 +5099,7 @@ pub async fn merge_duplicates<R: tauri::Runtime>(
     })
     .await?;
     recorded_edit(app, state, "merge_duplicates", Touched::Tracks, "Merge Duplicate Files", move |w| {
-        w.delete_tracks_with_undo(&others).map(|(_, edit)| LibraryEdit::DeleteTracks(edit))
+        w.merge_duplicates_with_undo(&representative, &others).map(|(_, edit)| LibraryEdit::MergeDuplicates(edit))
     })
     .await
 }
