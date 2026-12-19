@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setBackend } from "@/ipc/client";
 import type { Backend, UpdateCheck, UpdateProgress, UpdateReady } from "@/ipc/types";
+import type { UpdateChannel } from "@/lib/preferences";
 import { useUpdater, type Updater } from "./useUpdater";
 
 declare global {
@@ -22,7 +23,9 @@ let host: HTMLDivElement;
 let root: Root;
 let updater: Updater;
 let progressed: (progress: UpdateProgress) => void;
-let check: () => Promise<UpdateCheck>;
+let check: (channel: UpdateChannel) => Promise<UpdateCheck>;
+let ready: UpdateReady | null;
+let setChannel: ReturnType<typeof vi.fn>;
 let download: () => Promise<UpdateReady>;
 let restart: () => Promise<void>;
 
@@ -45,7 +48,9 @@ const INSTALLED: UpdateReady = { version: "0.5.0", installed: true };
 
 function stubBackend(): Backend {
   return {
-    checkForUpdate: () => check(),
+    checkForUpdate: (channel: UpdateChannel) => check(channel),
+    setUpdateChannel: setChannel,
+    readyUpdate: () => Promise.resolve(ready),
     downloadUpdate: () => download(),
     restartToUpdate: () => restart(),
     onUpdateProgress: (listener: (progress: UpdateProgress) => void) => {
@@ -55,14 +60,14 @@ function stubBackend(): Backend {
   } as unknown as Backend;
 }
 
-function Probe({ auto }: { auto: boolean }) {
-  updater = useUpdater(auto);
+function Probe({ auto, channel }: { auto: boolean; channel?: UpdateChannel | undefined }) {
+  updater = useUpdater(auto, "start", channel);
   return null;
 }
 
-async function mount(auto: boolean) {
+async function mount(auto: boolean, channel?: UpdateChannel) {
   act(() => {
-    root.render(<Probe auto={auto} />);
+    root.render(<Probe auto={auto} channel={channel} />);
   });
   // Let the backend promise settle so the progress listener is registered.
   await act(async () => {
@@ -85,6 +90,8 @@ beforeEach(() => {
   check = () => Promise.resolve(AVAILABLE);
   download = () => new Promise(() => {});
   restart = () => new Promise(() => {});
+  ready = null;
+  setChannel = vi.fn().mockResolvedValue(undefined);
   __setBackend(stubBackend());
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -282,6 +289,73 @@ describe("useUpdater", () => {
     await settle();
     expect(fetched).toHaveBeenCalledTimes(1);
     expect(updater.state.phase).toBe("ready");
+  });
+
+  describe("update channel", () => {
+    const VERSION = "0.5.0-nightly.202609110300";
+    const NIGHTLY: UpdateCheck = { ...AVAILABLE, version: VERSION };
+
+    it("checks the chosen channel, stable unless told otherwise", async () => {
+      const checked = vi.fn(() => Promise.resolve(UP_TO_DATE));
+      check = checked;
+      await mount(false);
+      act(() => updater.check(true));
+      await settle();
+      expect(checked).toHaveBeenLastCalledWith("stable");
+      await mount(false, "nightly");
+      await settle();
+      expect(setChannel).toHaveBeenCalledWith("nightly");
+      act(() => updater.check(true));
+      await settle();
+      expect(checked).toHaveBeenLastCalledWith("nightly");
+    });
+
+    it("a switch just after launch keeps the start-up check, on the new channel", async () => {
+      const checked = vi.fn(() => Promise.resolve(UP_TO_DATE));
+      check = checked;
+      await mount(true);
+      await mount(true, "nightly");
+      act(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await settle();
+      expect(checked).toHaveBeenCalledExactlyOnceWith("nightly");
+    });
+
+    it("a switch to stable forgets a nightly waiting to be installed", async () => {
+      check = () => Promise.resolve(NIGHTLY);
+      download = () => Promise.resolve({ version: VERSION, installed: false });
+      await mount(false, "nightly");
+      act(() => updater.check(true));
+      await settle();
+      expect(updater.state.phase).toBe("ready");
+      await mount(false, "stable");
+      await settle();
+      expect(updater.state).toEqual({ phase: "idle" });
+      expect(updater.open).toBe(false);
+    });
+
+    it("a switch to stable keeps showing a nightly that is already in place", async () => {
+      check = () => Promise.resolve(NIGHTLY);
+      ready = { version: VERSION, installed: true };
+      download = () => Promise.resolve({ version: VERSION, installed: true });
+      await mount(false, "nightly");
+      act(() => updater.check(true));
+      await settle();
+      await mount(false, "stable");
+      await settle();
+      expect(updater.state.phase).toBe("ready");
+    });
+
+    it("a switch to nightly keeps a stable download", async () => {
+      await mount(false);
+      act(() => updater.check(true));
+      await settle();
+      expect(updater.state.phase).toBe("downloading");
+      await mount(false, "nightly");
+      await settle();
+      expect(updater.state.phase).toBe("downloading");
+    });
   });
 
   it("a check that cannot reach the server is a failure with nothing to download", async () => {

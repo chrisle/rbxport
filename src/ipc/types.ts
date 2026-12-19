@@ -6,6 +6,7 @@
  * against the Rust view tests. Field names are camelCase to match
  * `#[serde(rename_all = "camelCase")]` on the Rust side.
  */
+import type { UpdateChannel } from "@/lib/preferences";
 
 /** A confirmed decoder load, distinct from selection and transport state. */
 export type LoadedTrack = readonly [id: string, loadId: number];
@@ -821,14 +822,19 @@ export interface Backend {
   /** Choose one, or `null` for the system's own. Takes effect on the next play. */
   setAudioDevice(device: string | null): Promise<void>;
   /**
-   * Asks the download server for the newest version.
+   * Moves updates to `channel`, dropping a download it does not carry that is
+   * not in place yet.
+   */
+  setUpdateChannel(channel: UpdateChannel): Promise<void>;
+  /**
+   * Asks the download server for the newest version on `channel`.
    *
    * `version` is null when this build is the newest; otherwise `changes`
    * holds the release notes between the two, newest first, and the update is
    * held for `downloadUpdate`. `ready` says when that version was already
    * downloaded this run, so there is nothing to fetch again.
    */
-  checkForUpdate(): Promise<UpdateCheck>;
+  checkForUpdate(channel: UpdateChannel): Promise<UpdateCheck>;
   /** A completed download held by this process, without asking the network. */
   readyUpdate(): Promise<UpdateReady | null>;
   /**

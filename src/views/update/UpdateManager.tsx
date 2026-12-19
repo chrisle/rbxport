@@ -21,11 +21,15 @@ import { useEffect, useRef } from "react";
 
 import { useTranslation } from "@/i18n";
 import { formatBytes, parseChangelog, spans, type ChangelogBlock } from "@/lib/changelog";
+import type { UpdateChannel } from "@/lib/preferences";
+import { channelAllows } from "@/lib/updateChannel";
 import type { UpdaterState } from "@/store/useUpdater";
 import styles from "./UpdateManager.module.css";
 
 export interface UpdateManagerProps {
   state: UpdaterState;
+  /** Preferences' update channel. */
+  channel?: UpdateChannel;
   onCheck: () => void;
   /** Download again after a download that failed. */
   onRetry: () => void;
@@ -109,7 +113,7 @@ function Progress({ downloaded, total }: { downloaded: number; total: number | n
   );
 }
 
-export function UpdateManager({ state, onCheck, onRetry, onRestart, onClose }: UpdateManagerProps) {
+export function UpdateManager({ state, channel = "stable", onCheck, onRetry, onRestart, onClose }: UpdateManagerProps) {
   const panel = useRef<HTMLDivElement>(null);
   const t = useTranslation();
 
@@ -158,6 +162,8 @@ export function UpdateManager({ state, onCheck, onRetry, onRestart, onClose }: U
             // Nix owns this copy's files; the built-in updater is unavailable
             // and updates come through the Nix channel (#177).
             <p className={styles.status}>{t("This copy of rbxport was installed with Nix. Get updates through your Nix channel.")}</p>
+          ) : state.phase === "upToDate" && !channelAllows(channel, state.currentVersion) ? (
+            <p className={styles.status}>{t("This nightly build stays installed until a newer stable version is released.")}</p>
           ) : state.phase === "upToDate" ? (
             <p className={styles.status}>
               rbxport {state.currentVersion} is the latest version.

@@ -20,7 +20,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
-import type { UpdateFrequency } from "@/lib/preferences";
+import type { UpdateChannel, UpdateFrequency } from "@/lib/preferences";
+import { channelAllows } from "@/lib/updateChannel";
 import type { UpdateCheck, UpdateProgress, UpdateReady } from "@/ipc/types";
 
 /** How long after launch the automatic check runs: after the library, not before it. */
@@ -101,7 +102,20 @@ function noteCheck(nowMs: number): void {
   }
 }
 
-export function useUpdater(autoCheck: boolean, frequency: UpdateFrequency = "start"): Updater {
+/** Makes the next launch check, whatever the frequency: the channel is new. */
+function forgetCheck(): void {
+  try {
+    localStorage.removeItem(LAST_CHECK_KEY);
+  } catch {
+    // Storage refused: no time was kept either.
+  }
+}
+
+export function useUpdater(
+  autoCheck: boolean,
+  frequency: UpdateFrequency = "start",
+  channel: UpdateChannel = "stable",
+): Updater {
   const [state, setState] = useState<UpdaterState>({ phase: "idle" });
   const [open, setOpen] = useState(false);
   const [automatic, setAutomatic] = useState(false);
@@ -113,6 +127,10 @@ export function useUpdater(autoCheck: boolean, frequency: UpdateFrequency = "sta
   const sequence = useRef(0);
   const downloadStarted = useRef(0);
   const checkedOnStart = useRef(false);
+  const lastChannel = useRef(channel);
+  // Read when a check starts, so a switch does not cancel the start-up timer.
+  const latestChannel = useRef(channel);
+  latestChannel.current = channel;
 
   // The download, and its end: in place, staged, or failed. The backend
   // answers at once when the version is already downloaded this run.
@@ -146,7 +164,7 @@ export function useUpdater(autoCheck: boolean, frequency: UpdateFrequency = "sta
     void (async () => {
       try {
         const backend = await getBackend();
-        const found = await backend.checkForUpdate();
+        const found = await backend.checkForUpdate(latestChannel.current);
         if (mine !== sequence.current) return;
         if (found.storeInstall) {
           setState({ phase: "store", currentVersion: found.currentVersion });
@@ -177,6 +195,29 @@ export function useUpdater(autoCheck: boolean, frequency: UpdateFrequency = "sta
       }
     })();
   }, []);
+
+  // A new channel starts over, except for an update it carries too or one
+  // that is already in the app's place. The backend drops the rest.
+  useEffect(() => {
+    if (lastChannel.current === channel) return;
+    lastChannel.current = channel;
+    forgetCheck();
+    void (async () => {
+      const backend = await getBackend();
+      await backend.setUpdateChannel(channel);
+      const ready = await backend.readyUpdate();
+      if (lastChannel.current !== channel) return;
+      const current = latest.current;
+      if (current.phase === "available" || current.phase === "downloading" ||
+        current.phase === "installing" || current.phase === "ready") {
+        const { version } = current.check;
+        if (version !== null && (channelAllows(channel, version) || ready?.version === version)) return;
+      }
+      sequence.current += 1;
+      setState({ phase: "idle" });
+      setOpen(false);
+    })().catch(() => {});
+  }, [channel]);
 
   // Every update is downloaded automatically. Keeping this as its own render
   // lets the compact notice report "New update available" before progress
