@@ -1996,5 +1996,7 @@
   "the track disappeared during relocation": "Nummeret forsvandt, mens placeringen blev ændret.",
   "unsafe analysis file location": "Analysefilens placering er ikke sikker.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Analysen kunne heller ikke gendannes: {restore}",
-  "{path} is not an absolute file path": "{path} er ikke en absolut filsti."
+  "{path} is not an absolute file path": "{path} er ikke en absolut filsti.",
+  "Line Space (Tree View)": "Linjeafstand (Trævisning)",
+  "Line Space (Track List)": "Linjeafstand (Nummerliste)"
 }

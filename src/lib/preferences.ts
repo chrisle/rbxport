@@ -109,16 +109,16 @@ export function browseRowScale(fontStep: number, lineStep: number): number {
 }
 
 /**
- * Browse › FontSize, Bold and Line Space as the CSS custom properties the
- * browser's lists draw with, so the track table and the playlist tree share
- * one rule. `rowBase` is the measured row height in px (`--s-row-height`).
+ * Browse › FontSize, Bold and the tree's Line Space as the CSS custom
+ * properties the tree draws with. `rowBase` is the measured row height in px
+ * (`--s-row-height`).
  */
 export function browseListVars(
-  view: { browseFontSize: number; browseLineSpace: number; browseBold: boolean },
+  view: { browseFontSize: number; treeLineSpace: number; browseBold: boolean },
   rowBase: number,
 ): Record<string, string | number> {
   return {
-    "--s-row-height": `${Math.round(rowBase * browseScale(view.browseLineSpace))}px`,
+    "--s-row-height": `${Math.round(rowBase * browseScale(view.treeLineSpace))}px`,
     "--f-size-ui": `calc(${browseScale(view.browseFontSize)} * var(--f-size-ui-base))`,
     "--browse-weight": view.browseBold ? 700 : 400,
   };
@@ -146,8 +146,13 @@ export interface ViewPreferences {
   browseFontSize: number;
   /** Browse › Bold. */
   browseBold: boolean;
-  /** Browse › Line Space, as a slider stop 0 to 4. */
+  /** Browse › Line Space of the track list, as a slider stop 0 to 4. */
   browseLineSpace: number;
+  /**
+   * Browse › Line Space of the tree, as a slider stop 0 to 4. Ours:
+   * rekordbox has one Line Space for both.
+   */
+  treeLineSpace: number;
   /** Scroll with the selection cursor around the middle of the track list. */
   centerSelectedTrack: boolean;
   resetLinkColorsOnExit: boolean;
@@ -443,6 +448,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     browseFontSize: BROWSE_SCALE_DEFAULT,
     browseBold: false,
     browseLineSpace: BROWSE_SCALE_DEFAULT,
+    treeLineSpace: BROWSE_SCALE_DEFAULT,
     centerSelectedTrack: false,
     resetLinkColorsOnExit: true,
     browseIconSize: 16,
@@ -656,6 +662,8 @@ export function sanitisePreferences(value: unknown): Preferences {
       browseFontSize: step(view.browseFontSize, d.view.browseFontSize),
       browseBold: bool(view.browseBold, d.view.browseBold),
       browseLineSpace: step(view.browseLineSpace, d.view.browseLineSpace),
+      // Stored before the tree had its own: one Line Space sized both.
+      treeLineSpace: step(view.treeLineSpace, step(view.browseLineSpace, d.view.treeLineSpace)),
       centerSelectedTrack: bool(view.centerSelectedTrack, d.view.centerSelectedTrack),
       resetLinkColorsOnExit: bool(view.resetLinkColorsOnExit, d.view.resetLinkColorsOnExit),
       browseIconSize: BROWSE_ICON_SIZES.find((size) => size === view.browseIconSize)

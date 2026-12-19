@@ -2007,5 +2007,7 @@
   "the track disappeared during relocation": "再配置中に楽曲が見つからなくなりました。",
   "unsafe analysis file location": "解析ファイルの保存場所が安全ではありません。",
   "{error}. Analysis rollback also failed: {restore}": "{error}。解析データの復元にも失敗しました：{restore}",
-  "{path} is not an absolute file path": "{path} はファイルの絶対パスではありません。"
+  "{path} is not an absolute file path": "{path} はファイルの絶対パスではありません。",
+  "Line Space (Tree View)": "行間（ツリービュー）",
+  "Line Space (Track List)": "行間（トラックリスト）"
 }

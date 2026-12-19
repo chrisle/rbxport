@@ -1997,5 +1997,7 @@
   "the track disappeared during relocation": "Der Titel ist während der Neuzuordnung verschwunden.",
   "unsafe analysis file location": "Der Speicherort der Analysedatei ist unsicher.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Auch die Wiederherstellung der Analyse ist fehlgeschlagen: {restore}",
-  "{path} is not an absolute file path": "{path} ist kein absoluter Dateipfad."
+  "{path} is not an absolute file path": "{path} ist kein absoluter Dateipfad.",
+  "Line Space (Tree View)": "Zeilenabstand (Baumansicht)",
+  "Line Space (Track List)": "Zeilenabstand (Trackliste)"
 }

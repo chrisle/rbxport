@@ -2003,5 +2003,7 @@
   "the track disappeared during relocation": "A faixa desapareceu durante a relocalização.",
   "unsafe analysis file location": "A localização do ficheiro de análise não é segura.",
   "{error}. Analysis rollback also failed: {restore}": "{error}. Também não foi possível restaurar a análise: {restore}",
-  "{path} is not an absolute file path": "{path} não é um caminho de ficheiro absoluto."
+  "{path} is not an absolute file path": "{path} não é um caminho de ficheiro absoluto.",
+  "Line Space (Tree View)": "Espaçamento de linhas (Vista da árvore)",
+  "Line Space (Track List)": "Espaçamento de linhas (Lista de faixas)"
 }

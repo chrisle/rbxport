@@ -2003,5 +2003,7 @@
   "the track disappeared during relocation": "重新定位过程中曲目已消失。",
   "unsafe analysis file location": "分析文件的位置不安全。",
   "{error}. Analysis rollback also failed: {restore}": "{error}。还原分析数据也失败了：{restore}",
-  "{path} is not an absolute file path": "{path} 不是绝对文件路径。"
+  "{path} is not an absolute file path": "{path} 不是绝对文件路径。",
+  "Line Space (Tree View)": "行间距（树形视图）",
+  "Line Space (Track List)": "行间距（曲目列表）"
 }
