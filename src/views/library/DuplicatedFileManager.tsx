@@ -11,10 +11,13 @@
  *
  * [OBS rekordbox 7, static, `DuplicatedFileMergeDialog::merge`] every
  * playlist that holds a merged copy and not the representative gets the
- * representative added on the end; one that already holds it gets nothing
- * more; the copies are then deleted from the collection with their entries.
- * The merge here does the same, as one step of Edit › Undo (#1377), and the
- * confirmation says so. No file on disk is ever deleted.
+ * representative added; one that already holds it gets nothing more; the
+ * copies are then deleted from the collection with their entries.
+ * [ASSUME] the representative goes on the end: rekordbox adds it through
+ * `ListViewer::addTrackToList`, which takes no position, and no runtime
+ * observation has confirmed where it lands. The merge here does the same,
+ * as one step of Edit › Undo (#1377), and the confirmation says so. No file
+ * on disk is ever deleted.
  *
  * [UNKNOWN] rekordbox's column layout and its per-row controls beyond
  * selection, so the layout here is RBXport's own.

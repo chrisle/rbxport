@@ -6118,15 +6118,36 @@ impl Writer {
     /// the place of `others` in the playlists, then `others` leave the
     /// collection and every playlist they were in, in one transaction.
     ///
-    /// rekordbox 7 [static, `DuplicatedFileMergeDialog::merge`] walks the
-    /// lists that hold each removed copy; every list that does not already
-    /// hold the representative gets it through the ordinary add to a list
-    /// (`ListViewer::addTrackToList`, which takes no position and so puts it
-    /// on the end), and a list that already holds it gets nothing. The
-    /// removed copies are then deleted from the collection, which takes their
-    /// own entries out. So the keeper is appended once to each playlist that
-    /// held a removed copy and not the keeper, and the deletion then closes
-    /// the playlists up.
+    /// [OBS rekordbox 7, static, `DuplicatedFileMergeDialog::merge`] it
+    /// walks the lists that hold each removed copy; every list that does not
+    /// already hold the representative gets it through the ordinary add to a
+    /// list (`ListViewer::addTrackToList`), and a list that already holds it
+    /// gets nothing. The removed copies are then deleted from the
+    /// collection, which takes their own entries out.
+    ///
+    /// [ASSUME] the add puts the representative on the end:
+    /// `addTrackToList` takes no position, but where it lands has not been
+    /// observed at runtime. Here the keeper is appended to each playlist
+    /// that held a removed copy and not the keeper, and the deletion then
+    /// closes the playlists up.
+    ///
+    /// [UNKNOWN] what rekordbox does when one list holds two or more removed
+    /// copies: the keeper's list tree is not refreshed inside the loop, so
+    /// rekordbox may call `addTrackToList` once per copy. rbx deliberately
+    /// adds the keeper once per playlist.
+    ///
+    /// [UNKNOWN] rekordbox's list trees also include history and sampler
+    /// lists; rbx touches only ordinary playlists and leaves history and
+    /// sampler lists alone.
+    ///
+    /// [UNKNOWN] none of this has been observed at runtime. To settle it, in
+    /// a dedicated rekordbox test library on chris-win11 (never the real
+    /// one): make tracks A, B and C with one title and artist; put B, then C,
+    /// then a track X in playlist P1; put A and B in playlist P2; play C so
+    /// it lands in a history list and load it into a sampler slot; merge
+    /// with A as representative; then record P1's order (where A lands, and
+    /// whether once or twice), whether the history and sampler lists gained
+    /// A, and that P2 holds one A.
     ///
     /// Copies in `others` that are not live, or are the keeper, are left
     /// out. A keeper that is not live refuses the merge.
