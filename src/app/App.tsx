@@ -73,6 +73,7 @@ import { AppCost } from "@/views/topbar/AppCost";
 import { useAudioOutput } from "@/store/useAudioOutput";
 import { useLimiter } from "@/store/useLimiter";
 import { onPreviewError, stopPreview } from "@/store/usePreview";
+import { releaseNotesUrl } from "@/lib/updateChannel";
 import { useUpdater } from "@/store/useUpdater";
 import { UpdateReadyNotice } from "@/views/update/UpdateReadyNotice";
 import { MasterOutputProvider, MasterOutputConnection, useMasterControls, useMasterDisplay } from "@/store/MasterOutput";
@@ -617,12 +618,12 @@ function AppBody() {
   }, []);
   // Checks on its own a while after launch when Preferences says so; the
   // menu and Preferences ask by hand.
-  const updater = useUpdater(advancedPrefs.checkUpdates, advancedPrefs.updateFrequency);
+  const updater = useUpdater(advancedPrefs.checkUpdates, advancedPrefs.updateFrequency, advancedPrefs.updateChannel);
   const checkForUpdates = updater.check;
   const openWhatsNew = useCallback(() => {
-    const release = updater.state.phase === "ready" ? `#v${updater.state.ready.version}` : "";
+    const url = releaseNotesUrl(updater.state.phase === "ready" ? updater.state.ready.version : null);
     void getBackend()
-      .then((backend) => backend.openUrl(`https://rbxport.com/whats-new/${release}`))
+      .then((backend) => backend.openUrl(url))
       .catch(() => {});
   }, [updater.state]);
   const [updateNoticeVisible, setUpdateNoticeVisible] = useState(false);
@@ -4148,6 +4149,7 @@ function AppBody() {
       {updater.open ? (
         <UpdateManager
           state={updater.state}
+          channel={advancedPrefs.updateChannel}
           onCheck={() => updater.check(true)}
           onRetry={updater.retry}
           onRestart={updater.restart}

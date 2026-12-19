@@ -38,6 +38,12 @@
 //! than the version running and no newer than the one on offer — a user
 //! two releases behind should read both.
 //!
+//! Two channels: Stable, the default, asks `latest.json` and never takes a
+//! prerelease. Nightly asks `nightly/latest.json` and `latest.json` and takes
+//! the newer version, so a nightly moves on to the stable release that follows
+//! it. Neither goes back to an older version: a nightly switched to Stable
+//! stays until a newer stable release is out.
+//!
 //! The download reports through one event, `update:progress`, at most about
 //! ten times a second: a chunk arrives every few kilobytes, and an event per
 //! chunk would be IPC for nothing.
@@ -49,11 +55,11 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use semver::Version;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::utils::config::BundleType;
 use tauri::utils::platform::bundle_type;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri::{AppHandle, Emitter, Manager, Url};
+use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 use crate::elevated_update;
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -63,6 +69,38 @@ pub const PROGRESS_EVENT: &str = "update:progress";
 
 /// The least time between two progress events.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// The nightly channel's feed. The stable one is in `tauri.conf.json`.
+const NIGHTLY_FEED: &str = "https://download.rbxport.com/nightly/latest.json";
+
+/// Which releases this copy takes: Preferences › About › Update channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    /// Whether the channel carries this version at all. Stable refuses every
+    /// prerelease, whatever feed it came from.
+    fn allows(self, version: &Version) -> bool {
+        self == Self::Nightly || version.pre.is_empty()
+    }
+
+    /// Whether the channel offers `target` to a copy running `current`.
+    fn offers(self, current: &Version, target: &Version) -> bool {
+        self.allows(target) && target > current
+    }
+
+    /// Whether a found update outlives a switch to this channel. One already
+    /// in the app's place cannot be taken back.
+    fn keeps(self, version: &str, placement: Option<&Placement>) -> bool {
+        placement == Some(&Placement::Installed)
+            || Version::parse(version).is_ok_and(|version| self.allows(&version))
+    }
+}
 
 /// Where a downloaded update stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +126,8 @@ struct Pending {
 /// follows it.
 #[derive(Default)]
 pub struct Updates {
+    /// The channel last chosen or checked.
+    channel: Mutex<UpdateChannel>,
     pending: Mutex<Option<Pending>>,
     /// One download at a time: a second request while the first runs would
     /// fetch the installer twice and put it in place twice.
@@ -98,6 +138,16 @@ pub struct Updates {
 }
 
 impl Updates {
+    /// Moves to `channel`, dropping an update it does not carry, so a staged
+    /// nightly is not installed at the quit after a switch to Stable.
+    fn set_channel(&self, channel: UpdateChannel) {
+        *self.channel.lock() = channel;
+        let mut pending = self.pending.lock();
+        if pending.as_ref().is_some_and(|p| !channel.keeps(&p.update.version, p.placement.as_ref())) {
+            *pending = None;
+        }
+    }
+
     /// Where a staged installer is kept between the download and the quit.
     fn staging_dir(app: &AppHandle) -> Option<PathBuf> {
         if let Some(dir) = elevated_update::shared_staging_dir().filter(|dir| dir.is_dir()) {
@@ -355,7 +405,61 @@ fn bundle_name(bundle: Option<&BundleType>) -> &'static str {
     }
 }
 
-/// Asks the bucket what the newest version is.
+/// The refusal for work that a channel switch overtook.
+fn channel_changed() -> AppError {
+    AppError::new(ErrorKind::Internal, "The update channel changed. Check for updates again.")
+}
+
+/// Takes the update channel chosen in Preferences.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value, reason = "Tauri's State extractor is injected by value")]
+pub fn set_update_channel(updates: tauri::State<'_, std::sync::Arc<Updates>>, channel: UpdateChannel) {
+    updates.set_channel(channel);
+}
+
+/// The updater for one feed on `channel`. `None` is the configured stable feed.
+fn feed_updater(
+    app: &AppHandle,
+    channel: UpdateChannel,
+    feed: Option<&str>,
+) -> tauri_plugin_updater::Result<Updater> {
+    let mut builder = app
+        .updater_builder()
+        .version_comparator(move |current, release| channel.offers(&current, &release.version));
+    if let Some(feed) = feed {
+        builder = builder.endpoints(vec![Url::parse(feed)?])?;
+    }
+    builder.build()
+}
+
+/// What one feed offers on `channel`.
+async fn ask_feed(app: &AppHandle, channel: UpdateChannel, feed: Option<&str>) -> AppResult<Option<Update>> {
+    feed_updater(app, channel, feed)
+        .map_err(|e| updater_error("The updater is not configured.", e))?
+        .check()
+        .await
+        .map_err(|e| updater_error("The update check could not reach the download server.", e))
+}
+
+/// The newer of what the two feeds offer a nightly copy. One feed that fails
+/// does not hide an update in the other, but with nothing else on offer the
+/// failure is the answer rather than "up to date".
+fn newer_offer<T, E>(
+    nightly: Result<Option<T>, E>,
+    stable: Result<Option<T>, E>,
+    version: impl Fn(&T) -> Option<Version>,
+) -> Result<Option<T>, E> {
+    match (nightly, stable) {
+        (Ok(Some(nightly)), Ok(Some(stable))) => {
+            Ok(Some(if version(&stable) > version(&nightly) { stable } else { nightly }))
+        }
+        (Ok(Some(found)), _) | (_, Ok(Some(found))) => Ok(Some(found)),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(None), Ok(None)) => Ok(None),
+    }
+}
+
+/// Asks the bucket what the newest version on `channel` is.
 ///
 /// Network I/O, so it is awaited on the plugin's own client rather than run
 /// on the command's thread. A build that cannot reach the bucket reports
@@ -364,7 +468,9 @@ fn bundle_name(bundle: Option<&BundleType>) -> &'static str {
 pub async fn check_for_update(
     app: AppHandle,
     updates: tauri::State<'_, std::sync::Arc<Updates>>,
+    channel: UpdateChannel,
 ) -> AppResult<UpdateCheckDto> {
+    updates.set_channel(channel);
     let current_version = app.package_info().version.to_string();
     if store_install() {
         *updates.pending.lock() = None;
@@ -374,12 +480,18 @@ pub async fn check_for_update(
         *updates.pending.lock() = None;
         return Ok(nix_check(current_version));
     }
-    let found = app
-        .updater()
-        .map_err(|e| updater_error("The updater is not configured.", e))?
-        .check()
-        .await
-        .map_err(|e| updater_error("The update check could not reach the download server.", e))?;
+    let stable = ask_feed(&app, channel, None).await;
+    let found = match channel {
+        UpdateChannel::Stable => stable,
+        UpdateChannel::Nightly => newer_offer(
+            ask_feed(&app, channel, Some(NIGHTLY_FEED)).await,
+            stable,
+            |update| Version::parse(&update.version).ok(),
+        ),
+    }?;
+    if *updates.channel.lock() != channel {
+        return Err(channel_changed());
+    }
 
     let Some(update) = found else {
         *updates.pending.lock() = None;
@@ -535,6 +647,8 @@ pub async fn download_update(
         )
         .await;
     let placed = match bytes {
+        // The channel may have changed while the bytes came down.
+        Ok(_) if !updates.channel.lock().keeps(&update.version, None) => Err(channel_changed()),
         Ok(bytes) => place(&app, &update, bytes).await,
         Err(e) => Err(updater_error("The update could not be downloaded.", e)),
     };
@@ -812,6 +926,74 @@ mod tests {
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
+    }
+
+    #[test]
+    fn stable_is_never_offered_a_nightly() {
+        let stable = UpdateChannel::Stable;
+        assert!(stable.offers(&v("1.13.0"), &v("1.14.0")));
+        assert!(!stable.offers(&v("1.13.0"), &v("1.14.0-nightly.202612190300")));
+        assert!(!stable.offers(&v("1.14.0-nightly.202612180300"), &v("1.14.0-nightly.202612190300")));
+        assert_eq!(UpdateChannel::default(), stable);
+    }
+
+    #[test]
+    fn nightlies_order_among_themselves_and_below_their_release() {
+        let nightly = UpdateChannel::Nightly;
+        assert!(nightly.offers(&v("1.13.0"), &v("1.14.0-nightly.202612190300")));
+        assert!(nightly.offers(&v("1.14.0-nightly.202612190300"), &v("1.14.0-nightly.202612200300")));
+        assert!(!nightly.offers(&v("1.14.0-nightly.202612200300"), &v("1.14.0-nightly.202612190300")));
+        assert!(nightly.offers(&v("1.14.0-nightly.202612200300"), &v("1.14.0")));
+        assert!(!nightly.offers(&v("1.14.0"), &v("1.14.0-nightly.202612200300")));
+    }
+
+    #[test]
+    fn a_nightly_switched_to_stable_waits_for_a_newer_stable_release() {
+        let running = v("1.14.0-nightly.202612190300");
+        assert!(!UpdateChannel::Stable.offers(&running, &v("1.13.0")), "no downgrade");
+        assert!(UpdateChannel::Stable.offers(&running, &v("1.14.0")));
+    }
+
+    #[test]
+    fn a_switch_to_stable_drops_a_nightly_that_is_not_yet_installed() {
+        let staged = Placement::Staged(PathBuf::from("pending.update"));
+        let nightly = "1.14.0-nightly.202612190300";
+        assert!(!UpdateChannel::Stable.keeps(nightly, None));
+        assert!(!UpdateChannel::Stable.keeps(nightly, Some(&staged)));
+        assert!(UpdateChannel::Stable.keeps(nightly, Some(&Placement::Installed)), "already on disk");
+        assert!(UpdateChannel::Stable.keeps("1.14.0", Some(&staged)));
+        assert!(UpdateChannel::Nightly.keeps(nightly, Some(&staged)));
+    }
+
+    #[test]
+    fn the_nightly_channel_takes_the_newer_of_the_two_feeds() {
+        type Offer = Result<Option<&'static str>, &'static str>;
+        let pick = |nightly: Offer, stable: Offer| newer_offer(nightly, stable, |s| Version::parse(s).ok());
+        let older = "1.14.0-nightly.202612190300";
+        assert_eq!(pick(Ok(Some(older)), Ok(Some("1.14.0"))), Ok(Some("1.14.0")));
+        let newer = "1.14.1-nightly.202612210300";
+        assert_eq!(pick(Ok(Some(newer)), Ok(Some("1.14.0"))), Ok(Some(newer)));
+        assert_eq!(pick(Ok(None), Ok(Some("1.14.0"))), Ok(Some("1.14.0")));
+        assert_eq!(pick(Ok(None), Ok(None)), Ok(None));
+        // A feed that is down hides nothing, and is never "up to date".
+        assert_eq!(pick(Err("down"), Ok(Some("1.14.0"))), Ok(Some("1.14.0")));
+        assert_eq!(pick(Err("down"), Ok(None)), Err("down"));
+        assert_eq!(pick(Ok(None), Err("down")), Err("down"));
+    }
+
+    #[test]
+    fn the_channels_have_separate_feeds_on_the_same_server() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let stable = config["plugins"]["updater"]["endpoints"][0].as_str().unwrap();
+        assert_eq!(NIGHTLY_FEED, stable.replace("/latest.json", "/nightly/latest.json"));
+    }
+
+    #[test]
+    fn the_channel_arrives_as_the_preference_spells_it() {
+        let channel = |name: &str| serde_json::from_value::<UpdateChannel>(name.into()).ok();
+        assert_eq!(channel("stable"), Some(UpdateChannel::Stable));
+        assert_eq!(channel("nightly"), Some(UpdateChannel::Nightly));
+        assert_eq!(channel("beta"), None);
     }
 
     /// What the log keeps while `f` runs, as plain text.

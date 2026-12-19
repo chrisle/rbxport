@@ -25,6 +25,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 
 - [Track analysis settings](user/analysis-settings.md): choosing stages and queuing a batch.
 - [USB export](user/usb-export.md): compatibility conversion and playlist cleanup.
+- [Updates](user/updates.md): update settings, and the Stable and Nightly channels.
 - [Backups](user/backups.md): backup contents, storage, and restoration.
 - [Waveform scrubbing](user/waveform-scrubbing.md): drag behavior and its audio filter.
 - [AppleScript](user/applescript.md): macOS automation, objects, commands, and examples.

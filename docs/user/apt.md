@@ -69,6 +69,9 @@ updater and is unaffected. The feed is published first and the APT repository
 last in a release, so for a short time after a release `apt update` may not yet
 list the version the app announces.
 
+The repository carries stable releases only. See [Updates](updates.md) for the
+Nightly channel and how `apt` treats a nightly build.
+
 ## Not included
 
 There is no Launchpad PPA, Snap package, or per-release rebuild. Other

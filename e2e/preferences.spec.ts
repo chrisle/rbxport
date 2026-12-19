@@ -318,9 +318,16 @@ test("About groups version and update controls", async ({ page }) => {
   const auto = dialog.getByRole("switch", { name: "Download updates" });
   await expect(auto).toBeChecked();
   await expect(dialog.getByRole("combobox", { name: "Update frequency" })).toHaveValue("start");
+  const channel = dialog.getByRole("combobox", { name: "Update channel" });
+  await expect(channel).toHaveValue("stable");
+  await channel.selectOption("nightly");
+  await expect(channel).toHaveValue("nightly");
+  await expect(dialog.getByText("Nightly builds are newer but less tested.")).toBeVisible();
   await auto.click();
   await expect(auto).not.toBeChecked();
   await expect(dialog.getByRole("combobox", { name: "Update frequency" })).toBeDisabled();
+  // A manual check still uses the channel with automatic checks off.
+  await expect(channel).toBeEnabled();
   await expect(dialog.getByRole("button", { name: "Check for updates" })).toBeEnabled();
 
   const advancedItem = dialog.locator("li").filter({ has: page.getByRole("tab", { name: "Advanced", exact: true }) });

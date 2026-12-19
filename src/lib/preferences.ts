@@ -301,6 +301,10 @@ export interface DjSystemPreferences {
 export const UPDATE_FREQUENCIES = ["start", "daily", "weekly"] as const;
 export type UpdateFrequency = (typeof UPDATE_FREQUENCIES)[number];
 
+/** Which releases updates come from: stable ones, or nightly builds too. */
+export const UPDATE_CHANNELS = ["stable", "nightly"] as const;
+export type UpdateChannel = (typeof UPDATE_CHANNELS)[number];
+
 /** What adding a track a playlist already holds does: ask, leave it out, or add it again. */
 export const DUPLICATE_TRACKS = ["ask", "skip", "add"] as const;
 export type DuplicateTracks = (typeof DUPLICATE_TRACKS)[number];
@@ -382,6 +386,8 @@ export interface AdvancedPreferences {
   checkUpdates: boolean;
   /** How often that automatic check runs: every start, once a day, once a week. */
   updateFrequency: UpdateFrequency;
+  /** Stable unless chosen otherwise, for every existing user too. */
+  updateChannel: UpdateChannel;
   /** A track played for `playbackTime` seconds goes on today's history and its count goes up. */
   recordHistory: boolean;
   /**
@@ -525,6 +531,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     quantizeBeat: "1/1",
     checkUpdates: true,
     updateFrequency: "start",
+    updateChannel: "stable",
     recordHistory: true,
     playbackTime: PLAYBACK_TIME.default,
   },
@@ -758,6 +765,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       quantizeBeat: oneOf(advanced.quantizeBeat, QUANTIZE_BEATS, d.advanced.quantizeBeat),
       checkUpdates: bool(advanced.checkUpdates, d.advanced.checkUpdates),
       updateFrequency: oneOf(advanced.updateFrequency, UPDATE_FREQUENCIES, d.advanced.updateFrequency),
+      updateChannel: oneOf(advanced.updateChannel, UPDATE_CHANNELS, d.advanced.updateChannel),
     },
     keyboard: {
       preset: oneOf(keyboard.preset, KEY_PRESETS, d.keyboard.preset),

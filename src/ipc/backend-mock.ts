@@ -3101,6 +3101,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // releases on, with a changelog shaped like the real one, and its
     // download runs at a believable pace so the bar can be watched. Once
     // downloaded it stays downloaded, as the shell's does.
+    setUpdateChannel: () => wait(undefined),
     checkForUpdate: () =>
       wait<UpdateCheck>({
         ready: updateReady,

@@ -25,6 +25,8 @@ let update: ReturnType<typeof vi.fn>;
 let checkForUpdate: ReturnType<typeof vi.fn>;
 let downloadUpdate: ReturnType<typeof vi.fn>;
 let readyUpdate: ReturnType<typeof vi.fn>;
+let setUpdateChannel: ReturnType<typeof vi.fn>;
+let appVersion: string;
 let openUrl: ReturnType<typeof vi.fn>;
 let progressListeners: Set<(progress: UpdateProgress) => void>;
 
@@ -66,9 +68,12 @@ beforeEach(() => {
   checkForUpdate = vi.fn<() => Promise<UpdateCheck>>();
   downloadUpdate = vi.fn().mockResolvedValue({ version: "0.5.0", installed: true });
   readyUpdate = vi.fn().mockResolvedValue(null);
+  setUpdateChannel = vi.fn().mockResolvedValue(undefined);
+  appVersion = "0.4.0";
   openUrl = vi.fn().mockResolvedValue(undefined);
   __setBackend({
-    appVersion: () => Promise.resolve("0.4.0"),
+    appVersion: () => Promise.resolve(appVersion),
+    setUpdateChannel,
     checkForUpdate,
     downloadUpdate,
     readyUpdate,
@@ -118,6 +123,45 @@ describe("AboutPane › Updates", () => {
     expect(toggle?.checked).toBe(false);
     act(() => toggle?.click());
     expect(update).toHaveBeenCalledWith("advanced", { checkUpdates: true });
+  });
+
+  const channelSelect = () => section().querySelector<HTMLSelectElement>('select[aria-label="Update channel"]');
+  const onNightly: Preferences = {
+    ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, updateChannel: "nightly" },
+  };
+  const STAYS = "This nightly build stays installed until a newer stable version is released.";
+
+  it("the channel is Stable by default and choosing Nightly writes it", async () => {
+    mount();
+    await settle();
+    const select = channelSelect();
+    expect(select?.value).toBe("stable");
+    act(() => {
+      if (select) select.value = "nightly";
+      select?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+    expect(update).toHaveBeenCalledWith("advanced", { updateChannel: "nightly" });
+    expect(setUpdateChannel).toHaveBeenCalledWith("nightly");
+    expect(section().textContent).not.toContain(STAYS);
+  });
+
+  it("the button checks the chosen channel", async () => {
+    checkForUpdate.mockResolvedValue({
+      currentVersion: "0.4.0", version: null, date: null, changes: [], ready: null, storeInstall: false, nixInstall: false,
+    });
+    mount(onNightly);
+    act(() => checkButton().click());
+    await settle();
+    expect(checkForUpdate).toHaveBeenCalledWith("nightly");
+    expect(section().textContent).toContain("Nightly builds are newer but less tested.");
+  });
+
+  it("a nightly build on Stable says it stays until a newer stable release", async () => {
+    appVersion = "0.5.0-nightly.202609110300";
+    mount();
+    await settle();
+    expect(section().textContent).toContain(STAYS);
   });
 
   it("the button checks here and reports an update found", async () => {

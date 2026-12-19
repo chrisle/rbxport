@@ -92,6 +92,12 @@ describe("UpdateManager", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("a nightly on the stable channel stays until a newer stable version, not \"the latest\"", () => {
+    mount({ phase: "upToDate", currentVersion: "0.5.0-nightly.202609110300" });
+    expect(text()).toContain("This nightly build stays installed until a newer stable version is released.");
+    expect(text()).not.toContain("is the latest version");
+  });
+
   it("says the running version is the latest", () => {
     mount({ phase: "upToDate", currentVersion: "0.4.0" });
     expect(text()).toContain("rbxport 0.4.0 is the latest version.");

@@ -22,6 +22,14 @@ line heights. Rekordbox has a single Line Space setting for both, so this is an
 intentional RBXport difference. Settings stored before the split apply the old
 value to both lists.
 
+## Stable and nightly update channels
+
+On 2026-12-19, Chris asked for two release channels, stable and nightly.
+Everyone stays on Stable unless they choose Nightly in Preferences › About.
+Package managers and the Microsoft Store carry stable releases only. Switching
+from Nightly to Stable never downgrades: the nightly stays until a newer stable
+version is released. See [Releases](releases.md#channels).
+
 ## Auto Relocate search-folder preferences
 
 On 2026-11-08, Chris accepted completing the Rekordbox-style Auto Relocate

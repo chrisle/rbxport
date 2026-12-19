@@ -277,6 +277,12 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: {} }).advanced.updateFrequency).toBe("start");
   });
 
+  it("keeps everyone on stable updates unless nightly was chosen", () => {
+    expect(sanitisePreferences({ advanced: { checkUpdates: true } }).advanced.updateChannel).toBe("stable");
+    expect(sanitisePreferences({ advanced: { updateChannel: "beta" } }).advanced.updateChannel).toBe("stable");
+    expect(sanitisePreferences({ advanced: { updateChannel: "nightly" } }).advanced.updateChannel).toBe("nightly");
+  });
+
 
 
   it("asks before copying a device playlist's missing tracks by default and keeps each stored choice (#568)", () => {
