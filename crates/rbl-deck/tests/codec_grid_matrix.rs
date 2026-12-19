@@ -292,3 +292,31 @@ fn aac_and_alac_follow_their_own_declared_timing() {
         assert_offsets(name, &off, expected, tol);
     }
 }
+
+/// A packet the AAC decoder reads past the end of is a damaged packet: the
+/// deck plays it as the silence it lasts, as the analysis does, and both go
+/// on to the end of the file with the beats in the same place. Before, the
+/// deck stopped at it.
+#[test]
+fn a_damaged_packet_is_silence_on_the_deck_as_in_the_analysis() {
+    let whole = audio_fixture("clicks-22k-aac-no-edit-list.m4a");
+    let mut bytes = std::fs::read(&whole).unwrap();
+    // Access unit 21 starts at byte 813 (rbl-audio's damaged_packets.rs
+    // finds it from the sample tables); one bit two bytes into it runs
+    // symphonia 0.5.5's bit reader past the end of the packet.
+    assert_eq!(bytes[813], 0x01, "unit 21 opens with a single channel element");
+    bytes[815] ^= 0x01;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.m4a");
+    std::fs::write(&path, bytes).unwrap();
+    let deck = deck_left(&path, 22_050);
+    let full = deck_left(&whole, 22_050).len();
+    assert_eq!(deck.len(), full, "the deck plays on past the damaged packet");
+    report("damaged", 22_050, &deck, &analysis_mono(&path));
+    // A packet the decoder does not support (bit 0x40 of its first byte makes
+    // it a coupling channel element) still stops the deck there, as before.
+    let mut bytes = std::fs::read(&whole).unwrap();
+    bytes[813] ^= 0x40;
+    std::fs::write(&path, bytes).unwrap();
+    assert!(deck_left(&path, 22_050).len() < full, "the deck stops at an unsupported packet");
+}

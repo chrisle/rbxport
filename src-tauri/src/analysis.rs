@@ -481,6 +481,11 @@ fn analyse_file_with(
             }
         }
     }
+    // Stopped short of the end of the file, the stream holds only the start
+    // of the track: saved, it would be the track's length, grid and waveforms.
+    if let Some(failure) = stream.take_failure() {
+        return Err(decode_error(&failure));
+    }
     // All of it, while the tempo, key and phrases are worked out.
     if let (Some(drawing), Some(builder)) = (drawing, builder.as_ref()) {
         (drawing.publish)(builder.snapshot(builder.samples()));
@@ -901,13 +906,23 @@ mod tests {
     /// A fixture library whose first track is a 20-second click track that
     /// has never been analysed, indexed as such.
     fn unanalysed_click_track(dir: &std::path::Path) -> (AppState, rbl_db::LibraryLocation) {
+        let audio = dir.join("click.wav");
+        write_click_wav(&audio, 20, 0.5);
+        unanalysed_track(dir, &audio, 20)
+    }
+
+    /// A fixture library whose first track is `audio`, `seconds` long, never
+    /// analysed and indexed as such.
+    fn unanalysed_track(
+        dir: &std::path::Path,
+        audio: &std::path::Path,
+        seconds: u32,
+    ) -> (AppState, rbl_db::LibraryLocation) {
         use rbl_db::fixture::{self, track_id, Shape};
         use rbl_db::{Library as Db, OpenMode};
 
         let location = fixture::build(dir, Shape::default()).expect("build the fixture");
-        let audio = dir.join("click.wav");
-        write_click_wav(&audio, 20, 0.5);
-        fixture::point_at_audio(&location, 0, audio.to_str().unwrap(), 20).unwrap();
+        fixture::point_at_audio(&location, 0, audio.to_str().unwrap(), seconds).unwrap();
         let db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
         db.connection()
             .execute("UPDATE djmdContent SET Analysed = 0, AnalysisDataPath = '', ImagePath = '', ContentLink = NULL WHERE ID = ?1", [track_id(0)])
@@ -1176,6 +1191,53 @@ mod tests {
         editor.set_locked(&track_id(0), true).unwrap();
         assert!(analyse_and_save(&state, &fresh, &share, &track_id(0), rbl_analysis::AnalysisPreset::Rbxport, &settings, &editor, None).is_err());
         assert!(analyse_and_save(&state, &fresh, &share, &track_id(0), rbl_analysis::AnalysisPreset::Rbxport, &key_only, &editor, None).is_err());
+    }
+
+    /// A decode that stops before the end of the file fails the analysis and
+    /// saves nothing. Before, the part before the stop was saved as the whole
+    /// track: its length, grid and waveforms, with the analysed mark that takes
+    /// the track out of the unanalysed queue.
+    #[test]
+    fn a_decode_that_stops_before_the_end_saves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // The generated two-second AAC fixture with its unit 21 made a coupling
+        // channel element, which symphonia 0.5.5 does not decode. The media
+        // starts at byte 44 and units 0 to 20 take 769 bytes, so unit 21 at 813.
+        let fixture =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/rbl-audio/tests/fixtures/clicks-22k-aac-no-edit-list.m4a");
+        let mut bytes = std::fs::read(fixture).unwrap();
+        assert_eq!(bytes[813], 0x01, "unit 21 opens with a single channel element");
+        bytes[813] ^= 0x40;
+        let audio = dir.path().join("damaged.m4a");
+        std::fs::write(&audio, bytes).unwrap();
+        let (state, location) = unanalysed_track(dir.path(), &audio, 2);
+        let share = location.share_root.clone();
+        let library = state.library().unwrap();
+        let editor = crate::grid::GridEditor::at(&dir.path().join("editor"));
+        let track = rbl_db::fixture::track_id(0);
+        let db = rbl_db::Library::open(location, rbl_db::OpenMode::ReadOnly).unwrap();
+        let row = || -> (i64, Option<String>, String, i64, i64) {
+            let sql = "SELECT BPM, KeyID, AnalysisDataPath, Analysed, Length FROM djmdContent WHERE ID = ?1";
+            db.connection()
+                .query_row(sql, [&track], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+        };
+        let (before, files) = (row(), crate::test_stick::tree(&share));
+
+        let key_only = AnalysisSettings { bpm_grid: false, ..AnalysisSettings::default() };
+        for settings in [AnalysisSettings::default(), key_only] {
+            let preset = rbl_analysis::AnalysisPreset::Rbxport;
+            let failed = analyse_and_save(&state, &library, &share, &track, preset, &settings, &editor, None)
+                .expect_err("a decode that stopped early is not an analysis");
+            assert_eq!(failed.kind, ErrorKind::Malformed);
+            assert_eq!(failed.message, "That file could not be decoded.");
+            let detail = failed.detail.unwrap_or_default();
+            assert!(detail.contains("coupling channel element"), "{detail}");
+            assert_eq!(row(), before, "the row keeps its length and stays unanalysed");
+            assert_eq!(crate::test_stick::tree(&share), files, "no analysis file is written");
+        }
+        let usb = usb_source(&audio, crate::key_tag::KeyNotation::Classic).err().map(|e| e.message);
+        assert_eq!(usb.as_deref(), Some("That file could not be decoded."), "nor is it analysed for a USB stick");
     }
 
     /// #156: a file longer than what is held for the tempo still gets a
