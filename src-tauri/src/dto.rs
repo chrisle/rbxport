@@ -625,11 +625,13 @@ pub struct XmlImportReportDto {
 }
 
 /// An iTunes / Music library read for the Sync Manager's iTunes column: where
-/// its XML is, and its playlist tree to tick from. Nothing is imported yet.
+/// it came from, and its playlist tree to tick from. Nothing is imported yet.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItunesLibraryDto {
-    /// The file the tree was read from, to pass back with the chosen playlists.
+    /// The `Library.xml` the tree was read from, or `music-app:library` when it
+    /// came from the Music app through the iTunesLibrary framework — to pass
+    /// back with the chosen playlists.
     pub path: String,
     /// Folders and playlists only, flattened with a 1-based depth, ids
     /// `itunes:<index>` so the chosen ones can be named for a selective import.
