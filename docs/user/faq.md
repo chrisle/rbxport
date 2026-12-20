@@ -74,8 +74,9 @@ with **File → Library → Export Library…** and choose that file in the colu
 
 A file you choose, in the column or under **Preferences → Advanced → Database
 → iTunes → iTunes Library File**, is kept and read every time the column opens
-instead of the Music library. An exported file does not update itself, so
-export it again after you change playlists in Music.
+instead of the Music library. Click **Clear File** beside it to go back to
+the Music library. An exported file does not update itself, so export it
+again after you change playlists in Music.
 
 On Windows, RBXport reads the `Library.xml` that iTunes writes when **Share
 iTunes Library XML with other applications** is on in iTunes's Advanced
