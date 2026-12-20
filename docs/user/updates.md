@@ -17,6 +17,16 @@ Preferences › About has the settings:
 tested, so [back up your library](backups.md) first. You also get every stable
 release that is newer than your build.
 
+To install a nightly yourself, use these links. They always give the newest one.
+
+| System | Latest nightly |
+| --- | --- |
+| Mac, Apple silicon | <https://download.rbxport.com/nightly/rbxport-nightly-darwin-aarch64.dmg> |
+| Mac, Intel | <https://download.rbxport.com/nightly/rbxport-nightly-darwin-x86_64.dmg> |
+| Windows | <https://download.rbxport.com/nightly/rbxport-nightly-windows-x86_64-setup.exe> |
+| Linux AppImage | <https://download.rbxport.com/nightly/rbxport-nightly-linux-x86_64.AppImage> |
+| Debian, Ubuntu | <https://download.rbxport.com/nightly/rbxport-nightly-linux-x86_64.deb> |
+
 ## Going back to Stable
 
 Set **Update channel** to **Stable**. RBXport does not install an older version
