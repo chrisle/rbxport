@@ -894,11 +894,23 @@ image**, twenty images to a five-digit folder.
 
 - `a<id>.jpg` is the library's 80×80 `artwork_s.jpg`, byte for byte
 - `a<id>_m.jpg` is its 240×240 `artwork_m.jpg`
-- each `b` file is the same bytes as its `a`
+- each `b` file is the same bytes as its `a`, on the 2026-09-18 reference
+  stick and for every cover rbxport numbers; not on every stick rekordbox
+  writes (below)
 
 Verified by md5 against `share/PIONEER/Artwork` over 61 images. The
 `export.pdb` artwork row names only the small `a` file and the player is
 assumed to derive the other three names — marked `[ASSUME]`.
+
+A cover carried from the stick names a stick image such as `b<id>.jpg`, its
+small size. A name of the four it lacks is written from the stick's own
+files: a medium name from the `_m` file of the image the track names
+(`b<id>_m.jpg`, the same letter only, since the `a` and `b` files of one
+id need not be the same picture), and from the small image only when the
+stick has no such file, or it is a link or cannot be opened [OBS
+2026-12-19, the files of one stick rekordbox 7.2.14 wrote, read from a file
+copy: 240×240 `_m` files beside 80×80 small ones, and the `a` and `b` files
+of one id often two pictures].
 
 Over LINK a player is served the **medium** file, not the full one. Sending
 the full file left much of a CDJ-3000's list without art; rekordbox 7.2.11's
