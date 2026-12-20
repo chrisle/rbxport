@@ -55,11 +55,17 @@ export function ContextMenu<A extends string>({
     const scroll = (event: Event) => {
       if (!box.current?.contains(event.target as Node)) onClose();
     };
-    window.addEventListener("scroll", scroll, true);
+    // A scroll event arrives a frame after the scroll itself, so a list that
+    // brought the row into view on the press that opened the menu would
+    // close it on the spot. The scroll steps run before a frame's callbacks:
+    // listening from the next frame leaves that scroll out and hears every
+    // one made once the menu is open.
+    const frame = requestAnimationFrame(() => window.addEventListener("scroll", scroll, true));
     return () => {
       window.removeEventListener("mousedown", outside, true);
       window.removeEventListener("keydown", key);
       window.removeEventListener("resize", onClose);
+      cancelAnimationFrame(frame);
       window.removeEventListener("scroll", scroll, true);
     };
   }, [onClose]);
