@@ -2151,7 +2151,15 @@ fn export_cancellable_inner(
         let recorded_row = recorded_rows.get(&export_id).filter(|row| preserved
             && stale.get(*row).is_some_and(|old| path_key(&old.audio) == path_key(&place.audio)));
         let carried = stale.remove(&key).or_else(|| stale.remove(recorded_row?));
-        if carried.is_none() && !absent && !adopted { report.tracks_added += 1; }
+        // Which tracks the stick held decides what counts as added. With a
+        // usable record of the last sync, they are the tracks it names, so a
+        // row another writer added since that sync still counts as added.
+        // Without one (a first sync, or a record that is unreadable or that a
+        // rekordbox sync superseded), they are the tracks reconciliation tied
+        // to one of the stick's rows. A held track whose audio is written
+        // again counts as updated.
+        let held = carried.is_some() || (previous.is_none() && track.device.is_some());
+        if !held && !absent && !adopted { report.tracks_added += 1; }
 
         let output_size;
         let copied_hash = std::cell::Cell::new(None);
@@ -2177,7 +2185,7 @@ fn export_cancellable_inner(
             report.reused += 1;
             report.bytes_reused += output_size;
         } else {
-            if carried.is_some() { report.tracks_updated += 1; }
+            if held { report.tracks_updated += 1; }
             progress(&ExportProgress { stage: "copying", done: index, total: tracks.len(), title: track.title.clone(), unit: "tracks", ..Default::default() });
             let audio_dest = under(publication.stage(), &place.audio);
             if let Some(parent) = audio_dest.parent() {
@@ -2281,7 +2289,7 @@ fn export_cancellable_inner(
                     // track had counted, leave any earlier copy to be handled
                     // as for a track that is no longer selected, and go on.
                     let _ = std::fs::remove_file(&audio_dest);
-                    if carried.is_some() { report.tracks_updated -= 1; } else { report.tracks_added -= 1; }
+                    if held { report.tracks_updated -= 1; } else { report.tracks_added -= 1; }
                     if let Some(c) = carried { stale.insert(key, c); }
                     fail_track(&mut report, track, &format!("Could not copy it to the USB: {e}"));
                     left_out.insert(index);

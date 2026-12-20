@@ -168,6 +168,7 @@ fn a_held_copy_of_another_size_is_copied_again() {
     assert_eq!((estimate.copy_bytes, estimate.tracks_new, estimate.tracks_kept), (4096, 1, 1));
     let report = sync_to(dest.path(), &tracks, &playlists, DB_ID).unwrap();
     assert_eq!(report.bytes_copied, 4096);
+    assert_eq!((report.tracks_added, report.tracks_updated), (0, 1), "the stick held it: written again, not added");
     assert!(audio_files(dest.path()).iter().any(|f| std::fs::read(f).unwrap() == vec![9_u8; 4096]));
 }
 
@@ -177,6 +178,87 @@ fn another_librarys_copies_are_not_taken_for_this_ones() {
     let (tracks, _) = exported_elsewhere(src.path(), dest.path(), 2, DB_ID);
     let estimate = rbl_export::estimate::estimate(dest.path(), DB_ID + 1, &tracks, false, None);
     assert_eq!((estimate.tracks_new, estimate.tracks_kept), (2, 0));
+}
+
+// The first sync of such a stick counted as added each of the stick's own
+// tracks it carried along, and a held copy it wrote again, and its progress
+// counted them as copied. Copies it adopted and tracks whose audio is missing
+// were not counted.
+
+/// [`sync_to`] for library `DB_ID`, with the most any progress event said
+/// was copied, as the Sync Manager shows it.
+fn sync_counts(dest: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist]) -> (rbl_export::ExportReport, usize) {
+    let mut copied = 0;
+    let mut count = |p: &rbl_export::ExportProgress| copied = copied.max(p.copied);
+    let report = rbl_export::export_full(dest, tracks, playlists, &[], None, Some(&sync(DB_ID)), &mut count).unwrap();
+    (report, copied)
+}
+
+/// A stick exported elsewhere holds four tracks, and its first sync from
+/// here adds one new track in a new playlist. The report said five tracks
+/// were added and the progress five copied; only the new one is, and the
+/// stick's four are reused.
+#[test]
+fn the_first_sync_counts_only_the_track_it_adds() {
+    let (src, dest) = (tempfile::tempdir().unwrap(), common::stick());
+    exported_elsewhere(src.path(), dest.path(), 4, DB_ID);
+    // A new playlist of one new track: the stick's four are carried as it has them.
+    let new = [track(src.path(), 5, 0)];
+    let playlists = [SourcePlaylist { id: 20, name: "New".into(), track_indices: vec![0], ..Default::default() }];
+    let (report, copied) = sync_counts(dest.path(), &new, &playlists);
+    assert_eq!(report.tracks, 5);
+    assert_eq!((report.bytes_copied, report.tracks_added, report.tracks_updated, report.reused), (2048, 1, 0, 4));
+    assert_eq!(copied, 1, "progress counts the one track copied");
+}
+
+/// The first sync leaves a record that names every track, and a later sync
+/// counts by it, as before: a new track is added and one whose source
+/// changed is updated.
+#[test]
+fn a_later_sync_counts_by_the_record_the_first_one_wrote() {
+    let (src, dest) = (tempfile::tempdir().unwrap(), common::stick());
+    exported_elsewhere(src.path(), dest.path(), 4, DB_ID);
+    let mut tracks = vec![track(src.path(), 5, 0)];
+    let first = [SourcePlaylist { id: 20, name: "New".into(), track_indices: vec![0], ..Default::default() }];
+    sync_counts(dest.path(), &tracks, &first);
+    // One more new track, and the first one's source changed.
+    tracks.push(track(src.path(), 6, 0));
+    std::fs::write(&tracks[0].source_path, vec![9_u8; 4096]).unwrap();
+    tracks[0].file_size = 4096;
+    let playlists = [SourcePlaylist { track_indices: vec![0, 1], ..first[0].clone() }];
+    let (report, copied) = sync_counts(dest.path(), &tracks, &playlists);
+    assert_eq!((report.bytes_copied, report.tracks_added, report.tracks_updated, report.reused), (6144, 1, 1, 4));
+    assert_eq!(copied, 2);
+}
+
+/// A held track the first sync cannot write again stops it, since leaving it
+/// out would lose the stick's row. What the sync counted for the track is
+/// taken back first, from the count it went to. No event shows which count
+/// that was: taking it back from the other one subtracts from zero, which
+/// only a build with overflow checks (the test profile) catches.
+#[test]
+fn a_held_track_the_first_sync_cannot_write_again_stops_it() {
+    use rbl_export::{export_with_options, CompatibilityFormat, ExportOptions};
+    let flac = include_bytes!("../../rbl-audio/tests/fixtures/stereo-96k.flac");
+    let (src, dest) = (tempfile::tempdir().unwrap(), common::stick());
+    let held = [SourceTrack { source_path: src.path().join("held.flac"), ..track(src.path(), 1, 0) }];
+    std::fs::write(&held[0].source_path, flac).unwrap();
+    let playlists = [SourcePlaylist { id: 10, name: "Set".into(), track_indices: vec![0], ..Default::default() }];
+    sync_to(dest.path(), &held, &playlists, DB_ID).unwrap();
+    std::fs::remove_file(rbl_export::Manifest::path(dest.path())).unwrap();
+    // Cut short, it still reads but no longer converts.
+    std::fs::write(&held[0].source_path, &flac[..flac.len() / 2]).unwrap();
+    let owner = sync(DB_ID);
+    let wav = ExportOptions { compatibility: Some(CompatibilityFormat::Wav), sync: Some(&owner), ..Default::default() };
+    let (mut last, mut converting) = (None, false);
+    let mut count = |p: &rbl_export::ExportProgress| {
+        last = Some(p.copied);
+        converting |= p.stage == "converting";
+    };
+    let error = export_with_options(dest.path(), &held, &playlists, &[], &wav, &mut count).unwrap_err();
+    assert!(error.to_string().contains("'Track 1' would be lost"), "{error}");
+    assert!(converting, "the track was counted and its conversion begun");
+    assert_eq!(last, Some(0), "progress before the refusal shows nothing copied");
 }
 
 /// Gives a track a different comment in `exportLibrary.db` than in
