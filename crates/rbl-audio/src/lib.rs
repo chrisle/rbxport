@@ -64,6 +64,9 @@ impl Audio {
 /// long mix is decoded, and an unbounded decode is how a 2-hour file becomes a
 /// memory problem. A caller that needs the rest of the file as well, without
 /// holding it, reads it from a [`MonoStream`] instead.
+///
+/// A decode that stops before the end of the file returns why
+/// ([`MonoStream::take_failure`]) rather than the frames before the stop.
 pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<Audio> {
     let mut stream = MonoStream::open(path)?;
     let cap = max_secs.map(|s| (s * f64::from(stream.sample_rate())) as usize);
@@ -78,6 +81,9 @@ pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<Audio> {
         }
     }
 
+    if let Some(failure) = stream.take_failure() {
+        return Err(failure);
+    }
     if samples.is_empty() {
         return Err(AudioError::Unsupported("decoded no samples".into()));
     }
@@ -91,6 +97,10 @@ pub fn decode_mono(path: &Path, max_secs: Option<f64>) -> Result<Audio> {
 /// to keep only part of it: the analysis keeps the first half hour for the
 /// tempo and key and only folds the rest into the waveform, so a two-hour
 /// mix is drawn to its end without its samples all being held at once.
+///
+/// [`MonoStream::next_chunk`] returns `None` both at the end of the file and
+/// where decoding stopped before it. A caller that keeps what it was handed
+/// as the whole file asks [`MonoStream::take_failure`] once it has `None`.
 pub struct MonoStream {
     format: Box<dyn symphonia::core::formats::FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
@@ -113,6 +123,30 @@ pub struct MonoStream {
     /// How many frames the container says the file holds, lead included,
     /// when it says.
     expected: Option<u64>,
+    /// How many frames the container declares the track holds, in the
+    /// track's own time base, when it declares. Not for raw ADTS, whose
+    /// count symphonia estimates from the file's size.
+    declared: Option<u64>,
+    /// The duration of the track's packets read so far, in the same base.
+    read: u64,
+    /// Why the stream stopped before the end of the file, when it did.
+    failure: Option<AudioError>,
+    /// Whether any packet has decoded: a file none of whose packets does is
+    /// not a track of silence.
+    decoded: bool,
+}
+
+/// Whether `error`, returned by a decoder for one packet, means that packet
+/// is damaged and decoding may go on with the next one: a decode error, or an
+/// I/O error when the decoder reads past the packet's end [DOC: symphonia-core
+/// 0.5.5 `Decoder::decode`: "the packet is undecodeable and should be
+/// discarded. Decoding may be continued with the next packet."]. Any other
+/// error from a decoder ends the decode (a reset, which symphonia also calls
+/// recoverable, comes from none of the decoders in this build). Analysis, the
+/// deck and a range export all ask this, so a damaged packet is silence in all
+/// three.
+pub fn damaged_packet(error: &symphonia::core::errors::Error) -> bool {
+    matches!(error, symphonia::core::errors::Error::DecodeError(_) | symphonia::core::errors::Error::IoError(_))
 }
 
 /// The most frames of opening silence [`MonoStream`] hands out in one chunk:
@@ -173,6 +207,11 @@ impl MonoStream {
     /// Opens a file and its first audio track.
     pub fn open(path: &Path) -> Result<Self> {
         let (source, aifc) = aifc::open(path)?;
+        Self::from_source(source, aifc, path)
+    }
+
+    /// The stream of the file at `path`, read from `source`.
+    fn from_source(source: Box<dyn symphonia::core::io::MediaSource>, aifc: aifc::Aifc, path: &Path) -> Result<Self> {
         let stream = MediaSourceStream::new(source, symphonia::core::io::MediaSourceStreamOptions::default());
 
         let mut hint = Hint::new();
@@ -204,6 +243,10 @@ impl MonoStream {
             .end
             .or(track.codec_params.n_frames)
             .map(|frames| frames.saturating_add(timeline.silence).saturating_sub(timeline.skip));
+        // Raw ADTS has no declared length: symphonia estimates one from the
+        // file's size, which bytes after the audio only raise.
+        let raw_aac = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC && !is_mp4(path);
+        let declared = track.codec_params.n_frames.filter(|_| !raw_aac);
         Ok(Self {
             format,
             decoder,
@@ -217,6 +260,10 @@ impl MonoStream {
             skip: timeline.skip,
             remaining: timeline.kept(),
             expected,
+            declared,
+            read: 0,
+            failure: None,
+            decoded: false,
         })
     }
 
@@ -246,12 +293,29 @@ impl MonoStream {
         Some((&self.mono, &self.stereo))
     }
 
-    /// The next packet's samples, downmixed; `None` at the end of the file.
+    /// The next packet's samples, downmixed; `None` at the end of the file,
+    /// or where decoding stopped before it: [`MonoStream::take_failure`]
+    /// then says why.
     ///
-    /// `next_packet` reports the end of the stream as an error, so any error
-    /// there ends it. A damaged packet mid-file is skipped rather than
+    /// symphonia's readers end the stream with an unexpected end of file
+    /// [`symphonia::core::errors::end_of_stream_error`], the same error a
+    /// file cut short ends with, so that still ends the stream. Any other
+    /// error from `next_packet` is unrecoverable, all but a reset to a new
+    /// track list, which only its Ogg reader asks for and this build does not
+    /// include [DOC: symphonia-core 0.5.5 `FormatReader::next_packet`: "All
+    /// other errors are unrecoverable."]. It stops the stream short when the
+    /// container declares a length the packets read have not reached. Once
+    /// they reach it the audio is all there, and an error from what follows
+    /// ends the stream: an MP4 whose samples sit in two `mdat` boxes ends with
+    /// "isomp4: overread atom" after its last one [OBS 2026-12-19, symphonia
+    /// 0.5.5, generated fixture]. With no declared length there is nothing to
+    /// tell a damaged file from bytes after the audio, and the stream ends
+    /// there as before: raw ADTS has none, only symphonia's estimate from the
+    /// file's size, which noise after the last frame raises past the frames
+    /// read [OBS 2026-12-19]. A damaged packet mid-file is skipped rather than
     /// discarding what came before it.
     pub fn next_chunk(&mut self) -> Option<&[f32]> {
+        use symphonia::core::errors::Error;
         if self.silence > 0 {
             // At most `SILENCE_CHUNK` frames at a time, so the opening silence
             // never needs a buffer as long as the silence itself.
@@ -267,16 +331,28 @@ impl MonoStream {
             if self.remaining == Some(0) {
                 return None;
             }
-            let packet = self.format.next_packet().ok()?;
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+                Err(_) if self.declared.is_none_or(|declared| self.read >= declared) => {
+                    self.remaining = Some(0);
+                    return None;
+                }
+                Err(e) => return self.stop(e),
+            };
             if packet.track_id() != self.track_id {
                 continue;
             }
+            self.read = self.read.saturating_add(packet.dur);
             let frames = match self.decoder.decode(&packet) {
-                Ok(d) => d,
+                Ok(d) => {
+                    self.decoded = true;
+                    d
+                }
                 // A damaged packet lasts as long as it would have, in silence,
                 // as it does in rekordbox: dropping it would move everything
-                // after it earlier.
-                Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                // after it earlier. Any other error stops the stream.
+                Err(e) if damaged_packet(&e) => {
                     let silence = usize::try_from(packet.dur).unwrap_or(0);
                     self.mono.clear();
                     self.mono.resize(silence, 0.0);
@@ -287,7 +363,7 @@ impl MonoStream {
                     }
                     continue;
                 }
-                Err(_) => return None,
+                Err(e) => return self.stop(e),
             };
 
             let spec = *frames.spec();
@@ -311,6 +387,31 @@ impl MonoStream {
         }
     }
 
+    /// Why the stream stopped before the end of the file, once
+    /// [`MonoStream::next_chunk`] has returned `None`: a packet symphonia could
+    /// not decode on past, or a read that failed, before the packets read
+    /// reached the length the container declares. What the stream handed out
+    /// is then only the start of the file. A stream in which no packet has
+    /// decoded reports "decoded no samples", each time it is asked: each
+    /// damaged packet was silence in its place, but none of them was the
+    /// file. `None` when the reader reached its end of stream, which is also
+    /// where a file cut short ends.
+    pub fn take_failure(&mut self) -> Option<AudioError> {
+        self.failure
+            .take()
+            .or_else(|| (!self.decoded).then(|| AudioError::Unsupported("decoded no samples".into())))
+    }
+
+    /// Ends the stream short of the end of the file, for good, keeping why.
+    fn stop(&mut self, error: symphonia::core::errors::Error) -> Option<&[f32]> {
+        self.failure = Some(match error {
+            symphonia::core::errors::Error::IoError(e) => AudioError::Io(e),
+            e => AudioError::Unsupported(e.to_string()),
+        });
+        self.remaining = Some(0);
+        None
+    }
+
     /// Drops what the start still owes from the front of `mono`, keeps no
     /// more than the declared length allows, and says whether anything is
     /// left to hand out.
@@ -327,6 +428,12 @@ impl MonoStream {
         }
         !self.mono.is_empty()
     }
+}
+
+/// Whether the file at `path` is an MP4: its first box is `ftyp`.
+fn is_mp4(path: &Path) -> bool {
+    let mut head = [0u8; 8];
+    std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head)).is_ok() && &head[4..] == b"ftyp"
 }
 
 /// A decoded sample as a 16-bit decode holds it: symphonia's own conversion,
@@ -398,7 +505,7 @@ pub fn write_range_wav(source: &Path, from_secs: f64, to_secs: f64, out: &Path) 
                 interleaved.samples()
             }
             // A damaged packet keeps its place, in silence, as in rekordbox.
-            Err(symphonia::core::errors::Error::DecodeError(_)) => {
+            Err(e) if damaged_packet(&e) => {
                 silent = vec![0.0; usize::try_from(packet.dur).unwrap_or(0) * channels];
                 &silent
             }
@@ -620,6 +727,72 @@ mod tests {
         let path = dir.path().join("not-audio.wav");
         std::fs::write(&path, b"this is not a wav file at all").unwrap();
         assert!(decode_mono(&path, None).is_err());
+    }
+
+    /// Only an MP4 declares its length to the frame: raw ADTS, which
+    /// symphonia only estimates, is told apart by its first box.
+    #[test]
+    fn an_mp4_is_told_from_raw_adts() {
+        let fixture = |name: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        assert!(is_mp4(&fixture("clicks-22k-aac-no-edit-list.m4a")));
+        assert!(!is_mp4(&fixture("clicks-22k.aac")));
+        assert!(!is_mp4(&fixture("missing.m4a")));
+    }
+
+    /// A file's bytes, then a read that fails, as a card reader's can partway
+    /// through a file.
+    struct FailsAtEnd(std::io::Cursor<Vec<u8>>);
+
+    impl std::io::Read for FailsAtEnd {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            match std::io::Read::read(&mut self.0, bytes)? {
+                0 => Err(std::io::Error::other("the card stopped answering")),
+                count => Ok(count),
+            }
+        }
+    }
+
+    impl std::io::Seek for FailsAtEnd {
+        fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.0, position)
+        }
+    }
+
+    impl symphonia::core::io::MediaSource for FailsAtEnd {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    /// A read that fails partway through the file stops the stream with the
+    /// error, where before it ended the stream as if the file ended there.
+    #[test]
+    fn a_read_that_fails_partway_stops_the_stream_with_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        write_wav(&path, 8_000, 1, &vec![0.25; 32_768]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // The header and half the samples.
+        bytes.truncate(44 + 32_768);
+        let source = Box::new(FailsAtEnd(std::io::Cursor::new(bytes)));
+        let mut stream = MonoStream::from_source(source, aifc::Aifc::default(), &path).unwrap();
+        let mut handed_out = 0;
+        while let Some(chunk) = stream.next_chunk() {
+            handed_out += chunk.len();
+        }
+        assert!(handed_out > 0, "the frames before the failed read are handed out");
+        let failure = stream.take_failure();
+        assert!(
+            matches!(&failure, Some(AudioError::Io(e)) if e.to_string().contains("the card stopped answering")),
+            "{failure:?}"
+        );
+        // Stopped for good: asked again, it neither reads nor fails again.
+        assert!(stream.next_chunk().is_none());
+        assert!(stream.take_failure().is_none());
     }
 
     /// A LAME MP3 of a second of stereo tone, joint stereo with a LAME Info

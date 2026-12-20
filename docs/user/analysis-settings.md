@@ -37,6 +37,28 @@ The app's local analysis lock and the library analysis-lock flag both prevent
 analysis. Locks are checked before decoding and before writing. A refused
 track contributes to the queue's failure count without stopping other tracks.
 
+A file whose decoding stops before its end fails the same way, with nothing
+saved: no grid, waveform, length or analysed mark from the part before the
+stop. Decoding stops at a file structure the decoder cannot read on past, at
+a read that fails partway through the file (except in a raw `.aac`, below),
+or at a packet the decoder reports as unsupported rather than damaged. In an
+AAC or MS-ADPCM file one corrupt byte can read as such a packet, so a single
+damaged packet can fail a track. A packet the decoder reports as damaged is analysed
+as the silence it lasts, as the deck plays it; a file in which no packet
+decodes at all fails. Once a file has given all the audio its container
+declares, what follows that audio does not fail the track.
+
+A file that simply ends early, such as an interrupted copy, is still
+analysed as far as it goes. A raw `.aac` (ADTS) file declares no length, so
+nothing tells a damaged frame header from the tags that often follow the
+last frame of such a file. Any stop in reading it, a read that fails
+included, ends the file there, and the part before it is analysed as the
+whole track. A packet
+the decoder reports as unsupported still fails a raw `.aac`, as it fails any
+AAC file. An M4A cut short does not open at all, so it fails with nothing
+saved. Key-only analysis that runs on its own decodes at most the first half
+hour, so a stop after that does not fail it.
+
 ## Keep keys from another program
 
 Preferences > Analysis > **Key Analysis** > **Analyze key** is on by default.

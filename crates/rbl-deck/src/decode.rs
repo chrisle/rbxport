@@ -499,7 +499,7 @@ impl Streamer {
                 // rekordbox's decoder does. Dropped, every cue after the first
                 // frames of a file that opens on a broken bit reservoir played
                 // a frame early for each one.
-                Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                Err(e) if rbl_audio::damaged_packet(&e) => {
                     let frames = usize::try_from(packet.dur).unwrap_or(0);
                     for channel in &mut self.pending {
                         channel.resize(channel.len() + frames, 0.0);
