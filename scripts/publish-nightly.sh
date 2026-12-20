@@ -50,6 +50,18 @@ for file in "$name"-*; do
     --cache-control "public, max-age=31536000, immutable"
 done
 
+# The page "What's new" opens in the app.
+node -e '
+  const notes = JSON.parse(require("fs").readFileSync("release-notes.json", "utf8"));
+  const note = notes.find((entry) => entry.version === process.argv[1]);
+  console.log(`RBXport ${note.version}\n\nChanges since the last stable release:\n`);
+  for (const change of note.changes) console.log(`- ${change}`);
+' "$RELEASE_VERSION" > "$work/notes.txt"
+notes="nightly/rbxport-$RELEASE_VERSION-release-notes.txt"
+aws s3 cp "$work/notes.txt" "s3://$BUCKET/$notes" "${s3[@]}" --no-progress \
+  --content-type "text/plain; charset=utf-8" --cache-control "public, max-age=31536000, immutable"
+download -I "$CDN_BASE_URL/$notes" >/dev/null
+
 aws s3 cp "$work/latest.json" "s3://$BUCKET/nightly/latest.json" "${s3[@]}" --no-progress \
   --content-type application/json --cache-control "public, max-age=60"
 

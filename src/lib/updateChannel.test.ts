@@ -12,9 +12,9 @@ describe("update channels", () => {
     expect(channelAllows("nightly", NIGHTLY)).toBe(true);
   });
 
-  it("a nightly's notes are on GitHub and a stable release's on the website", () => {
+  it("a nightly's notes are beside its installers and a stable release's on the website", () => {
     expect(releaseNotesUrl("1.14.0")).toBe("https://rbxport.com/whats-new/#v1.14.0");
-    expect(releaseNotesUrl(NIGHTLY)).toBe(`https://github.com/chrisle/rbxport/releases/tag/v${NIGHTLY}`);
+    expect(releaseNotesUrl(NIGHTLY)).toBe(`https://download.rbxport.com/nightly/rbxport-${NIGHTLY}-release-notes.txt`);
     expect(releaseNotesUrl(null)).toBe("https://rbxport.com/whats-new/");
   });
 });
