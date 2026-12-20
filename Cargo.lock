@@ -43,8 +43,8 @@ dependencies = [
 
 [[package]]
 name = "alphatheta-connect"
-version = "0.25.3"
-source = "git+https://github.com/chrisle/alphatheta-connect-rs?rev=b54d9e9c53059f11e04f4de9898f4abae3b46480#b54d9e9c53059f11e04f4de9898f4abae3b46480"
+version = "0.28.6"
+source = "git+https://github.com/chrisle/alphatheta-connect-rs?rev=ed1c5b70cfc420ae3859461a12570bba8564567c#ed1c5b70cfc420ae3859461a12570bba8564567c"
 dependencies = [
  "chrono",
  "flate2",
@@ -53,6 +53,7 @@ dependencies = [
  "rand 0.10.2",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2 0.11.0",
  "socket2",
  "thiserror 2.0.20",

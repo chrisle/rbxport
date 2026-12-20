@@ -13,7 +13,7 @@ workspace = true
 # The player's side of the protocol, as chrisle/alphatheta-connect knows it:
 # interface discovery with MAC addresses, and the CDJ status packet, which
 # is how we learn which player has loaded which of our tracks.
-alphatheta-connect = { git = "https://github.com/chrisle/alphatheta-connect-rs", rev = "b54d9e9c53059f11e04f4de9898f4abae3b46480", default-features = false }
+alphatheta-connect = { git = "https://github.com/chrisle/alphatheta-connect-rs", rev = "ed1c5b70cfc420ae3859461a12570bba8564567c", default-features = false }
 # The same crate alphatheta-connect lists interfaces with (and, on Apple
 # targets, the interface index the pin takes). `link-local` is on for every
 # target because Cargo unifies features: without it, if-addrs drops
