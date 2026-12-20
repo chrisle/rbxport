@@ -263,6 +263,7 @@
   "Are you sure you want to delete this playlist?\nPlaylist will be deleted from all synced devices.": "このプレイリストを削除してもよろしいですか？\n同期しているすべてのデバイスから削除されます。",
   "Are you sure you want to delete this folder?\nFolder will be deleted from all synced devices.": "このフォルダを削除してもよろしいですか？\n同期しているすべてのデバイスから削除されます。",
   "Browse": "ブラウズ",
+  "Clear File": "ファイルをクリア",
   "Search for tracks in Collections": "コレクション内の楽曲を検索",
   "Search for tracks in the track list": "トラックリスト内の楽曲を検索",
   "Search playlists/folders": "プレイリスト/フォルダを検索",
