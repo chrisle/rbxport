@@ -905,6 +905,17 @@ impl Publication {
         validate_paths(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())?;
         let rollback_journals = rollback_journal_guards(journal, &entries);
         check_rollback_journal_guards(root, &rollback_journals)?;
+        let since = published_at(journal)?;
+        // Databases this pass put back: their time is the device's own.
+        let mut restored = std::collections::BTreeSet::new();
+        // A `-wal` or `-shm` whose database another writer has written since,
+        // with no earlier database left to put back: as in `set_aside`, the
+        // device's earlier one stays out of place, and the other writer's
+        // stays where it is.
+        let beside_theirs = |path: &Path, restored: &std::collections::BTreeSet<PathBuf>| -> std::io::Result<bool> {
+            let Some(base) = sqlite_companion_of(path).filter(|base| base.extension().is_some_and(|ext| ext == "db")) else { return Ok(false) };
+            Ok(!restored.contains(&base) && !journal.join(".previous").join(&base).try_exists()? && written_since(&root.join(&base), since)?)
+        };
         for (to, from) in Self::moves(journal)? {
             check(&from, RecoveryPoint::Before)?;
             check(&to, RecoveryPoint::Before)?;
@@ -930,7 +941,10 @@ impl Publication {
             let old = journal.join(".previous").join(&path);
             let target = root.join(&path);
             let rejected = journal.join(".rejected").join(&path);
-            if old.try_exists()? {
+            if old.try_exists()? && beside_theirs(&path, &restored)? {
+                // Left in the journal: the other writer's database was
+                // written without it.
+            } else if old.try_exists()? {
                 if target.try_exists()? && !rejected.try_exists()? {
                     if let Some(parent) = rejected.parent() { create_dir_all(parent)?; }
                     rename(&target, &rejected)?;
@@ -940,6 +954,7 @@ impl Publication {
                 }
                 if let Some(parent) = target.parent() { create_dir_all(parent)?; }
                 rename(&old, &target)?;
+                restored.insert(path.clone());
                 sync_dir(target.parent().unwrap_or(root))?;
                 if !retire { sync_dir(old.parent().unwrap_or(journal))?; }
                 check(&path, RecoveryPoint::After)?;
@@ -1236,8 +1251,9 @@ impl Publication {
     /// removed. Either way the other writer's files are left as it wrote
     /// them. A SQLite `-wal` or `-shm` belongs to the database beside it, so
     /// it is left only when that database is the other writer's, and is
-    /// otherwise moved out of the way. A publication still awaiting its own
-    /// verification is settled the same way: once another writer has
+    /// otherwise moved out of the way; nor is the device's earlier one put
+    /// back beside the other writer's database. A publication still awaiting
+    /// its own verification is settled the same way: once another writer has
     /// written over it, the journal is retired either way, with the device's
     /// earlier versions kept.
     ///
@@ -1339,6 +1355,8 @@ impl Publication {
                 Self::retire(root, &journal)?;
             }
         } else {
+            // A companion whose database stays as the other writer left it.
+            let beside_theirs = |entry: &PublicationEntry| base_of(entry).is_some_and(|base| theirs[base]);
             for (entry, theirs) in entries.iter().zip(&theirs).rev() {
                 if *theirs {
                     continue;
@@ -1346,7 +1364,16 @@ impl Publication {
                 recheck_rollback_journals_at_catalog(root, &rollback_journals, &entry.path)?;
                 let target = root.join(&entry.path);
                 let previous = journal.join(".previous").join(&entry.path);
-                if previous.try_exists()? {
+                if previous.try_exists()? && beside_theirs(entry) {
+                    // The earlier database's WAL would be replayed into the
+                    // other writer's: it is kept with the device's earlier
+                    // versions instead.
+                    let to = keep.join("previous").join(&entry.path);
+                    if let Some(parent) = to.parent() {
+                        create_dir_all(parent)?;
+                    }
+                    rename(&previous, &to).map_err(at("keep", &previous))?;
+                } else if previous.try_exists()? {
                     if let Some(parent) = target.parent() {
                         create_dir_all(parent)?;
                     }
@@ -2910,6 +2937,230 @@ mod tests {
         assert_eq!(std::fs::read(root.path().join(db)).unwrap(), b"the device's database");
         assert!(!root.path().join(wal).exists(), "a WAL is not left beside a database it may not belong to");
         assert_eq!(std::fs::read(keep.join("theirs").join(wal)).unwrap(), b"a wal");
+        assert!(!journal.exists());
+    }
+
+    /// A sync removes the device's WAL and index before it publishes the
+    /// database. Stopped in between, and the database then rewritten by
+    /// another writer that quit cleanly, leaving no WAL of its own, the
+    /// device's earlier WAL is not put back beside that database: SQLite
+    /// would replay its pages into it.
+    #[test]
+    fn the_earlier_wal_is_not_put_back_beside_the_other_writers_database() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join(".journal");
+        let db = "PIONEER/rekordbox/exportLibrary.db";
+        let companions = ["PIONEER/rekordbox/exportLibrary.db-wal", "PIONEER/rekordbox/exportLibrary.db-shm"];
+        // Removed before the stop: the device's files are in `.previous`.
+        for companion in companions {
+            write_file(&journal.join(".previous").join(companion), b"the device's companion");
+        }
+        // Not reached: the new database is an image, and the other writer
+        // rewrote the device's database in place.
+        write_file(&journal.join(db), b"staged db");
+        write_file(&root.path().join(db), b"rekordbox rewrote it");
+        let removal = |path: &str| PublicationEntry { path: path.into(), present: false, had_target: Some(true), exact: true };
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[
+                removal(companions[0]),
+                removal(companions[1]),
+                PublicationEntry { path: db.into(), present: true, had_target: Some(true), exact: true },
+            ])
+            .unwrap(),
+        );
+        mark_newer(&root.path().join(db));
+
+        assert!(is_device_changed(&Publication::recover(root.path(), ".journal").unwrap_err()));
+        let keep = root.path().join("kept");
+        let theirs = Publication::set_aside(root.path(), ".journal", &keep).unwrap().unwrap();
+        assert_eq!(theirs, [PathBuf::from(db)]);
+        assert_eq!(std::fs::read(root.path().join(db)).unwrap(), b"rekordbox rewrote it");
+        for companion in companions {
+            assert!(!root.path().join(companion).exists(), "{companion} is not put back beside the other writer's database");
+            assert_eq!(std::fs::read(keep.join("previous").join(companion)).unwrap(), b"the device's companion");
+        }
+        assert!(!journal.exists());
+    }
+
+    /// The same stop, when the other writer changed a later file instead: the
+    /// device's database stays, and its WAL and index are put back with it.
+    #[test]
+    fn the_earlier_wal_is_put_back_beside_the_earlier_database() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join(".journal");
+        let db = "PIONEER/rekordbox/exportLibrary.db";
+        let later = "PIONEER/rekordbox/playlists3.sync";
+        let companions = ["PIONEER/rekordbox/exportLibrary.db-wal", "PIONEER/rekordbox/exportLibrary.db-shm"];
+        for companion in companions {
+            write_file(&journal.join(".previous").join(companion), b"the device's companion");
+        }
+        write_file(&journal.join(db), b"staged db");
+        write_file(&root.path().join(db), b"the device's database");
+        // Not reached either, and rewritten by the other writer.
+        write_file(&journal.join(later), b"staged sync");
+        write_file(&root.path().join(later), b"rekordbox rewrote it");
+        let removal = |path: &str| PublicationEntry { path: path.into(), present: false, had_target: Some(true), exact: true };
+        let present = |path: &str| PublicationEntry { path: path.into(), present: true, had_target: Some(true), exact: true };
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[removal(companions[0]), removal(companions[1]), present(db), present(later)]).unwrap(),
+        );
+        mark_newer(&root.path().join(later));
+
+        let keep = root.path().join("kept");
+        let theirs = Publication::set_aside(root.path(), ".journal", &keep).unwrap().unwrap();
+        assert_eq!(theirs, [PathBuf::from(later)]);
+        assert_eq!(std::fs::read(root.path().join(db)).unwrap(), b"the device's database");
+        for companion in companions {
+            assert_eq!(std::fs::read(root.path().join(companion)).unwrap(), b"the device's companion", "{companion}");
+        }
+        assert!(!journal.exists());
+    }
+
+    /// A rollback, which walks the record backwards, stopped after it put the
+    /// device's database back and before its WAL and index. Rewritten by
+    /// another writer meanwhile, that database is no longer the one the WAL
+    /// belongs to.
+    fn rollback_stopped_after_the_database(root: &Path, database: &[u8]) -> [&'static str; 2] {
+        let journal = root.join(".journal");
+        let db = "PIONEER/rekordbox/exportLibrary.db";
+        let companions = ["PIONEER/rekordbox/exportLibrary.db-wal", "PIONEER/rekordbox/exportLibrary.db-shm"];
+        for companion in companions {
+            write_file(&journal.join(".previous").join(companion), b"the device's companion");
+        }
+        write_file(&journal.join(".rejected").join(db), b"published db");
+        write_file(&root.join(db), database);
+        let removal = |path: &str| PublicationEntry { path: path.into(), present: false, had_target: Some(true), exact: true };
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[
+                removal(companions[0]),
+                removal(companions[1]),
+                PublicationEntry { path: db.into(), present: true, had_target: Some(true), exact: true },
+            ])
+            .unwrap(),
+        );
+        write_file(&journal.join(".rollback"), b"1");
+        companions
+    }
+
+    #[test]
+    fn a_resumed_rollback_does_not_put_the_earlier_wal_back_beside_the_other_writers_database() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("PIONEER/rekordbox/exportLibrary.db");
+        let [wal, shm] = rollback_stopped_after_the_database(root.path(), b"rekordbox rewrote it");
+        mark_newer(&db);
+        // The other writer left its own WAL, and no index.
+        write_file(&root.path().join(wal), b"rekordbox's wal");
+
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!(std::fs::read(&db).unwrap(), b"rekordbox rewrote it");
+        assert_eq!(std::fs::read(root.path().join(wal)).unwrap(), b"rekordbox's wal", "the other writer's WAL stays");
+        assert!(!root.path().join(shm).exists(), "the device's index is not put back beside the other writer's database");
+        assert!(!root.path().join(".journal").exists());
+    }
+
+    #[test]
+    fn a_resumed_rollback_puts_the_earlier_wal_back_beside_the_earlier_database() {
+        let root = tempfile::tempdir().unwrap();
+        let companions = rollback_stopped_after_the_database(root.path(), b"the device's database");
+
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!(std::fs::read(root.path().join("PIONEER/rekordbox/exportLibrary.db")).unwrap(), b"the device's database");
+        for companion in companions {
+            assert_eq!(std::fs::read(root.path().join(companion)).unwrap(), b"the device's companion", "{companion}");
+        }
+        assert!(!root.path().join(".journal").exists());
+    }
+
+    /// A record that lists the database before its WAL and index, as one
+    /// written before they were ordered: the rollback reaches them first,
+    /// while the database another writer rewrote is still to be replaced by
+    /// the device's own, which they go back with.
+    #[test]
+    fn a_rollback_puts_the_earlier_wal_back_with_the_database_it_restores() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join(".journal");
+        let db = "PIONEER/rekordbox/exportLibrary.db";
+        let companions = ["PIONEER/rekordbox/exportLibrary.db-shm", "PIONEER/rekordbox/exportLibrary.db-wal"];
+        write_file(&journal.join(".previous").join(db), b"the device's database");
+        for companion in companions {
+            write_file(&journal.join(".previous").join(companion), b"the device's companion");
+        }
+        write_file(&root.path().join(db), b"rekordbox rewrote it");
+        let removal = |path: &str| PublicationEntry { path: path.into(), present: false, had_target: Some(true), exact: true };
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[
+                PublicationEntry { path: db.into(), present: true, had_target: Some(true), exact: true },
+                removal(companions[0]),
+                removal(companions[1]),
+            ])
+            .unwrap(),
+        );
+        write_file(&journal.join(".rollback"), b"1");
+        mark_newer(&root.path().join(db));
+
+        Publication::recover(root.path(), ".journal").unwrap();
+        assert_eq!(std::fs::read(root.path().join(db)).unwrap(), b"the device's database");
+        for companion in companions {
+            assert_eq!(std::fs::read(root.path().join(companion)).unwrap(), b"the device's companion", "{companion}");
+        }
+        assert!(!journal.exists());
+    }
+
+    /// A rollback that puts the device's database back itself puts its WAL
+    /// and index back with it, even when the database's time is ahead of
+    /// the publication, as a writer with another clock leaves it.
+    #[test]
+    fn a_rollback_puts_the_earlier_wal_back_beside_a_database_it_restored_with_a_later_time() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join(".journal");
+        let db = "PIONEER/rekordbox/exportLibrary.db";
+        let companions = ["PIONEER/rekordbox/exportLibrary.db-wal", "PIONEER/rekordbox/exportLibrary.db-shm"];
+        write_file(&journal.join(".previous").join(db), b"the device's database");
+        mark_newer(&journal.join(".previous").join(db));
+        for companion in companions {
+            write_file(&journal.join(".previous").join(companion), b"the device's companion");
+        }
+        write_file(&root.path().join(db), b"published db");
+        let removal = |path: &str| PublicationEntry { path: path.into(), present: false, had_target: Some(true), exact: true };
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[
+                removal(companions[0]),
+                removal(companions[1]),
+                PublicationEntry { path: db.into(), present: true, had_target: Some(true), exact: true },
+            ])
+            .unwrap(),
+        );
+
+        Publication::rollback_pending(root.path(), ".journal").unwrap();
+        assert_eq!(std::fs::read(root.path().join(db)).unwrap(), b"the device's database");
+        for companion in companions {
+            assert_eq!(std::fs::read(root.path().join(companion)).unwrap(), b"the device's companion", "{companion}");
+        }
+        assert!(!journal.exists());
+    }
+
+    /// Only a database's `-wal` and `-shm` are left out: a file merely named
+    /// like one, beside a file written since, is put back.
+    #[test]
+    fn a_rollback_puts_back_a_file_only_named_like_a_wal() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join(".journal");
+        write_file(&journal.join(".previous/Contents/Mix-wal"), b"the device's track");
+        write_file(&root.path().join("Contents/Mix"), b"written since");
+        mark_newer(&root.path().join("Contents/Mix"));
+        write_file(
+            &journal.join("publication.json"),
+            &serde_json::to_vec(&[PublicationEntry { path: "Contents/Mix-wal".into(), present: false, had_target: Some(true), exact: true }])
+                .unwrap(),
+        );
+
+        Publication::rollback_pending(root.path(), ".journal").unwrap();
+        assert_eq!(std::fs::read(root.path().join("Contents/Mix-wal")).unwrap(), b"the device's track");
         assert!(!journal.exists());
     }
 

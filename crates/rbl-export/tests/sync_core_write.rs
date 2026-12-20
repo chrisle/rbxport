@@ -162,6 +162,41 @@ fn a_rolled_back_publication_restores_sync_core_and_its_wal() {
     assert_eq!(inspect(root).state, CatalogState::InSync);
 }
 
+/// An advanced `SyncCore` is a whole new file, as `OneLibrary` is. SQLite
+/// applies a WAL to whatever database file sits beside it, so each catalog's
+/// old WAL and index are removed before the catalog is published.
+#[test]
+fn each_catalog_is_published_after_its_old_wal_and_index_are_removed() {
+    let stick = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    let root = stick.path();
+    migrated(root, sources.path());
+    let added =
+        [set(), SourcePlaylist { id: 2, name: "Added".into(), track_indices: vec![2, 0], ..SourcePlaylist::default() }];
+    let record_file = root.join(".rbxport-publication/publication.json");
+    let mut record: Vec<serde_json::Value> = Vec::new();
+    let report = rbl_export::export_full(root, &tracks(sources.path()), &added, &[], None, None, &mut |progress| {
+        // The journal keeps the record until the stick has verified.
+        if progress.stage == "finalizing" {
+            record = serde_json::from_slice(&fs::read(&record_file).unwrap()).unwrap();
+        }
+    })
+    .unwrap();
+    assert!(report.verified);
+    let at = |name: &str| {
+        let path = Path::new("PIONEER/rekordbox").join(name);
+        record.iter().position(|entry| entry["path"].as_str().is_some_and(|p| Path::new(p) == path)).unwrap()
+    };
+    let wal = &record[at("exportSyncCore.db-wal")];
+    assert!(wal["present"] == false && wal["had_target"] == true, "the stick's SyncCore WAL is removed: {wal}");
+    for catalog in ["exportLibrary.db", "exportSyncCore.db"] {
+        for suffix in ["-wal", "-shm"] {
+            let companion = format!("{catalog}{suffix}");
+            assert!(at(&companion) < at(catalog), "{companion} must be removed before {catalog} is published: {record:?}");
+        }
+    }
+}
+
 
 /// A change touching a row that is neither a plain playlist nor a folder has
 /// no vendor evidence, so `SyncCore` stays as it was.
