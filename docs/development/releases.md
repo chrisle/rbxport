@@ -20,11 +20,10 @@ It needs the Hatchet CLI with a `development` profile (`hatchet login`). A norma
 Everything below this section describes the stable channel unless it says
 otherwise.
 
-Status: the nightly workflow does not exist in Hatchet yet, so the nightly
-command fails and `nightly/latest.json` is not served. Until it is, a copy set
-to Nightly gets stable updates, and its check fails when there is none. The
-Hatchet cron `rbxport-nightly` predates the channels: it publishes a **stable**
-release. It must start the nightly workflow instead.
+The Hatchet cron `rbxport-nightly` starts a nightly at 3am Pacific when `dev`
+has a change no release carries. Stable releases are only started by hand. Until
+the first nightly is published, `nightly/latest.json` is not served: a copy set
+to Nightly still gets stable updates, but its check fails when there is none.
 
 ### Versions
 
