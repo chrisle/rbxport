@@ -2005,5 +2005,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}. Het terugzetten van de analyse is ook mislukt: {restore}",
   "{path} is not an absolute file path": "{path} is geen absoluut bestandspad.",
   "Line Space (Tree View)": "Regelspatie (Structuurweergave)",
-  "Line Space (Track List)": "Regelspatie (Lijst met muziekstukken)"
+  "Line Space (Track List)": "Regelspatie (Lijst met muziekstukken)",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

@@ -61,7 +61,7 @@ import { deviceId, devicePath, renamedDevice } from "@/lib/devices";
 import { canEditDeviceNode, DEVICE_ASKS, deviceNodeId, deviceParentFor, devicePlaylistsOf, isDeviceLibraryKind, parseDeviceNodeId } from "@/lib/deviceLibrary";
 import { useDeviceLibraries } from "@/store/useDeviceLibraries";
 import { refusal, resolveMenu } from "@/lib/menu";
-import { assignSlot, clearSlot, setBank, toggleSlotList } from "@/lib/palette";
+import { assignSlot, clearSlot, PALETTE_LIST_HEIGHT, PALETTE_ROW_HEIGHT, reverseSlot, setBank, sortSlot, toggleLists, type PaletteBank, type PaletteSort } from "@/lib/palette";
 import { nextSort, specForNode, type SortState } from "@/lib/viewSpec";
 import {
   DEFAULT_SUB_HEIGHT, DEFAULT_SUB_TREE_WIDTH, DEFAULT_SUB_WIDTH, loadSession, saveSession, SEEDED_NODES, SEEDED_ROWS,
@@ -81,7 +81,7 @@ import { asLayout, deckCount, hidesSecondDeck, isFullDeck, type PlayerLayout } f
 import { errorMessage } from "@/lib/errorMessage";
 import { FIELD_LABEL } from "@/views/info/fieldLabel";
 import { SubBrowser } from "@/views/subbrowser/SubBrowser";
-import { PlaylistPalette } from "@/views/palette/PlaylistPalette";
+import { PaletteBar, PlaylistPalette } from "@/views/palette/PlaylistPalette";
 import { RightRail } from "@/views/browser/RightRail";
 import { InfoSlot } from "@/views/info/InfoSlot";
 import { MyTagPanel } from "@/views/browser/MyTagPanel";
@@ -263,12 +263,15 @@ function AppBody() {
   // The Playlist Palette: its slots hold playlist ids only, kept in the session.
   const [paletteOpen, setPaletteOpen] = useState(restored.paletteOpen);
   const [palette, setPalette] = useState(restored.palette);
-  const paletteRow = subOpen && subBelow ? 3 : 2;
+  // What the palette's row takes off the browser's height.
+  const paletteHeight = !paletteOpen ? 0 : palette.lists ? PALETTE_ROW_HEIGHT + PALETTE_LIST_HEIGHT : PALETTE_ROW_HEIGHT;
   const spanRows = paletteOpen || (subOpen && subBelow);
-  const assignPalette = useCallback((slot: number, id: string) => setPalette((p) => assignSlot(p, p.bank, slot, id)), []);
-  const clearPalette = useCallback((slot: number) => setPalette((p) => clearSlot(p, p.bank, slot)), []);
-  const togglePaletteList = useCallback((slot: number) => setPalette((p) => toggleSlotList(p, p.bank, slot)), []);
-  const switchPaletteBank = useCallback((bank: number) => setPalette((p) => setBank(p, bank)), []);
+  const assignPalette = useCallback((slot: number, id: string) => setPalette((p) => assignSlot(p, slot, id)), []);
+  const clearPalette = useCallback((slot: number) => setPalette((p) => clearSlot(p, slot)), []);
+  const sortPalette = useCallback((slot: number, sort: PaletteSort) => setPalette((p) => sortSlot(p, slot, sort)), []);
+  const reversePalette = useCallback((slot: number) => setPalette((p) => reverseSlot(p, slot)), []);
+  const switchPaletteBank = useCallback((bank: PaletteBank) => setPalette((p) => setBank(p, bank)), []);
+  const togglePaletteLists = useCallback(() => setPalette(toggleLists), []);
   // Choosing the below-main orientation also shows the sub-browser, as a
   // toggle for a panel that is not there would otherwise do nothing visible.
   const toggleSubBelow = useCallback(() => {
@@ -2410,6 +2413,15 @@ function AppBody() {
     [write],
   );
 
+  // Tracks of this library only: a stick's ids are its own, and a file the
+  // Explorer lists is not a track yet.
+  const canDropOnTagList = !readOnly && draggedTracks !== null && draggedTracks.sourceKind !== "device" && !hasLooseId(draggedTracks.ids);
+  const addDraggedToTagList = useCallback(() => {
+    const ids = draggedTracks?.ids;
+    setDraggedTracks(null);
+    if (ids) addToTagList(ids);
+  }, [draggedTracks, addToTagList]);
+
   const reloadTag = useCallback(
     (ids: readonly string[]) => {
       if (ids.length === 0) return;
@@ -3697,7 +3709,7 @@ function AppBody() {
     deviceLibraryErrors: deviceLibraries.errors,
     showCounts: viewPrefs.playlistCounts, onOpenSync: openSyncManager,
     onCreateSmartPlaylist: createSmartPlaylistIn, onEditSmartPlaylist: editSmartPlaylist,
-    onAddArtwork: addPlaylistArtwork, onAddToShortcut: addToShortcut, onSortItems: sortItems,
+    onAddArtwork: addPlaylistArtwork, onAddToShortcut: addToShortcut, onSortItems: sortItems, palette: paletteOpen,
     onDeviceCreate: createOnDevice, onDeviceRename: renameOnDevice,
     onDeviceDelete: deleteOnDevice, onDeviceImport: importFromDevice,
     onEjectDevice: ejectDevice, onFindDeviceDuplicates: openDeviceDuplicateReview,
@@ -3708,7 +3720,7 @@ function AppBody() {
     viewPrefs.playlistCounts, openSyncManager, createSmartPlaylistIn, editSmartPlaylist,
     addPlaylistArtwork, addToShortcut, sortItems, createOnDevice, renameOnDevice, deleteOnDevice,
     importFromDevice, ejectDevice, openDeviceDuplicateReview, ejectingDeviceId, syncing,
-    exportRunning,
+    exportRunning, paletteOpen,
   ]);
   const subList = useMemo(() => ({
     loadedTracks, onDragTracks: receiveTrackDrag, onDragError: refuse, players: deckCount(layout), onLoadTrack: loadTrack,
@@ -3910,7 +3922,31 @@ function AppBody() {
         data-sub-below={subOpen && subBelow ? "" : undefined}
         data-palette={paletteOpen ? "" : undefined}
       >
+        {paletteOpen ? (
+          <>
+            <PlaylistPalette
+              nodes={treeNodes}
+              libraryGeneration={libraryGeneration}
+              state={palette}
+              list={subList}
+              onOpen={setSelectedNode}
+              onAssign={assignPalette}
+              onClear={clearPalette}
+              onSort={sortPalette}
+              onReverse={reversePalette}
+              onDropOnTagList={canDropOnTagList ? addDraggedToTagList : undefined}
+            />
+            <PaletteBar
+              state={palette}
+              subBelow={subOpen && subBelow}
+              onToggleSubBelow={toggleSubBelow}
+              onBank={switchPaletteBank}
+              onToggleLists={togglePaletteLists}
+            />
+          </>
+        ) : null}
         <TreeView
+          palette={paletteOpen}
           nodes={treeNodes}
           deviceLibraryErrors={deviceLibraries.errors}
           selectedId={selectedNode?.id ?? null}
@@ -4071,6 +4107,7 @@ function AppBody() {
             treeWidth={subTreeWidth}
             layout={subLayout}
             height={subHeight}
+            reserved={paletteHeight}
             onHeightChange={setSubHeight}
             onWidthChange={setSubWidth}
             onTreeWidthChange={setSubTreeWidth}
@@ -4084,19 +4121,6 @@ function AppBody() {
             onReorderDevice={reorderDeviceTracks}
             artworkMode={subArtworkMode}
             onArtworkMode={setSubArtworkMode}
-          />
-        ) : null}
-        {paletteOpen ? (
-          <PlaylistPalette
-            nodes={treeNodes}
-            libraryGeneration={libraryGeneration}
-            state={palette}
-            list={subList}
-            row={paletteRow}
-            onAssign={assignPalette}
-            onClear={clearPalette}
-            onToggleList={togglePaletteList}
-            onBank={switchPaletteBank}
           />
         ) : null}
         {infoOpen ? (

@@ -2015,5 +2015,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}。解析データの復元にも失敗しました：{restore}",
   "{path} is not an absolute file path": "{path} はファイルの絶対パスではありません。",
   "Line Space (Tree View)": "行間（ツリービュー）",
-  "Line Space (Track List)": "行間（トラックリスト）"
+  "Line Space (Track List)": "行間（トラックリスト）",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

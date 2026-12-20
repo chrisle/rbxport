@@ -2011,5 +2011,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}。还原分析数据也失败了：{restore}",
   "{path} is not an absolute file path": "{path} 不是绝对文件路径。",
   "Line Space (Tree View)": "行间距（树形视图）",
-  "Line Space (Track List)": "行间距（曲目列表）"
+  "Line Space (Track List)": "行间距（曲目列表）",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

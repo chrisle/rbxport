@@ -2010,5 +2010,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}. Απέτυχε και η επαναφορά της ανάλυσης: {restore}",
   "{path} is not an absolute file path": "Η διαδρομή {path} δεν είναι απόλυτη διαδρομή αρχείου.",
   "Line Space (Tree View)": "Κενό γραμμής (Προβολή δέντρου)",
-  "Line Space (Track List)": "Κενό γραμμής (Λίστα κομματιών)"
+  "Line Space (Track List)": "Κενό γραμμής (Λίστα κομματιών)",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

@@ -3,18 +3,16 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TreeNode } from "@/ipc/types";
-import { assignSlot, DEFAULT_PALETTE, setBank, toggleSlotList } from "@/lib/palette";
-import { PlaylistPalette, type PlaylistPaletteProps } from "./PlaylistPalette";
+import { assignSlot, DEFAULT_PALETTE, setBank, sortSlot, toggleLists } from "@/lib/palette";
+import { PaletteBar, PlaylistPalette, type PlaylistPaletteProps } from "./PlaylistPalette";
 
 const seen = vi.hoisted(() => ({ table: [] as Record<string, unknown>[] }));
 vi.mock("@/views/browser/TrackTable", () => ({
   TrackTable: (props: Record<string, unknown>) => { seen.table.push(props); return <div data-testid="list" data-title={String(props.title)} />; },
 }));
-vi.mock("@/store/useColumns", () => ({
-  useColumns: () => ({ columns: [], move: vi.fn(), resize: vi.fn(), toggle: vi.fn(), autoSize: vi.fn(), autoSizeEvery: vi.fn() }),
-}));
 vi.mock("@/store/usePreferences", () => ({
   usePreferences: () => ({ view: { keyDisplay: "classic", keySort: "classic" } }),
+  useTooltip: () => (text: string | undefined) => text,
 }));
 vi.mock("@/i18n", () => ({ useTranslation: () => (text: string) => text }));
 vi.mock("@/views/tree/TreeView", () => ({ TREE_NODE_DRAG: "application/x-rbx-tree-node" }));
@@ -24,6 +22,7 @@ const nodes: TreeNode[] = [
   { id: "a", name: "Warm up", kind: "playlist", depth: 1 },
   { id: "b", name: "Peak", kind: "playlist", depth: 1 },
   { id: "c", name: "Smart", kind: "smartPlaylist", depth: 1 },
+  { id: "tagList", name: "Tag List", kind: "tagList", depth: 0 },
 ] as TreeNode[];
 
 let host: HTMLDivElement;
@@ -43,12 +42,17 @@ const list = {
 } as unknown as PlaylistPaletteProps["list"];
 
 function render(state = DEFAULT_PALETTE, extra: Partial<PlaylistPaletteProps> = {}) {
-  const handlers = { onAssign: vi.fn(), onClear: vi.fn(), onToggleList: vi.fn(), onBank: vi.fn() };
+  const handlers = { onOpen: vi.fn(), onAssign: vi.fn(), onClear: vi.fn(), onSort: vi.fn(), onReverse: vi.fn() };
   act(() => {
-    root.render(<PlaylistPalette nodes={nodes} libraryGeneration={0} state={state} list={list} row={2} {...handlers} {...extra} />);
+    root.render(<PlaylistPalette nodes={nodes} libraryGeneration={0} state={state} list={list} {...handlers} {...extra} />);
   });
   return handlers;
 }
+
+const slotAt = (i: number) => host.querySelector<HTMLElement>(`[data-slot="${i}"]`)!;
+const nameAt = (i: number) => slotAt(i).querySelector<HTMLButtonElement>("button")!;
+const openMenu = (i: number) => act(() => slotAt(i).querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click());
+const item = (text: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((b) => b.textContent === text)!;
 
 function dropOn(slot: Element, id: string) {
   const data: Record<string, string> = { "application/x-rbx-tree-node": id };
@@ -61,77 +65,103 @@ function dropOn(slot: Element, id: string) {
 }
 
 describe("PlaylistPalette", () => {
-  it("shows four slots and a track list only for assigned playlists", () => {
-    render(assignSlot(assignSlot(DEFAULT_PALETTE, 0, 0, "a"), 0, 2, "c"));
-    expect(host.querySelectorAll("[data-slot]")).toHaveLength(4);
-    expect([...host.querySelectorAll("[data-testid=list]")].map((e) => e.getAttribute("data-title"))).toEqual(["Warm up", "Smart"]);
+  it("shows four names, blank lists until one is assigned, and no track lists", () => {
+    const h = render(assignSlot(assignSlot(DEFAULT_PALETTE, 0, "a"), 2, "c"));
+    expect([0, 1, 2, 3].map((i) => nameAt(i).textContent?.trim())).toEqual(["Warm up", "blank list", "Smart", "blank list"]);
+    expect(host.querySelectorAll("[data-testid=list]")).toHaveLength(0);
+    act(() => nameAt(1).click());
+    expect(h.onOpen).not.toHaveBeenCalled();
+    act(() => nameAt(2).click());
+    expect(h.onOpen).toHaveBeenCalledWith(nodes[3]);
   });
 
-  it("assigns a dropped playlist to that slot, and ignores folders and track drags", () => {
-    const h = render();
-    const slot = host.querySelector('[data-slot="1"]')!;
-    dropOn(slot, "b");
+  it("assigns a dropped playlist to that slot, and ignores folders and unknown ids", () => {
+    const h = render(assignSlot(DEFAULT_PALETTE, 1, "a"));
+    dropOn(slotAt(1), "b");
     expect(h.onAssign).toHaveBeenCalledWith(1, "b");
-    dropOn(slot, "folder");
-    dropOn(slot, "missing");
+    dropOn(slotAt(1), "folder");
+    dropOn(slotAt(1), "missing");
     expect(h.onAssign).toHaveBeenCalledTimes(1);
   });
 
-  it("replaces the prior assignment through the chooser too", () => {
-    const h = render(assignSlot(DEFAULT_PALETTE, 0, 0, "a"));
-    const select = host.querySelector<HTMLSelectElement>('select[aria-label^="Playlist Palette slot 1"]')!;
-    expect([...select.options].map((o) => o.value)).toEqual(["", "a", "b", "c"]);
-    act(() => { select.value = "b"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-    expect(h.onAssign).toHaveBeenCalledWith(0, "b");
-  });
-
-  it("hides and shows a slot's track list", () => {
-    const h = render(toggleSlotList(assignSlot(DEFAULT_PALETTE, 0, 0, "a"), 0, 0));
-    expect(host.querySelectorAll("[data-testid=list]")).toHaveLength(0);
-    act(() => host.querySelector<HTMLButtonElement>('button[aria-label$="Show track list"]')!.click());
-    expect(h.onToggleList).toHaveBeenCalledWith(0);
-    expect(host.querySelector('[data-slot="0"]')!.textContent).toContain("Warm up");
-  });
-
-  it("clears an assigned slot and disables clearing an empty one", () => {
-    const h = render(assignSlot(DEFAULT_PALETTE, 0, 3, "a"));
-    const clears = [...host.querySelectorAll<HTMLButtonElement>('button[aria-label$="Remove from Palette"]')];
-    expect(clears.map((b) => b.disabled)).toEqual([true, true, true, false]);
-    act(() => clears[3]!.click());
+  it("offers rekordbox's menu: Sort by track order or title, and Remove from Palette", () => {
+    const h = render(assignSlot(DEFAULT_PALETTE, 3, "a"));
+    openMenu(3);
+    act(() => item("Sort").click());
+    expect([...document.querySelectorAll('[role="menuitem"]')].map((b) => b.textContent)).toEqual(["Sort", "Track Order", "Track Title", "Remove from Palette"]);
+    act(() => item("Track Title").click());
+    expect(h.onSort).toHaveBeenCalledWith(3, "title");
+    openMenu(3);
+    act(() => item("Remove from Palette").click());
     expect(h.onClear).toHaveBeenCalledWith(3);
   });
 
-  it("switches banks and shows each bank's own slots", () => {
-    const state = setBank(assignSlot(assignSlot(DEFAULT_PALETTE, 0, 0, "a"), 1, 0, "b"), 1);
-    const h = render(state);
-    expect(host.querySelector('[data-testid=list]')!.getAttribute("data-title")).toBe("Peak");
-    const buttons = [...host.querySelectorAll<HTMLButtonElement>('button[aria-label^="Palette bank"]')];
-    expect(buttons.map((b) => b.getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
-    act(() => buttons[0]!.click());
-    expect(h.onBank).toHaveBeenCalledWith(0);
+  it("greys the menu over a blank list", () => {
+    render();
+    openMenu(0);
+    expect(item("Sort").disabled).toBe(true);
+    expect(item("Remove from Palette").disabled).toBe(true);
   });
 
-  it("hands each list the existing safe playlist operations and no writes of its own", () => {
-    render(assignSlot(assignSlot(DEFAULT_PALETTE, 0, 0, "a"), 0, 1, "c"));
+  it("offers the direction arrow only while sorted by title", () => {
+    const assigned = assignSlot(DEFAULT_PALETTE, 0, "a");
+    const arrow = () => host.querySelector<HTMLButtonElement>('button[aria-label*="Sorted"]');
+    render(assigned);
+    expect(arrow()).toBeNull();
+    const h = render(sortSlot(assigned, 0, "title"));
+    act(() => arrow()!.click());
+    expect(h.onReverse).toHaveBeenCalledWith(0);
+  });
+
+  it("puts the Tag List in the four playlists' place", () => {
+    const onDropOnTagList = vi.fn();
+    const h = render(toggleLists(setBank(assignSlot(DEFAULT_PALETTE, 0, "a"), "tag")), { onDropOnTagList });
+    expect(host.querySelectorAll("[data-slot]")).toHaveLength(0);
+    act(() => host.querySelector<HTMLButtonElement>('section[aria-label="Tag List"] button')!.click());
+    expect(h.onOpen).toHaveBeenCalledWith(nodes.at(-1));
+    expect((seen.table.at(-1) as { spec: { source: unknown } }).spec.source).toEqual({ kind: "tagList" });
+    expect(seen.table.at(-1)!.onDropTracks).toBe(onDropOnTagList);
+  });
+
+  it("hands each shown list the existing safe playlist operations and no writes of its own", () => {
+    render(toggleLists(assignSlot(assignSlot(DEFAULT_PALETTE, 0, "a"), 1, "c")));
     const [plain, smart] = seen.table.slice(-2) as Record<string, ((...args: unknown[]) => unknown) | undefined>[];
     expect(plain!.onDropTracks).toBe(list.onDropTracks);
-    expect(plain!.onRenumber).toBeTypeOf("function");
     expect(smart!.onDropTracks).toBeUndefined();
+    expect(smart!.onReorder).toBeUndefined();
     expect(smart!.onRenumber).toBeUndefined();
     void plain!.onRemoveFromPlaylist!(["t1"], true);
     expect(list.onRemoveTracksFromPlaylist).toHaveBeenCalledWith("a", ["t1"], true);
-    plain!.onRenumber!(["t2", "t1"]);
+    plain!.onReorder!(["t2", "t1"]);
     expect(list.onReorderPlaylist).toHaveBeenCalledWith("a", ["t2", "t1"]);
   });
 
-  it("offers no drag-reorder when the library is read-only", () => {
-    render(assignSlot(DEFAULT_PALETTE, 0, 0, "a"), { list: { ...list, readOnly: true } });
-    expect((seen.table.at(-1) as Record<string, unknown>).onReorder).toBeUndefined();
+  it("offers no drag-reorder when read-only or sorted by title", () => {
+    const shown = toggleLists(assignSlot(DEFAULT_PALETTE, 0, "a"));
+    render(shown, { list: { ...list, readOnly: true } });
+    expect(seen.table.at(-1)!.onReorder).toBeUndefined();
+    render(sortSlot(shown, 0, "title"));
+    expect(seen.table.at(-1)!.onReorder).toBeUndefined();
+    expect((seen.table.at(-1) as { spec: { sort: string } }).spec.sort).toBe("title");
   });
 
-  it("drops a slot whose playlist no longer exists but lets it be cleared", () => {
-    render(assignSlot(DEFAULT_PALETTE, 0, 0, "gone"));
-    expect(host.querySelector('[data-slot="0"]')!.textContent).toContain("Playlist unavailable");
-    expect(host.querySelectorAll("[data-testid=list]")).toHaveLength(0);
+  it("says a playlist is gone but lets it be removed", () => {
+    render(assignSlot(DEFAULT_PALETTE, 0, "gone"));
+    expect(nameAt(0).textContent?.trim()).toBe("Playlist unavailable");
+    openMenu(0);
+    expect(item("Remove from Palette").disabled).toBe(false);
+  });
+});
+
+describe("PaletteBar", () => {
+  it("switches the split, the bank, the Tag List and the track lists", () => {
+    const h = { onToggleSubBelow: vi.fn(), onBank: vi.fn(), onToggleLists: vi.fn() };
+    act(() => { root.render(<PaletteBar state={setBank(DEFAULT_PALETTE, 1)} subBelow {...h} />); });
+    const buttons = [...host.querySelectorAll("button")];
+    expect(buttons.map((b) => b.getAttribute("aria-pressed"))).toEqual(["true", "false", "false", "true", "false", "false"]);
+    act(() => { for (const b of buttons) b.click(); });
+    expect(h.onToggleSubBelow).toHaveBeenCalledOnce();
+    expect(h.onBank.mock.calls).toEqual([["tag"], [0], [1], [2]]);
+    expect(h.onToggleLists).toHaveBeenCalledOnce();
   });
 });

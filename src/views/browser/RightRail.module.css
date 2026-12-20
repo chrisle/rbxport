@@ -11,6 +11,27 @@
   overflow: hidden;
 }
 
+/* The palette's button: rekordbox's `playListPalette_off.svg`, a filled square
+   with no outline, centred on the title row it stands beside. */
+.palette {
+  display: grid;
+  grid-row: 1;
+  place-items: center;
+  align-self: start;
+  width: var(--s-right-rail-button);
+  height: var(--s-right-rail-button);
+  margin-top: calc((var(--s-browser-head-h) - var(--s-right-rail-button)) / 2);
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--c-palette-button);
+  color: var(--c-icon-on);
+  cursor: default;
+}
+.palette[aria-pressed="true"] { background: var(--c-rail-lit); }
+.palette:focus-visible { outline: 1px solid var(--c-accent); outline-offset: 1px; }
+.paletteGlyph { width: 10px; height: 10px; }
+
 /* The boxes, on the measured pitch. */
 .group {
   grid-row: 2;
