@@ -13,7 +13,7 @@ It needs the Hatchet CLI with a `development` profile (`hatchet login`). A norma
 | Hatchet workflow | `rbxport-release` | `rbxport-release-nightly` |
 | Version | `X.Y.Z` | `X.Y.Z-nightly.YYYYMMDDHHMM` (UTC) |
 | Update feed | `latest.json` | `nightly/latest.json` |
-| Installers | bucket root | `nightly/` and a GitHub prerelease |
+| Installers | bucket root | `nightly/`, with fixed links to the newest |
 | `dev` and `main` | cut commit on `dev`, `main` fast-forwarded | unchanged |
 | APT, Homebrew, Nix, Microsoft Store, Discord | yes | never |
 
@@ -53,9 +53,9 @@ commit it was given. All the scripts are in this repository:
    `dev` or `main`, so stable versions and notes are unaffected.
 3. The normal installer builds run on that commit.
 4. `scripts/publish-nightly.sh`, with the installers in `out/`, uploads them,
-   creates the GitHub prerelease with `--latest=false`, then writes and checks
-   the feed and keeps the five newest nightlies in the bucket. Its inputs are
-   listed at the top of the script. It refuses a stable version and a nightly
+   writes and checks the feed, then points the fixed
+   [download links](../user/updates.md#stable-or-nightly) at them. It keeps the
+   five newest nightlies in the bucket. Its inputs are listed at the top of the script. It refuses a stable version and a nightly
    older than the published one.
 
 ### In the app

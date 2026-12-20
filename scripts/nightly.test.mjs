@@ -1,6 +1,6 @@
 /**
  * Nightly versions, notes, feed and retention, and publish-nightly.sh against
- * stand-ins for aws, gh and curl. Nothing here reaches the network.
+ * stand-ins for aws and curl. Nothing here reaches the network.
  * Run: node --test scripts/nightly.test.mjs.
  */
 import assert from "node:assert/strict";
@@ -71,7 +71,7 @@ test("the feed points under nightly/ and needs every installer and signature", (
 test("retention only ever removes old nightlies", () => {
   const key = day => `nightly/rbxport-1.14.0-nightly.202612${day}0300-linux-x86_64.deb`;
   const keys = [
-    key(10), key(12), key(11), "nightly/latest.json", "latest.json", "rbxport-1.9.0-linux-x86_64.deb",
+    key(10), key(12), key(11), "nightly/latest.json", "nightly/rbxport-nightly-linux-x86_64.deb", "latest.json", "rbxport-1.9.0-linux-x86_64.deb",
     "apt/pool/main/r/rbxport/rbxport_1.9.0_amd64.deb",
   ];
   assert.deepEqual(staleKeys(keys, 2), [key(10)]);
@@ -128,10 +128,6 @@ function publish(t, { version = VERSION, published = null } = {}) {
   *"s3://bucket/nightly/latest.json"*) cp "$3" "$STATE/feed.json" ;;
   *list-objects*) echo '["nightly/latest.json"]' ;;
 esac`);
-  tool("gh", `case "$1 $2" in
-  "release view") [ -e "$STATE/release" ] || exit 1; echo true ;;
-  "release create") touch "$STATE/release" ;;
-esac`);
   tool("curl", `while [ $# -gt 0 ]; do case "$1" in -o) to="$2"; shift ;; -w) code=1 ;; esac; shift; done
 [ -z "\${to:-}" ] || { [ ! -e "$STATE/feed.json" ] || cp "$STATE/feed.json" "$to"; }
 [ -z "\${code:-}" ] || { [ -e "$STATE/feed.json" ] && printf 200 || printf 404; }`);
@@ -140,22 +136,27 @@ esac`);
     cwd: dir, encoding: "utf8",
     env: {
       PATH: `${bin}:${process.env.PATH}`, LOG: log, STATE: dir, TMPDIR: dir, OUT: out, RELEASE_VERSION: version,
-      BUCKET: "bucket", ENDPOINT: "https://r2.test", CDN_BASE_URL: "https://cdn.test", GH_TOKEN: "x",
+      BUCKET: "bucket", ENDPOINT: "https://r2.test", CDN_BASE_URL: "https://cdn.test",
     },
   });
   return { ...result, log: readFileSync(log, "utf8").split("\n").filter(Boolean), feed: join(dir, "feed.json") };
 }
 
-test("publishing writes only under nightly/ and makes a prerelease that is never latest", t => {
+test("publishing writes only under nightly/ and moves the fixed links last", t => {
   const { status, stderr, log, feed } = publish(t);
   assert.equal(status, 0, stderr);
   const uploads = log.filter(line => line.startsWith("aws s3 cp"));
-  assert.equal(uploads.length, SUFFIXES.length, "every installer but the MSIX, and the feed");
+  assert.equal(uploads.length, SUFFIXES.length + 5, "every installer but the MSIX, the feed and five fixed links");
   for (const line of uploads) assert.match(line, / s3:\/\/bucket\/nightly\//);
   assert.ok(!log.some(line => line.includes(".msix")));
-  const created = log.findIndex(line => line.startsWith("gh release create"));
-  assert.match(log[created], new RegExp(`v${VERSION} --verify-tag --prerelease --latest=false`));
-  assert.ok(log.findIndex(line => line.includes("s3://bucket/nightly/latest.json")) > created, "the feed goes last");
+  assert.match(uploads.at(-6), /s3:\/\/bucket\/nightly\/latest\.json /, "the feed follows every installer");
+  const links = uploads.slice(-5);
+  for (const [index, suffix] of [
+    "darwin-aarch64.dmg", "darwin-x86_64.dmg", "windows-x86_64-setup.exe", "linux-x86_64.AppImage", "linux-x86_64.deb",
+  ].entries()) {
+    assert.ok(links[index].includes(`rbxport-${VERSION}-${suffix} s3://bucket/nightly/rbxport-nightly-${suffix} `), links[index]);
+    assert.match(links[index], /max-age=60$/);
+  }
   assert.equal(JSON.parse(readFileSync(feed, "utf8")).version, VERSION);
 });
 
@@ -166,7 +167,7 @@ test("publishing refuses a stable version and an older nightly before uploading"
   const older = publish(t, { published: "1.14.0-nightly.202612200300" });
   assert.notEqual(older.status, 0);
   assert.match(older.stderr, /refusing the older/);
-  assert.ok(!older.log.some(line => line.startsWith("aws") || line.startsWith("gh")));
+  assert.ok(!older.log.some(line => line.startsWith("aws")));
 });
 
 test("the APT publisher refuses a nightly", () => {
