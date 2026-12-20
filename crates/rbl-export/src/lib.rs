@@ -3497,8 +3497,12 @@ fn reclaimable_artwork(
 /// ids 1–19 in `00001`, 20–39 in `00002` and so on [OBS, 2026-09-17 parity
 /// test: 61 images over `00001`–`00004`]. `a<id>.jpg` is the library's own
 /// 80×80 `artwork_s.jpg` and `a<id>_m.jpg` its 240×240 `artwork_m.jpg`,
-/// byte for byte, and each `b` file is the same bytes as its `a` [OBS
-/// 2026-09-18, md5 of the stick's files against `share/PIONEER/Artwork`].
+/// byte for byte. On that stick each `b` file was the same bytes as its `a`
+/// [OBS 2026-09-18, md5 of the stick's files against
+/// `share/PIONEER/Artwork`], and a cover this export numbers is written so.
+/// Not on every stick rekordbox writes: on one that rekordbox 7.2.14 wrote,
+/// the `a` and `b` files of one id were often two pictures [OBS 2026-12-19,
+/// the files and catalogs of that stick, read from a file copy].
 fn artwork_path(id: u32, prefix: &str, medium: bool) -> String {
     let folder = id / ARTWORK_PER_FOLDER + 1;
     let suffix = if medium { "_m" } else { "" };
@@ -3525,13 +3529,32 @@ fn artwork_names(id: u32) -> [(String, bool); 4] {
     ]
 }
 
-/// The library's file for one size of an image: `artwork_s.jpg` or
+/// The file for one size of an image: the library's `artwork_s.jpg` or
 /// `artwork_m.jpg` beside the `artwork.jpg` the track names, when the
-/// library has it; otherwise the named file itself, so a track whose
-/// artwork was added by hand still gets a picture rather than none.
+/// library has it. An image on a stick, such as a carried track's
+/// `b<id>.jpg`, is its small size, and the stick keeps the medium size beside
+/// it under the same letter, `b<id>_m.jpg` [OBS 2026-12-19, the files of one
+/// stick rekordbox 7.2.14 wrote, read from a file copy: each `b<id>_m.jpg`
+/// 240×240 beside an 80×80 `b<id>.jpg`, and the `a` and `b` files of one id
+/// not always the same bytes]. That file is taken only when it is a file, not
+/// a link, and opens: a carried image's own path was checked to stay on the
+/// stick, and a medium file that cannot be opened must not stop the sync. A
+/// file that opens and then fails to read still does.
+/// Otherwise the named file itself, so a track whose artwork was added by
+/// hand still gets a picture rather than none.
 fn artwork_source(image: &Path, medium: bool) -> PathBuf {
     let sibling = image.with_file_name(if medium { "artwork_m.jpg" } else { "artwork_s.jpg" });
-    if sibling.is_file() { sibling } else { image.to_path_buf() }
+    if sibling.is_file() { return sibling; }
+    if medium {
+        let id = artwork_id_from_path(&image.to_string_lossy());
+        for letter in ["a", "b"] {
+            let sized = image.with_file_name(format!("{letter}{id}_m.jpg"));
+            let usable = || sized.symlink_metadata().is_ok_and(|m| m.is_file()) && std::fs::File::open(&sized).is_ok();
+            let at_its_place = image.ends_with(artwork_path(id, letter, false).trim_start_matches("/PIONEER/"));
+            if at_its_place && usable() { return sized; }
+        }
+    }
+    image.to_path_buf()
 }
 
 /// The on-device id is meaningful only for a standard artwork path.
