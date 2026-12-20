@@ -1,5 +1,40 @@
 [
   {
+    "version": "1.14.0-nightly.202612201832",
+    "date": "2026-12-20",
+    "changes": [
+      "(New) Locate missing folders from a Path Mappings pane.",
+      "(New) Open playlists from a palette row above the browser.",
+      "(New) Choose between Stable and Nightly updates in Preferences.",
+      "(New) Set the line height of the tree and the track list separately.",
+      "(New) Follow rekordbox's waveform and HOT CUE colours.",
+      "(New) Export hot cues without a colour in the HOT CUE color players should show.",
+      "(New) Center the selected track, show stored keys and keep LINK played colors.",
+      "(New) Add Smart Cue, Gate Cue and a LINK Export Name.",
+      "(New) Sync rekordbox 7.3 sticks without duplicating playlists or history.",
+      "(Fixed) Protect playback restarts from stale end callbacks.",
+      "(Fixed) Keep context menus open through pending scrolls.",
+      "(Fixed) Stop AIFF decoding at the sound chunk boundary.",
+      "(Fixed) Give a carried cover its own medium size from the stick.",
+      "(Fixed) Show uncolored hot cues on players in the chosen HOT CUE color.",
+      "(Fixed) Load onto the second deck of an XDJ-RX.",
+      "(Fixed) Keep a synced track's name when a new track shares its analysis folder.",
+      "(Fixed) Put the kept copy into the playlists of merged duplicates.",
+      "(Fixed) Make iTunes sync fast and remember the iTunes Library File.",
+      "(Fixed) Index MP3s whose exported analysis has an empty seek table.",
+      "(Fixed) Write rekordbox's PVBR shape and replace stale empty tables on reanalysis.",
+      "(Fixed) Store My Tag rule values as rekordbox's dialog does.",
+      "(Fixed) Keep the audio output running while idle.",
+      "(Fixed) Keep writing when a library holds a non-numeric update number.",
+      "(Fixed) Sort on the first heading click after a column drag ends off the heading.",
+      "(Fixed) Preload the 64-bit libwayland-client on multilib Linux.",
+      "(Fixed) Log slow and repeated player file reads so failed LINK loads can be diagnosed.",
+      "(Fixed) Keep playing through slow SD card reads and report a card that stops reading.",
+      "(Fixed) Sync a stick again after rekordbox opened it mid-export.",
+      "(Fixed) Show artist names on sticks rekordbox 7.3 has merged."
+    ]
+  },
+  {
     "version": "1.13.0",
     "date": "2026-12-17",
     "changes": [
