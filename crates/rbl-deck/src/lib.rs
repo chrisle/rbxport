@@ -978,6 +978,7 @@ struct DeckReader {
 
 impl DeckReader {
     fn mix_into(&mut self, out: &mut [f32]) {
+        let observed_transport = self.clock.transport();
         // A start held for the beat: the frames of the wait pass in silence
         // — nothing is added to `out` — and the rest of the callback, if
         // any, is played as usual. The wait is counted here, in the output's
@@ -1133,7 +1134,7 @@ impl DeckReader {
             && self.consumer.is_empty()
             && self.clock.end_of_stream()
         {
-            self.clock.play_out();
+            self.clock.play_out(observed_transport);
         }
     }
 
