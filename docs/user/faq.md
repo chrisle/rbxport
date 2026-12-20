@@ -57,6 +57,30 @@ No. On first start with no library, RBXport offers to create an empty one, and
 you can import music, build playlists and export to a USB stick without
 rekordbox or a copied `master.db`. See [Using RBXport on Linux](linux.md).
 
+## Where does Sync Manager's iTunes column get my Music library?
+
+On macOS, RBXport reads the Music app's library directly through Apple's
+iTunesLibrary framework, so you do not need to share or export a
+`Library.xml`. Recent macOS versions no longer write that file and no longer
+offer **Share Library XML with other applications** in Music. The first time,
+macOS asks whether RBXport may access Media & Apple Music. Import reads the
+library again when you click it, so if you add, remove or move playlists in
+Music while Sync Manager is open, close and reopen Sync Manager before you
+tick and import.
+
+If the column finds no library, open **System Settings → Privacy & Security →
+Media & Apple Music** and turn on RBXport. You can also export a copy in Music
+with **File → Library → Export Library…** and choose that file in the column.
+
+A file you choose, in the column or under **Preferences → Advanced → Database
+→ iTunes → iTunes Library File**, is kept and read every time the column opens
+instead of the Music library. An exported file does not update itself, so
+export it again after you change playlists in Music.
+
+On Windows, RBXport reads the `Library.xml` that iTunes writes when **Share
+iTunes Library XML with other applications** is on in iTunes's Advanced
+preferences, or a file you choose.
+
 ## On macOS, a track will not play and says "Operation not permitted"
 
 That message means macOS refused RBXport permission to read the audio file.
