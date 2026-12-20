@@ -74,8 +74,8 @@ export function PathMappingWriteDialog({ readOnly, protectedLibrary, onClose }: 
         {plan.tracks === 0 ? <p>{t("No tracks would change.")}</p> : null}
         {skipped > 0 ? <p>{t("Tracks that would be skipped: {skipped}", { skipped })}</p> : null}
         <SkipReasons t={t} counts={plan.skipped} />
-        {plan.samples.length > 0 ? <ul className={styles.list} aria-label={t("Sample changes")}>
-          {plan.samples.map((sample) => <li key={sample.id} className={styles.sample}>
+        {plan.samples.length > 0 ? <ul className={styles.changes} aria-label={t("Sample changes")}>
+          {plan.samples.map((sample) => <li key={sample.id} className={styles.change}>
             {sample.before} <span className={styles.arrow} aria-hidden>→</span> {sample.after}
           </li>)}
         </ul> : null}
@@ -101,7 +101,7 @@ function SkipReasons({ t, counts }: { t: ReturnType<typeof useTranslation>; coun
     counts.unstorable > 0 ? t("Path cannot be stored: {n}", { n: counts.unstorable }) : null,
     (counts.changed ?? 0) > 0 ? t("Changed since the plan: {n}", { n: counts.changed ?? 0 }) : null,
   ].filter((line): line is string => line !== null);
-  return lines.length > 0 ? <ul className={styles.list}>{lines.map((line) => <li key={line}>{line}</li>)}</ul> : null;
+  return lines.length > 0 ? <ul className={styles.changes}>{lines.map((line) => <li key={line}>{line}</li>)}</ul> : null;
 }
 
 function Result({ t, report, expected }: { t: ReturnType<typeof useTranslation>; report: MappedPathWriteReport; expected: number }) {
