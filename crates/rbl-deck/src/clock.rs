@@ -41,7 +41,7 @@ pub struct DeckClock {
     /// The device rate, which is the rate everything downstream of the
     /// resampler is in.
     sample_rate: AtomicU32,
-    playing: AtomicBool,
+    transport: AtomicU64,
     scrubbing: AtomicBool,
     loaded: AtomicBool,
     /// The newest load the control side asked for. A decoder that finishes an
@@ -57,9 +57,6 @@ pub struct DeckClock {
     /// The decode thread has pushed the last block it will push. The callback
     /// stops the deck when it has drained what is left.
     end_of_stream: AtomicBool,
-    /// The callback stopped the deck because the track ran out, rather than
-    /// anyone pausing it. Cleared by the next start, seek or load.
-    played_out: AtomicBool,
     /// How fast the deck is playing, as a multiple of the file's own speed,
     /// in an `f32`'s bits. Read by the interface for the tempo readout, and by
     /// anything extrapolating the playhead between ticks.
@@ -178,7 +175,7 @@ impl DeckClock {
             total_frames: self.total.load(Ordering::Relaxed),
             generation: self.generation.load(Ordering::Relaxed),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
-            playing: self.playing.load(Ordering::Relaxed),
+            playing: self.playing(),
             loaded: self.loaded.load(Ordering::Relaxed),
             load_id: self.load_id(),
             tempo: self.tempo(),
@@ -190,7 +187,7 @@ impl DeckClock {
             looping: self.looping.load(Ordering::Relaxed)
                 && (!self.auto_looping.load(Ordering::Relaxed)
                     || self.position() >= self.loop_in.load(Ordering::Relaxed)),
-            played_out: self.played_out.load(Ordering::Relaxed),
+            played_out: self.played_out(),
         }
     }
 
@@ -359,27 +356,33 @@ impl DeckClock {
         self.sample_rate.store(rate, Ordering::Relaxed);
     }
 
+    pub(crate) fn transport(&self) -> u64 {
+        self.transport.load(Ordering::Acquire)
+    }
+
     pub fn playing(&self) -> bool {
-        self.playing.load(Ordering::Relaxed)
+        self.transport() & 1 != 0
     }
 
+    #[allow(deprecated, reason = "fetch_update supports the workspace Rust 1.89 minimum")]
     pub fn set_playing(&self, playing: bool) {
-        if playing {
-            self.played_out.store(false, Ordering::Relaxed);
-        }
-        self.playing.store(playing, Ordering::Relaxed);
+        // The low bits hold playing and played-out. Advance the revision
+        // even for consecutive Play commands so an old callback cannot stop one.
+        let _ = self.transport.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            let flags = if playing { 1 } else { state & 2 };
+            Some((state & !3).wrapping_add(4) | flags)
+        });
     }
 
-    /// Stops the deck because the track has run out: the callback's stop,
-    /// which the interface tells from a pause to go on to the next track.
-    pub fn play_out(&self) {
-        self.played_out.store(true, Ordering::Relaxed);
-        self.playing.store(false, Ordering::Relaxed);
+    /// Stop only the transport observed by the callback before rendering.
+    pub(crate) fn play_out(&self, observed: u64) {
+        let _ = self.transport.compare_exchange(
+            observed, (observed & !3) | 2, Ordering::AcqRel, Ordering::Acquire,
+        );
     }
 
-    /// Whether the deck stopped at the end of its track; see `play_out`.
     pub fn played_out(&self) -> bool {
-        self.played_out.load(Ordering::Relaxed)
+        self.transport() & 2 != 0
     }
 
     /// Whether a drag is running.
@@ -421,7 +424,7 @@ impl DeckClock {
         self.requested_load.store(request, Ordering::Release);
         self.load_id.store(0, Ordering::Release);
         self.loaded.store(false, Ordering::Release);
-        self.playing.store(false, Ordering::Release);
+        self.set_playing(false);
     }
 
     pub fn load_id(&self) -> u64 {
@@ -540,11 +543,14 @@ impl DeckClock {
         self.end_of_stream.load(Ordering::Acquire)
     }
 
+    #[allow(deprecated, reason = "fetch_update supports the workspace Rust 1.89 minimum")]
     pub fn set_end_of_stream(&self, ended: bool) {
         // More to come again — a seek, a load, a loop — so the deck is no
         // longer stopped at the end.
         if !ended {
-            self.played_out.store(false, Ordering::Relaxed);
+            let _ = self.transport.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some((state & !2).wrapping_add(4))
+            });
         }
         self.end_of_stream.store(ended, Ordering::Release);
     }
@@ -590,8 +596,19 @@ mod tests {
         clock.set_position(4_096);
         assert!(clock.install_load(1));
         clock.set_end_of_stream(true);
-        clock.play_out();
+        clock.play_out(clock.transport());
         clock
+    }
+
+    #[test]
+    fn an_older_end_callback_cannot_stop_a_restart() {
+        let clock = finished_deck();
+        clock.set_playing(true);
+        let observed = clock.transport();
+        assert!(matches!(clock.start_playback(0), PlaybackStart::Restart(_)));
+        clock.play_out(observed);
+        assert!(clock.playing());
+        assert!(!clock.played_out());
     }
 
     #[test]
