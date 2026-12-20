@@ -69,7 +69,7 @@ test("the feed points under nightly/ and needs every installer and signature", (
 });
 
 test("retention only ever removes old nightlies", () => {
-  const key = day => `nightly/rbxport-1.14.0-nightly.202612${day}0300-linux-x86_64.deb`;
+  const key = day => `nightly/rbxport-1.14.0-nightly.202612${day}0300-release-notes.txt`;
   const keys = [
     key(10), key(12), key(11), "nightly/latest.json", "nightly/rbxport-nightly-linux-x86_64.deb", "latest.json", "rbxport-1.9.0-linux-x86_64.deb",
     "apt/pool/main/r/rbxport/rbxport_1.9.0_amd64.deb",
@@ -126,6 +126,7 @@ function publish(t, { version = VERSION, published = null } = {}) {
   };
   tool("aws", `case "$*" in
   *"s3://bucket/nightly/latest.json"*) cp "$3" "$STATE/feed.json" ;;
+  *release-notes.txt*) cp "$3" "$STATE/notes.txt" ;;
   *list-objects*) echo '["nightly/latest.json"]' ;;
 esac`);
   tool("curl", `while [ $# -gt 0 ]; do case "$1" in -o) to="$2"; shift ;; -w) code=1 ;; esac; shift; done
@@ -139,17 +140,19 @@ esac`);
       BUCKET: "bucket", ENDPOINT: "https://r2.test", CDN_BASE_URL: "https://cdn.test",
     },
   });
-  return { ...result, log: readFileSync(log, "utf8").split("\n").filter(Boolean), feed: join(dir, "feed.json") };
+  return { ...result, log: readFileSync(log, "utf8").split("\n").filter(Boolean), feed: join(dir, "feed.json"), notes: join(dir, "notes.txt") };
 }
 
 test("publishing writes only under nightly/ and moves the fixed links last", t => {
-  const { status, stderr, log, feed } = publish(t);
+  const { status, stderr, log, feed, notes } = publish(t);
   assert.equal(status, 0, stderr);
   const uploads = log.filter(line => line.startsWith("aws s3 cp"));
-  assert.equal(uploads.length, SUFFIXES.length + 5, "every installer but the MSIX, the feed and five fixed links");
+  assert.equal(uploads.length, SUFFIXES.length + 6, "every installer but the MSIX, the notes, the feed and five fixed links");
   for (const line of uploads) assert.match(line, / s3:\/\/bucket\/nightly\//);
   assert.ok(!log.some(line => line.includes(".msix")));
   assert.match(uploads.at(-6), /s3:\/\/bucket\/nightly\/latest\.json /, "the feed follows every installer");
+  assert.ok(uploads.at(-7).includes(` s3://bucket/nightly/rbxport-${VERSION}-release-notes.txt `));
+  assert.match(readFileSync(notes, "utf8"), /^- \(New\) A thing\.$/m);
   const links = uploads.slice(-5);
   for (const [index, suffix] of [
     "darwin-aarch64.dmg", "darwin-x86_64.dmg", "windows-x86_64-setup.exe", "linux-x86_64.AppImage", "linux-x86_64.deb",

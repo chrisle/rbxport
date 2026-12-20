@@ -52,8 +52,8 @@ commit it was given. All the scripts are in this repository:
    `release_tag`. After validation, push only the tag. The commit never goes to
    `dev` or `main`, so stable versions and notes are unaffected.
 3. The normal installer builds run on that commit.
-4. `scripts/publish-nightly.sh`, with the installers in `out/`, uploads them,
-   writes and checks the feed, then points the fixed
+4. `scripts/publish-nightly.sh`, with the installers in `out/`, uploads them
+   and the notes the app's "What's new" opens, writes and checks the feed, then points the fixed
    [download links](../user/updates.md#stable-or-nightly) at them. It keeps the
    five newest nightlies in the bucket. Its inputs are listed at the top of the script. It refuses a stable version and a nightly
    older than the published one.

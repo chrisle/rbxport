@@ -14,10 +14,13 @@ export function channelAllows(channel: UpdateChannel, version: string): boolean 
   return channel === "nightly" || !isPrerelease(version);
 }
 
-/** Where a version's release notes are. The website lists stable releases only. */
+/**
+ * Where a version's release notes are. The website lists stable releases only;
+ * `scripts/publish-nightly.sh` uploads a nightly's beside its installers.
+ */
 export function releaseNotesUrl(version: string | null): string {
   if (version === null) return "https://rbxport.com/whats-new/";
   return isPrerelease(version)
-    ? `https://github.com/chrisle/rbxport/releases/tag/v${version}`
+    ? `https://download.rbxport.com/nightly/rbxport-${version}-release-notes.txt`
     : `https://rbxport.com/whats-new/#v${version}`;
 }
