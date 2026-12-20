@@ -2369,6 +2369,24 @@ describe("SyncManager's iTunes Library File (#1375)", () => {
     expect(playlists).not.toContain("Warm up");
   });
 
+  it("drops the kept file's playlists when it is cleared and no library is at the usual place", async () => {
+    const itunesLibraryAt = vi.fn(() => Promise.resolve(kept));
+    await reopen(KEPT, { itunesLibraryAt });
+    expect(host.querySelector('[aria-label="iTunes playlists"]')?.textContent).toContain("Warm up");
+    itunesDefault.mockClear();
+    itunesLibrary = null;
+    const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false, itunesLibrary: "" } };
+    act(() => {
+      root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>);
+    });
+    await settle();
+    expect(itunesDefault).toHaveBeenCalledTimes(1);
+    const column = host.querySelector('section[aria-label="iTunes"]')?.textContent;
+    expect(column).toMatch(/No (iTunes or )?Music library was found/);
+    expect(column).not.toContain("Warm up");
+    expect(column).toContain("No iTunes library");
+  });
+
   it("keeps a file chosen in the column as the iTunes Library File", async () => {
     const update = await reopen("", { chooseItunesLibrary: () => Promise.resolve(kept) });
     click([...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Choose…"));

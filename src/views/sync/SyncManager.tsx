@@ -693,7 +693,15 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     void getBackend()
       .then((backend) => savedItunes !== "" ? backend.itunesLibraryAt(savedItunes) : backend.itunesDefaultLibrary())
       .then((library) => {
-        if (!live || !library) return;
+        if (!live) return;
+        if (!library) {
+          // Nothing at the usual place, after a kept file was cleared with
+          // the manager open: drop its tree so Import cannot read it.
+          loadedItunesPath.current = null;
+          setItunes(null);
+          setItunesTicked(new Set());
+          return;
+        }
         loadedItunesPath.current = library.path;
         setItunes(library);
         setItunesTicked(new Set());
