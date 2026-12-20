@@ -3,15 +3,20 @@
  * lives on this computer. They are kept in a machine-local file by the
  * backend, applied only here, and never change the stored library paths; only
  * the separate, confirmed "Write mapped paths to library…" action writes.
+ *
+ * The pane is in the order the job is done: the folders that are missing,
+ * each with the one button that says where it is now; the mappings that
+ * makes; and, while they are unsaved, what saving them would do.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowRight, ChevronRight } from "lucide-react";
 
 import { getBackend } from "@/ipc/client";
 import type { PathMappingPreview, PathMappingsState, PathOverlap, PathRoot, PathRule } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
 import { errorMessage } from "@/lib/errorMessage";
 import { refusal } from "@/lib/menu";
-import { Button, Note, Section, Sub } from "./controls";
+import { Button, Note, Section } from "./controls";
 import { PathMappingWriteDialog } from "./PathMappingWriteDialog";
 import styles from "./PathMappings.module.css";
 
@@ -19,6 +24,15 @@ type Translate = ReturnType<typeof useTranslation>;
 
 /** The comparison form of a source: slashes, no trailing slash, case folded. */
 export const sourceKey = (path: string): string => path.trim().replace(/\\/g, "/").replace(/(.)\/+$/, "$1").toLowerCase();
+
+/** How many missing folders are listed before "Show all". */
+const ROOTS_SHOWN = 8;
+
+const missingCount = (t: Translate, count: number): string =>
+  t(count === 1 ? "{count} track missing" : "{count} tracks missing", { count: count.toLocaleString() });
+
+const foundCount = (t: Translate, count: number): string =>
+  t(count === 1 ? "{count} track found" : "{count} tracks found", { count: count.toLocaleString() });
 
 interface Editor { index: number | null; source: string; target: string }
 
@@ -34,8 +48,9 @@ export function PathMappings({ readOnly, protectedLibrary, pickFolder }: PathMap
   const t = useTranslation();
   const [saved, setSaved] = useState<PathMappingsState | null>(null);
   const [rules, setRules] = useState<PathRule[]>([]);
+  const [roots, setRoots] = useState<PathRoot[] | null>(null);
+  const [allRoots, setAllRoots] = useState(false);
   const [preview, setPreview] = useState<PathMappingPreview | null>(null);
-  const [previewOpen, setPreviewOpen] = useState(false);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -53,29 +68,53 @@ export function PathMappings({ readOnly, protectedLibrary, pickFolder }: PathMap
     return () => { live = false; };
   }, []);
 
+  // The missing folders are found through the saved mappings, so they are
+  // read again whenever those change.
+  useEffect(() => {
+    if (saved === null) return;
+    let live = true;
+    void getBackend().then((backend) => backend.discoverPathRoots())
+      .then((found) => { if (live) setRoots([...found].sort((a, b) => b.missing - a.missing)); })
+      .catch((e: unknown) => { if (live) { setRoots([]); setError(errorMessage(e)); } });
+    return () => { live = false; };
+  }, [saved]);
+
   // The draft's preview follows the draft, so overlaps and per-rule counts are
   // shown before anything is saved. It reads; it never saves or writes.
   useEffect(() => {
     const mine = ++request.current;
-    if (rules.length === 0) { setPreview(null); return; }
+    setPreview(null);
+    if (rules.length === 0) return;
     void getBackend().then((backend) => backend.previewPathMappings(rules)).then((result) => {
       if (mine === request.current) setPreview(result);
-    }).catch((e: unknown) => { if (mine === request.current) { setPreview(null); setError(errorMessage(e)); } });
+    }).catch((e: unknown) => { if (mine === request.current) setError(errorMessage(e)); });
   }, [rules]);
 
-  const dirty = saved === null || JSON.stringify(saved.rules) !== JSON.stringify(rules);
+  const dirty = saved !== null && JSON.stringify(saved.rules) !== JSON.stringify(rules);
   const overlaps: PathOverlap[] = rules.length === 0 ? [] : preview?.overlaps ?? (dirty ? [] : saved?.overlaps ?? []);
+  const mapped = useMemo(() => new Set(rules.map((rule) => sourceKey(rule.source))), [rules]);
+
+  const draft = (next: PathRule[]) => { setRules(next); setEditor(null); setError(""); setMessage(""); };
+
+  const pick = async (): Promise<string | null> => {
+    try {
+      return await (pickFolder ?? (async (name: string) => (await getBackend()).pickFolder(name)))(t("Choose the local folder"));
+    } catch (e) { setError(errorMessage(e)); return null; }
+  };
+
+  const locate = async (source: string) => {
+    const target = await pick();
+    if (target) draft([...rules, { source, target }]);
+  };
 
   const save = async () => {
     setBusy(true); setError(""); setMessage("");
     try {
-      const keys = rules.map((rule) => sourceKey(rule.source));
-      if (new Set(keys).size !== keys.length) throw new Error(t("Two mappings use the same source folder."));
       const backend = await getBackend();
       const state = await backend.savePathMappings(rules);
       setSaved(state);
       setRules(state.rules);
-      setMessage(t("Mappings saved and applied on this computer. Stored library paths were not changed."));
+      setMessage(t("Mappings saved. Your library was not changed."));
     } catch (e) { setError(errorMessage(e)); }
     finally { setBusy(false); }
   };
@@ -88,155 +127,177 @@ export function PathMappings({ readOnly, protectedLibrary, pickFolder }: PathMap
       return;
     }
     const rule = { source: edit.source.trim(), target: edit.target.trim() };
-    setRules((all) => edit.index === null ? [...all, rule] : all.map((one, index) => index === edit.index ? rule : one));
-    setEditor(null); setError(""); setMessage("");
+    draft(edit.index === null ? [...rules, rule] : rules.map((one, index) => index === edit.index ? rule : one));
   };
 
-  const counts = preview?.perRule;
-  const canWrite = !readOnly && !dirty && (saved?.rules.length ?? 0) > 0;
-  return <Section title={t("Path mappings")}>
-    <Note>{t("Mappings are local and non-destructive. Stored library paths are not changed, and mappings apply only on this computer.")}</Note>
-    <Note>{t("Automatic mapping keeps working for everything a mapping does not cover.")}</Note>
-    {saved?.warning ? <Note failed>{saved.warning}</Note> : null}
-    {error ? <Note failed>{error}</Note> : null}
-    {message ? <Note>{message}</Note> : null}
-    <div className={styles.box}>
-      {rules.length === 0 ? <p className={styles.dim}>{t("No mappings. Automatic mapping is used for every track.")}</p> : <ul className={styles.list} aria-label={t("Path mappings")}>
-        {rules.map((rule, index) => <li key={`${rule.source}-${index}`} className={styles.rule}>
-          <span className={styles.ruleText}>
-            <span><strong>{rule.source}</strong> <span className={styles.arrow} aria-hidden>→</span> {rule.target}</span>
-            {counts?.[index] ? <span className={styles.dim}>{t("{tracks} tracks: {found} found, {missing} missing", { ...counts[index] })}</span> : null}
-          </span>
-          <span className={styles.buttons}>
-            <Button disabled={busy} onClick={() => { setError(""); setEditor({ index, ...rule }); }}>{t("Edit")}</Button>
-            <Button disabled={busy} onClick={() => { setRules((all) => all.filter((_, at) => at !== index)); setError(""); setMessage(""); }}>{t("Remove")}</Button>
-          </span>
-        </li>)}
+  // A folder with a mapping is listed under the mappings, with its own count.
+  const unmapped = roots?.filter((root) => !mapped.has(sourceKey(root.source))) ?? null;
+  const shown = allRoots ? unmapped : unmapped?.slice(0, ROOTS_SHOWN);
+  const form = editor ? (
+    <MappingEditor t={t} editor={editor} onChange={setEditor} onCommit={commit} onCancel={() => { setEditor(null); setError(""); }} pick={pick} error={error} />
+  ) : null;
+
+  return <>
+    <Section title={t("Missing folders")}>
+      <p className={styles.intro}>{t("These folders are in your library but not on this computer. Locate each one to tell rbxport where its files are now.")}</p>
+      {saved?.warning ? <Note failed>{saved.warning}</Note> : null}
+      {shown === undefined || shown === null || unmapped === null ? <p className={styles.empty}>{t("Loading folders…")}</p>
+        : unmapped.length === 0 ? <p className={styles.empty}>{t("No missing folders left to map.")}</p>
+          : <ul className={styles.list} aria-label={t("Missing folders")}>
+            {shown.map((root) => <RootRow key={root.source} t={t} root={root} mapped={mapped} disabled={busy} onLocate={(source) => { void locate(source); }} />)}
+          </ul>}
+      <div className={styles.foot}>
+        {unmapped !== null && unmapped.length > ROOTS_SHOWN ? <Button onClick={() => setAllRoots((all) => !all)}>
+          {allRoots ? t("Show fewer") : t("Show all {count}", { count: unmapped.length })}
+        </Button> : null}
+        <Button disabled={busy || editor !== null} onClick={() => { setError(""); setMessage(""); setEditor({ index: null, source: "", target: "" }); }}>{t("Add by path…")}</Button>
+      </div>
+      {editor?.index === null ? form : null}
+    </Section>
+
+    <Section title={t("Path mappings")}>
+      <p className={styles.intro}>{t("Used on this computer only. Folders without a mapping are still matched automatically.")}</p>
+      {rules.length === 0 ? <p className={styles.empty}>{t("No mappings yet.")}</p> : <ul className={styles.list} aria-label={t("Path mappings")}>
+        {rules.map((rule, index) => {
+          const count = preview?.perRule[index];
+          return <li key={`${rule.source}-${index}`}>
+            {editor?.index === index ? form : <div className={styles.row}>
+              <span className={styles.rule}>
+                <Path path={rule.source} />
+                <span className={styles.target}><ArrowRight size={13} aria-hidden /><Path path={rule.target} /></span>
+                <span className={styles.dim}>{count ? <>
+                  {foundCount(t, count.found)}
+                  {count.missing > 0 ? <> · <span className={styles.warn}>{missingCount(t, count.missing)}</span></> : null}
+                </> : "…"}</span>
+              </span>
+              <span className={styles.buttons}>
+                <Button disabled={busy} onClick={() => { setError(""); setEditor({ index, ...rule }); }}>{t("Edit")}</Button>
+                <Button disabled={busy} onClick={() => draft(rules.filter((_, at) => at !== index))}>{t("Remove")}</Button>
+              </span>
+            </div>}
+          </li>;
+        })}
       </ul>}
-      {overlaps.length > 0 ? <div role="group" aria-label={t("Overlapping mappings")}>
-        <Sub>{t("Overlapping mappings")}</Sub>
-        <p className={styles.warn}>{t("When one mapping's source is inside another's, the more specific (narrower) mapping wins for its tracks. The broader mapping covers the rest.")}</p>
-        <ul className={styles.list}>
+      {overlaps.length > 0 ? <div className={styles.notice} role="group" aria-label={t("Overlapping mappings")}>
+        <p>{t("Some mappings overlap. The more specific folder is used for its own tracks.")}</p>
+        <ul>
           {overlaps.map((overlap) => <li key={`${overlap.broad.source}>${overlap.narrow.source}`}>
-            {t("{narrow} wins over {broad}", { narrow: `${overlap.narrow.source} → ${overlap.narrow.target}`, broad: `${overlap.broad.source} → ${overlap.broad.target}` })}
+            {t("{narrow} is used before {broad}", { narrow: overlap.narrow.source, broad: overlap.broad.source })}
           </li>)}
         </ul>
       </div> : null}
-      {editor ? <MappingEditor t={t} editor={editor} onChange={setEditor} onCommit={commit} onCancel={() => { setEditor(null); setError(""); }} pickFolder={pickFolder} /> : null}
-      <div className={styles.buttons}>
-        <Button disabled={busy || editor !== null} onClick={() => { setError(""); setMessage(""); setEditor({ index: null, source: "", target: "" }); }}>{t("Add mapping…")}</Button>
-        <Button disabled={busy || rules.length === 0} onClick={() => setPreviewOpen((open) => !open)}>{t("Preview")}</Button>
-        <Button disabled={busy || !dirty} onClick={() => { void save(); }}>{t("Save and apply")}</Button>
+      {error && !editor ? <p className={styles.error} role="alert">{error}</p> : null}
+      {message ? <p className={styles.saved} role="status">{message}</p> : null}
+      {dirty ? <div className={styles.pending} role="group" aria-label={t("Unsaved changes")}>
+        <div className={styles.pendingHead}>
+          <span>
+            <strong>{t("Unsaved changes")}</strong>
+            {preview ? <span className={styles.dim}>{t("Tracks found: {before} now, {after} after saving", {
+              before: preview.foundBefore.toLocaleString(), after: preview.foundAfter.toLocaleString(),
+            })}</span> : null}
+          </span>
+          <span className={styles.buttons}>
+            <Button disabled={busy} onClick={() => draft(saved.rules)}>{t("Discard")}</Button>
+            <Button disabled={busy || editor !== null} onClick={() => { void save(); }}>{t("Save and apply")}</Button>
+          </span>
+        </div>
+        {preview && preview.samples.length > 0 ? <details className={styles.details}>
+          <summary>{t("Show examples")}</summary>
+          <ul>
+            {preview.samples.map((sample) => <li key={sample.stored}>
+              <Path path={sample.stored} />
+              <span className={styles.target}><ArrowRight size={13} aria-hidden /><Path path={sample.local} />
+                <span className={sample.found ? styles.dim : styles.warn}>{sample.found ? t("found") : t("missing")}</span></span>
+            </li>)}
+          </ul>
+        </details> : null}
+      </div> : null}
+    </Section>
+
+    {saved !== null && saved.rules.length > 0 ? <Section title={t("Update the library")}>
+      <p className={styles.intro}>{t("Optional. Replaces the old paths stored in your library with the mapped ones. You confirm first, and Edit > Undo reverses it.")}</p>
+      <div className={styles.foot}>
+        <Button disabled={readOnly || dirty} onClick={() => setWriteOpen(true)}>{t("Write mapped paths to library…")}</Button>
+        {readOnly ? <span className={styles.dim}>{t(refusal(protectedLibrary))}</span>
+          : dirty ? <span className={styles.dim}>{t("Save your changes first.")}</span> : null}
       </div>
-      {previewOpen && preview ? <PreviewPanel t={t} preview={preview} /> : null}
-      <Sub>{t("Stored paths")}</Sub>
-      <p className={styles.dim}>{t("Writing the mapped paths into the library is a separate step. It changes the stored paths, asks you to confirm first, and Edit > Undo can reverse it.")}</p>
-      {readOnly ? <Note failed>{t(refusal(protectedLibrary))}</Note> : null}
-      {!readOnly && dirty && rules.length > 0 ? <Note>{t("Save and apply your changes before writing them to the library.")}</Note> : null}
-      <div className={styles.buttons}>
-        <Button disabled={!canWrite} onClick={() => setWriteOpen(true)}>{t("Write mapped paths to library…")}</Button>
-      </div>
-    </div>
+    </Section> : null}
     {writeOpen ? <PathMappingWriteDialog readOnly={readOnly} protectedLibrary={protectedLibrary} onClose={() => setWriteOpen(false)} /> : null}
-  </Section>;
+  </>;
 }
 
-function PreviewPanel({ t, preview }: { t: Translate; preview: PathMappingPreview }) {
-  return <section aria-label={t("Preview")} className={styles.box}>
-    <p>{t("This is a preview of the unsaved mappings. Nothing is saved or changed until you choose Save and apply.")}</p>
-    <table className={styles.counts}>
-      <thead><tr><th /><th>{t("Before")}</th><th>{t("After")}</th></tr></thead>
-      <tbody>
-        <tr><th>{t("Found")}</th><td>{preview.foundBefore}</td><td>{preview.foundAfter}</td></tr>
-        <tr><th>{t("Missing")}</th><td>{preview.missingBefore}</td><td>{preview.missingAfter}</td></tr>
-      </tbody>
-    </table>
-    <p>{t("{mapped} of {total} tracks are covered by a mapping: {found} found, {missing} missing.", {
-      mapped: preview.mapped, total: preview.total, found: preview.mappedFound, missing: preview.mappedMissing,
-    })}</p>
-    <ul className={styles.list} aria-label={t("Sample translations")}>
-      {preview.samples.map((sample) => <li key={sample.stored} className={styles.sample}>
-        {sample.stored} <span className={styles.arrow} aria-hidden>→</span> {sample.local}
-        {" "}<span className={sample.found ? styles.dim : styles.warn}>({sample.found ? t("found") : t("missing")})</span>
-      </li>)}
-    </ul>
-  </section>;
+/** A path on one line, cut at its end, whole in its tooltip. */
+function Path({ path, name }: { path: string; name?: string }) {
+  return <span className={styles.path} title={path} data-i18n-ignore>{name ?? path}</span>;
 }
 
-function MappingEditor({ t, editor, onChange, onCommit, onCancel, pickFolder }: {
+function MappingEditor({ t, editor, onChange, onCommit, onCancel, pick, error }: {
   t: Translate;
   editor: Editor;
   onChange: (editor: Editor) => void;
   onCommit: (editor: Editor) => void;
   onCancel: () => void;
-  pickFolder: ((title: string) => Promise<string | null>) | undefined;
+  pick: () => Promise<string | null>;
+  error: string;
 }) {
-  const [roots, setRoots] = useState<PathRoot[] | null>(null);
-  const [failed, setFailed] = useState("");
-  useEffect(() => {
-    let live = true;
-    void getBackend().then((backend) => backend.discoverPathRoots()).then((found) => { if (live) setRoots(found); })
-      .catch((e: unknown) => { if (live) { setRoots([]); setFailed(errorMessage(e)); } });
-    return () => { live = false; };
-  }, []);
-
   const choose = async () => {
-    const title = t("Choose the local folder");
-    try {
-      const folder = await (pickFolder ?? (async (name: string) => (await getBackend()).pickFolder(name)))(title);
-      if (folder) onChange({ ...editor, target: folder });
-    } catch (e) { setFailed(errorMessage(e)); }
+    const target = await pick();
+    if (target) onChange({ ...editor, target });
   };
-
-  return <section className={styles.editor} aria-label={editor.index === null ? t("Add mapping") : t("Edit mapping")}>
-    <div className={styles.field}>
-      <strong>{t("Source folders not found on this computer")}</strong>
-      {roots === null ? <span className={styles.dim}>{t("Loading folders…")}</span> : roots.length === 0
-        ? <span className={styles.dim}>{t("Every stored folder is already found. You can still type a source folder below.")}</span>
-        : <ul className={styles.roots}>{roots.map((root) => <RootRow key={root.source} t={t} root={root} onUse={(source) => onChange({ ...editor, source })} />)}</ul>}
-    </div>
+  return <div className={styles.editor} role="group" aria-label={editor.index === null ? t("Add mapping") : t("Edit mapping")}>
     <label className={styles.field}>
-      <span>{t("Source folder (as stored in the library)")}</span>
+      <span>{t("Folder in the library")}</span>
       <input className={styles.input} aria-label={t("Source folder")} value={editor.source} onChange={(e) => onChange({ ...editor, source: e.target.value })} />
     </label>
     <div className={styles.field}>
-      <span>{t("Local folder on this computer")}</span>
-      <div className={styles.fieldRow}>
-        <input className={styles.input} aria-label={t("Local folder")} value={editor.target} readOnly placeholder={t("No folder chosen")} />
-        <Button onClick={() => { void choose(); }}>{t("Choose folder…")}</Button>
-      </div>
+      <span>{t("Folder on this computer")}</span>
+      <input className={styles.input} aria-label={t("Local folder")} value={editor.target} readOnly placeholder={t("No folder chosen")} />
+      <Button onClick={() => { void choose(); }}>{t("Choose folder…")}</Button>
     </div>
-    {failed ? <Note failed>{failed}</Note> : null}
-    <div className={styles.buttons}>
-      <Button onClick={() => onCommit(editor)}>{editor.index === null ? t("Add") : t("Update")}</Button>
+    {error ? <p className={styles.error} role="alert">{error}</p> : null}
+    <div className={styles.editorActions}>
       <Button onClick={onCancel}>{t("Cancel")}</Button>
+      <Button disabled={!editor.source.trim() || !editor.target.trim()} onClick={() => onCommit(editor)}>{editor.index === null ? t("Add") : t("Update")}</Button>
     </div>
-  </section>;
+  </div>;
 }
 
-function RootRow({ t, root, onUse }: { t: Translate; root: PathRoot; onUse: (source: string) => void }) {
+/** A missing folder. It opens to the folders inside it, each of which can be located on its own. */
+function RootRow({ t, root, parent, mapped, disabled, onLocate }: {
+  t: Translate;
+  root: PathRoot;
+  parent?: string;
+  mapped: ReadonlySet<string>;
+  disabled: boolean;
+  onLocate: (source: string) => void;
+}) {
   const [children, setChildren] = useState<PathRoot[] | null>(null);
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState("");
   const toggle = () => {
-    if (open) { setOpen(false); return; }
-    setOpen(true);
-    if (children !== null) return;
+    setOpen(!open);
+    if (open || children !== null) return;
     void getBackend().then((backend) => backend.discoverPathRoots(root.source))
       .then(setChildren).catch((e: unknown) => { setChildren([]); setFailed(errorMessage(e)); });
   };
-  return <li className={styles.root}>
-    <div className={styles.rootHead}>
-      <span><strong>{root.source}</strong> <span className={styles.dim}>{t("{tracks} tracks, {missing} missing", { tracks: root.tracks, missing: root.missing })}</span></span>
-      <span className={styles.buttons}>
-        <Button onClick={toggle}>{open ? t("Hide folders") : t("Show folders")}</Button>
-        <Button onClick={() => onUse(root.source)}>{t("Use this source")}</Button>
-      </span>
+  const inside = children?.filter((child) => !mapped.has(sourceKey(child.source)));
+  const name = parent !== undefined && root.source.startsWith(parent) ? root.source.slice(parent.length).replace(/^[\\/]+/, "") : root.source;
+  return <li>
+    <div className={styles.row}>
+      <button type="button" className={styles.disclose} aria-expanded={open} aria-label={t("Folders in {folder}", { folder: root.source })} onClick={toggle}>
+        <ChevronRight size={14} aria-hidden />
+      </button>
+      <Path path={root.source} name={name} />
+      <span className={styles.count}>{missingCount(t, root.missing)}</span>
+      <Button disabled={disabled} onClick={() => onLocate(root.source)}>{t("Locate…")}</Button>
     </div>
-    {root.samples.length > 0 ? <span className={styles.samples}>{root.samples.join(", ")}</span> : null}
-    {failed ? <Note failed>{failed}</Note> : null}
-    {open ? children === null ? <span className={styles.dim}>{t("Loading folders…")}</span> : children.length === 0
-      ? <span className={styles.dim}>{t("No folders inside to choose from.")}</span>
-      : <ul className={`${styles.roots} ${styles.children}`}>{children.map((child) => <RootRow key={child.source} t={t} root={child} onUse={onUse} />)}</ul> : null}
+    {open ? <div className={styles.inside}>
+      {failed ? <p className={styles.error}>{failed}</p> : null}
+      {inside === undefined ? <p className={styles.dim}>{t("Loading folders…")}</p>
+        : inside.length > 0 ? <ul className={styles.children}>
+          {inside.map((child) => <RootRow key={child.source} t={t} root={child} parent={root.source} mapped={mapped} disabled={disabled} onLocate={onLocate} />)}
+        </ul>
+          : root.samples.map((sample) => <p key={sample} className={styles.sample}><Path path={sample} name={sample.split(/[\\/]/).pop() ?? sample} /></p>)}
+    </div> : null}
   </li>;
 }

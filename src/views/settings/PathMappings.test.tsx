@@ -71,21 +71,39 @@ afterEach(() => {
   __setBackend(null);
 });
 
-async function addRule(source = "E:/Music") {
-  await click("Add mapping…");
-  await click(`Use this source`); // first discovered root
-  if (source !== "E:/Music") typeSource(source);
+/** Locates the first missing folder. */
+const addRule = () => click("Locate…");
+const rows = (label: string) => [...host.querySelectorAll(`ul[aria-label='${label}'] > li`)];
+const addByPath = async (source: string) => {
+  await click("Add by path…");
+  typeSource(source);
   await click("Choose folder…");
   await click("Add");
-}
+};
 
 describe("PathMappings", () => {
-  it("has no rules by default and says mappings are local and non-destructive", async () => {
+  it("lists the missing folders, most tracks first, with no mappings by default", async () => {
+    backend.discoverPathRoots.mockResolvedValue([ROOTS[1], { ...ROOTS[0], missing: 1290 }, { source: "D:/One", tracks: 1, missing: 1, samples: [] }]);
     await mount();
-    expect(host.textContent).toContain("No mappings. Automatic mapping is used for every track.");
-    expect(host.textContent).toContain("Stored library paths are not changed, and mappings apply only on this computer.");
-    expect(host.textContent).toContain("Automatic mapping keeps working for everything a mapping does not cover.");
+    expect(rows("Missing folders").map((row) => row.querySelector("span[title]")?.textContent)).toEqual(["E:/Music", "/Volumes/Old/Set", "D:/One"]);
+    expect(rows("Missing folders").map((row) => row.textContent)).toEqual([
+      expect.stringContaining("1,290 tracks missing"), expect.stringContaining("2 tracks missing"), expect.stringContaining("1 track missing"),
+    ]);
+    expect(host.textContent).toContain("No mappings yet.");
+    expect(host.textContent).toContain("Folders without a mapping are still matched automatically.");
+    expect(host.querySelector("[aria-label='Unsaved changes']")).toBeNull();
+    expect(button("Write mapped paths to library…")).toBeUndefined();
     expect(backend.previewPathMappings).not.toHaveBeenCalled();
+  });
+
+  it("shows the first eight missing folders until asked for the rest", async () => {
+    backend.discoverPathRoots.mockResolvedValue(Array.from({ length: 11 }, (_, i) => ({ source: `E:/${i}`, tracks: 1, missing: 1, samples: [] })));
+    await mount();
+    expect(rows("Missing folders")).toHaveLength(8);
+    await click("Show all 11");
+    expect(rows("Missing folders")).toHaveLength(11);
+    await click("Show fewer");
+    expect(rows("Missing folders")).toHaveLength(8);
   });
 
   it("shows the backend's warning about an unreadable file", async () => {
@@ -94,97 +112,93 @@ describe("PathMappings", () => {
     expect(host.textContent).toContain("The saved mappings file could not be read and was ignored.");
   });
 
-  it("pre-populates Add from the discovered roots and takes the local folder from the picker", async () => {
+  it("maps a missing folder by picking where it is, and takes it off the missing list", async () => {
     await mount();
-    await click("Add mapping…");
     expect(backend.discoverPathRoots).toHaveBeenCalledWith();
-    const listed = [...host.querySelectorAll("li strong")].map((el) => el.textContent);
-    expect(listed).toEqual(["E:/Music", "/Volumes/Old/Set"]);
-    expect(host.textContent).toContain("4 tracks, 4 missing");
-    expect(host.textContent).toContain("E:/Music/House/Alpha.mp3");
-    await click("Use this source");
-    expect(host.querySelector<HTMLInputElement>('input[aria-label="Source folder"]')?.value).toBe("E:/Music");
-    await click("Choose folder…");
+    await addRule();
     expect(pickFolder).toHaveBeenCalledWith("Choose the local folder");
-    expect(host.querySelector<HTMLInputElement>('input[aria-label="Local folder"]')?.value).toBe("/home/me/Music");
-    await click("Add");
-    expect(host.textContent).toContain("E:/Music");
-    expect(host.textContent).toContain("/home/me/Music");
+    expect(rows("Path mappings")).toHaveLength(1);
+    expect(rows("Path mappings")[0]?.textContent).toContain("E:/Music/home/me/Music3 tracks found · 1 track missing");
+    expect(rows("Missing folders")).toHaveLength(1);
     expect(backend.savePathMappings).not.toHaveBeenCalled();
   });
 
-  it("lets a typed source be added and expands a root to add a narrower rule", async () => {
+  it("adds nothing when the folder dialog is cancelled", async () => {
+    pickFolder.mockResolvedValue(null);
     await mount();
     await addRule();
-    await click("Add mapping…");
-    await click("Show folders");
-    expect(backend.discoverPathRoots).toHaveBeenCalledWith("E:/Music");
-    const uses = [...host.querySelectorAll("button")].filter((b) => b.textContent === "Use this source");
-    await act(async () => { uses[1]?.click(); await Promise.resolve(); });
-    expect(host.querySelector<HTMLInputElement>('input[aria-label="Source folder"]')?.value).toBe("E:/Music/Techno");
-    typeSource("D:/Typed");
-    expect(host.querySelector<HTMLInputElement>('input[aria-label="Source folder"]')?.value).toBe("D:/Typed");
+    expect(host.textContent).toContain("No mappings yet.");
   });
 
-  it("edits and removes rules", async () => {
+  it("opens a missing folder to locate one inside it", async () => {
     await mount();
-    await addRule();
+    await act(async () => { host.querySelector<HTMLButtonElement>("button[aria-label='Folders in E:/Music']")?.click(); await Promise.resolve(); });
+    await flush();
+    expect(backend.discoverPathRoots).toHaveBeenCalledWith("E:/Music");
+    const inner = rows("Missing folders")[0]?.querySelector("ul li");
+    expect(inner?.querySelector("span[title]")?.textContent).toBe("Techno");
+    await act(async () => { inner?.querySelectorAll("button")[1]?.click(); await Promise.resolve(); });
+    await flush();
+    expect(backend.previewPathMappings).toHaveBeenLastCalledWith([{ source: "E:/Music/Techno", target: "/home/me/Music" }]);
+  });
+
+  it("adds a typed source, edits it and removes it", async () => {
+    await mount();
+    await addByPath("D:/Typed");
+    expect(rows("Path mappings")[0]?.textContent).toContain("D:/Typed");
     await click("Edit");
-    typeSource("E:/Other");
+    typeSource("D:/Other");
     pickFolder.mockResolvedValue("/home/me/Other");
     await click("Choose folder…");
     await click("Update");
-    expect(host.textContent).toContain("E:/Other");
-    expect(host.textContent).not.toContain("E:/Music");
+    expect(backend.previewPathMappings).toHaveBeenLastCalledWith([{ source: "D:/Other", target: "/home/me/Other" }]);
     await click("Remove");
-    expect(host.textContent).toContain("No mappings.");
+    expect(host.textContent).toContain("No mappings yet.");
   });
 
   it("refuses a duplicate source", async () => {
     await mount();
     await addRule();
-    await click("Add mapping…");
-    typeSource("e:\\music\\");
-    await click("Choose folder…");
-    await click("Add");
+    await addByPath("e:\\music\\");
     expect(host.textContent).toContain("A mapping for this source folder already exists.");
-    expect(host.querySelectorAll("ul[aria-label='Path mappings'] > li")).toHaveLength(1);
+    expect(rows("Path mappings")).toHaveLength(1);
   });
 
-  it("shows overlaps and says the narrower mapping wins", async () => {
+  it("shows overlaps and says the more specific mapping is used", async () => {
     const broad = { source: "E:/Music", target: "/a" };
     const narrow = { source: "E:/Music/Techno", target: "/b" };
     backend.getPathMappings.mockResolvedValue({ rules: [broad, narrow], overlaps: [{ broad, narrow }], warning: null });
     backend.previewPathMappings.mockResolvedValue({ ...PREVIEW, perRule: [PREVIEW.perRule[0]!, PREVIEW.perRule[0]!], overlaps: [{ broad, narrow }] });
     await mount();
-    expect(host.textContent).toContain("the more specific (narrower) mapping wins for its tracks");
-    expect(host.textContent).toContain("E:/Music/Techno → /b wins over E:/Music → /a");
+    expect(host.textContent).toContain("The more specific folder is used for its own tracks.");
+    expect(host.textContent).toContain("E:/Music/Techno is used before E:/Music");
   });
 
-  it("previews the draft before saving and does not save", async () => {
+  it("says what saving would do before it is done, and discards", async () => {
     await mount();
     await addRule();
     expect(backend.previewPathMappings).toHaveBeenLastCalledWith([{ source: "E:/Music", target: "/home/me/Music" }]);
-    await click("Preview");
-    const panel = host.querySelector("section[aria-label='Preview']");
-    expect(panel?.textContent).toContain("/home/me/Music/House/Alpha.mp3");
-    expect(panel?.textContent).toContain("4 of 7 tracks are covered by a mapping: 3 found, 1 missing.");
-    expect(panel?.textContent).toMatch(/Found\s*14/);
-    expect(panel?.textContent).toMatch(/Missing\s*63/);
+    const pending = host.querySelector("[aria-label='Unsaved changes']");
+    expect(pending?.textContent).toContain("Tracks found: 1 now, 4 after saving");
+    expect(pending?.textContent).toContain("/home/me/Music/House/Alpha.mp3");
+    await click("Discard");
+    expect(host.textContent).toContain("No mappings yet.");
     expect(backend.savePathMappings).not.toHaveBeenCalled();
     expect(backend.writeMappedPaths).not.toHaveBeenCalled();
   });
 
-  it("saves the rules with Save and apply, a different button from the library write", async () => {
+  it("saves with Save and apply, then reads the missing folders again and offers the library write", async () => {
     await mount();
     await addRule();
-    expect(button("Write mapped paths to library…")?.disabled).toBe(true);
+    expect(button("Write mapped paths to library…")).toBeUndefined();
+    backend.discoverPathRoots.mockResolvedValue([ROOTS[1]]);
     await click("Save and apply");
     expect(backend.savePathMappings).toHaveBeenCalledWith([{ source: "E:/Music", target: "/home/me/Music" }]);
-    expect(host.textContent).toContain("Stored library paths were not changed.");
-    const write = button("Write mapped paths to library…");
-    expect(write).not.toBe(button("Save and apply"));
-    expect(write?.disabled).toBe(false);
+    expect(backend.discoverPathRoots).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("Your library was not changed.");
+    expect(button("Write mapped paths to library…")?.disabled).toBe(false);
+    await click("Remove");
+    expect(button("Write mapped paths to library…")?.disabled).toBe(true);
     expect(backend.writeMappedPaths).not.toHaveBeenCalled();
   });
 
