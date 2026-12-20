@@ -48,7 +48,7 @@ export type SubTreeProps = Pick<
   | "onOpenSync" | "onCreateSmartPlaylist" | "onEditSmartPlaylist" | "onAddArtwork"
   | "onAddToShortcut" | "onSortItems" | "onEjectDevice" | "ejectingDeviceId" | "deviceBusy"
   | "onDeviceCreate" | "onDeviceRename" | "onDeviceDelete" | "onDeviceImport" | "deviceLibraryErrors"
-  | "readOnly"
+  | "readOnly" | "palette"
 >;
 
 /** Likewise for its list: dragging out, loading decks, the writes. */
@@ -97,6 +97,8 @@ export interface SubBrowserProps {
    */
   layout?: SubLayout;
   height?: number;
+  /** Height the Playlist Palette takes above both browsers. */
+  reserved?: number;
   onHeightChange?: (height: number) => void;
   /**
    * Its own artwork display pattern and the two buttons for it, which
@@ -129,7 +131,8 @@ function useSharedWidth(ref: React.RefObject<HTMLElement | null>): number {
     const shared = el.previousElementSibling;
     let taken = 0;
     for (const sibling of parent.children) {
-      if (sibling === el || sibling === shared) continue;
+      // The palette lies above the row rather than in it.
+      if (sibling === el || sibling === shared || (sibling as HTMLElement).dataset.palettePart !== undefined) continue;
       taken += sibling.getBoundingClientRect().width;
     }
     setWidth(Math.round(parent.clientWidth - taken));
@@ -223,7 +226,7 @@ function useRowSize(ref: React.RefObject<HTMLElement | null>, enabled: boolean):
 export const SubBrowser = memo(function SubBrowser({
   nodes, libraryGeneration, width, treeWidth, onWidthChange, onTreeWidthChange, tree, list,
   artworkMode = "partial", onArtworkMode, initialSummarySort = null, onSummarySortChange,
-  layout = "side", height = 0, onHeightChange,
+  layout = "side", height = 0, reserved = 0, onHeightChange,
   deviceRevision = 0, deviceMenuFor, onReorderDevice,
 }: SubBrowserProps) {
   const below = layout === "below";
@@ -305,7 +308,7 @@ export const SubBrowser = memo(function SubBrowser({
   const available = useSharedWidth(self);
   const row = useRowSize(self, below);
   const shown = clampWidth(width, subBounds(available));
-  const heightShown = clampWidth(height, subHeightBounds(row.height));
+  const heightShown = clampWidth(height, subHeightBounds(row.height - reserved));
   const treeShown = clampWidth(treeWidth, subTreeBounds(below ? row.width : shown));
 
   const noop = useCallback(() => {}, []);

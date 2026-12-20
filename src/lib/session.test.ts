@@ -35,7 +35,7 @@ describe("sanitiseSession", () => {
       myTagOpen: false,
       subOpen: false,
       paletteOpen: true,
-      palette: assignSlot(setBank(DEFAULT_PALETTE, 1), 1, 2, "pl-7"),
+      palette: assignSlot(setBank(DEFAULT_PALETTE, 1), 2, "pl-7"),
       subLayout: "below",
       subHeight: 410,
       filterOpen: true,

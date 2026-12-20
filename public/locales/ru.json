@@ -2011,5 +2011,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}. Восстановить данные анализа также не удалось: {restore}",
   "{path} is not an absolute file path": "{path} не является абсолютным путём к файлу.",
   "Line Space (Tree View)": "Расстояние между строками (Представление в виде дерева)",
-  "Line Space (Track List)": "Расстояние между строками (Список дорожек)"
+  "Line Space (Track List)": "Расстояние между строками (Список дорожек)",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

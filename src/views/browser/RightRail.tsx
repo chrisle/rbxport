@@ -1,7 +1,8 @@
 /**
  * The icon column at the right edge of the browser.
  *
- * Outlined boxes: My Tag, Information, Sub-Browser and, beside it, the Horizontal Sub-Browser orientation. rekordbox
+ * Outlined boxes: My Tag, Information, Sub-Browser and, beside it, the Horizontal Sub-Browser orientation. Above them, level
+ * with the list's title row, is the Playlist Palette's own button. rekordbox
  * draws five — Related Tracks and Track Suggestion between My Tag and
  * Information — and those two are left out of this column by request,
  * recorded in TODO.md under "Deliberate divergences": Related Tracks is
@@ -27,7 +28,7 @@ export interface RightRailProps {
   /** Whether the sub-browser sits below the main browser (Horizontal Sub-Browser). */
   subBelow?: boolean;
   onToggleSubBelow?: () => void;
-  /** The Playlist Palette under the browser. */
+  /** The Playlist Palette's row above the browser. Its button stands apart, level with the list's title row. */
   paletteOpen?: boolean;
   onTogglePalette?: () => void;
 }
@@ -39,6 +40,18 @@ export function RightRail({
   const tip = useTooltip();
   return (
     <div className={className ? `${styles.rail} ${className}` : styles.rail} role="toolbar" aria-label="Browser panels" aria-orientation="vertical">
+      {onTogglePalette ? (
+        <button
+          type="button"
+          className={styles.palette}
+          title={tip("Show/Hide Playlist Palette")}
+          aria-label="Playlist Palette"
+          aria-pressed={paletteOpen}
+          onClick={onTogglePalette}
+        >
+          <PaletteIcon className={styles.paletteGlyph} />
+        </button>
+      ) : null}
       <div className={styles.group}>
         <button
           type="button"
@@ -80,18 +93,6 @@ export function RightRail({
             onClick={onToggleSubBelow}
           >
             <SubBrowseBelowIcon className={styles.icon} />
-          </button>
-        ) : null}
-        {onTogglePalette ? (
-          <button
-            type="button"
-            className={styles.button}
-            title={tip("Display the Playlist Palette.")}
-            aria-label="Playlist Palette"
-            aria-pressed={paletteOpen}
-            onClick={onTogglePalette}
-          >
-            <PaletteIcon className={styles.icon} />
           </button>
         ) : null}
       </div>

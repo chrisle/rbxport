@@ -149,6 +149,7 @@
   --c-cue-loop-icon-active: #E63737; /* rekordbox 7 MemoryCueComp ctor @0x100685374 recolours cueLoopIcon.svg rgb(255,130,5) -> rgb(230,55,55) for the toggled-on state, the Active Loop (manual p.72 item 4, p.101: 'the icon is changed to (in red)') */
   --c-cue-delete-empty: #454545; /* capture docs/screenshots 2026-09-09 at 9.08.22 PM (rekordbox 7.2.11, 2x), the MEMORY list beside the deck: the ✕ on an empty row, (69,69,69) at its brightest */
   --c-titlebar-text: #B2B3B4; /* docs/screenshots (rekordbox 7.2.11, 2x) 9.09.33 PM: the title bar's 'rekordbox', (178,179,180) across its stems */
+  --c-palette-button: #282828; /* rekordbox 7.2.11 skins/playListPalette_off.svg fill */
   --c-rail-lit: #3571E3; /* docs/screenshots (rekordbox 7.2.11, 2x) 9.09.33 PM: the open Information box's fill in the right-hand icon column, (53,113,227) solid across x 3664..3709; the open sub-browser's in 9.09.26 PM is the same */
   --c-scroll-thumb: #323232; /* docs/screenshots (rekordbox 7.2.11, 2x) 9.10.38 PM: the tree's and the list's scrollbar thumbs, (50,50,50) across their width; the horizontal thumb under the list in 9.09.33 PM is the same */
   --c-scroll-track: #000000; /* docs/screenshots (rekordbox 7.2.11, 2x) 9.10.38 PM: the 12pt column each thumb runs in is black, x 3638..3661 beside the list and x 742..765 beside the tree, with no end buttons */
@@ -223,6 +224,10 @@
   --s-tree-w: 305px; /* browseSetting.xml TreeView 319 incl. rail */
   --s-tree-gutter-w: 1px; /* user adjustment: 1px black divider between the library sidebar and track list */
   --s-rail-w: 36px;
+  --s-palette-row-h: 26px; /* rekordbox 7.2.11, 2x: the palette row y 676..727, 52px, under the 3pt player gutter */
+  --s-palette-gap: 5px; /* the same capture: black y 728..737, 10px, between the palette row and the list's title row */
+  --s-palette-bar-h: 21px; /* the same capture: the palette's controls over the tree, y 676..717, 42px, with a 1pt black line under them */
+  --s-palette-list-h: 125px; /* rekordbox 7 manual p. 56: about five rows under each palette's name; not measured */
   --s-right-rail-w: 24px; /* docs/screenshots (rekordbox 7.2.11, 2x) 9.10.38 PM: the icon column x 3662..3709 between the list's scrollbar column and the window edge, 48px; 9.09.26 PM measured 56 because the sub-browser's 4pt right margin (x 3654..3661) was counted into it. The boxes sit at x 3668..3703 in every capture */
   --s-tree-rail-w: 57px; /* browseSetting.xml TreeShortcut w=57 */
   --s-info-w: 557px; /* browseSetting.xml BrowseLayout ListInfo w=557 */

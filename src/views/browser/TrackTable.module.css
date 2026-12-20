@@ -11,6 +11,8 @@
   background: var(--c-black);
 }
 
+.browser[data-headless] { grid-template-rows: minmax(0, 1fr); }
+
 /* A file dragged in from outside the app, hovering the list. */
 .browser[data-file-over] {
   outline: 2px solid var(--c-select);
@@ -220,6 +222,8 @@
      panel's foot whatever the list's length (9.03.41 PM, 18 tracks). */
   grid-row: 3;
 }
+/* A palette's list is its rows alone, so they have the only row there is. */
+.browser[data-headless] > .scroll { grid-row: 1; }
 
 /* Drawn rather than left to the platform. macOS hides its scrollbars until
    something moves, so a list that is wider and longer than its pane gives no

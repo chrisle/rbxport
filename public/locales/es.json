@@ -2010,5 +2010,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}. Tampoco se pudo restaurar el análisis: {restore}",
   "{path} is not an absolute file path": "{path} no es una ruta de archivo absoluta.",
   "Line Space (Tree View)": "Espacio de línea (Vista de árbol)",
-  "Line Space (Track List)": "Espacio de línea (Lista de pistas)"
+  "Line Space (Track List)": "Espacio de línea (Lista de pistas)",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

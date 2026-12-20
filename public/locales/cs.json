@@ -2009,5 +2009,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}. Selhalo i obnovení analýzy: {restore}",
   "{path} is not an absolute file path": "{path} není absolutní cesta k souboru.",
   "Line Space (Tree View)": "Rozteč řádků (Stromové zobrazení)",
-  "Line Space (Track List)": "Rozteč řádků (Seznam stop)"
+  "Line Space (Track List)": "Rozteč řádků (Seznam stop)",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

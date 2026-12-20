@@ -422,6 +422,11 @@ export interface TreeViewProps {
    * tree cannot be rearranged, which is what makes the rows undraggable.
    */
   onMoveNode?: ((node: TreeNode, parent: string, index: number) => void) | undefined;
+  /**
+   * The Playlist Palette is showing, so a playlist can be dragged to it. That
+   * writes nothing, so it is offered over a locked library too.
+   */
+  palette?: boolean;
   /** rekordbox is running, so every write is greyed rather than raced. */
   readOnly?: boolean;
   /** Preferences: the number of tracks after each playlist's name. */
@@ -495,7 +500,7 @@ export const TreeView = memo(function TreeView({
   nodes, selectedId, side = "main", onSelect, dragging, canDropToDevicePlaylists, onDropTracks, onDropDeviceTracks,
   onDropFiles, onExport, exportDevices, onExportFile, onImportFolderPlaylist,
   draggingToDevice = false, onDropTracksOnDevice,
-  onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, readOnly = false,
+  onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, palette = false, readOnly = false,
   onExpand, showCounts = false, onOpenSync,
   initialExpansion, onExpansionChange,
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems,
@@ -851,6 +856,7 @@ export const TreeView = memo(function TreeView({
             onRenameStart={readOnly || !canRename ? undefined : beginRename}
             doubleClickToEdit={doubleClickToEdit}
             movable={
+              (palette && (node.kind === "playlist" || node.kind === "smartPlaylist")) ||
               Boolean(onMoveNode) &&
               (node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder" ||
                 (!deviceBusy && node.deviceAccess === "editable" && (node.kind === "devicePlaylist" || node.kind === "deviceFolder")))

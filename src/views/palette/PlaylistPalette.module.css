@@ -1,80 +1,140 @@
-/* Geometry and colour come from design/tokens; the height is set inline. */
+/* Geometry and colour come from design/tokens; nothing here is a literal size
+   that a capture measured. */
 
-/* Under the main browser, across its tree, gutter and list columns. */
+/* Over the main list and every panel beside it, up to the icon column. The
+   black under it is the row's own, so the browser starts where it ends. */
 .palette {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  grid-column: 1 / 4;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  column-gap: 1px;
   min-width: 0;
-  min-height: 0;
+  padding-bottom: var(--s-palette-gap);
   background: var(--c-black);
   font-family: var(--f-ui);
   font-size: var(--f-size-ui);
-  color: var(--c-info-form-text);
+  color: var(--c-text-dim);
 }
-.palette[data-row="2"] { grid-row: 2; }
-.palette[data-row="3"] { grid-row: 3; }
+.palette[data-tag] { grid-template-columns: minmax(0, 1fr); }
+.palette[data-lists] .slot { grid-template-rows: var(--s-palette-row-h) var(--s-palette-list-h); }
 
-.banks {
-  display: flex;
-  gap: var(--s-info-inset);
-  padding: var(--s-info-inset);
-  background: var(--c-panel);
-}
-.bank {
-  border: 0;
-  padding: 0 var(--s-info-inset);
-  background: none;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-.bank[aria-pressed="true"] { background: var(--c-raised); color: var(--c-icon-on); }
-
-.slots {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--s-tree-gutter-w);
-  min-height: 0;
-}
 .slot {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: var(--s-palette-row-h);
   min-width: 0;
-  min-height: 0;
   background: var(--c-panel);
 }
 .slot[data-over] { outline: 1px solid var(--c-icon-on); outline-offset: -1px; }
-.head {
-  display: flex;
-  align-items: center;
-  gap: var(--s-info-inset);
-  min-width: 0;
-  padding: var(--s-info-inset);
-  background: var(--c-raised);
-}
+
+.head { display: flex; align-items: center; min-width: 0; padding-right: 10px; }
 .name {
+  display: flex;
   flex: 1;
+  align-items: center;
+  gap: 8px;
+  align-self: stretch;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.empty { opacity: 0.6; }
-.pick {
-  max-width: 40%;
-  font: inherit;
-  color: inherit;
-  background: var(--c-black);
+  padding: 0 8px;
   border: 0;
-}
-.action {
-  border: 0;
-  padding: 0 var(--s-info-inset);
   background: none;
   color: inherit;
   font: inherit;
-  cursor: pointer;
+  text-align: left;
+  cursor: default;
 }
-.action:disabled { opacity: 0.4; cursor: default; }
-.list { min-width: 0; min-height: 0; display: grid; }
+.name:enabled:hover { color: var(--c-text); }
+.glyph { flex: none; width: 11px; height: 11px; }
+.label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.sort,
+.menu {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--c-icon-off);
+  cursor: default;
+}
+.sort:hover,
+.menu:hover,
+.menu[aria-expanded="true"] { color: var(--c-icon-on); }
+.sort { color: var(--c-accent); }
+.sortGlyph { width: 8px; height: 10px; }
+.sort[data-descending] .sortGlyph { rotate: 180deg; }
+.menuGlyph { width: 13px; height: 13px; }
+
+.list { display: grid; min-width: 0; min-height: 0; border-top: 1px solid var(--c-black); }
+
+/* The controls, over the tree at its width. */
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  box-sizing: border-box;
+  height: var(--s-palette-bar-h);
+  min-width: 0;
+  overflow: hidden;
+  /* rekordbox's inset, given up first as the tree narrows. */
+  padding: 0 4px 0 clamp(4px, calc(100% - 170px), 53px);
+  background: var(--c-panel);
+}
+.split {
+  display: grid;
+  flex: none;
+  place-items: center;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin-right: 5px;
+  padding: 0;
+  border: 1px solid var(--c-outline);
+  border-radius: 1.5px;
+  background: none;
+  color: var(--c-icon-on);
+  cursor: default;
+}
+.split[aria-pressed="true"] { border-color: var(--c-icon-on); background: var(--c-rail-lit); }
+.splitGlyph { width: 16px; height: 16px; }
+
+.bank {
+  flex: 0 1 22px;
+  box-sizing: border-box;
+  min-width: 12px;
+  height: 10px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--c-outline);
+  background: var(--c-black);
+  color: var(--c-outline);
+  font: inherit;
+  font-family: var(--f-ui);
+  font-size: 8px;
+  line-height: 8px;
+  cursor: default;
+}
+.bank[data-tag] { flex-shrink: 0; }
+.bank:hover { border-color: var(--c-icon-off); }
+.bank[aria-pressed="true"] { border-color: var(--c-text-dim); background: var(--c-text-dim); }
+/* TAG is lettered, so lit is its letters and outline rather than a fill. */
+.bank[data-tag][aria-pressed="true"] { border-color: var(--c-icon-on); background: var(--c-black); color: var(--c-icon-on); }
+
+.lists {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--c-outline);
+  line-height: 0;
+  cursor: default;
+}
+.lists:hover { color: var(--c-icon-off); }
+.lists[aria-pressed="true"] { color: var(--c-accent); }
+.listsGlyph { width: 29px; height: 10px; }
+.lists[aria-pressed="true"] .listsGlyph > :last-child { transform: scaleY(-1); transform-box: fill-box; transform-origin: center; }
+
+.bar button:focus-visible,
+.head button:focus-visible { outline: 1px solid var(--c-accent); outline-offset: 1px; }
+.name:focus-visible { outline-offset: -1px; }

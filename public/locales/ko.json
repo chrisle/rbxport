@@ -2006,5 +2006,15 @@
   "{error}. Analysis rollback also failed: {restore}": "{error}. 분석 데이터 복원도 실패했습니다: {restore}",
   "{path} is not an absolute file path": "{path} 경로는 절대 파일 경로가 아닙니다.",
   "Line Space (Tree View)": "행간 (트리 뷰)",
-  "Line Space (Track List)": "행간 (트랙 목록)"
+  "Line Space (Track List)": "행간 (트랙 목록)",
+  "Menu": "Menu",
+  "Palette": "Palette",
+  "Palette bank": "Palette bank",
+  "Playlist Palette controls": "Playlist Palette controls",
+  "Playlist unavailable": "Playlist unavailable",
+  "Show the palette's tracks": "Show the palette's tracks",
+  "Sorted ascending": "Sorted ascending",
+  "Sorted descending": "Sorted descending",
+  "Split the sub-browser horizontally": "Split the sub-browser horizontally",
+  "blank list": "blank list"
 }

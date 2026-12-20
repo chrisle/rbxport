@@ -417,9 +417,30 @@ export const SubBrowseBelowIcon = (props: IconProps) => (
   </svg>
 );
 
+/** rekordbox 7's `skins/playListPalette_on.svg` glyph, framed to its 10-unit clip. */
 export const PaletteIcon = (props: IconProps) => (
-  <svg viewBox="0 0 18 18" aria-hidden focusable="false" {...props}>
-    <rect x="3.5" y="3.5" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1"/> <rect x="3" y="9" width="2.5" height="5.5" fill="currentColor"/> <rect x="6.5" y="9" width="2.5" height="5.5" fill="currentColor"/> <rect x="10" y="9" width="2.5" height="5.5" fill="currentColor"/> <rect x="13.5" y="9" width="1.5" height="5.5" fill="currentColor"/>
+  <svg viewBox="0 0 10 10" aria-hidden focusable="false" {...props}>
+    <path fill="currentColor" d="M0 0h2v2.22H0zM0 3.89h2v2.22H0zM0 7.78h2V10H0zM3 0h7v2.22H3zM3 3.89h7v2.22H3zM3 7.78h7V10H3z"/>
+  </svg>
+);
+
+/** The palette's show-tracks button: `skins/brows_tagListPalette_btn_off.svg`, the list and its chevron. */
+export const PaletteListIcon = (props: IconProps) => (
+  <svg viewBox="0 0 29 10" aria-hidden focusable="false" {...props}>
+    <path fill="currentColor" d="M0 0h2v2H0zM0 4h2v2H0zM0 8h2v2H0zM4 0h10v2H4zM4 4h10v2H4zM4 8h10v2H4z"/> <path fill="currentColor" d="M23.91 8 19 2h2.18l2.73 3.21L26.63 2H29z"/>
+  </svg>
+);
+
+/** The button at the end of a palette's name, which opens its menu. */
+export const PaletteMenuIcon = (props: IconProps) => (
+  <svg viewBox="0 0 13 13" aria-hidden focusable="false" {...props}>
+    <rect x="1" y="0.5" width="11" height="12" rx="1" fill="none" stroke="currentColor"/> <path d="M3.5 4h6M3.5 6.5h6M3.5 9h6" stroke="currentColor"/>
+  </svg>
+);
+
+export const SortArrowIcon = (props: IconProps) => (
+  <svg viewBox="0 0 8 10" aria-hidden focusable="false" {...props}>
+    <path d="M4 9.5v-8M1 4.5l3-3 3 3" fill="none" stroke="currentColor" strokeWidth="1.2"/>
   </svg>
 );
 
