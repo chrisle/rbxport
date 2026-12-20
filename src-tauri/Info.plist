@@ -11,6 +11,15 @@
   <key>NSRemovableVolumesUsageDescription</key>
   <string>rbxport needs access to removable drives to sync your rekordbox library to a USB stick or external SSD.</string>
 
+  <!--
+    Explain the Media & Apple Music prompt shown the first time the Sync
+    Manager reads the Music library through the iTunesLibrary framework.
+    A non-sandboxed app needs no entitlement for this read, only the
+    permission this string asks for.
+  -->
+  <key>NSAppleMusicUsageDescription</key>
+  <string>rbxport reads your Music library so you can import its playlists in the Sync Manager.</string>
+
   <!-- Turn on Cocoa Scripting and point it at the bundled dictionary. -->
   <key>NSAppleScriptEnabled</key>
   <true/>

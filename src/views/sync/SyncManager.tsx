@@ -11,8 +11,9 @@
  * Import is clicked, and which of those it brings is set in Preferences, as
  * rekordbox brings device edits back only through Update Collection (#199).
  *
- * The iTunes column reads Music.app's shared `Library.xml` (auto-detected, or
- * chosen from a file dialog) and imports only the playlists that are ticked.
+ * The iTunes column reads the Music app's library — on macOS through Apple's
+ * iTunesLibrary framework, else a `Library.xml` found at its usual place or
+ * chosen from a file dialog — and imports only the playlists that are ticked.
  *
  * Nothing here holds the library: the tree is the same flat list the shell
  * fetches, and every count and name on a device comes from the backend
@@ -260,6 +261,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const hasItunes = useMemo(() => !detectPlatform().linux, []);
   const { hideItunes } = usePreferences().usbExport;
   const showItunes = hasItunes && !hideItunes;
+  // macOS reads Music's library itself and no longer offers a shared XML, so
+  // a miss there is the Media & Apple Music permission or an export to pick;
+  // iTunes for Windows still has "Share iTunes Library XML".
+  const itunesOnMac = useMemo(() => detectPlatform().mac, []);
   const [itunesLoading, setItunesLoading] = useState(showItunes);
   const [itunesError, setItunesError] = useState("");
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
@@ -666,14 +671,16 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const seedItunesCollapsed = (tree: readonly TreeNode[]) =>
     new Set(tree.filter((n) => n.kind === "folder" && n.depth > 1).map((n) => n.id));
 
-  // The library is read afresh each time the manager opens, so it shows the
-  // XML as iTunes last wrote it: the file kept as Preferences › Advanced ›
-  // Database › iTunes Library File when one is (#1375), otherwise the file
-  // at its usual place. A miss at the usual place is normal — Music.app
-  // writes the XML only when sharing is on — and leaves the column offering
-  // a file picker rather than showing an error. A kept file that cannot be
-  // read says so, with the picker beside it. A file chosen here is kept, so
-  // it is the one read next time; choosing it in Preferences reads it here.
+  // The library is read afresh each time the manager opens: the file kept as
+  // Preferences › Advanced › Database › iTunes Library File when one is
+  // (#1375), otherwise the usual library — on macOS the Music app's own,
+  // read through the iTunesLibrary framework, else the XML at its usual
+  // place. A miss there is normal — the Media & Apple Music permission
+  // denied, or no shared XML where the framework is not — and leaves the
+  // column offering a file picker rather than showing an error. A kept file
+  // that cannot be read says so, with the picker beside it. A file chosen
+  // here is kept, so it is the one read next time; choosing it in
+  // Preferences reads it here.
   const { update: updatePreferences } = usePreferencesContext();
   const savedItunes = preferences.advanced.itunesLibrary;
   const loadedItunesPath = useRef<string | null>(null);
@@ -1152,7 +1159,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               setItunesTicked, setItunesCollapsed, busy, "itunes")}
             {itunesLoading ? <p className={styles.empty}>Reading iTunes library…</p>
               : itunesError ? <p className={styles.empty} role="alert">{itunesError}</p>
-              : !itunes ? <p className={styles.empty}>No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.</p>
+              : !itunes ? <p className={styles.empty}>{itunesOnMac
+                ? "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file."
+                : "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file."}</p>
               : itunesNodes.length === 0 ? <p className={styles.empty}>This iTunes library has no playlists.</p> : null}
           </div>
         </section>

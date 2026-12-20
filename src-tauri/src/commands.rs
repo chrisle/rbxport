@@ -5115,8 +5115,8 @@ pub async fn import_xml<R: tauri::Runtime>(
     path: String,
     replace: Option<bool>,
 ) -> AppResult<XmlImportReportDto> {
-    import_collection(app, state, path, "import_xml", replace.unwrap_or(false), |text| {
-        let document = rbl_db::xml::XmlLibrary::parse(text);
+    import_collection(app, state, path, "import_xml", replace.unwrap_or(false), |path| {
+        let document = rbl_db::xml::XmlLibrary::parse(&read_collection_text(path)?);
         if document.tracks.is_empty() && document.nodes.is_empty() {
             return Err(AppError::new(ErrorKind::Malformed, "That is not a rekordbox XML collection."));
         }
@@ -5135,8 +5135,8 @@ pub async fn import_itunes<R: tauri::Runtime>(
     path: String,
     replace: Option<bool>,
 ) -> AppResult<XmlImportReportDto> {
-    import_collection(app, state, path, "import_itunes", replace.unwrap_or(false), |text| {
-        rbl_db::itunes::parse(text)
+    import_collection(app, state, path, "import_itunes", replace.unwrap_or(false), |path| {
+        rbl_db::itunes::parse(&read_collection_text(path)?)
             .ok_or_else(|| AppError::new(ErrorKind::Malformed, "That is not an iTunes or Music library file."))
     })
     .await
@@ -5163,13 +5163,52 @@ fn itunes_tree_dto(library: &rbl_db::xml::XmlLibrary) -> Vec<TreeNodeDto> {
         .collect()
 }
 
+/// The source an [`ItunesLibraryDto`] names for the library read through
+/// the iTunesLibrary framework rather than from a file, for
+/// [`import_itunes_selected`] to read it the same way again. Not a path: a
+/// file picker never returns it.
+pub(crate) const MUSIC_APP_SOURCE: &str = "music-app:library";
+
+/// The Music app's library through the iTunesLibrary framework, as a
+/// collection. `None` when the framework gives none — off macOS, without the
+/// Media & Apple Music permission, or with no tracks — so the caller falls
+/// back to an XML file; the reason is logged.
+fn music_app_collection() -> Option<rbl_db::xml::XmlLibrary> {
+    #[cfg(target_os = "macos")]
+    {
+        match rbl_db::itunes::framework::read() {
+            Ok(music) if !music.tracks.is_empty() => return Some(music.into_collection()),
+            Ok(_) => tracing::info!("the Music library the iTunesLibrary framework gave has no tracks"),
+            Err(error) => tracing::warn!(%error, "reading the Music library through the iTunesLibrary framework"),
+        }
+    }
+    None
+}
+
+/// Reads the collection an iTunes import names: the Music app's library for
+/// [`MUSIC_APP_SOURCE`], otherwise the `Library.xml` at `path`.
+fn itunes_collection_at(path: &str) -> AppResult<rbl_db::xml::XmlLibrary> {
+    if path == MUSIC_APP_SOURCE {
+        // On one line, so `pnpm locales` finds the message to translate.
+        return music_app_collection().ok_or_else(|| AppError::new(ErrorKind::NotFound, "RBXport could not read the Music library. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or choose an exported Library.xml."));
+    }
+    let text = read_collection_text(path)?;
+    rbl_db::itunes::parse(&text)
+        .ok_or_else(|| AppError::new(ErrorKind::Malformed, "That is not an iTunes or Music library file."))
+}
+
 /// The iTunes / Music library at its usual place, for the Sync Manager's iTunes
-/// column. `None` when no shared `Library.xml` is found — Music.app writes one
-/// only when "Share Library XML with other applications" is on — so the column
-/// can offer a file picker instead.
+/// column: on macOS the Music app's own library through the iTunesLibrary
+/// framework, else (or when that is denied or empty) a `Library.xml` at the
+/// places Music and iTunes kept a shared one. Music on recent macOS versions
+/// no longer keeps one — File › Library › Export Library… writes a one-off
+/// copy — so `None` lets the column offer a file picker instead.
 #[tauri::command]
 pub async fn itunes_default_library() -> AppResult<Option<ItunesLibraryDto>> {
     blocking("itunes_default_library", move || {
+        if let Some(library) = music_app_collection() {
+            return Ok(Some(ItunesLibraryDto { path: MUSIC_APP_SOURCE.to_owned(), tree: itunes_tree_dto(&library) }));
+        }
         let Some(music) = dirs::audio_dir() else { return Ok(None) };
         for path in rbl_db::itunes::candidate_library_paths(&music) {
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
@@ -5189,9 +5228,7 @@ pub async fn itunes_default_library() -> AppResult<Option<ItunesLibraryDto>> {
 #[tauri::command]
 pub async fn itunes_library_at(path: String) -> AppResult<ItunesLibraryDto> {
     blocking("itunes_library_at", move || {
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            AppError::new(ErrorKind::NotFound, "That file could not be read.").with_detail(e.to_string())
-        })?;
+        let text = read_collection_text(&path)?;
         let library = rbl_db::itunes::parse(&text)
             .ok_or_else(|| AppError::new(ErrorKind::Malformed, "That is not an iTunes or Music library file."))?;
         Ok(ItunesLibraryDto { path, tree: itunes_tree_dto(&library) })
@@ -5202,7 +5239,9 @@ pub async fn itunes_library_at(path: String) -> AppResult<ItunesLibraryDto> {
 /// Imports the ticked iTunes playlists — `itunes:<index>` ids from the tree
 /// [`itunes_library_at`] or [`itunes_default_library`] returned — into the
 /// library: their tracks, the folders above them, and each track's rating and
-/// comment, through the same importer a whole file goes through.
+/// comment, through the same importer a whole file goes through. `path` is
+/// the one that tree came with: a `Library.xml`, or [`MUSIC_APP_SOURCE`] for
+/// the library read through the framework, which is read again the same way.
 #[tauri::command]
 pub async fn import_itunes_selected<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -5216,9 +5255,8 @@ pub async fn import_itunes_selected<R: tauri::Runtime>(
     if keep.is_empty() {
         return Err(AppError::new(ErrorKind::Malformed, "Select at least one iTunes playlist to import."));
     }
-    import_collection(app, state, path, "import_itunes_selected", replace.unwrap_or(false), move |text| {
-        let full = rbl_db::itunes::parse(text)
-            .ok_or_else(|| AppError::new(ErrorKind::Malformed, "That is not an iTunes or Music library file."))?;
+    import_collection(app, state, path, "import_itunes_selected", replace.unwrap_or(false), move |path| {
+        let full = itunes_collection_at(path)?;
         Ok(rbl_db::xml::subset(&full, &keep))
     })
     .await
@@ -5229,7 +5267,13 @@ pub async fn import_itunes_selected<R: tauri::Runtime>(
 /// replaced playlists' members, not the tracks the import added.
 const REPLACE_PLAYLIST_CONTENTS: &str = "Replace Playlist Contents";
 
-/// Reads a collection file with `parse` and imports what it holds.
+/// A collection file's text, for an import or the iTunes column.
+fn read_collection_text(path: &str) -> AppResult<String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| AppError::new(ErrorKind::NotFound, "That file could not be read.").with_detail(e.to_string()))
+}
+
+/// Reads the collection `path` names with `load` and imports what it holds.
 ///
 /// A folder or playlist the file holds that already stands in the library
 /// under the same parent with the same name is replaced, as rekordbox does
@@ -5242,16 +5286,13 @@ async fn import_collection<R: tauri::Runtime>(
     path: String,
     name: &'static str,
     replace: bool,
-    parse: impl FnOnce(&str) -> AppResult<rbl_db::xml::XmlLibrary> + Send + 'static,
+    load: impl FnOnce(&str) -> AppResult<rbl_db::xml::XmlLibrary> + Send + 'static,
 ) -> AppResult<XmlImportReportDto> {
     let state_for_reload = Arc::clone(&state);
     let writing = Arc::clone(&state);
     let progress_app = app.clone();
     let (report, changed_playlists) = blocking(name, move || {
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            AppError::new(ErrorKind::NotFound, "That file could not be read.").with_detail(e.to_string())
-        })?;
-        let document = parse(&text)?;
+        let document = load(&path)?;
         let mut on_progress = |done: usize, total: usize| {
             let _ = tauri::Emitter::emit(
                 &progress_app,

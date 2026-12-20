@@ -562,8 +562,10 @@ export interface Backend {
   importItunes(confirmReplace: ConfirmReplace): Promise<XmlImportReport | null>;
   /**
    * The iTunes / Music library at its usual place, for the Sync Manager's
-   * iTunes column. Null when no shared `Library.xml` is found, so the column
-   * can offer {@link chooseItunesLibrary} instead.
+   * iTunes column: on macOS the Music app's library through the
+   * iTunesLibrary framework (path `music-app:library`), else a shared
+   * `Library.xml`. Null when neither is found, so the column can offer
+   * {@link chooseItunesLibrary} instead.
    */
   itunesDefaultLibrary(): Promise<ItunesLibrary | null>;
   /**
@@ -1999,9 +2001,10 @@ export interface FolderPlaylistReport {
 /** What importing a rekordbox XML collection did. */
 /**
  * An iTunes / Music library read for the Sync Manager's iTunes column: where
- * its XML is, and its playlist tree to tick from. Nothing is imported yet.
+ * it came from, and its playlist tree to tick from. Nothing is imported yet.
  */
 export interface ItunesLibrary {
+  /** The `Library.xml` it was read from, or `music-app:library` for the Music app's own library; passed back to import. */
   path: string;
   /** Folders and playlists only, ids `itunes:<index>`, top level at depth 1. */
   tree: TreeNode[];

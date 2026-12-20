@@ -813,10 +813,43 @@ describe("SyncManager", () => {
   });
 
   it("offers a file picker when no iTunes library is detected", () => {
-    expect(host.textContent).toContain("No iTunes or Music library was found");
+    // macOS reads Music's library itself, so a miss there points at the
+    // permission and Export Library…, not the shared XML Music no longer offers.
+    expect(host.textContent).toContain("No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music");
+    expect(host.textContent).toContain("File > Library > Export Library…");
+    expect(host.textContent).not.toContain("Share Library XML");
     const choose = [...host.querySelectorAll("button")].find((button) => button.textContent === "Choose…");
     expect(choose).toBeDefined();
     expect(host.querySelector('button[aria-label="Import selected iTunes playlists"]')).toHaveProperty("disabled", true);
+  });
+
+  it("still points iTunes for Windows at its shared library XML", async () => {
+    act(() => root.unmount());
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    expect(host.textContent).toContain("No iTunes or Music library was found. Turn on “Share Library XML with other applications”");
+  });
+
+  it("imports from the Music app's own library when there is no XML", async () => {
+    act(() => root.unmount());
+    // What the backend names a library read through the iTunesLibrary
+    // framework: not a file, passed back as is to import from.
+    itunesLibrary = {
+      path: "music-app:library",
+      tree: [{ id: "itunes:0", name: "Peak Time", kind: "playlist", depth: 1 }],
+    };
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+
+    expect(host.textContent).not.toContain("No Music library was found");
+    click(box("Peak Time"));
+    await settle();
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Import selected iTunes playlists"]'));
+    await settle();
+    expect(importItunesSelected).toHaveBeenCalledWith("music-app:library", ["itunes:0"], expect.any(Function));
   });
 
   it("shows used space as the filled portion and labels the remaining free space", () => {
