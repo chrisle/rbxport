@@ -2999,7 +2999,9 @@ fn export_cancellable_inner(
         obsolete.push((path.clone(), false));
         files.push(path.into());
     }
-    files.sort(); files.dedup();
+    // Path order, but each catalog after its old WAL and index are removed.
+    files.sort_by_cached_key(|path| catalogs::publication_order(path));
+    files.dedup();
     let prepared = publication.prepare_overlapping_moves_with(&files, |from, to| {
         copy_staged_observed(from, to, &mut |done, total| {
             progress(&ExportProgress { stage: "copying", title: from.file_name().unwrap_or_default().to_string_lossy().into_owned(), unit: "bytes", bytes_done: done, bytes_total: total, reused: report.reused, copied: report.tracks_added + report.tracks_updated, ..Default::default() });

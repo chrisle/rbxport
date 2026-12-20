@@ -517,7 +517,7 @@ is reported as `ExportError::Cancelled`.
 | 29 | Verify the staged generation (`verifying`). | `verification::verify_staged_incremental` | Both databases are present and agree, ids are unique, referenced files exist (stage, then staged moves, then the stick), changed analysis parses, the playlist tree is valid. Trusted reused outputs are not parsed again. On failure: "The export did not verify, so the USB was left as it was". |
 | 30 | Stage the Tauri layer's settings images. | `settings_files` | Only My Settings names and `DEVSETTING.DAT` are accepted. They overwrite step 26's copy of the same file. |
 | 31 | Write the manifest into the stage: generation (request, inputs, recipes, warnings), baseline = staged snapshot, structure digest. | `Manifest::save_at` | Output receipts and database signatures are filled in after publication (step 37). |
-| 32 | List the staged files, staged moves, removals for `exportLibrary.db-wal`/`-shm` and dropped analysis extensions, and obsolete owned files. Require OneLibrary and SyncCore rollback journals to stay absent when replacing OneLibrary. | `staged_files`, `protect_player_catalog_publication` | Names are mapped to NFC so they match the database paths ([why](#filesystems)). An obsolete file is removed only if it is trusted or still has the stamp this app recorded. Analysis directories are removed only when empty. |
+| 32 | List the staged files, staged moves, removals for `exportLibrary.db-wal`/`-shm` (and `exportSyncCore.db-wal`/`-shm` when SyncCore is advanced) and dropped analysis extensions, and obsolete owned files. Require OneLibrary and SyncCore rollback journals to stay absent when replacing OneLibrary. | `staged_files`, `publication_order`, `protect_player_catalog_publication` | Names are mapped to NFC so they match the database paths ([why](#filesystems)). An obsolete file is removed only if it is trusted or still has the stamp this app recorded. Analysis directories are removed only when empty. The list is in path order, except that each catalog's `-wal` and `-shm` are removed just before the catalog is published, the WAL first: SQLite would replay an old WAL into a new catalog left beside it. The rollback-journal guards then go in front. |
 | 33 | Recheck: Verify all files source hashes, trusted outputs, database signatures, analysis stamps, and input revisions. | `incremental::recheck` | "The device changed during sync. Close other writers and retry." if anything changed while staging. |
 | 34 | Check for cancellation, then report `publishing`. | `cancelled()` | The progress UI disables Stop while saving. |
 | 35 | Flush the stage, recheck the live catalog fingerprints and migration revision, then publish while retaining the previous generation. | `Publication::commit_retained_staged_checked` | A change before intent aborts publication. Equivalent OneLibrary checkpoints pass the catalog check. `.verification-required` keeps the previous images available for rollback. |
@@ -1009,7 +1009,13 @@ final names on the stick.
    `.rbxport-retired-*`, flushes the root, and deletes it. `rollback` instead
    writes a `.rollback` marker and restores every `.previous` image, undoes
    moves, and moves files the publication created into `.rejected/`. It is
-   replayable if interrupted.
+   replayable if interrupted. A database's `-wal` or `-shm` is not put back
+   beside it when the database's modified time is after publication and
+   the rollback neither restored it in this pass nor has an earlier image
+   of it left to restore, as when a rollback stopped after the database and
+   was resumed after another writer rewrote it: the stick's earlier one
+   stays in the journal and goes when the journal is retired, and the other
+   writer's stays.
 
 Each file replacement is a rename within one filesystem, so it is atomic, and
 audio is never copied a second time. The **set of files** is not atomic as a
@@ -1124,16 +1130,18 @@ handled with the other files in the intent.
 
 `set_aside` leaves the other writer's files as it wrote them. It keeps a
 `-wal` or `-shm` file only when the database next to it also belongs to the
-other writer. The stick's earlier versions go to `keep/previous` and files it
-had to move go to `keep/theirs`. A retained journal, one still awaiting its
-own verification, is settled the same way and then retired: the other writer
-has already taken one generation as its own, so the stick's earlier versions
-go to `keep/previous` instead of being verified against. [OBS, rekordbox 7.3,
-phase 15 case U4] An export killed at publication and then opened in
-rekordbox left the stick refused with `DeviceChanged` on `export.pdb` on every
-later sync while retained journals were refused here. If a new image is lost during replay, the
-journal is marked `.incomplete` and an error is returned. A lost image is
-never treated as a deletion.
+other writer, and does not put the stick's earlier `-wal` or `-shm` back
+beside the other writer's database. The stick's earlier versions go to
+`keep/previous` and files it had to move go to `keep/theirs`. A retained
+journal, one still awaiting its own verification, is settled the same way and
+then retired: the other writer has already taken one generation as its own, so
+the stick's earlier versions go to `keep/previous` instead of being verified
+against. [OBS, rekordbox 7.3, phase 15 case U4] An export killed at
+publication and then opened in rekordbox left the stick refused with
+`DeviceChanged` on `export.pdb` on every later sync while retained journals
+were refused here. If a new image is lost during replay, the journal is marked
+`.incomplete` and an error is returned. A lost image is never treated as a
+deletion.
 
 While a journal is pending, `inspect`, `device_sync_state`, `plan::preview`,
 and `eject_device` refuse the stick or report that it needs recovery.

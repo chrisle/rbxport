@@ -73,6 +73,29 @@ pub(crate) fn protect_player_catalog_publication(files: &mut Vec<PathBuf>, requi
     files.splice(0..0, journals.into_iter().filter(|journal| required_absent.insert(journal.clone())));
 }
 
+/// Where `path` goes in a publication: path order, except that the `-wal`
+/// and `-shm` of a file named as a player catalog go just before it, the WAL
+/// first. SQLite applies a WAL to the database file of its name, so a
+/// publication stopped after a new catalog, with the old WAL still beside
+/// it, would leave the old pages to be replayed into it [DOC: sqlite.org
+/// `howtocorrupt.html`, the sections on mispairing database files and hot
+/// journals and on unlinking or renaming a database file while in use].
+/// [OBS 2026-12-19, generated fixture, `SQLCipher` through rusqlite 0.40: a new
+/// `exportLibrary.db` beside the WAL and index of the one it replaced did
+/// not open: "database disk image is malformed".] Nor does `set_aside`, or a
+/// resumed rollback, put the old WAL back beside another writer's catalog;
+/// `tests/onelibrary_shm.rs` stops a sync at each step around the catalog,
+/// and a rollback between the catalog and its WAL, and recovers them.
+pub(crate) fn publication_order(path: &Path) -> (PathBuf, u8) {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    for (suffix, rank) in [("-wal", 0), ("-shm", 1)] {
+        if let Some(catalog) = name.strip_suffix(suffix).filter(|catalog| [ONE, CORE].contains(catalog)) {
+            return (path.with_file_name(catalog), rank);
+        }
+    }
+    (path.to_owned(), 2)
+}
+
 /// Revalidate the edit's inputs after flushing the staged files and before
 /// recording durable publication intent. A `OneLibrary` replacement also requires
 /// that both SQLite catalogs have no rollback journal on the device.
@@ -605,4 +628,43 @@ fn read_sqlite(
     // Version metadata is available separately from the editable settings.
     settings.property_7_3 = None;
     Ok((data, settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publication_order;
+    use std::path::PathBuf;
+
+    #[test]
+    fn each_catalog_follows_its_wal_and_index_and_the_rest_keeps_path_order() {
+        let mut files: Vec<PathBuf> = [
+            "PIONEER/rekordbox/exportSyncCore.db",
+            "PIONEER/rekordbox/exportSyncCore.db-shm",
+            "PIONEER/rekordbox/exportLibrary.db-shm",
+            "PIONEER/rekordbox/exportLibrary.db",
+            "PIONEER/rekordbox/export.pdb",
+            "PIONEER/rekordbox/exportLibrary.db-wal",
+            "PIONEER/rekordbox/exportSyncCore.db-wal",
+            "Contents/Artist/Album/Mix-wal",
+            "Contents/Artist/Album/Mix 2.mp3",
+            "Contents/Artist/Album/Mix",
+        ]
+        .map(PathBuf::from)
+        .into();
+        files.sort_by_cached_key(|path| publication_order(path));
+        let expected = [
+            // A file that is only named like a WAL keeps its place.
+            "Contents/Artist/Album/Mix",
+            "Contents/Artist/Album/Mix 2.mp3",
+            "Contents/Artist/Album/Mix-wal",
+            "PIONEER/rekordbox/export.pdb",
+            "PIONEER/rekordbox/exportLibrary.db-wal",
+            "PIONEER/rekordbox/exportLibrary.db-shm",
+            "PIONEER/rekordbox/exportLibrary.db",
+            "PIONEER/rekordbox/exportSyncCore.db-wal",
+            "PIONEER/rekordbox/exportSyncCore.db-shm",
+            "PIONEER/rekordbox/exportSyncCore.db",
+        ];
+        assert_eq!(files, expected.map(PathBuf::from));
+    }
 }
