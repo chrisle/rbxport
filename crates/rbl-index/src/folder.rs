@@ -12,7 +12,6 @@
 //! file to the collection when it is loaded from the Explorer; this does not,
 //! and the reason is recorded in `TODO.md`.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -194,33 +193,32 @@ fn hash_of(key: &str) -> u64 {
 impl Library {
     /// The row whose file is at `path`, if the library holds it.
     ///
-    /// Through a map from a hash of the folded path to rows, built on first
-    /// use: hashes rather than the paths themselves, so the map is a few
-    /// hundred kilobytes over 38k tracks rather than several megabytes of
-    /// copied strings. A hash can collide, so the hit is confirmed against
-    /// the stored path before it is believed.
+    /// One sorted array avoids allocating a separate vector per unique path.
+    /// Sort ties by row to preserve the first match for duplicate paths.
     #[must_use]
     pub fn row_for_path(&self, path: &Path) -> Option<Row> {
         let wanted = path_key(&path.to_string_lossy());
-        let rows = self.rows_by_path().get(&hash_of(&wanted))?;
-        rows.iter()
-            .copied()
+        let hash = hash_of(&wanted);
+        let rows = self.rows_by_path();
+        let start = rows.partition_point(|&(key, _)| key < hash);
+        rows[start..].iter()
+            .take_while(|&&(key, _)| key == hash)
+            .map(|&(_, row)| row)
+            // Confirm the stored path even on a hash hit.
             .find(|&row| path_key(self.folder_path.get(row as usize)) == wanted)
     }
 
-    fn rows_by_path(&self) -> &HashMap<u64, Vec<Row>> {
+    fn rows_by_path(&self) -> &[(u64, Row)] {
         self.by_path.get_or_init(|| {
-            let mut map: HashMap<u64, Vec<Row>> = HashMap::with_capacity(self.count);
+            let mut rows = Vec::with_capacity(self.count);
             for row in 0..self.count {
                 let stored = self.folder_path.get(row);
-                if stored.is_empty() {
-                    continue;
+                if !stored.is_empty() {
+                    rows.push((hash_of(&path_key(stored)), u32::try_from(row).unwrap_or(u32::MAX)));
                 }
-                map.entry(hash_of(&path_key(stored)))
-                    .or_default()
-                    .push(u32::try_from(row).unwrap_or(u32::MAX));
             }
-            map
+            rows.sort_unstable();
+            rows
         })
     }
 
@@ -400,6 +398,26 @@ mod tests {
 
     fn listed(names: &[&str]) -> Vec<(String, PathBuf)> {
         names.iter().map(|n| ((*n).to_owned(), PathBuf::from(format!("/music/{n}")))).collect()
+    }
+
+    #[test]
+    fn duplicate_paths_keep_the_first_row_and_hash_collisions_are_checked() {
+        let lib = library();
+        let path = "/music/zebra.mp3";
+        let hash = hash_of(&path_key(path));
+        // Simulate a collision with row zero before the real match.
+        let other = "/elsewhere/mango.mp3";
+        let other_hash = hash_of(&path_key(other));
+        let mut rows = vec![(hash, 0), (other_hash, 0), (other_hash, 2)];
+        rows.sort_unstable();
+        assert!(lib.by_path.set(rows).is_ok());
+        assert_eq!(lib.row_for_path(Path::new(other)), Some(2));
+
+        let duplicates = library_from(&[
+            TestTrack { id: 1, path, ..TestTrack::default() },
+            TestTrack { id: 2, path, ..TestTrack::default() },
+        ]);
+        assert_eq!(duplicates.row_for_path(Path::new(path)), Some(0));
     }
 
     #[test]

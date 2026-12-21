@@ -141,7 +141,7 @@ pub struct Library {
     by_id: OnceLock<HashMap<u64, Row>>,
     /// Rows by a hash of the file path, for the Explorer. Built on the first
     /// folder opened, so a session that never opens one never pays for it.
-    by_path: OnceLock<HashMap<u64, Vec<Row>>>,
+    by_path: OnceLock<Vec<(u64, Row)>>,
     /// When each track's file was created, read from the file system on the
     /// first sort by it ([`file_time`]). A session that never sorts by it
     /// never pays for it.
