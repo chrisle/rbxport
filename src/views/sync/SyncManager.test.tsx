@@ -2266,6 +2266,22 @@ it("does not claim unavailable cue data matches after a grid-only no-op", async 
   expect(status()).not.toContain("cues and beat grids already match");
 });
 
+describe("SyncManager with Hide iTunes panel on", () => {
+  it("has no iTunes column, SYNC or library lookup", async () => {
+    act(() => root.unmount());
+    itunesDefault.mockClear();
+    root = createRoot(host);
+    const preferences = { ...DEFAULT_PREFERENCES, usbExport: { ...DEFAULT_PREFERENCES.usbExport, hideItunes: true } };
+    act(() => {
+      root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>);
+    });
+    await settle();
+    expect(host.querySelector('button[aria-label="Import selected iTunes playlists"]')).toBeNull();
+    expect(itunesDefault).not.toHaveBeenCalled();
+    expect([...host.querySelectorAll("section")].map((c) => c.getAttribute("aria-label"))).toEqual(["rbxport", "Device"]);
+  });
+});
+
 describe("SyncManager's iTunes Library File (#1375)", () => {
   const KEPT = "D:/Music/iTunes/iTunes Music Library.xml";
   const kept: ItunesLibrary = { path: KEPT, tree: [{ id: "itunes:0", name: "Warm up", kind: "playlist", depth: 1 }] };

@@ -2016,5 +2016,7 @@
   "{count} tracks found": "{count} tracks found",
   "{count} tracks missing": "{count} tracks missing",
   "{narrow} is used before {broad}": "{narrow} is used before {broad}",
-  "Resize the palette": "Resize the palette"
+  "Resize the palette": "Resize the palette",
+  "Hide iTunes panel": "Hide iTunes panel",
+  "Leave the iTunes column out of Sync Manager.": "Leave the iTunes column out of Sync Manager."
 }

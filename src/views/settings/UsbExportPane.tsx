@@ -1,5 +1,6 @@
 import { useId } from "react";
 import { useTranslation } from "@/i18n";
+import { detectPlatform } from "@/lib/shortcuts";
 import { usePreferencesContext } from "@/store/usePreferences";
 import { Section } from "./controls";
 import layout from "./PaneLayout.module.css";
@@ -82,6 +83,18 @@ export function UsbExportPane() {
           checked={preferences.usbExport.verifyAllFiles}
           onChange={event => update("usbExport", { verifyAllFiles: event.target.checked })} />
       </label>
+      {/* iTunes and Music do not exist on Linux, so there is no panel to hide. */}
+      {detectPlatform().linux ? null : <label className={`${layout.summary} ${styles.option}`}>
+        <span className={styles.details}>
+          <strong id={`${id}-hide-itunes`}>{t("Hide iTunes panel")}</strong>
+          <span id={`${id}-hide-itunes-help`} className={styles.description}>{t("Leave the iTunes column out of Sync Manager.")}</span>
+          <span className={styles.default}>{t("Default: Off")}</span>
+        </span>
+        <input type="checkbox" role="switch" className={controls.toggle}
+          aria-labelledby={`${id}-hide-itunes`} aria-describedby={`${id}-hide-itunes-help`}
+          checked={preferences.usbExport.hideItunes}
+          onChange={event => update("usbExport", { hideItunes: event.target.checked })} />
+      </label>}
     </Section>
     <Section title={t("Import")} id={USB_EXPORT_SECTIONS.import}>
       {/* What Import brings back. SYNC never imports: device changes reach

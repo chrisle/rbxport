@@ -255,8 +255,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [itunesTicked, setItunesTicked] = useState<ReadonlySet<string>>(new Set());
   const [itunesCollapsed, setItunesCollapsed] = useState<ReadonlySet<string>>(new Set());
   // iTunes and Music.app do not exist on Linux, so there the manager is two
-  // columns (rbxport, Device) and never looks for an iTunes library.
-  const showItunes = useMemo(() => !detectPlatform().linux, []);
+  // columns (rbxport, Device) and never looks for an iTunes library. Hide
+  // iTunes panel in Preferences makes it the same anywhere.
+  const hasItunes = useMemo(() => !detectPlatform().linux, []);
+  const { hideItunes } = usePreferences().usbExport;
+  const showItunes = hasItunes && !hideItunes;
   const [itunesLoading, setItunesLoading] = useState(showItunes);
   const [itunesError, setItunesError] = useState("");
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
