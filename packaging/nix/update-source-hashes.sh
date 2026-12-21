@@ -23,14 +23,8 @@ tmp="$work/pin.json"
 # --- Cargo git dependencies -------------------------------------------------
 # importCargoLock needs the NAR hash of every git dependency. Cargo.lock pins
 # the URL and revision, so fetch those and hash the checkout that results.
-cargo="$(jq -c '.source.cargoOutputHashes // {}' "$pin")"
-while IFS=$'\t' read -r name version url rev; do
-  [ -n "$name" ] || continue
-  store="$(nix eval --impure --raw --expr \
-    "builtins.fetchGit { url = \"$url\"; rev = \"$rev\"; }")"
-  hash="$(nix hash path --sri "$store")"
-  cargo="$(jq --arg k "$name-$version" --arg v "$hash" '. + {($k): $v}' <<<"$cargo")"
-done < <(awk '
+cargo="{}"
+git_dependencies="$(awk '
   BEGIN { RS = ""; FS = "\n" }
   {
     name = ""; version = ""; source = ""
@@ -50,7 +44,14 @@ done < <(awk '
       print name "\t" version "\t" urlrev "\t" rev
     }
   }
-' Cargo.lock)
+' Cargo.lock)"
+while IFS=$'\t' read -r name version url rev; do
+  [ -n "$name" ] || continue
+  store="$(nix eval --impure --raw --expr \
+    "builtins.fetchGit { url = \"$url\"; rev = \"$rev\"; }")"
+  hash="$(nix hash path --sri "$store")"
+  cargo="$(jq --arg k "$name-$version" --arg v "$hash" '. + {($k): $v}' <<<"$cargo")"
+done <<<"$git_dependencies"
 
 jq --argjson c "$cargo" '.source.cargoOutputHashes = $c' "$pin" > "$tmp"
 mv "$tmp" "$pin"
