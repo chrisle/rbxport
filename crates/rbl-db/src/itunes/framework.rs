@@ -12,6 +12,17 @@
 //! When the permission is denied the framework fails to make a library, and
 //! [`read`] says so in its error rather than guessing an empty library.
 //!
+//! The framework talks to the system's `AMPLibraryAgent`. When the agent's
+//! last client disconnects it starts a 180-second idle timer, and a library
+//! asked for while that timer runs is answered only when it expires — so a
+//! read soon after another one (this process's or any other app's, Siri's
+//! included) took up to three minutes. The first library [`read`] opens is
+//! therefore kept open for the life of the process, only so the agent always
+//! has a client; every read still opens a library of its own, so it sees the
+//! Music library as it is then. Reads are serialized, so a second one waits
+//! for the first rather than adding a connection. The first read of a run
+//! can still wait for a timer some other client started.
+//!
 //! Only plain message sends to the framework's documented properties are made
 //! here; what they return is turned into a [`MusicLibrary`] at once, and
 //! [`MusicLibrary::into_collection`] makes the collection from it as it does
@@ -20,6 +31,7 @@
 #![allow(unsafe_code)]
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
@@ -66,6 +78,17 @@ fn library_class() -> Option<&'static AnyClass> {
     AnyClass::get(c"ITLibrary")
 }
 
+/// The library kept open so the agent always has a client (see the module
+/// documentation). `None` until a read succeeds.
+struct KeptOpen(Option<Retained<AnyObject>>);
+
+// SAFETY: the kept `ITLibrary` is never messaged after it is stored, and it
+// is never released, so no thread but the one that made it ever uses it.
+unsafe impl Send for KeptOpen {}
+
+/// Held for the whole of a [`read`], so reads run one at a time.
+static READING: Mutex<KeptOpen> = Mutex::new(KeptOpen(None));
+
 /// Reads the current user's Music library through the framework.
 ///
 /// # Errors
@@ -74,6 +97,7 @@ fn library_class() -> Option<&'static AnyClass> {
 /// permission denied, or no library).
 pub fn read() -> Result<MusicLibrary, FrameworkError> {
     let class = library_class().ok_or(FrameworkError::Unavailable)?;
+    let mut kept = READING.lock().unwrap_or_else(PoisonError::into_inner);
     autoreleasepool(|_| {
         let version = NSString::from_str("1.0");
         // SAFETY: `+[ITLibrary libraryWithAPIVersion:error:]` takes an
@@ -81,7 +105,11 @@ pub fn read() -> Result<MusicLibrary, FrameworkError> {
         let library: Result<Retained<AnyObject>, Retained<NSError>> =
             unsafe { msg_send![class, libraryWithAPIVersion: &*version, error: _] };
         let library = library.map_err(|error| FrameworkError::Refused(error.localizedDescription().to_string()))?;
-        Ok(collect(&library))
+        let music = collect(&library);
+        if kept.0.is_none() {
+            kept.0 = Some(library);
+        }
+        Ok(music)
     })
 }
 
