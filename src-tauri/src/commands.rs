@@ -661,31 +661,8 @@ pub async fn track_pcm_waveform(
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a waveform span in frames, already clamped non-negative")]
         let frames = ((to_ms - from_ms) * f64::from(RATE) / 1000.0).ceil().max(1.0) as usize;
         stream.seek(first).map_err(|e| AppError::new(ErrorKind::Malformed, "That file could not be decoded.").with_detail(e.to_string()))?;
-        let mut pcm = vec![0.0_f32; frames * 2];
-        let read = stream.fill(&mut pcm)
-            .map_err(|e| AppError::new(ErrorKind::Malformed, "That file could not be decoded.").with_detail(e.to_string()))?;
-        let mut out = Vec::with_capacity(columns * 8);
-        for column in 0..columns {
-            let start = column * frames / columns;
-            let end = ((column + 1) * frames / columns).max(start + 1).min(read);
-            let mut left = (f32::INFINITY, f32::NEG_INFINITY);
-            let mut right = (f32::INFINITY, f32::NEG_INFINITY);
-            for frame in start..end {
-                let at = frame * 2;
-                left.0 = left.0.min(pcm[at]);
-                left.1 = left.1.max(pcm[at]);
-                right.0 = right.0.min(pcm[at + 1]);
-                right.1 = right.1.max(pcm[at + 1]);
-            }
-            if !left.0.is_finite() { left = (0.0, 0.0); }
-            if !right.0.is_finite() { right = (0.0, 0.0); }
-            for sample in [left.0, left.1, right.0, right.1] {
-                #[allow(clippy::cast_possible_truncation, reason = "clamped to [-1.0, 1.0] * i16::MAX, so it always fits")]
-                let pcm16 = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-                out.extend_from_slice(&pcm16.to_le_bytes());
-            }
-        }
-        Ok(out)
+        crate::pcm_window::peaks(frames, columns, |pcm| stream.fill(pcm))
+            .map_err(|e| AppError::new(ErrorKind::Malformed, "That file could not be decoded.").with_detail(e.to_string()))
     }).await.map(tauri::ipc::Response::new)
 }
 

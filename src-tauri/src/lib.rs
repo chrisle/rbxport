@@ -20,6 +20,7 @@ pub mod analysis;
 mod analysis_extensions;
 mod analysis_pipeline;
 pub mod commands;
+mod pcm_window;
 mod usb_import;
 pub mod cues;
 pub mod details;
