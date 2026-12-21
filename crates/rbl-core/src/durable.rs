@@ -354,12 +354,18 @@ fn plain_sync(file: &std::fs::File) -> std::io::Result<()> {
 }
 
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_with(path, |file| file.write_all(bytes))
+}
+
+/// Stream into a temporary sibling. Publish only after the producer succeeds
+/// and the file has been flushed, just as for [`write`].
+pub fn write_with(path: &Path, produce: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
+    produce(temp.as_file_mut())?;
     flush(temp.as_file())?;
     temp.persist(path).map_err(|e| e.error)?;
     sync_dir(parent)
@@ -1889,6 +1895,20 @@ impl<'a> RelocationPaths<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_stream_leaves_existing_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot");
+        write(&path, b"good").unwrap();
+        let result = write_with(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("producer failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"good");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn create_dir_all_makes_every_missing_level_and_is_repeatable() {

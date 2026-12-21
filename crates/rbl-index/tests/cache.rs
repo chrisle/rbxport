@@ -230,3 +230,17 @@ fn a_length_that_claims_more_than_the_file_holds_does_not_allocate_it() {
     bytes[header + 8..header + 16].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(decode(&bytes, fingerprint()).is_none());
 }
+
+#[test]
+fn streamed_save_round_trips_scalar_chunks_and_large_string_arenas() {
+    let tracks: Vec<_> = (1..=4096).map(|id| TestTrack {
+        id, title: "A title long enough to span several chunks", ..TestTrack::default()
+    }).collect();
+    let library = library_from(&tracks);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.snapshot");
+    rbl_index::cache::save(&path, &library, fingerprint()).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes, encode(&library, fingerprint()));
+    assert_eq!(decode(&bytes, fingerprint()).unwrap().len(), tracks.len());
+}
