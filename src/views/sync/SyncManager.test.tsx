@@ -781,6 +781,23 @@ describe("SyncManager", () => {
     expect(column()).not.toContain(hint);
   });
 
+  it("does not say the Music library read takes minutes while a chosen file is read", async () => {
+    act(() => root.unmount());
+    let answer: (library: ItunesLibrary | null) => void = () => {};
+    __setBackend({ ...(await getBackend()), chooseItunesLibrary: () => new Promise((resolve) => { answer = resolve; }) });
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    const column = () => host.querySelector('section[aria-label="iTunes"]')?.textContent ?? "";
+    click([...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Choose…"));
+    await settle();
+    expect(column()).toContain("Reading iTunes library…");
+    expect(column()).not.toContain("The first read of the Music library can take a few minutes.");
+    act(() => { answer({ path: "/Users/dj/Music/Exported.xml", tree: [{ id: "itunes:0", name: "From File", kind: "playlist", depth: 1 }] }); });
+    await settle();
+    expect(column()).toContain("From File");
+  });
+
   it("imports only the ticked iTunes playlists and refreshes the library column", async () => {
     act(() => root.unmount());
     itunesLibrary = {

@@ -266,6 +266,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // iTunes for Windows still has "Share iTunes Library XML".
   const itunesOnMac = useMemo(() => detectPlatform().mac, []);
   const [itunesLoading, setItunesLoading] = useState(showItunes);
+  // Whether that loading is the read of the usual library — on macOS the
+  // Music app's, which can take minutes — rather than a chosen file.
+  const [itunesReadingUsual, setItunesReadingUsual] = useState(showItunes);
   const [itunesError, setItunesError] = useState("");
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [missingPrompt, setMissingPrompt] = useState<{ files: MissingExportFile[]; resolve: (proceed: boolean) => void; resume: RepairSelection | null } | null>(null);
@@ -689,6 +692,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     if (savedItunes !== "" && savedItunes === loadedItunesPath.current) return;
     let live = true;
     setItunesLoading(true);
+    setItunesReadingUsual(savedItunes === "");
     setItunesError("");
     void getBackend()
       .then((backend) => savedItunes !== "" ? backend.itunesLibraryAt(savedItunes) : backend.itunesDefaultLibrary())
@@ -722,6 +726,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     if (busy) return;
     setItunesError("");
     setItunesLoading(true);
+    setItunesReadingUsual(false);
     void (async () => {
       try {
         const backend = await getBackend();
@@ -1168,7 +1173,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             {itunesLoading ? <>
                 <p className={styles.empty}>Reading iTunes library…</p>
                 {/* macOS's Music library agent can hold a read back for minutes (rbl_db::itunes::framework). */}
-                {itunesOnMac && savedItunes === "" ? <p className={styles.empty}>The first read of the Music library can take a few minutes.</p> : null}
+                {itunesOnMac && itunesReadingUsual ? <p className={styles.empty}>The first read of the Music library can take a few minutes.</p> : null}
               </>
               : itunesError ? <p className={styles.empty} role="alert">{itunesError}</p>
               : !itunes ? <p className={styles.empty}>{itunesOnMac
