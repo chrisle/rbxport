@@ -44,6 +44,8 @@ export interface TrackView {
   ensureRange: (start: number, end: number) => void;
   /** Ids between two row indices inclusive, resolved by the backend. */
   idsInRange: (from: number, to: number) => Promise<string[]>;
+  /** The summed length, in seconds, of the tracks `ids` name, from the backend; undefined with no view open. */
+  secondsOf: (ids: string[]) => Promise<number | undefined>;
   /**
    * Looks at a cached track's file again and redraws its `[!]` if that
    * changed: rekordbox does it for the one row selected (#682).
@@ -368,6 +370,15 @@ export function useTrackView(
     [state.viewId],
   );
 
+  const secondsOf = useCallback(
+    async (ids: string[]) => {
+      if (!state.viewId) return undefined;
+      const backend = await getBackend();
+      return backend.selectionSeconds(state.viewId, ids);
+    },
+    [state.viewId],
+  );
+
   /*
    * A row's `[!]` is read when its page is fetched, and a page is kept until
    * the view or the library changes, so a file that went missing (or came
@@ -422,9 +433,10 @@ export function useTrackView(
       fresh: rows ? () => false : fresh,
       ensureRange,
       idsInRange,
+      secondsOf,
       recheckMissing,
     }),
-    [rows, seedCount, state.count, state.sourceKey, state.totals, state.error, token, orderKey, swapping, sourceKey, rowAt, fresh, ensureRange, idsInRange, recheckMissing],
+    [rows, seedCount, state.count, state.sourceKey, state.totals, state.error, token, orderKey, swapping, sourceKey, rowAt, fresh, ensureRange, idsInRange, secondsOf, recheckMissing],
   );
 }
 

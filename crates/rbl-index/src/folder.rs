@@ -12,7 +12,7 @@
 //! file to the collection when it is loaded from the Explorer; this does not,
 //! and the reason is recorded in `TODO.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -133,6 +133,22 @@ impl FolderView {
     /// The loose file an entry points at.
     pub fn file(&self, index: usize) -> Option<&LooseFile> {
         self.files.get(index)
+    }
+
+    /// The time of the loose files `ids` name, for the status bar's
+    /// selection; the folder's library rows are [`Library::seconds_of`]'s.
+    // ponytail: a file counts once its tags were read, which fetching its
+    // page does. Read the rest here if a select-all reaching past the
+    // fetched pages has to be exact.
+    #[must_use]
+    pub fn loose_seconds_of(&self, ids: &[String]) -> u64 {
+        let picked: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.files
+            .iter()
+            .filter(|file| picked.contains(loose_id(&file.path).as_str()))
+            .filter_map(LooseFile::tags_if_read)
+            .map(|tags| u64::from(tags.duration_sec))
+            .sum()
     }
 
     /// Reads the tags of the window's loose files that have none yet,
@@ -501,6 +517,47 @@ mod tests {
         view.read_tags_in(0, 20, Duration::ZERO);
         assert!(view.file(5).unwrap().tags_if_read().is_some());
         assert!(view.file(15).unwrap().tags_if_read().is_none());
+    }
+
+    /// A minimal but genuine WAV, so the tag reader has a length to read.
+    fn write_wav(path: &Path, seconds: u32) {
+        let rate = 8_000_u32;
+        let data_len = rate * seconds;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&8_u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(44 + data_len as usize, 0x80);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn a_selections_time_takes_in_the_loose_files_whose_tags_were_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<(String, PathBuf)> = [("one.wav", 3), ("two.wav", 5), ("three.wav", 7)]
+            .into_iter()
+            .map(|(name, seconds)| {
+                let path = dir.path().join(name);
+                write_wav(&path, seconds);
+                (name.to_owned(), path)
+            })
+            .collect();
+        let picked: Vec<String> = files.iter().take(2).map(|(_, path)| loose_id(path)).chain(["1".to_owned()]).collect();
+        let lib = library();
+        let view = lib.open_folder(files, &spec(SortColumn::TrackNo, false, ""));
+        // Nothing read yet: a file adds its length once its page was fetched.
+        assert_eq!(view.loose_seconds_of(&picked), 0);
+        view.read_tags_in(0, 3, Duration::from_secs(5));
+        assert_eq!(view.loose_seconds_of(&picked), 3 + 5);
     }
 
     #[test]

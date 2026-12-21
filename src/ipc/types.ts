@@ -316,6 +316,8 @@ export interface Backend {
   fetchRows(viewId: number, offset: number, len: number, extraColumns?: readonly string[]): Promise<RowDto[]>;
   /** Ids between two row indices inclusive; used for shift-click across unfetched rows. */
   viewIdsInRange(viewId: number, from: number, to: number): Promise<string[]>;
+  /** The summed length, in seconds, of the tracks picked in a view; for the status bar. */
+  selectionSeconds(viewId: number, ids: string[]): Promise<number>;
   /**
    * Raw waveform bytes for a track, or an empty array when it has no analysis.
    * Sent as bytes rather than JSON: a colour waveform is several kilobytes of

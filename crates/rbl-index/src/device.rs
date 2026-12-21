@@ -7,7 +7,7 @@
 //! searches what it read the way a [`crate::View`] orders and searches the
 //! collection, so the two lists behave alike under the same header click.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use crate::strings::fold;
 use crate::{Cue, SearchField, SortColumn, ViewSpec};
@@ -93,6 +93,19 @@ impl DeviceView {
     #[must_use]
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    /// The time of the rows `ids` name, for the status bar's selection. Each
+    /// id counts once: a track a stick's playlist holds twice is one id, and
+    /// the selection counts it as one track.
+    #[must_use]
+    pub fn seconds_of(&self, ids: &[String]) -> u64 {
+        let mut picked: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.rows
+            .iter()
+            .filter(|row| picked.remove(crate::folder::loose_id(&row.path).as_str()))
+            .map(|row| u64::from(row.duration_sec))
+            .sum()
     }
 
     #[must_use]
@@ -187,6 +200,17 @@ mod tests {
         assert_eq!(ids(&DeviceView::open(rows(), &spec(SortColumn::TrackNo, false, "apple meduza"), SearchField::All)), vec![2]);
         assert_eq!(ids(&DeviceView::open(rows(), &spec(SortColumn::TrackNo, false, "am"), SearchField::All)), vec![1, 3]);
         assert!(DeviceView::open(rows(), &spec(SortColumn::TrackNo, false, "zebra"), SearchField::Artist).is_empty());
+    }
+
+    #[test]
+    fn a_selections_time_counts_each_picked_track_once() {
+        let timed = |id: u32, path: &str, duration_sec: u32| DeviceRow { id, position: id, path: path.into(), duration_sec, ..DeviceRow::default() };
+        // The same track twice in a stick's playlist is one id, so one pick.
+        let rows = vec![timed(1, "/stick/a.mp3", 300), timed(2, "/stick/b.mp3", 200), timed(3, "/stick/a.mp3", 300), timed(4, "/stick/c.mp3", 100)];
+        let view = DeviceView::open(rows, &spec(SortColumn::TrackNo, false, ""), SearchField::All);
+        let picked = |paths: &[&str]| paths.iter().map(|path| crate::folder::loose_id(std::path::Path::new(path))).collect::<Vec<_>>();
+        assert_eq!(view.seconds_of(&picked(&["/stick/a.mp3", "/stick/c.mp3"])), 400);
+        assert_eq!(view.seconds_of(&picked(&["/stick/gone.mp3"])), 0);
     }
 
     /// rbxport#891: a Japanese-only query used to fold to "", which this view

@@ -947,7 +947,8 @@ test("the status bar tallies the open playlist as rekordbox does, and the collec
   await expect(bar.getByText(tally)).toHaveCount(0);
   await expect(bar).not.toContainText("Selected:");
   await rows(page).nth(1).locator('[data-col="title"]').click({ modifiers: ["Shift"] });
-  await expect(bar.getByText("Selected: 2 Tracks", { exact: true })).toBeVisible();
+  // With their time, as the tally has the list's: the two rows' lengths.
+  await expect(bar.getByText(/^Selected: 2 Tracks, \d+ minutes$/)).toBeVisible();
   await rows(page).first().locator('[data-col="title"]').click({ modifiers: ["ControlOrMeta"] });
   await expect(bar).not.toContainText("Selected:");
   await expect(bar.getByText(tally)).toHaveCount(0);

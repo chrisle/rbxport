@@ -126,6 +126,14 @@ describe("statusBarListText", () => {
     expect(statusBarListText({ picked: true, selected: 2, totals }, t)).toBe("Selected: 2 Tracks");
     expect(statusBarListText({ picked: true, selected: 61, totals: undefined }, t)).toBe("Selected: 61 Tracks");
   });
+  it("adds the picked tracks' time once it has been summed", () => {
+    expect(statusBarListText({ picked: true, selected: 2, seconds: 18 * 60 + 12, totals }, t)).toBe("Selected: 2 Tracks, 18 minutes");
+    expect(statusBarListText({ picked: true, selected: 61, seconds: 5 * 3600 + 2 * 60, totals: undefined }, t)).toBe("Selected: 61 Tracks, 5 hours 2 minutes");
+    // Fewer than two is still none, whatever was summed before.
+    expect(statusBarListText({ picked: true, selected: 1, seconds: 300, totals }, t)).toBe("");
+    // The tally is the list's own, not the selection's.
+    expect(statusBarListText({ picked: false, selected: 4, seconds: 300, totals }, t)).toBe("3 Tracks, 18 minutes, 161 MB");
+  });
   it("builds the words from the catalog", () => {
     const de = (text: string) => ({ Selected: "Gewählt", Tracks: "Tracks" })[text] ?? text;
     expect(statusBarListText({ picked: true, selected: 5, totals }, de)).toBe("Gewählt: 5 Tracks");

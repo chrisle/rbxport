@@ -361,6 +361,18 @@ impl Library {
         totals
     }
 
+    /// The time of the tracks `ids` name, for the status bar's
+    /// `Selected: 5 Tracks, 18 minutes`: each stored length as it is, the way
+    /// [`Self::totals_of`] sums a list's. An id the library does not hold, a
+    /// loose file's for one, adds nothing.
+    #[must_use]
+    pub fn seconds_of(&self, ids: &[String]) -> u64 {
+        ids.iter()
+            .filter_map(|id| self.row_of(id))
+            .map(|row| u64::from(self.length_sec.get(row as usize).copied().unwrap_or(0)))
+            .sum()
+    }
+
     /// Narrows an existing view. Typing another character only has to filter the
     /// previous match set, not the whole library.
     pub fn refine(&self, previous: &View, query: &str) -> View {

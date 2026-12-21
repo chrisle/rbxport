@@ -2569,6 +2569,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       }
       return wait(out);
     },
+    selectionSeconds: (viewId, ids) => {
+      const picked = new Set(ids);
+      return wait((folderViews.get(viewId) ?? all).reduce((sum, row) => (picked.has(row.id) ? sum + row.durationSec : sum), 0));
+    },
     trackPcmWaveform: (_trackId: string, _fromMs: number, _toMs: number, columns: number) => {
       // A deterministic stereo peak envelope for the browser build. The real
       // backend seeks into the source file and returns min/max pairs.
