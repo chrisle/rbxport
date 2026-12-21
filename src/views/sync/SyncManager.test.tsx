@@ -2357,6 +2357,33 @@ describe("SyncManager with Hide iTunes panel on", () => {
     expect(itunesDefault).not.toHaveBeenCalled();
     expect([...host.querySelectorAll("section")].map((c) => c.getAttribute("aria-label"))).toEqual(["rbxport", "Device"]);
   });
+
+  it("does not read the Music library or a kept file on macOS until the panel is shown again", async () => {
+    const hint = "The first read of the Music library can take a few minutes.";
+    act(() => root.unmount());
+    itunesDefault.mockClear();
+    const itunesLibraryAt = vi.fn(() => new Promise<ItunesLibrary>(() => {}));
+    __setBackend({ ...(await getBackend()), itunesLibraryAt });
+    root = createRoot(host);
+    const shown = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } };
+    const render = (preferences: typeof shown) => act(() => {
+      root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>);
+    });
+    render({ ...shown, usbExport: { ...shown.usbExport, hideItunes: true }, advanced: { ...shown.advanced, itunesLibrary: "/Users/dj/Music/Exported.xml" } });
+    await settle();
+    render({ ...shown, usbExport: { ...shown.usbExport, hideItunes: true } });
+    await settle();
+    expect(itunesDefault).not.toHaveBeenCalled();
+    expect(itunesLibraryAt).not.toHaveBeenCalled();
+    expect(host.textContent).not.toContain(hint);
+
+    // Shown again, the column reads the Music library and says it may take a while.
+    itunesDefault.mockImplementationOnce(() => new Promise(() => {}));
+    render(shown);
+    await settle();
+    expect(itunesDefault).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('section[aria-label="iTunes"]')?.textContent).toContain(hint);
+  });
 });
 
 describe("SyncManager's iTunes Library File (#1375)", () => {
