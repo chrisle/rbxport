@@ -214,7 +214,7 @@ impl Writer<'_> {
         let (bytes, spans) = column.raw();
         self.bytes(bytes);
         self.u64(spans.len() as u64);
-        for &(start, len) in spans {
+        for (start, len) in spans {
             self.raw(&start.to_le_bytes());
             self.raw(&len.to_le_bytes());
         }
@@ -446,11 +446,21 @@ impl<'a> Reader<'a> {
     fn strings(&mut self) -> Option<StrColumn> {
         let bytes = self.bytes()?;
         let n = self.count(8)?;
-        let mut spans = Vec::with_capacity(n);
+        // Each row starts where the previous row ended. Reject damaged
+        // snapshots before discarding the redundant start offsets.
+        let mut ends = Vec::with_capacity(n);
+        let mut end = 0_u32;
         for _ in 0..n {
-            spans.push((self.u32()?, self.u32()?));
+            if self.u32()? != end {
+                return None;
+            }
+            end = end.checked_add(self.u32()?)?;
+            ends.push(end);
         }
-        Some(StrColumn::from_raw(bytes, spans))
+        if end as usize != bytes.len() {
+            return None;
+        }
+        Some(StrColumn::from_raw(bytes, ends))
     }
     fn interner(&mut self) -> Option<Interner> {
         Some(Interner::from_parts(self.strings()?, self.strings()?))

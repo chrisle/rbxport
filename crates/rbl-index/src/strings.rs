@@ -2,41 +2,40 @@
 //!
 //! 38k tracks means ~150k short strings. Storing them as `Vec<String>` costs an
 //! allocation and 24 bytes of header each; packing them into one arena with
-//! (offset, len) pairs cuts that to 8 bytes and keeps them contiguous, which is
+//! one end offset per row cuts that to 4 bytes and keeps them contiguous, which is
 //! what makes a full-column scan cache-friendly.
 
 /// Byte arena plus offsets. Indices are row order.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StrColumn {
     bytes: Vec<u8>,
-    spans: Vec<(u32, u32)>,
+    ends: Vec<u32>,
 }
 
 impl StrColumn {
     pub fn with_capacity(rows: usize, bytes: usize) -> Self {
-        Self { bytes: Vec::with_capacity(bytes), spans: Vec::with_capacity(rows) }
+        Self { bytes: Vec::with_capacity(bytes), ends: Vec::with_capacity(rows) }
     }
 
     pub fn push(&mut self, s: &str) {
-        let start = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
         self.bytes.extend_from_slice(s.as_bytes());
-        let len = u32::try_from(s.len()).unwrap_or(0);
-        self.spans.push((start, len));
+        self.ends.push(u32::try_from(self.bytes.len()).unwrap_or(u32::MAX));
     }
 
     #[inline]
     pub fn get(&self, row: usize) -> &str {
-        let Some(&(start, len)) = self.spans.get(row) else { return "" };
-        let (a, b) = (start as usize, start as usize + len as usize);
+        let Some(&end) = self.ends.get(row) else { return "" };
+        let a = if row == 0 { 0 } else { self.ends[row - 1] as usize };
+        let b = end as usize;
         self.bytes.get(a..b).map_or("", |s| std::str::from_utf8(s).unwrap_or(""))
     }
 
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.ends.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.ends.is_empty()
     }
 
     /// Replace rows in one pass so repeated edits do not leave dead strings
@@ -46,24 +45,35 @@ impl StrColumn {
         for row in 0..self.len() {
             next.push(values.get(&row).map_or_else(|| self.get(row), String::as_str));
         }
+        next.compact();
         *self = next;
     }
 
     /// Bytes held, for the memory budget.
     pub fn heap_bytes(&self) -> usize {
-        self.bytes.capacity() + self.spans.capacity() * std::mem::size_of::<(u32, u32)>()
+        self.bytes.capacity() + self.ends.capacity() * std::mem::size_of::<u32>()
     }
 
-    /// The arena and its spans, for the on-disk snapshot.
-    pub(crate) fn raw(&self) -> (&[u8], &[(u32, u32)]) {
-        (&self.bytes, &self.spans)
+    /// Keep the existing snapshot format without retaining redundant starts.
+    pub(crate) fn raw(&self) -> (&[u8], impl ExactSizeIterator<Item = (u32, u32)> + '_) {
+        let mut start = 0;
+        let spans = self.ends.iter().map(move |&end| {
+            let span = (start, end - start);
+            start = end;
+            span
+        });
+        (&self.bytes, spans)
     }
 
-    /// Rebuilds from a snapshot. Spans are not validated here because `get`
-    /// already treats an out-of-range or non-UTF-8 span as an empty string, so
-    /// a damaged file reads as blank fields rather than as a panic.
-    pub(crate) fn from_raw(bytes: Vec<u8>, spans: Vec<(u32, u32)>) -> Self {
-        Self { bytes, spans }
+    /// The snapshot reader checks that spans are contiguous and cover the arena.
+    pub(crate) fn from_raw(bytes: Vec<u8>, ends: Vec<u32>) -> Self {
+        Self { bytes, ends }
+    }
+
+    /// Release unused estimates once all rows have been appended.
+    pub(crate) fn compact(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.ends.shrink_to_fit();
     }
 }
 
@@ -215,6 +225,19 @@ fn deaccent(ch: char) -> &'static [char] {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_column_keeps_one_offset_per_row_and_writes_legacy_spans() {
+        let mut c = StrColumn::with_capacity(100, 4000);
+        for value in ["", "é", "", "abc", ""] {
+            c.push(value);
+        }
+        c.compact();
+        assert_eq!(c.heap_bytes(), 5 + 5 * 4);
+        let (bytes, spans) = c.raw();
+        assert_eq!(bytes, "éabc".as_bytes());
+        assert_eq!(spans.collect::<Vec<_>>(), [(0, 0), (0, 2), (2, 0), (2, 3), (5, 0)]);
+    }
 
     #[test]
     fn packs_and_returns_strings() {

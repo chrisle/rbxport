@@ -353,6 +353,24 @@ pub fn load_with_cue_reader(
         content_row.insert(numeric_id, row_index);
         lib.ids.push(numeric_id);
     }
+    // The per-row size estimates above can leave megabytes unused, especially
+    // when an arena just crossed its initial capacity and doubled.
+    for column in [
+        &mut lib.title,
+        &mut lib.title_folded,
+        &mut lib.comment,
+        &mut lib.folder_path,
+        &mut lib.file_name,
+        &mut lib.analysis_path,
+        &mut lib.artwork_path,
+        &mut lib.date_added,
+        &mut lib.release_date,
+        &mut lib.date_created,
+        &mut lib.lyricist,
+        &mut lib.message,
+    ] {
+        column.compact();
+    }
     lib.count = lib.ids.len();
     stats.tracks = lib.count;
     std::thread::scope(|scope| -> rusqlite::Result<()> {
