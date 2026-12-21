@@ -1,5 +1,31 @@
 [
   {
+    "version": "1.14.0",
+    "date": "2026-12-21",
+    "changes": [
+      "(New) Sync USB drives prepared by rekordbox 7.3 without duplicating playlists or History sessions. Review conflicting edits, remove duplicate playlists, and back up or restore the drive’s libraries.",
+      "(New) Open Preferences → Path Mappings to locate missing folders and see how many tracks each change would find before saving new paths to your library.",
+      "(New) Enable Smart Cue to move the deck’s CUE point to a Hot Cue when you trigger it. With Gate Cue enabled, hold a Hot Cue while paused to play it and release to stop.",
+      "(New) Follow rekordbox’s waveform and HOT CUE color settings automatically. Hot Cues without a color of their own use your chosen colors on USB drives and LINK players.",
+      "(New) Click the list icon beside search to open a row of four Playlist Palettes above the browser. Drag playlists onto the palettes and click to open them.",
+      "(New) Choose the name LINK players show for your computer and keep played-track colors between sessions.",
+      "(New) Set row heights separately for the browser tree and track list, keep the selected track near the center, and display keys as saved in your library.",
+      "(New) Choose Stable or Nightly updates in Preferences. Stable remains the default.",
+      "(Fixed) Merging duplicates adds the copy you keep to any ordinary playlists that would otherwise lose the track. Undo restores the original playlist entries and removed copies together.",
+      "(Fixed) Decks keep playing through brief delays when reading from SD cards and other slow drives. If a track can’t be read, the deck reports the error instead of stopping silently.",
+      "(Fixed) Play and CUE no longer cut off the start of the audio on USB audio devices that fade in after going idle. Restarting playback at the end of a track no longer causes an immediate stop.",
+      "(Fixed) USB drives show artist names after rekordbox 7.3 merges their libraries, and you can retry an interrupted sync after opening the drive in rekordbox.",
+      "(Fixed) USB sync keeps existing filenames when adding tracks that would cause a naming conflict and preserves higher-resolution cover artwork when available on the drive.",
+      "(Fixed) LINK can load tracks onto both decks of an XDJ-RX.",
+      "(Fixed) My Tag rules saved in intelligent playlists display and match tracks correctly in rekordbox on Windows.",
+      "(Fixed) AIFF playback and export stop at the end of the audio, even when the file contains tags after it.",
+      "(Fixed) Split browser panes and controls stay visible in narrow windows. Right-click menus stay open after scrolling, and the first click on a column heading sorts tracks after a column drag.",
+      "(Improved) Syncing iTunes playlists is faster when tracks are already in your collection. RBXport remembers your iTunes Library File, and you can hide the iTunes panel in Sync Manager.",
+      "(Improved) RBXport uses less memory when opening large libraries and zooming in on waveforms.",
+      "(Improved) Importing a jog-display image selects Custom Image automatically. RBXport remembers your choice and switches back to Artwork if you delete the image."
+    ]
+  },
+  {
     "version": "1.13.0",
     "date": "2026-12-17",
     "changes": [
