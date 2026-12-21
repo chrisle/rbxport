@@ -36,6 +36,7 @@ import { TrackTable, type TrackTableProps } from "@/views/browser/TrackTable";
 import { TreeView, type TreeViewProps } from "@/views/tree/TreeView";
 import { useColumns } from "@/store/useColumns";
 import { clampWidth, subBounds, subHeightBounds, subTreeBounds } from "@/lib/splitter";
+import { useSplitterDrag } from "@/lib/useSplitterDrag";
 import { nextSort, specForNode, type SortState, DEFAULT_SORT } from "@/lib/viewSpec";
 import { deviceNodeId, parseDeviceNodeId } from "@/lib/deviceLibrary";
 import styles from "./SubBrowser.module.css";
@@ -45,7 +46,7 @@ export type SubTreeProps = Pick<
   TreeViewProps,
   "dragging" | "onDropTracks" | "canDropToDevicePlaylists" | "onDropDeviceTracks" | "draggingToDevice" | "onDropTracksOnDevice" | "onExport" | "exportDevices" | "onExportFile" | "onCreatePlaylist" | "onCreateFolder"
   | "onImportFolderPlaylist" | "onDeleteNode" | "onRenameNode" | "onMoveNode" | "onDropFiles" | "onExpand" | "showCounts"
-  | "onOpenSync" | "onCreateSmartPlaylist" | "onEditSmartPlaylist" | "onAddArtwork"
+  | "onCreateSmartPlaylist" | "onEditSmartPlaylist" | "onAddArtwork"
   | "onAddToShortcut" | "onSortItems" | "onEjectDevice" | "ejectingDeviceId" | "deviceBusy"
   | "onDeviceCreate" | "onDeviceRename" | "onDeviceDelete" | "onDeviceImport" | "deviceLibraryErrors"
   | "readOnly" | "palette"
@@ -164,38 +165,6 @@ function useSharedWidth(ref: React.RefObject<HTMLElement | null>): number {
     };
   }, [ref, measure]);
   return width;
-}
-
-/**
- * A pointer drag on a splitter, reported as the width it asks for.
- *
- * `sign` is which way the pane grows: +1 when the handle is on the pane's
- * right edge, -1 when it is on the left, as the sub-browser's outer one is.
- */
-function useSplitterDrag(width: number, sign: 1 | -1, onChange: (width: number) => void, axis: "x" | "y" = "x") {
-  const from = useRef<{ x: number; width: number } | null>(null);
-  const onPointerDown = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      from.current = { x: axis === "x" ? event.clientX : event.clientY, width };
-      // Capture, so the drag survives the pointer leaving the handle.
-      event.currentTarget.setPointerCapture(event.pointerId);
-      event.preventDefault();
-    },
-    [width, axis],
-  );
-  const onPointerMove = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      const start = from.current;
-      if (!start) return;
-      onChange(start.width + sign * ((axis === "x" ? event.clientX : event.clientY) - start.x));
-    },
-    [onChange, sign, axis],
-  );
-  const onPointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    from.current = null;
-    event.currentTarget.releasePointerCapture(event.pointerId);
-  }, []);
-  return { onPointerDown, onPointerMove, onPointerUp };
 }
 
 /**
@@ -326,9 +295,7 @@ export const SubBrowser = memo(function SubBrowser({
         ["--sub-tree-w" as string]: `${treeShown}px`,
       }}
     >
-      {/* On the panel's left edge, between the main list and this rail. The
-          capture draws no gap there at all, so the handle has no width of its
-          own and is caught through the few points either side of the edge. */}
+      {/* On the panel's outer edge, between the main list and this rail. */}
       <div
         className={styles.edge}
         {...outer}

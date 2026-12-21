@@ -77,13 +77,23 @@ export function subHeightBounds(available: number): SplitterBounds {
   return { available, min: 160, maxFraction: 0.65, minOther: 200 };
 }
 
+/**
+ * The Playlist Palette's splitter, under its track lists. `available` is the
+ * browser row's height less the palette's names and, when the sub-browser is
+ * below, that panel's floor. The lists keep two rows, and the main browser
+ * the same floor `subHeightBounds` leaves it.
+ */
+export function paletteBounds(available: number): SplitterBounds {
+  return { available, min: 50, maxFraction: 0.65, minOther: 200 };
+}
+
 /** The splitter inside the sub-browser, between its tree and its list. */
 export function subTreeBounds(available: number): SplitterBounds {
   return { ...TREE_BOUNDS, available };
 }
 
-/** Existing CSS chrome: --s-right-rail-w (24) and --s-tree-gutter-w (1). */
-const INFO_CHROME_RESERVE = 25;
+/** Existing CSS chrome: --s-right-rail-w (24) and --s-tree-gutter-w (4). */
+const INFO_CHROME_RESERVE = 28;
 
 /**
  * The Information panel's splitter, on its left edge.
@@ -101,4 +111,43 @@ export function infoBounds(body: number, tree: number, subOpen: boolean): Splitt
     maxFraction: 1,
     minOther: tree + INFO_CHROME_RESERVE + (subOpen ? subBounds(body).min : 0) + TREE_BOUNDS.minOther,
   };
+}
+
+/** `--s-mytag-w`. */
+const MYTAG_WIDTH = 322;
+
+/** A narrow window does not squeeze the Information panel past this; a drag still may. */
+const INFO_FLOOR = 240;
+
+/**
+ * The Information panel's width: what was asked for, within its bounds, but
+ * never squeezed out of sight by a narrow window. Its 1px minimum is for
+ * somebody who drags it there.
+ */
+export function fitInfo(requested: number, bounds: SplitterBounds): number {
+  const clamped = clampWidth(requested, bounds);
+  return Number.isFinite(requested) ? Math.max(clamped, Math.round(Math.min(requested, INFO_FLOOR))) : clamped;
+}
+
+/** The main list's floor when panels are open on its right and the window is narrow. */
+const LIST_FLOOR = 200;
+
+/**
+ * The main tree's width as drawn. `right` is the least the panels open on the
+ * other side of the list need: in a window too narrow for everything the tree
+ * gives way first, so none of them is pushed out of it.
+ */
+export function fitTree(requested: number, body: number, right: number): number {
+  if (body <= 0 || right <= 0) return requested;
+  return clampWidth(requested, { ...TREE_BOUNDS, available: body, minOther: INFO_CHROME_RESERVE + right + LIST_FLOOR });
+}
+
+/** The least the open side panels need: the sub-browser beside the list, and Information or My Tag. */
+export function sidePanels(body: number, subBeside: boolean, panel: "info" | "myTag" | null, infoWidth: number | null): number {
+  const info = infoWidth === null
+    // The stylesheet's own width until it is dragged: --s-info-w, capped at a share of the row.
+    ? Math.min(557, body * (subBeside ? 0.25 : 0.33))
+    : Math.min(infoWidth, INFO_FLOOR);
+  // My Tag's width is fixed, --s-mytag-w.
+  return (subBeside ? subBounds(body).min : 0) + (panel === "myTag" ? MYTAG_WIDTH : panel === "info" ? info : 0);
 }

@@ -303,3 +303,10 @@ test("the sub-browser's widths come back next run", async ({ page }) => {
   const restored = await sub(page).boundingBox();
   expect(restored?.width).toBeCloseTo(dragged?.width ?? 0, 0);
 });
+
+test("only the main browser's rail has the Sync button", async ({ page }) => {
+  await subToggle(page).click();
+  await expect(sub(page)).toBeVisible();
+  await expect(sub(page).getByRole("button", { name: "Sync Manager", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sync Manager", exact: true })).toHaveCount(1);
+});

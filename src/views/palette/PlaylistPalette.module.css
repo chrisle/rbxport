@@ -4,6 +4,7 @@
 /* Over the main list and every panel beside it, up to the icon column. The
    black under it is the row's own, so the browser starts where it ends. */
 .palette {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   column-gap: 1px;
@@ -15,7 +16,7 @@
   color: var(--c-text-dim);
 }
 .palette[data-tag] { grid-template-columns: minmax(0, 1fr); }
-.palette[data-lists] .slot { grid-template-rows: var(--s-palette-row-h) var(--s-palette-list-h); }
+.palette[data-lists] .slot { grid-template-rows: var(--s-palette-row-h) var(--palette-list-h, var(--s-palette-list-h)); }
 
 .slot {
   display: grid;
@@ -23,6 +24,21 @@
   min-width: 0;
   background: var(--c-panel);
 }
+/* The black under the row is its drag handle: the lists' height, or opening
+   them when only the names show. Not in rekordbox's manual; by request. */
+.splitter {
+  position: absolute;
+  z-index: 4;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: var(--s-palette-gap);
+  cursor: row-resize;
+  touch-action: none;
+}
+.splitter::after { content: ""; position: absolute; inset: -3px 0; }
+.splitter:hover { background: var(--c-raised); }
+
 .slot[data-over] { outline: 1px solid var(--c-icon-on); outline-offset: -1px; }
 
 .head { display: flex; align-items: center; min-width: 0; padding-right: 10px; }

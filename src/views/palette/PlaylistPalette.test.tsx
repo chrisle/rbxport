@@ -44,7 +44,7 @@ const list = {
 function render(state = DEFAULT_PALETTE, extra: Partial<PlaylistPaletteProps> = {}) {
   const handlers = { onOpen: vi.fn(), onAssign: vi.fn(), onClear: vi.fn(), onSort: vi.fn(), onReverse: vi.fn() };
   act(() => {
-    root.render(<PlaylistPalette nodes={nodes} libraryGeneration={0} state={state} list={list} {...handlers} {...extra} />);
+    root.render(<PlaylistPalette nodes={nodes} libraryGeneration={0} state={state} list={list} listHeight={125} onResizeLists={vi.fn()} {...handlers} {...extra} />);
   });
   return handlers;
 }

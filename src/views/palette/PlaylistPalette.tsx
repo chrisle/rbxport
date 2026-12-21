@@ -26,6 +26,7 @@ import { ListIcon, PaletteListIcon, PaletteMenuIcon, SortArrowIcon, SubBrowseBel
 import { useTranslation } from "@/i18n";
 import { specOf, type ColumnSpec } from "@/lib/columns";
 import { PALETTE_BANKS, PALETTE_SLOTS, slotsOf } from "@/lib/palette";
+import { useSplitterDrag } from "@/lib/useSplitterDrag";
 import { specForNode } from "@/lib/viewSpec";
 import { usePreferences, useTooltip } from "@/store/usePreferences";
 import { TrackTable } from "@/views/browser/TrackTable";
@@ -251,20 +252,28 @@ export interface PlaylistPaletteProps {
   onSort: (slot: number, sort: PaletteSort) => void;
   onReverse: (slot: number) => void;
   onDropOnTagList?: (() => void) | undefined;
+  /** How tall the track lists are drawn: what was dragged, as the window allows. */
+  listHeight: number;
+  /** The line under the palette dragged, to leave this much for the lists. */
+  onResizeLists: (height: number) => void;
 }
 
 const TAG_LIST_ORDER = { sort: "trackNo", descending: false } as const;
 
 export const PlaylistPalette = memo(function PlaylistPalette({
   nodes, libraryGeneration, state, list, onOpen, onAssign, onClear, onSort, onReverse, onDropOnTagList,
+  listHeight, onResizeLists,
 }: PlaylistPaletteProps) {
   const t = useTranslation();
   const slots = slotsOf(state);
+  const shown = state.lists ? listHeight : 0;
+  const splitter = useSplitterDrag(shown, 1, onResizeLists, "y");
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n] as const)), [nodes]);
   const tagList = useMemo(() => nodes.find((n) => n.kind === "tagList") ?? null, [nodes]);
   return (
     <section className={styles.palette} aria-label="Playlist Palette" data-palette-part="row"
-      data-lists={state.lists || undefined} data-tag={state.bank === "tag" || undefined}>
+      data-lists={state.lists || undefined} data-tag={state.bank === "tag" || undefined}
+      style={{ ["--palette-list-h" as string]: `${listHeight}px` }}>
       {state.bank === "tag" ? (
         <section className={styles.slot} aria-label={t("Tag List")}>
           <div className={styles.head}>
@@ -291,6 +300,8 @@ export const PlaylistPalette = memo(function PlaylistPalette({
             onOpen={onOpen} onAssign={onAssign} onClear={onClear} onSort={onSort} onReverse={onReverse} />
         );
       })}
+      <div className={styles.splitter} {...splitter} role="separator" aria-orientation="horizontal"
+        aria-label={t("Resize the palette")} aria-valuenow={shown} />
     </section>
   );
 });

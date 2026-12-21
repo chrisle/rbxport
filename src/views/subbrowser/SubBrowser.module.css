@@ -6,25 +6,34 @@
 .sub {
   position: relative;
   display: grid;
-  grid-template-columns: var(--sub-tree-w, var(--s-sub-tree-w)) var(--s-tree-gutter-w) 1fr;
+  grid-template-columns: var(--sub-tree-w, var(--s-sub-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  max-width: 100%;
+  overflow: clip;
   min-width: 0;
   min-height: 0;
+  padding-left: var(--s-tree-gutter-w);
   background: var(--c-black);
 }
 
-/* The handle on the panel's left edge. The capture puts the main list and the
-   sub-browser's rail flush against each other, so this takes no column of its
-   own: it sits over the edge, three points into either neighbour, and only
-   shows itself under the pointer. */
+/* The divider on the panel's outer edge, which is also its drag handle: the
+   gutter the trees have. The capture puts the two lists flush against each
+   other; the gap is there by request, so the split can be seen. */
 .edge {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -3px;
-  width: 6px;
+  left: 0;
+  width: var(--s-tree-gutter-w);
+  background: var(--c-black);
   cursor: col-resize;
   touch-action: none;
-  z-index: 1;
+  z-index: 3;
+}
+.edge::after {
+  content: "";
+  position: absolute;
+  inset: 0 -3px;
 }
 .edge:hover { background: var(--c-raised); }
 
@@ -51,13 +60,13 @@
 .sub[data-layout="below"] {
   grid-row: 2;
   grid-column: 1 / 4;
+  padding: var(--s-horizontal-split-gap) 0 0;
 }
 .sub[data-layout="below"] > .edge {
-  top: -3px;
   bottom: auto;
-  left: 0;
   right: 0;
   width: auto;
-  height: 6px;
+  height: var(--s-horizontal-split-gap);
   cursor: row-resize;
 }
+.sub[data-layout="below"] > .edge::after { inset: -3px 0; }

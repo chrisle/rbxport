@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
+import { resizeLists,
   assignSlot, clearSlot, DEFAULT_PALETTE, PALETTE_BANKS, PALETTE_SLOTS, reverseSlot, sanitisePalette, setBank, slotsOf, sortSlot, toggleLists,
 } from "./palette";
 
@@ -62,5 +62,15 @@ describe("playlist palette state", () => {
     expect(out.banks).toHaveLength(PALETTE_BANKS);
     expect(out.banks[0]).toEqual([{ ...blank, id: "a" }, blank, blank, { id: "b", sort: "title", descending: true }]);
     expect(sanitisePalette({ bank: "tag" }).bank).toBe("tag");
+  });
+
+  it("opens, sizes and closes the track lists by the line under them", () => {
+    const open = resizeLists(DEFAULT_PALETTE, 90.4);
+    expect(open).toMatchObject({ lists: true, listHeight: 90 });
+    expect(resizeLists(open, 90)).toBe(open);
+    expect(resizeLists(open, 3)).toMatchObject({ lists: false, listHeight: 90 });
+    expect(resizeLists(DEFAULT_PALETTE, -40)).toBe(DEFAULT_PALETTE);
+    expect(sanitisePalette({ ...open }).listHeight).toBe(90);
+    expect(sanitisePalette({ listHeight: "tall" }).listHeight).toBe(DEFAULT_PALETTE.listHeight);
   });
 });

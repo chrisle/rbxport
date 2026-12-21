@@ -70,3 +70,26 @@ test("Information can exceed half the row while preserving list space and restor
   await expect.poll(() => storedWidth(page)).toBeNull();
   expect(await width(info(page))).toBeCloseTo(Math.min(557, (await width(page.getByTestId("body"))) * 0.25), 0);
 });
+
+test("a narrow window keeps Information in sight beside the sub-browser, and takes the width from the tree", async ({ page }) => {
+  await page.setViewportSize({ width: 2200, height: 900 });
+  await open(page);
+  await page.getByRole("toolbar", { name: "Browser panels" }).getByRole("button", { name: "Sub-Browser Window", exact: true }).click();
+  const tree = page.getByRole("navigation", { name: "Library" }).first();
+  const line = (await page.getByRole("separator", { name: "Resize the library tree" }).boundingBox())!;
+  await page.mouse.move(line.x + 2, line.y + 300);
+  await page.mouse.down();
+  await page.mouse.move(line.x + 252, line.y + 300, { steps: 4 });
+  await page.mouse.up();
+  await drag(page, -60);
+  const wide = await width(tree);
+  for (const size of [1245, 1100]) {
+    await page.setViewportSize({ width: size, height: 900 });
+    await expect.poll(() => width(info(page))).toBeGreaterThanOrEqual(230);
+    expect(await width(page.getByTestId("track-scroll").first())).toBeGreaterThanOrEqual(190);
+    const rail = (await page.getByRole("toolbar", { name: "Browser panels" }).boundingBox())!;
+    expect(rail.x + rail.width).toBeCloseTo(size, 0);
+  }
+  await page.setViewportSize({ width: 2200, height: 900 });
+  await expect.poll(() => width(tree)).toBeGreaterThanOrEqual(wide - 6);
+});

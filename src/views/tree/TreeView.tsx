@@ -461,7 +461,7 @@ export interface TreeViewProps {
   initialExpansion?: TreeExpansion;
   /** Keeps main-tree folder choices current for the next app session. */
   onExpansionChange?: (expansion: TreeExpansion) => void;
-  /** Opens the Sync Manager from the foot of the rail. */
+  /** Opens the Sync Manager from the foot of the rail; the sub-browser has no Sync button. */
   onOpenSync?: () => void;
   /** Create New Intelligent Playlist under the node, and Edit the Intelligent Playlist. */
   onCreateSmartPlaylist?: (parent: TreeNode, onCreated?: (created: TreeNode) => void) => void;

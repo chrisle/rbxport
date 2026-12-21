@@ -171,16 +171,16 @@
    panel's own column is gone, so these rules follow the data-sub ones. */
 .body[data-sub][data-sub-below] {
   grid-template-rows: minmax(0, 1fr) auto;
-  grid-template-columns: var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr;
+  grid-template-columns: var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr);
 }
 .body[data-sub][data-sub-below][data-info] {
   grid-template-columns:
-    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
     var(--info-w, min(var(--s-info-w), 33%));
 }
 .body[data-sub][data-sub-below][data-mytag] {
   grid-template-columns:
-    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
     var(--s-mytag-w);
 }
 .belowSpan,
@@ -212,20 +212,20 @@
    one still leaves a usable track list. */
 .body[data-sub] {
   grid-template-columns:
-    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
-    auto;
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
+    minmax(0, auto);
 }
 
 .body[data-sub][data-info] {
   grid-template-columns:
-    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
-    auto
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
+    minmax(0, auto)
     var(--info-w, min(var(--s-info-w), 25%));
 }
 
 .body[data-info] {
   grid-template-columns:
-    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
     var(--info-w, min(var(--s-info-w), 33%));
 }
 
@@ -233,21 +233,21 @@
    width: rekordbox does not let it be dragged wider [OBS 7.2.14, #539]. */
 .body[data-mytag] {
   grid-template-columns:
-    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
     var(--s-mytag-w);
 }
 
 .body[data-sub][data-mytag] {
   grid-template-columns:
-    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr
-    auto
+    var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
+    minmax(0, auto)
     var(--s-mytag-w);
 }
 
 .body {
   display: grid;
   /* --tree-w is set by the splitter drag; the token is the starting width. */
-  grid-template-columns: var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) 1fr;
+  grid-template-columns: var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr);
   /* The icon column at the right edge is placed past the last explicit
      column whichever panels are open, in an implicit column of its own
      measured width, rather than each of those rules naming it. */
@@ -258,10 +258,11 @@
 
 /* Past the explicit columns, on the one row: without this the rail would be
    auto-placed into a second row under everything else. */
-.rightRail { grid-row: 1; grid-column: -1; }
+.rightRail { grid-row: 1; grid-column: -1; min-width: 0; }
 
 /* The gutter between the tree and the browser, which is also the drag handle.
-   Black, and narrower than the capture's seven points by request. Painting it
+   Black, and narrower than the capture's seven points by request, though wide
+   enough to see. Painting it
    the tree's own colour, as it was, left no visible gap at all; the `::after`
    below keeps the grab target five points wider on each side than the gutter
    is drawn, so narrowing it does not make it harder to catch. */

@@ -122,3 +122,92 @@ test("TAG puts the Tag List in the row, and takes a track dragged to it", async 
   await tag.getByRole("button", { name: "Tag List" }).click();
   await expect(page.getByTestId("browser-title").first()).toContainText("Tag List");
 });
+
+test("the line under the palette drags its lists taller, shut and open again, and the height is kept", async ({ page }) => {
+  await toggle(page).click();
+  const line = row(page).getByRole("separator", { name: "Resize the palette" });
+  const height = async () => (await row(page).boundingBox())?.height ?? 0;
+  const drag = async (by: number) => {
+    const box = await line.boundingBox();
+    const x = (box?.x ?? 0) + 200, y = (box?.y ?? 0) + (box?.height ?? 0) / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y + by, { steps: 5 });
+    await page.mouse.up();
+  };
+  const names = await height();
+  // Down from the names opens the lists at what was dragged.
+  await drag(100);
+  await expect.poll(height).toBeCloseTo(names + 100, 0);
+  await drag(80);
+  await expect.poll(height).toBeCloseTo(names + 180, 0);
+  const grid = await page.getByRole("grid").last().boundingBox();
+  const palette = await row(page).boundingBox();
+  expect(grid?.y ?? 0).toBeGreaterThan((palette?.y ?? 0) + (palette?.height ?? 0));
+
+  // However far it is dragged, the track list keeps its room.
+  await drag(900);
+  const body = await page.getByTestId("body").boundingBox();
+  await expect.poll(height).toBeLessThanOrEqual((body?.height ?? 0) - 200);
+
+  await page.waitForTimeout(600);
+  const tall = await height();
+  await page.reload();
+  await expect.poll(height).toBeCloseTo(tall, 0);
+  await drag(-900);
+  await expect.poll(height).toBeCloseTo(names, 0);
+});
+
+test("the stacked divider is wider than the side divider and both match their drag handles", async ({ page }) => {
+  const gutter = await page.evaluate(() =>
+    Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--s-tree-gutter-w")));
+  const gap = await page.evaluate(() =>
+    Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--s-horizontal-split-gap")));
+  expect(gap).toBeGreaterThan(gutter);
+  await toggle(page).click();
+  await page.getByRole("toolbar", { name: "Browser panels" }).getByRole("button", { name: "Sub-Browser Window", exact: true }).click();
+  const edge = page.getByRole("separator", { name: "Resize the sub-browser", exact: true });
+  const nav = page.getByRole("region", { name: "Sub-Browser" }).getByRole("navigation");
+  await expect(edge).toBeVisible();
+  const side = await edge.boundingBox();
+  expect(side?.width).toBeCloseTo(gutter, 1);
+  expect((await nav.boundingBox())?.x).toBeCloseTo((side?.x ?? 0) + gutter, 0);
+  await bar(page).getByRole("button", { name: "Split the sub-browser horizontally" }).click();
+  await expect.poll(async () => (await edge.boundingBox())?.height).toBeCloseTo(gap, 1);
+  const below = await edge.boundingBox();
+  expect((await nav.boundingBox())?.y).toBeCloseTo((below?.y ?? 0) + gap, 0);
+});
+
+test("narrow split panes keep the rail clickable and scrollbars inside their panes", async ({ page }) => {
+  const rail = page.getByRole("toolbar", { name: "Browser panels" });
+  await toggle(page).click();
+  await bar(page).getByRole("button", { name: "Show the palette's tracks" }).click();
+  await rail.getByRole("button", { name: "Sub-Browser Window", exact: true }).click();
+  const split = page.getByRole("button", { name: "Split the sub-browser horizontally" });
+  await expect(split).toHaveCount(1);
+  const trees = page.getByRole("navigation", { name: "Library" }).getByRole("tree");
+  await expect(trees).toHaveCount(2);
+  const lists = page.getByTestId("track-scroll");
+  await expect(lists).toHaveCount(2);
+  for (const width of [1148, 900, 1100]) {
+    if (width === 1100) await rail.getByRole("button", { name: "My Tag", exact: true }).click();
+    await page.setViewportSize({ width, height: 1000 });
+    await expect.poll(() => rail.evaluate(el => el.getBoundingClientRect().right)).toBeCloseTo(width, 0);
+    for (const button of await rail.getByRole("button").all()) {
+      await expect(button).toBeInViewport({ ratio: 1 });
+      await button.click({ trial: true });
+    }
+    // A long header used to make the list's scrollbar paint over the next tree.
+    await expect.poll(() => lists.evaluateAll(nodes => nodes.every(node =>
+      node instanceof HTMLElement && node.offsetWidth > 0 && node.offsetWidth === node.parentElement!.clientWidth,
+    ))).toBe(true);
+    await expect.poll(() => trees.evaluateAll(nodes => nodes.every(node => {
+      const box = node.getBoundingClientRect();
+      const nav = node.closest("nav")!.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && Math.abs(box.right - nav.right) <= 1 &&
+        box.bottom <= nav.bottom + 1 && getComputedStyle(node).overflowY === "auto";
+    }))).toBe(true);
+  }
+  await page.getByRole("button", { name: "Traffic Light deck", exact: true }).click();
+  await expect(page.getByRole("menu", { name: "Traffic Light deck" })).toBeVisible();
+});

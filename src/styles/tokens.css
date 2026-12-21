@@ -222,7 +222,8 @@
   --s-status-bar-h: 27px; /* docs/screenshots (rekordbox 7.2.11, 2x) 9.09.26 PM: the strip under the browser y 2280..2333, 54px, to the window's bottom edge */
   --s-bottom-bar-h: 72px;
   --s-tree-w: 305px; /* browseSetting.xml TreeView 319 incl. rail */
-  --s-tree-gutter-w: 1px; /* user adjustment: 1px black divider between the library sidebar and track list */
+  --s-horizontal-split-gap: 6px; /* visible divider between stacked browsers */
+  --s-tree-gutter-w: 4px; /* user adjustment: the black divider between a library tree and its list, and between the two browsers of a split view; 1px was too thin to see */
   --s-rail-w: 36px;
   --s-palette-row-h: 26px; /* rekordbox 7.2.11, 2x: the palette row y 676..727, 52px, under the 3pt player gutter */
   --s-palette-gap: 5px; /* the same capture: black y 728..737, 10px, between the palette row and the list's title row */

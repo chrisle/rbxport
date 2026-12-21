@@ -16,7 +16,7 @@ export const PALETTE_BANKS = 3;
 
 /** The row and the black under it, `--s-palette-row-h` and `--s-palette-gap`. */
 export const PALETTE_ROW_HEIGHT = 31;
-/** What showing the track lists adds, `--s-palette-list-h`. */
+/** What showing the track lists adds until it is dragged, `--s-palette-list-h`. */
 export const PALETTE_LIST_HEIGHT = 125;
 
 /** Which row the palette shows: one of the three banks, or the Tag List. */
@@ -36,6 +36,8 @@ export interface PaletteState {
   bank: PaletteBank;
   /** Whether the slots' track lists show under their names. */
   lists: boolean;
+  /** How tall those lists are, as last dragged, before the window clamps it. */
+  listHeight: number;
   banks: PaletteSlot[][];
 }
 
@@ -44,6 +46,7 @@ const empty = (): PaletteSlot => ({ id: null, sort: "trackNo", descending: false
 export const DEFAULT_PALETTE: PaletteState = {
   bank: 0,
   lists: false,
+  listHeight: PALETTE_LIST_HEIGHT,
   banks: Array.from({ length: PALETTE_BANKS }, () => Array.from({ length: PALETTE_SLOTS }, empty)),
 };
 
@@ -96,10 +99,25 @@ export function toggleLists(state: PaletteState): PaletteState {
   return { ...state, lists: !state.lists };
 }
 
+/** Dragged shorter than this, the track lists close. */
+const CLOSE_BELOW = 25;
+
+/**
+ * The line under the palette dragged to leave `height` for the track lists.
+ * Dragging it down from the names opens them, and back up to the names
+ * closes them, keeping the last height for the button that shows them.
+ */
+export function resizeLists(state: PaletteState, height: number): PaletteState {
+  if (!Number.isFinite(height)) return state;
+  if (height < CLOSE_BELOW) return state.lists ? { ...state, lists: false } : state;
+  const listHeight = Math.round(height);
+  return state.lists && state.listHeight === listHeight ? state : { ...state, lists: true, listHeight };
+}
+
 /** Restored state from the session, whatever it holds. */
 export function sanitisePalette(value: unknown): PaletteState {
   if (typeof value !== "object" || value === null) return DEFAULT_PALETTE;
-  const raw = value as { bank?: unknown; lists?: unknown; banks?: unknown };
+  const raw = value as { bank?: unknown; lists?: unknown; listHeight?: unknown; banks?: unknown };
   const banks = Array.from({ length: PALETTE_BANKS }, (_, b) => {
     const saved = Array.isArray(raw.banks) && Array.isArray(raw.banks[b]) ? (raw.banks[b] as unknown[]) : [];
     return Array.from({ length: PALETTE_SLOTS }, (_, i): PaletteSlot => {
@@ -109,5 +127,7 @@ export function sanitisePalette(value: unknown): PaletteState {
       return { id: slot.id, sort, descending: sort === "title" && slot.descending === true };
     });
   });
-  return { bank: isBank(raw.bank) ? raw.bank : 0, lists: raw.lists === true, banks };
+  const listHeight = typeof raw.listHeight === "number" && Number.isFinite(raw.listHeight) && raw.listHeight >= CLOSE_BELOW
+    ? raw.listHeight : PALETTE_LIST_HEIGHT;
+  return { bank: isBank(raw.bank) ? raw.bank : 0, lists: raw.lists === true, listHeight, banks };
 }

@@ -1,6 +1,6 @@
 import { useRef, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { useTranslation } from "@/i18n";
-import { clampWidth, type SplitterBounds } from "@/lib/splitter";
+import { fitInfo, type SplitterBounds } from "@/lib/splitter";
 import styles from "./InfoSlot.module.css";
 
 /** One arrow-key step, and the larger one with Shift held. */
@@ -41,7 +41,7 @@ export function InfoSlot({ width, bounds, onWidthChange, children, className }: 
     const start = from.current;
     if (!start) return;
     // The handle is on the left edge, so dragging left widens the panel.
-    onWidthChange(clampWidth(start.width - (event.clientX - start.x), bounds));
+    onWidthChange(fitInfo(start.width - (event.clientX - start.x), bounds));
   };
   const onPointerEnd = (event: PointerEvent<HTMLDivElement>) => {
     from.current = null;
@@ -52,7 +52,7 @@ export function InfoSlot({ width, bounds, onWidthChange, children, className }: 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     const step = event.shiftKey ? KEY_STEP_LARGE : KEY_STEP;
-    onWidthChange(clampWidth(current() + (event.key === "ArrowLeft" ? step : -step), bounds));
+    onWidthChange(fitInfo(current() + (event.key === "ArrowLeft" ? step : -step), bounds));
     event.preventDefault();
   };
 
@@ -70,7 +70,7 @@ export function InfoSlot({ width, bounds, onWidthChange, children, className }: 
         aria-label={t("Resize the information panel")}
         aria-valuenow={width === null ? undefined : width}
         aria-valuemin={bounds.min}
-        aria-valuemax={clampWidth(Number.MAX_SAFE_INTEGER, bounds)}
+        aria-valuemax={fitInfo(Number.MAX_SAFE_INTEGER, bounds)}
         tabIndex={0}
       />
       {children}

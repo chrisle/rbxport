@@ -2017,5 +2017,6 @@
   "{count} track missing": "{count} track missing",
   "{count} tracks found": "{count} tracks found",
   "{count} tracks missing": "{count} tracks missing",
-  "{narrow} is used before {broad}": "{narrow} is used before {broad}"
+  "{narrow} is used before {broad}": "{narrow} is used before {broad}",
+  "Resize the palette": "Resize the palette"
 }
