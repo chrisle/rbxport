@@ -1165,7 +1165,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           <div className={styles.list} role="tree" aria-label="iTunes playlists">
             {playlistRows(itunesVisible, itunesNodes, itunesById, itunesTicked, itunesCollapsed,
               setItunesTicked, setItunesCollapsed, busy, "itunes")}
-            {itunesLoading ? <p className={styles.empty}>Reading iTunes library…</p>
+            {itunesLoading ? <>
+                <p className={styles.empty}>Reading iTunes library…</p>
+                {/* macOS's Music library agent can hold a read back for minutes (rbl_db::itunes::framework). */}
+                {itunesOnMac && savedItunes === "" ? <p className={styles.empty}>The first read of the Music library can take a few minutes.</p> : null}
+              </>
               : itunesError ? <p className={styles.empty} role="alert">{itunesError}</p>
               : !itunes ? <p className={styles.empty}>{itunesOnMac
                 ? "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file."
