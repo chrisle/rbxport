@@ -274,6 +274,8 @@ export interface DjSystemPreferences {
   waveformPosition: WaveformPosition;
   overviewWaveform: OverviewWaveform;
   keyDisplay: KeyDisplay;
+  /** Local jog display choice. USB image changes are explicit. */
+  jogMode: "artwork" | "custom";
   /** The browse categories, or null for rekordbox's reference rows. */
   categories: MenuSlot[] | null;
   /** The sort options, or null for the reference rows. */
@@ -502,6 +504,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     waveformPosition: "center",
     overviewWaveform: "half",
     keyDisplay: "classic",
+    jogMode: "artwork",
     categories: null,
     sorts: null,
     subColumn: null,
@@ -722,6 +725,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       waveformPosition: oneOf(dj.waveformPosition, POSITIONS, d.djSystem.waveformPosition),
       overviewWaveform: oneOf(dj.overviewWaveform, OVERVIEWS, d.djSystem.overviewWaveform),
       keyDisplay: oneOf(dj.keyDisplay, KEY_DISPLAYS, d.djSystem.keyDisplay),
+      jogMode: oneOf(dj.jogMode, ["artwork", "custom"] as const, d.djSystem.jogMode),
       categories: slots(dj.categories),
       sorts: slots(dj.sorts),
       subColumn: typeof dj.subColumn === "number" && Number.isInteger(dj.subColumn)

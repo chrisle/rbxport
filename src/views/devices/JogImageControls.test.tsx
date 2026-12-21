@@ -14,7 +14,7 @@ const error = vi.fn();
 const settle = () => act(async () => { for (let i=0; i<12; i++) await Promise.resolve(); });
 function pending<T>() { let resolve!: (value:T)=>void; let reject!: (error:Error)=>void; const promise = new Promise<T>((yes,no)=>{resolve=yes;reject=no;}); return {promise,resolve,reject}; }
 function render(volumeId = "volume-a", onError = error, busy = false) { act(() => root.render(<JogImageControls device={device(volumeId)} onError={onError} busy={busy} />)); }
-function click(name: string) { act(() => Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(b=>b.textContent===name)!.click()); }
+function click(name: string) { act(() => Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(b=>b.textContent?.trim()===name)!.click()); }
 function custom() { act(() => host.querySelectorAll<HTMLInputElement>('input[type="radio"]')[1]!.click()); }
 beforeEach(()=>{ globalThis.IS_REACT_ACT_ENVIRONMENT=true;host=document.createElement("div");document.body.append(host);root=createRoot(host);error.mockReset(); });
 afterEach(()=>{act(()=>root.unmount());host.remove();__setBackend(null);});
@@ -52,8 +52,8 @@ it("offers deletion for invalid images while sync disables device writes", async
  render();await settle();expect(Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(b=>b.textContent==="Delete image")?.disabled).toBe(false);
  render("volume-a",error,true);click("Delete image");await settle();expect(call).toHaveBeenCalledTimes(1);
 });
-it("Preferences is an app-owned image source with no device mode or automatic USB actions", async()=>{
+it("the app-owned image source imports without a USB target", async()=>{
  const call=vi.fn((_path:null,_id:null,action:string)=>Promise.resolve({mode:null,image:action==="import"?image:null}));__setBackend({jogImage:call,pickImage:()=>Promise.resolve("/generated/preference.png")} as unknown as Backend);
- act(()=>root.render(<JogImageControls />));await settle();expect(host.querySelector('input[type="radio"]')).toBeNull();expect(host.textContent).not.toContain("Copy from");
+ act(()=>root.render(<JogImageControls />));await settle();expect(host.textContent).not.toContain("Copy from");
  click("Import image file");await settle();expect(call).toHaveBeenLastCalledWith(null,null,"import","/generated/preference.png");
 });

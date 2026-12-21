@@ -829,3 +829,12 @@ button.keyBadge:hover { background: var(--c-button-hover, var(--c-raised)); }
   box-shadow: 0 4px 12px var(--c-modal-scrim);
 }
 .stageOrder svg, .stageDragPreview svg { color: var(--c-text-dim); pointer-events: none; }
+
+/* DJ System > General, measured from the 9.48.01 PM reference. */
+.section[id="jogImage"] {
+  color: white;
+  --s-pref-nest-inset: 88px;
+  font-family: var(--f-ui);
+  -webkit-font-smoothing: antialiased;
+  padding-block: 20px 18px;
+}

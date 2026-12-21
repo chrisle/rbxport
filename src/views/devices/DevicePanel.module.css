@@ -390,3 +390,38 @@
 .mySettingsNote { margin: 0; color: var(--c-icon-on); }
 
 .jogPreview { width: 100%; height: 100%; object-fit: contain; border-radius: 50%; }
+
+.preferenceJog {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font: inherit;
+}
+.preferenceJog .jog {
+  margin: 4px 0 0 calc(var(--s-pref-nest-inset) - var(--s-pref-section-pad-x));
+}
+.preferenceJog .discRing {
+  width: 87px;
+  height: 87px;
+  mask: radial-gradient(circle, transparent 12px, black 13px);
+}
+.preferenceJog .discText { font-size: 18.5px; }
+.preferenceJog .imageActions {
+  justify-content: center;
+  gap: 18px;
+  padding: 0;
+}
+.preferenceJog .imageButton {
+  font-size: 13.5px;
+  gap: 11px;
+  color: var(--c-icon-on);
+}
+.preferenceJog .imageButton::before {
+  content: "";
+  width: var(--s-device-image-btn-w);
+  height: var(--s-device-image-btn-h);
+  background: #555 url("./jog-import.svg") center no-repeat;
+  border-radius: 1px;
+}
+.preferenceJog .imageButton:last-child::before { background-image: url("./jog-delete.svg"); }

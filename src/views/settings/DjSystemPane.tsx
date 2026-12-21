@@ -88,7 +88,6 @@ export function DjSystemPane({ tab }: { tab: DjSystemTab }) {
 
   return (
     <>
-      <JogImageControls />
       <Section title="Waveform color">
         <Sub>Waveform color displayed on CDJ/XDJ</Sub>
         <Radios
@@ -141,6 +140,23 @@ export function DjSystemPane({ tab }: { tab: DjSystemTab }) {
           ]}
           onChange={(keyDisplay) => set({ keyDisplay })}
         />
+      </Section>
+      <Section id="jogImage" title={t("Image On-Jog Display")}>
+        <Sub>{t("Image displayed on the CDJ/XDJ jog display")}</Sub>
+        <JogImageControls onDelete={() => set({ jogMode: "artwork" })}>
+          {(hasImage) => (
+            <Radios
+              label={t("Image displayed on the CDJ/XDJ jog display")}
+              nested
+              value={hasImage ? dj.jogMode : "artwork"}
+              choices={[
+                { value: "artwork", label: t("Artwork") },
+                { value: "custom", label: t("Custom Image"), disabled: !hasImage },
+              ]}
+              onChange={(jogMode) => set({ jogMode })}
+            />
+          )}
+        </JogImageControls>
       </Section>
     </>
   );

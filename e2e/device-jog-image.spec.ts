@@ -44,15 +44,22 @@ test("the normal USB General tab explicitly imports, selects mode, copies and de
   expect(calls.find(c=>c.action==="import")!.source).toBe("/generated/jog.png");
 });
 
-test("Preferences stores a source image without writing a USB or offering a device mode",async({page})=>{
+test("Preferences keeps the jog choice local and resets it on deletion",async({page})=>{
   await page.goto("/#preferences/djSystem"); await installImageBackend(page);
   const group=page.getByRole("group",{name:"Image On-Jog Display"});
   await expect(group.getByRole("button",{name:"Import image file"})).toBeEnabled();
-  await expect(group.getByRole("radio")).toHaveCount(0);
+  const artwork = group.getByRole("radio", { name: "Artwork", exact: true });
+  const custom = group.getByRole("radio", { name: "Custom Image", exact: true });
+  await expect(artwork).toBeChecked();
+  await expect(custom).toBeDisabled();
   await expect(group.getByRole("button",{name:"Copy from [Preferences]"})).toHaveCount(0);
   await group.getByRole("button",{name:"Import image file"}).click();
   await expect(group.getByRole("img",{name:"CUSTOMIMAGE"})).toBeVisible();
+  await custom.click();
+  await expect(custom).toBeChecked();
   await group.getByRole("button",{name:"Delete image"}).click();
+  await expect(artwork).toBeChecked();
+  await expect(custom).toBeDisabled();
   await expect(group.getByText("No image",{exact:true})).toBeVisible();
   const calls=await page.evaluate(()=> (window as unknown as {__jogCalls:{path:string|null;action:string}[]}).__jogCalls);
   expect(calls.filter(c=>c.action!=="read").map(c=>[c.path,c.action])).toEqual([[null,"import"],[null,"delete"]]);

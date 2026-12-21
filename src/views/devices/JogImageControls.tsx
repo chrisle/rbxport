@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "@/i18n";
 import { getBackend } from "@/ipc/client";
 import type { Device, JogImageAction, JogImageState } from "@/ipc/types";
@@ -7,12 +7,14 @@ import styles from "./DevicePanel.module.css";
 
 interface Props {
   device?: Device;
+  children?: (hasImage: boolean) => ReactNode;
+  onDelete?: () => void;
   busy?: boolean;
   onError?: ((message: string) => void) | undefined;
 }
 
 /** Each explicit action belongs to the committed pane/medium that admitted it. */
-export function JogImageControls({ device, busy = false, onError }: Props) {
+export function JogImageControls({ device, busy = false, onError, children, onDelete }: Props) {
   const t = useTranslation();
   const path = device?.path ?? null;
   const volumeId = device?.volumeId ?? null;
@@ -50,6 +52,7 @@ export function JogImageControls({ device, busy = false, onError }: Props) {
       const saved = await backend.jogImage(path, volumeId, action, source);
       if (active.current !== owner || version !== owner.version) return;
       setRead({ owner, state: saved });
+      if (action === "delete") onDelete?.();
     } catch (error: unknown) {
       if (active.current === owner && version === owner.version) {
         const message = errorMessage(error); setError({ owner, message }); reportError.current?.(message);
@@ -61,8 +64,9 @@ export function JogImageControls({ device, busy = false, onError }: Props) {
   };
   const selected = state?.mode;
   return (
-    <fieldset className={styles.group} disabled={state === null || working === owner || busy}>
-      <legend className={styles.caption}>{t("Image On-Jog Display")}</legend>
+    <fieldset aria-label={device ? undefined : t("Image On-Jog Display")} className={device ? styles.group : styles.preferenceJog} disabled={state === null || working === owner || busy}>
+      {device && <legend className={styles.caption}>{t("Image On-Jog Display")}</legend>}
+      {children?.(Boolean(state?.image))}
       {device && <div className={styles.radios}>
         {([ ["artwork", "ARTWORK"], ["custom", "CUSTOMIMAGE"] ] as const).map(([value, label]) => (
           <label key={value} className={styles.radio}>
@@ -75,12 +79,16 @@ export function JogImageControls({ device, busy = false, onError }: Props) {
       {state?.imageError && <p role="status">{state.imageError}</p>}
       <div className={styles.jog}>
         <div className={styles.disc}>
-          {state?.image ? <img className={styles.jogPreview} src={state.image} alt={t("CUSTOMIMAGE")} /> : <span className={styles.discText}>{t("No image")}</span>}
+          {state?.image ? <img className={styles.jogPreview} src={state.image} alt={t("CUSTOMIMAGE")} /> : <>{!device && <span className={styles.discRing} />}<span className={styles.discText}>{t("No image")}</span></>}
         </div>
         <div className={styles.imageActions}>
           {device && <button type="button" className={styles.imageButton} onClick={() => { void change("copy"); }}>{t("Copy from [Preferences]")}</button>}
-          <button type="button" className={styles.imageButton} onClick={() => { void change("import"); }}>{t("Import image file")}</button>
-          <button type="button" className={styles.imageButton} disabled={!state?.image && !state?.imagePresent} onClick={() => { void change("delete"); }}>{t("Delete image")}</button>
+          <button type="button" className={styles.imageButton} onClick={() => { void change("import"); }}>
+            {t("Import image file")}
+          </button>
+          <button type="button" className={styles.imageButton} disabled={!state?.image && !state?.imagePresent} onClick={() => { void change("delete"); }}>
+            {t("Delete image")}
+          </button>
         </div>
       </div>
     </fieldset>

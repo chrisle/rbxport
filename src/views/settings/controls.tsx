@@ -82,6 +82,7 @@ export function Checkbox({ label, checked, onChange, nested, disabled }: {
 export interface Choice<T extends string> {
   value: T;
   label: string;
+  disabled?: boolean;
 }
 
 /** Radios, one per choice, sharing a name so the arrows move between them. */
@@ -103,7 +104,7 @@ export function Radios<T extends string>({ label, value, choices, onChange, nest
           key={choice.value}
           className={styles.row}
           data-nested={nested || undefined}
-          data-dim={dim || undefined}
+          data-dim={dim || choice.disabled || undefined}
         >
           <input
             type="radio"
@@ -111,7 +112,7 @@ export function Radios<T extends string>({ label, value, choices, onChange, nest
             name={name}
             value={choice.value}
             checked={value === choice.value}
-            disabled={dim}
+            disabled={dim || choice.disabled}
             onChange={() => onChange(choice.value)}
           />
           <span>{choice.label}</span>

@@ -508,7 +508,10 @@ unverified. See [implementation and acceptance](../reference/xdj-r1.md).
 ## Custom jog-display image
 
 In **Preferences → DJ System → General**, use **Import image file** to keep a
-JPEG or PNG as the image source. This changes only RBXport's own stored image.
+JPEG or PNG as the image source. **Image On-Jog Display** is below **Key
+display format**. **Custom Image** becomes available after import. Deleting
+the saved image resets the preference to **Artwork**. These controls change
+only RBXport’s local preferences and image.
 
 Select a connected drive under **Devices**, open its **General** tab, and use
 **Copy from Preferences** or **Import image file** in **Image On-Jog Display**.
