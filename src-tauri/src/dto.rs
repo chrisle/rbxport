@@ -629,9 +629,10 @@ pub struct XmlImportReportDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItunesLibraryDto {
-    /// The `Library.xml` the tree was read from, or `music-app:library` when it
-    /// came from the Music app through the iTunesLibrary framework — to pass
-    /// back with the chosen playlists.
+    /// The `Library.xml` the tree was read from, or `music-app:library#<n>`
+    /// when it came from the Music app through the iTunesLibrary framework,
+    /// naming the library the backend kept from that read — to pass back with
+    /// the chosen playlists.
     pub path: String,
     /// Folders and playlists only, flattened with a 1-based depth, ids
     /// `itunes:<index>` so the chosen ones can be named for a selective import.

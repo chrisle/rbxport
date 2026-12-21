@@ -5164,10 +5164,69 @@ fn itunes_tree_dto(library: &rbl_db::xml::XmlLibrary) -> Vec<TreeNodeDto> {
 }
 
 /// The source an [`ItunesLibraryDto`] names for the library read through
-/// the iTunesLibrary framework rather than from a file, for
-/// [`import_itunes_selected`] to read it the same way again. Not a path: a
-/// file picker never returns it.
+/// the iTunesLibrary framework rather than from a file, followed by `#` and
+/// the number of the [`MusicSnapshots`] entry the tree was made from. Not a
+/// path: a file picker never returns it.
 pub(crate) const MUSIC_APP_SOURCE: &str = "music-app:library";
+
+/// How many Music libraries read for the iTunes column are kept, so a second
+/// Sync Manager window, or one opened again, does not take the first one's
+/// playlists away while it is still showing them.
+const KEPT_MUSIC_SNAPSHOTS: usize = 4;
+
+/// The Music libraries the iTunes column was shown, newest last, each by the
+/// source its tree names. Import takes the ticked playlists from the very
+/// library their `itunes:<index>` ids were counted in, so playlists added,
+/// removed or moved in Music since cannot shift them, and an import (and
+/// its second run after the replace question) reads no library again: a
+/// framework read can wait minutes for the system's Music library agent.
+struct MusicSnapshots {
+    next: u64,
+    kept: std::collections::VecDeque<(String, Arc<rbl_db::xml::XmlLibrary>)>,
+}
+
+impl MusicSnapshots {
+    const fn new() -> Self {
+        Self { next: 0, kept: std::collections::VecDeque::new() }
+    }
+
+    /// Keeps `library`, the oldest one going when there are too many, and
+    /// returns the source that names it.
+    fn keep(&mut self, library: rbl_db::xml::XmlLibrary) -> String {
+        self.next += 1;
+        let source = format!("{MUSIC_APP_SOURCE}#{}", self.next);
+        self.kept.push_back((source.clone(), Arc::new(library)));
+        while self.kept.len() > KEPT_MUSIC_SNAPSHOTS {
+            self.kept.pop_front();
+        }
+        source
+    }
+
+    /// The library `source` names, while it is kept.
+    fn get(&self, source: &str) -> Option<Arc<rbl_db::xml::XmlLibrary>> {
+        self.kept.iter().find(|(kept, _)| kept == source).map(|(_, library)| Arc::clone(library))
+    }
+}
+
+static MUSIC_SNAPSHOTS: parking_lot::Mutex<MusicSnapshots> = parking_lot::Mutex::new(MusicSnapshots::new());
+
+/// How many times the Music library was read through the framework, for the
+/// log and for tests that an import reads none.
+static MUSIC_APP_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps `library` as the Music library an iTunes column shows, and returns
+/// the source its tree names it by. Public so tests can stand in a library
+/// for the framework.
+#[doc(hidden)]
+pub fn remember_music_library(library: rbl_db::xml::XmlLibrary) -> String {
+    MUSIC_SNAPSHOTS.lock().keep(library)
+}
+
+/// How many framework reads this process made.
+#[doc(hidden)]
+pub fn music_app_reads() -> usize {
+    MUSIC_APP_READS.load(Ordering::Relaxed)
+}
 
 /// The Music app's library through the iTunesLibrary framework, as a
 /// collection. `None` when the framework gives none — off macOS, without the
@@ -5176,24 +5235,34 @@ pub(crate) const MUSIC_APP_SOURCE: &str = "music-app:library";
 fn music_app_collection() -> Option<rbl_db::xml::XmlLibrary> {
     #[cfg(target_os = "macos")]
     {
-        match rbl_db::itunes::framework::read() {
-            Ok(music) if !music.tracks.is_empty() => return Some(music.into_collection()),
-            Ok(_) => tracing::info!("the Music library the iTunesLibrary framework gave has no tracks"),
-            Err(error) => tracing::warn!(%error, "reading the Music library through the iTunesLibrary framework"),
+        let started = std::time::Instant::now();
+        let read = rbl_db::itunes::framework::read();
+        let reads = MUSIC_APP_READS.fetch_add(1, Ordering::Relaxed) + 1;
+        let elapsed_ms = started.elapsed().as_millis();
+        match read {
+            Ok(music) if !music.tracks.is_empty() => {
+                tracing::info!(elapsed_ms, reads, tracks = music.tracks.len(), "read the Music library through the iTunesLibrary framework");
+                return Some(music.into_collection());
+            }
+            Ok(_) => tracing::info!(elapsed_ms, reads, "the Music library the iTunesLibrary framework gave has no tracks"),
+            Err(error) => tracing::warn!(%error, elapsed_ms, reads, "reading the Music library through the iTunesLibrary framework"),
         }
     }
     None
 }
 
-/// Reads the collection an iTunes import names: the Music app's library for
-/// [`MUSIC_APP_SOURCE`], otherwise the `Library.xml` at `path`.
-fn itunes_collection_at(path: &str) -> AppResult<rbl_db::xml::XmlLibrary> {
-    if path == MUSIC_APP_SOURCE {
+/// The collection an iTunes import names: for a [`MUSIC_APP_SOURCE`] the
+/// Music library its tree was made from, kept when it was read; otherwise the
+/// `Library.xml` at `path`, read again.
+fn itunes_collection_at(path: &str) -> AppResult<Arc<rbl_db::xml::XmlLibrary>> {
+    if path.starts_with(MUSIC_APP_SOURCE) {
+        let kept = MUSIC_SNAPSHOTS.lock().get(path);
         // On one line, so `pnpm locales` finds the message to translate.
-        return music_app_collection().ok_or_else(|| AppError::new(ErrorKind::NotFound, "RBXport could not read the Music library. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or choose an exported Library.xml."));
+        return kept.ok_or_else(|| AppError::new(ErrorKind::NotFound, "These playlists are from an earlier read of the Music library. Close Sync Manager and open it again, then tick them again."));
     }
     let text = read_collection_text(path)?;
     rbl_db::itunes::parse(&text)
+        .map(Arc::new)
         .ok_or_else(|| AppError::new(ErrorKind::Malformed, "That is not an iTunes or Music library file."))
 }
 
@@ -5207,7 +5276,8 @@ fn itunes_collection_at(path: &str) -> AppResult<rbl_db::xml::XmlLibrary> {
 pub async fn itunes_default_library() -> AppResult<Option<ItunesLibraryDto>> {
     blocking("itunes_default_library", move || {
         if let Some(library) = music_app_collection() {
-            return Ok(Some(ItunesLibraryDto { path: MUSIC_APP_SOURCE.to_owned(), tree: itunes_tree_dto(&library) }));
+            let tree = itunes_tree_dto(&library);
+            return Ok(Some(ItunesLibraryDto { path: remember_music_library(library), tree }));
         }
         let Some(music) = dirs::audio_dir() else { return Ok(None) };
         for path in rbl_db::itunes::candidate_library_paths(&music) {
@@ -5240,8 +5310,9 @@ pub async fn itunes_library_at(path: String) -> AppResult<ItunesLibraryDto> {
 /// [`itunes_library_at`] or [`itunes_default_library`] returned — into the
 /// library: their tracks, the folders above them, and each track's rating and
 /// comment, through the same importer a whole file goes through. `path` is
-/// the one that tree came with: a `Library.xml`, or [`MUSIC_APP_SOURCE`] for
-/// the library read through the framework, which is read again the same way.
+/// the one that tree came with: a `Library.xml`, read again, or a
+/// [`MUSIC_APP_SOURCE`] for the library read through the framework, which is
+/// not read again: the playlists come from the library the tree was made of.
 #[tauri::command]
 pub async fn import_itunes_selected<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -5868,6 +5939,23 @@ pub async fn filter_values(
 #[allow(clippy::panic, reason = "fixture pattern failures identify the missing result")]
 mod tests {
     use super::{device_dtos, expand_import_paths, read_analysis};
+
+    #[test]
+    fn music_snapshots_name_each_read_and_let_the_oldest_go() {
+        let library = |name: &str| rbl_db::xml::XmlLibrary {
+            tracks: Vec::new(),
+            nodes: vec![rbl_db::xml::XmlNode { name: name.to_owned(), folder: false, depth: 0, track_ids: Vec::new() }],
+        };
+        let mut snapshots = super::MusicSnapshots::new();
+        let sources: Vec<String> =
+            (0..=super::KEPT_MUSIC_SNAPSHOTS).map(|n| snapshots.keep(library(&format!("Read {n}")))).collect();
+        assert_eq!(sources[0], "music-app:library#1");
+        assert!(snapshots.get(&sources[0]).is_none(), "the oldest read goes once more are kept");
+        for (n, source) in sources.iter().enumerate().skip(1) {
+            assert_eq!(snapshots.get(source).unwrap().nodes[0].name, format!("Read {n}"));
+        }
+        assert!(snapshots.get("music-app:library").is_none(), "a source without a read names none");
+    }
 
     #[test]
     fn sync_destination_keeps_the_identity_verified_during_discovery() {

@@ -1885,7 +1885,7 @@
   "Zoom Out": "Zoom Out",
   "RBXport was not allowed to open this drive. Check that your account can read and write it, then click Refresh.": "RBXport was not allowed to open this drive. Check that your account can read and write it, then click Refresh.",
   "macOS did not let RBXport open this drive. In System Settings > Privacy & Security > Files & Folders (or Full Disk Access), allow RBXport to use Removable Volumes, then click Refresh.": "macOS did not let RBXport open this drive. In System Settings > Privacy & Security > Files & Folders (or Full Disk Access), allow RBXport to use Removable Volumes, then click Refresh.",
-  "RBXport could not read the Music library. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or choose an exported Library.xml.": "RBXport kon de Muziek-bibliotheek niet lezen. Sta RBXport toe in Systeeminstellingen > Privacy en beveiliging > Media en Apple Music, of kies een geëxporteerd Library.xml-bestand.",
+  "These playlists are from an earlier read of the Music library. Close Sync Manager and open it again, then tick them again.": "Deze afspeellijsten komen uit een eerdere inlezing van de Muziek-bibliotheek. Sluit de synchronisatiemanager, open deze opnieuw en vink ze opnieuw aan.",
   "RBXport could not read this drive, so what is on it is unknown. Reconnect it and click Refresh.": "RBXport could not read this drive, so what is on it is unknown. Reconnect it and click Refresh.",
   "Press Command + Delete to remove immediately": "Druk op Command + Delete om direct te verwijderen",
   "Press Ctrl + Delete to remove immediately": "Druk op CTRL + Delete om direct te verwijderen",

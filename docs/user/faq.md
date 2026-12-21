@@ -63,10 +63,11 @@ On macOS, RBXport reads the Music app's library directly through Apple's
 iTunesLibrary framework, so you do not need to share or export a
 `Library.xml`. Recent macOS versions no longer write that file and no longer
 offer **Share Library XML with other applications** in Music. The first time,
-macOS asks whether RBXport may access Media & Apple Music. Import reads the
-library again when you click it, so if you add, remove or move playlists in
-Music while Sync Manager is open, close and reopen Sync Manager before you
-tick and import.
+macOS asks whether RBXport may access Media & Apple Music. The first read
+after RBXport starts can take a few minutes, because macOS's Music library
+service sometimes holds it back; later reads take a few seconds. Import brings
+the ticked playlists as Sync Manager read them, so to pick up playlists you
+changed in Music since, close and reopen Sync Manager.
 
 If the column finds no library, open **System Settings → Privacy & Security →
 Media & Apple Music** and turn on RBXport. You can also export a copy in Music
