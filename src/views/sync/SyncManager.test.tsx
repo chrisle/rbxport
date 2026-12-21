@@ -837,7 +837,7 @@ describe("SyncManager", () => {
     // What the backend names a library read through the iTunesLibrary
     // framework: not a file, passed back as is to import from.
     itunesLibrary = {
-      path: "music-app:library",
+      path: "music-app:library#1",
       tree: [{ id: "itunes:0", name: "Peak Time", kind: "playlist", depth: 1 }],
     };
     root = createRoot(host);
@@ -849,7 +849,7 @@ describe("SyncManager", () => {
     await settle();
     click(host.querySelector<HTMLButtonElement>('button[aria-label="Import selected iTunes playlists"]'));
     await settle();
-    expect(importItunesSelected).toHaveBeenCalledWith("music-app:library", ["itunes:0"], expect.any(Function));
+    expect(importItunesSelected).toHaveBeenCalledWith("music-app:library#1", ["itunes:0"], expect.any(Function));
   });
 
   it("shows used space as the filled portion and labels the remaining free space", () => {
@@ -2356,7 +2356,7 @@ describe("SyncManager's iTunes Library File (#1375)", () => {
     await reopen(KEPT, { itunesLibraryAt });
     expect(host.querySelector('[aria-label="iTunes playlists"]')?.textContent).toContain("Warm up");
     itunesDefault.mockClear();
-    itunesLibrary = { path: "music-app:library", tree: [{ id: "itunes:0", name: "From Music", kind: "playlist", depth: 1 }] };
+    itunesLibrary = { path: "music-app:library#1", tree: [{ id: "itunes:0", name: "From Music", kind: "playlist", depth: 1 }] };
     // Clear File in Preferences: the same manager, the setting now empty.
     const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false, itunesLibrary: "" } };
     act(() => {
