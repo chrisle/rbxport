@@ -1464,6 +1464,7 @@
   "Choose…": "Wählen Sie…",
   "iTunes playlists": "iTunes-Wiedergabelisten",
   "Reading iTunes library…": "iTunes-Mediathek lesen…",
+  "The first read of the Music library can take a few minutes.": "Das erste Lesen der Musik-Mediathek kann einige Minuten dauern.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "Es wurde keine iTunes- oder Musikbibliothek gefunden. Aktivieren Sie „Bibliotheks-XML mit anderen Anwendungen teilen“ in „Musik“ und wählen Sie dann die Datei aus.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "Es wurde keine Musik-Mediathek gefunden. Erlauben Sie RBXport unter Systemeinstellungen > Datenschutz & Sicherheit > Medien & Apple Music, oder exportieren Sie die Mediathek in „Musik“ mit Ablage > Mediathek > Mediathek exportieren… und wählen Sie die Datei aus.",
   "This iTunes library has no playlists.": "Diese iTunes-Bibliothek verfügt über keine Wiedergabelisten.",

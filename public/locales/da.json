@@ -1463,6 +1463,7 @@
   "Choose…": "Vælg…",
   "iTunes playlists": "iTunes afspilningslister",
   "Reading iTunes library…": "Læser iTunes-bibliotek...",
+  "The first read of the Music library can take a few minutes.": "Første indlæsning af Musik-biblioteket kan tage et par minutter.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "Der blev ikke fundet noget iTunes- eller musikbibliotek. Slå \"Del biblioteks-XML med andre programmer\" til i Musik, og vælg derefter filen.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "Der blev ikke fundet noget Musik-bibliotek. Tillad RBXport i Systemindstillinger > Anonymitet og sikkerhed > Medier og Apple Music, eller eksporter biblioteket i Musik med Arkiv > Bibliotek > Eksporter bibliotek… og vælg filen.",
   "This iTunes library has no playlists.": "Dette iTunes-bibliotek har ingen afspilningslister.",

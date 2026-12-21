@@ -1469,6 +1469,7 @@
   "Choose…": "Scegli...",
   "iTunes playlists": "Playlist di iTunes",
   "Reading iTunes library…": "Lettura della libreria iTunes…",
+  "The first read of the Music library can take a few minutes.": "La prima lettura della libreria di Musica può richiedere alcuni minuti.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "Non è stata trovata alcuna libreria iTunes o musicale. Attiva “Condividi XML libreria con altre applicazioni” in Musica, quindi scegli il file.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "Nessuna libreria di Musica trovata. Consenti RBXport in Impostazioni di Sistema > Privacy e sicurezza > Contenuti multimediali e Apple Music, oppure esporta la libreria in Musica con File > Libreria > Esporta libreria… e scegli il file.",
   "This iTunes library has no playlists.": "Questa libreria iTunes non ha playlist.",

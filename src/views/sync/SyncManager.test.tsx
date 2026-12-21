@@ -754,6 +754,33 @@ describe("SyncManager", () => {
     expect([...host.querySelectorAll("section")].map((c) => c.getAttribute("aria-label"))).toEqual(["rbxport", "Device"]);
   });
 
+  it("says on macOS that the first read of the Music library can take a few minutes", async () => {
+    const hint = "The first read of the Music library can take a few minutes.";
+    act(() => root.unmount());
+    let answer: (library: ItunesLibrary | null) => void = () => {};
+    itunesDefault.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    const column = () => host.querySelector('section[aria-label="iTunes"]')?.textContent ?? "";
+    expect(column()).toContain("Reading iTunes library…");
+    expect(column()).toContain(hint);
+    act(() => { answer({ path: "music-app:library#1", tree: [{ id: "itunes:0", name: "From Music", kind: "playlist", depth: 1 }] }); });
+    await settle();
+    expect(column()).not.toContain(hint);
+    expect(column()).toContain("From Music");
+
+    // Not where there is no Music app to wait for.
+    act(() => root.unmount());
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
+    itunesDefault.mockImplementationOnce(() => new Promise(() => {}));
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    expect(column()).toContain("Reading iTunes library…");
+    expect(column()).not.toContain(hint);
+  });
+
   it("imports only the ticked iTunes playlists and refreshes the library column", async () => {
     act(() => root.unmount());
     itunesLibrary = {

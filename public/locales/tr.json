@@ -1468,6 +1468,7 @@
   "Choose…": "Seç…",
   "iTunes playlists": "iTunes çalma listeleri",
   "Reading iTunes library…": "iTunes arşivi okunuyor…",
+  "The first read of the Music library can take a few minutes.": "Müzik arşivinin ilk okunması birkaç dakika sürebilir.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "iTunes veya Müzik kitaplığı bulunamadı. Müzik'te \"Kütüphane XML'ini diğer uygulamalarla paylaş\" seçeneğini açın ve ardından dosyayı seçin.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "Müzik arşivi bulunamadı. Sistem Ayarları > Gizlilik ve Güvenlik > Medya ve Apple Music bölümünde RBXport'a izin verin ya da arşivi Müzik'te Dosya > Arşiv > Arşivi Dışa Aktar… ile dışa aktarıp dosyayı seçin.",
   "This iTunes library has no playlists.": "Bu iTunes arşivinde çalma listesi yok.",

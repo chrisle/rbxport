@@ -1472,6 +1472,7 @@
   "Choose…": "Выберите…",
   "iTunes playlists": "плейлисты iTunes",
   "Reading iTunes library…": "Чтение библиотеки iTunes…",
+  "The first read of the Music library can take a few minutes.": "Первое чтение медиатеки «Музыки» может занять несколько минут.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "Ни iTunes, ни музыкальная библиотека не найдены. Включите параметр «Поделиться XML-библиотекой библиотеки с другими приложениями» в приложении «Музыка», затем выберите файл.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "Медиатека «Музыки» не найдена. Разрешите доступ RBXport в разделе «Системные настройки» > «Конфиденциальность и безопасность» > «Медиа и Apple Music» или экспортируйте медиатеку в «Музыке» через «Файл» > «Медиатека» > «Экспортировать медиатеку…» и выберите файл.",
   "This iTunes library has no playlists.": "В этой библиотеке iTunes нет плейлистов.",

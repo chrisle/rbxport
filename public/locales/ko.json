@@ -1457,6 +1457,7 @@
   "Choose…": "선택…",
   "iTunes playlists": "iTunes 재생목록",
   "Reading iTunes library…": "iTunes 보관함을 읽는 중…",
+  "The first read of the Music library can take a few minutes.": "음악 보관함을 처음 읽는 데 몇 분 정도 걸릴 수 있습니다.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "iTunes 또는 음악 라이브러리를 찾을 수 없습니다. 음악에서 '다른 응용 프로그램과 라이브러리 XML 공유'를 켠 다음 파일을 선택하세요.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "음악 보관함을 찾을 수 없습니다. 시스템 설정 > 개인정보 보호 및 보안 > 미디어 및 Apple Music에서 RBXport를 허용하거나, 음악에서 파일 > 보관함 > 보관함 내보내기…로 보관함을 내보낸 다음 파일을 선택하세요.",
   "This iTunes library has no playlists.": "이 iTunes 보관함에는 재생목록이 없습니다.",

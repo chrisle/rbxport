@@ -1468,6 +1468,7 @@
   "Choose…": "Vyberte si…",
   "iTunes playlists": "Seznamy skladeb iTunes",
   "Reading iTunes library…": "Čtení knihovny iTunes…",
+  "The first read of the Music library can take a few minutes.": "První načtení knihovny Hudby může trvat několik minut.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "Nebyla nalezena žádná iTunes nebo hudební knihovna. Zapněte v aplikaci Hudba „Sdílet knihovnu XML s jinými aplikacemi“ a vyberte soubor.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "Nebyla nalezena žádná knihovna aplikace Hudba. Povolte RBXport v Nastavení systému > Soukromí a zabezpečení > Média a Apple Music, nebo knihovnu exportujte v aplikaci Hudba pomocí Soubor > Knihovna > Exportovat knihovnu… a vyberte soubor.",
   "This iTunes library has no playlists.": "Tato knihovna iTunes nemá žádné seznamy skladeb.",

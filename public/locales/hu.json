@@ -1467,6 +1467,7 @@
   "Choose…": "Válassz…",
   "iTunes playlists": "iTunes lejátszási listák",
   "Reading iTunes library…": "iTunes könyvtár olvasása…",
+  "The first read of the Music library can take a few minutes.": "A Zene könyvtár első beolvasása néhány percig is eltarthat.",
   "No iTunes or Music library was found. Turn on “Share Library XML with other applications” in Music, then choose the file.": "Nem található iTunes vagy zenei könyvtár. Kapcsolja be a „Könyvtár XML megosztása más alkalmazásokkal” funkciót a Zene alkalmazásban, majd válassza ki a fájlt.",
   "No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music, or export the library in Music with File > Library > Export Library… and choose the file.": "Nem található Zene-könyvtár. Engedélyezze az RBXport alkalmazást a Rendszerbeállítások > Adatvédelem és biztonság > Média és Apple Music részben, vagy exportálja a könyvtárat a Zene alkalmazásban a Fájl > Könyvtár > Könyvtár exportálása… paranccsal, és válassza ki a fájlt.",
   "This iTunes library has no playlists.": "Ebben az iTunes-könyvtárban nincsenek lejátszási listák.",
