@@ -239,7 +239,10 @@ function AppBody() {
   // Connected volumes. Asked for, never polled: a 1 Hz scan of every mount
   // point is exactly the kind of idle work the budgets forbid.
   const [devices, setDevices] = useState<readonly Device[]>([]);
-  const [syncing, setSyncing] = useState(false);
+  // Track, playlist, and device-edit writes can overlap. One request
+  // finishing (or being refused) must not re-enable controls for another.
+  const [pendingDeviceWrites, setPendingDeviceWrites] = useState(0);
+  const syncing = pendingDeviceWrites > 0;
   const [directMigration, setDirectMigration] = useState<{ device: Device; inspection: CatalogInspection; resolve: (catalogRevision: string | null) => void } | null>(null);
   const reviewingDirectExport = useRef(false);
   const [ejectingDeviceId, setEjectingDeviceId] = useState<string | null>(null);
@@ -2498,7 +2501,7 @@ function AppBody() {
       }
       const tracks = [...ids];
       const name = device.name;
-      setSyncing(true);
+      setPendingDeviceWrites((count) => count + 1);
       report(`Writing ${ids.length} track${ids.length === 1 ? "" : "s"} to ${name}…`);
       void (async () => {
         try {
@@ -2512,7 +2515,7 @@ function AppBody() {
           if (e && typeof e === "object" && "kind" in e && e.kind === "cancelled" || e instanceof Error && e.message === "Export stopped.") report("Export stopped.");
           else refuse(e instanceof Error ? e.message : "That export could not be written.");
         } finally {
-          setSyncing(false);
+          setPendingDeviceWrites((count) => count - 1);
         }
       })();
     },
@@ -3195,7 +3198,7 @@ function AppBody() {
       refuse(t("Wait for the device to finish before changing its playlists."));
       return;
     }
-    setSyncing(true);
+    setPendingDeviceWrites((count) => count + 1);
     void (async () => {
       try {
         // Resolve off-screen selections and repeated rows before checking
@@ -3243,7 +3246,7 @@ function AppBody() {
       } catch (error) {
         refuse(error instanceof Error ? t(error.message) : t("The device library could not be changed."));
       } finally {
-        setSyncing(false);
+        setPendingDeviceWrites((count) => count - 1);
       }
     })();
   });
@@ -3482,7 +3485,7 @@ function AppBody() {
   const writeToDevice = useCallback(
     async (playlistIds: readonly string[], device: { name: string; path: string }, options: { retainFailure?: boolean; review?: Device } = {}): Promise<string> => {
       if (!playlistIds.length) return "";
-      setSyncing(true);
+      setPendingDeviceWrites((count) => count + 1);
       report(t("Writing to {device}…", { device: device.name }));
       let writeCompleted = false;
       try {
@@ -3508,7 +3511,7 @@ function AppBody() {
         else refuse(said);
         throw new Error(said, { cause: e });
       } finally {
-        setSyncing(false);
+        setPendingDeviceWrites((count) => count - 1);
       }
     },
     [report, refuse, stickDefaults, deleteUnlistedMusic, compatibilityFormat, xdjR1Support, reviewDirectExport, t],
