@@ -1681,8 +1681,8 @@ fn sync_one_device<R: tauri::Runtime>(
                         // Keep the reservation registered while releasing its
                         // open directory handle for the OS unmount.
                         drop(reservation.volume.take());
-                        rbl_devices::eject::eject_if_volume(stick, Some(&mount_id))
-                            .map_err(|error| AppError::internal(error.to_string()))
+                        rbl_devices::eject::eject_checked(stick, Some(&mount_id))
+                            .map_err(eject_command_error)
                     });
                     match ejected {
                         Ok(()) => result.ejected = true,
@@ -2722,6 +2722,13 @@ pub fn export_progress() -> Vec<ExportProgressDto> {
     EXPORT_PROGRESS.lock().map(|jobs| jobs.values().cloned().collect()).unwrap_or_default()
 }
 
+fn eject_command_error(error: rbl_devices::eject::EjectError) -> AppError {
+    match error {
+        rbl_devices::eject::EjectError::VolumeGone => AppError::new(ErrorKind::NotFound, error.to_string()),
+        rbl_devices::eject::EjectError::System(error) => AppError::internal(error.to_string()),
+    }
+}
+
 #[tauri::command]
 pub async fn eject_device(state: State<'_, Arc<AppState>>, path: String, volume_id: Option<String>) -> AppResult<()> {
     let handle = Arc::clone(&state);
@@ -2737,8 +2744,8 @@ pub async fn eject_device(state: State<'_, Arc<AppState>>, path: String, volume_
             .map_err(|error| AppError::new(ErrorKind::NotFound, error.to_string()))?;
         let mount_id = crate::device_settings::device_backups::before_eject(&handle, mount, volume_id.as_deref(), &volume)?;
         drop(volume);
-        let result = rbl_devices::eject::eject_if_volume(mount, Some(&mount_id))
-            .map_err(|e| AppError::internal(e.to_string()));
+        let result = rbl_devices::eject::eject_checked(mount, Some(&mount_id))
+            .map_err(eject_command_error);
         if result.is_ok() {
             handle.forget_device_assets(std::path::Path::new(&path));
         }
@@ -5804,6 +5811,33 @@ pub async fn filter_values(
 #[allow(clippy::panic, reason = "fixture pattern failures identify the missing result")]
 mod tests {
     use super::{device_dtos, expand_import_paths, read_analysis};
+
+    #[test]
+    fn eject_only_treats_the_verified_missing_mount_as_expected() {
+        use rbl_devices::eject::{eject_checked, EjectError};
+        let directory = tempfile::tempdir().unwrap();
+        let events = sentry::test::with_captured_events(|| {
+            // This is a directory on the host volume, never an ejectable mount.
+            let failure = eject_checked(directory.path(), Some("another volume")).unwrap_err();
+            let refused = super::eject_command_error(failure);
+            assert_eq!(refused.kind, crate::error::ErrorKind::NotFound);
+            assert_eq!(refused.message, "The USB volume is no longer connected.");
+            assert!(directory.path().is_dir());
+            // A missing OS helper has the same io::ErrorKind but is not a stale mount.
+            let helper_error = std::process::Command::new(directory.path().join("missing-helper")).output().unwrap_err();
+            assert_eq!(helper_error.kind(), std::io::ErrorKind::NotFound);
+            let error = super::eject_command_error(EjectError::System(helper_error));
+            assert_eq!(error.kind, crate::error::ErrorKind::Internal);
+            let error = super::eject_command_error(EjectError::System(std::io::Error::other("private helper refusal")));
+            assert_eq!(error.detail.as_deref(), Some("private helper refusal"));
+            assert_eq!(error.kind, crate::error::ErrorKind::Internal);
+        });
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event.message.as_deref(), Some("internal backend error"));
+            assert!(!serde_json::to_string(&event).unwrap().contains("private helper refusal"));
+        }
+    }
 
     #[test]
     fn sync_destination_keeps_the_identity_verified_during_discovery() {
