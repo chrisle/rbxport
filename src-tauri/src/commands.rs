@@ -2652,7 +2652,7 @@ fn reserve_export<R: tauri::Runtime>(
     let id = NEXT_EXPORT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
     let mut controls = EXPORT_CANCEL.lock().map_err(|e| AppError::internal(e.to_string()))?;
     if controls.keys().any(|active| active == &path || rbl_core::durable::same_root(std::path::Path::new(active), destination).unwrap_or(false)) {
-        return Err(AppError::internal("An export to this device is already running."));
+        return Err(AppError::new(ErrorKind::Busy, "An export to this device is already running."));
     }
     let mut jobs = EXPORT_PROGRESS.lock().map_err(|e| AppError::internal(e.to_string()))?;
     if controls.is_empty() { jobs.clear(); }
@@ -5804,6 +5804,31 @@ pub async fn filter_values(
 #[allow(clippy::panic, reason = "fixture pattern failures identify the missing result")]
 mod tests {
     use super::{device_dtos, expand_import_paths, read_analysis};
+
+    #[test]
+    fn duplicate_export_is_busy_without_replacing_or_reporting_the_active_job() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path();
+        let app = tauri::test::mock_app();
+        let first = super::reserve_export(app.handle(), destination, None).unwrap();
+        let events = sentry::test::with_captured_events(|| {
+            let refused = match super::reserve_export(app.handle(), destination, None) {
+                Err(error) => error,
+                Ok(_) => panic!("the duplicate reservation was accepted"),
+            };
+            assert_eq!(refused.kind, crate::error::ErrorKind::Busy);
+            assert_eq!(refused.full_message(), "An export to this device is already running.");
+        });
+        assert!(events.is_empty(), "contention must not be reported as an internal error");
+        let active = super::export_progress();
+        let job = active.iter().find(|j| j.path == first.path).unwrap();
+        assert_eq!(job.job_id, first.id);
+        assert_eq!(job.state, "preparing");
+        assert!(std::sync::Arc::ptr_eq(&super::EXPORT_CANCEL.lock().unwrap()[&first.path], &first.cancel));
+        drop(first);
+        let next = super::reserve_export(app.handle(), destination, None).unwrap();
+        assert_ne!(next.id, job.job_id);
+    }
 
     #[test]
     fn sync_destination_keeps_the_identity_verified_during_discovery() {
