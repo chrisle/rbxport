@@ -404,8 +404,11 @@ export function AdvancedPane({ tab, summary }: {
  * [OBS static, macOS 7.x: ctor literals and `SettingIF::getCurrentitunesLibraryFile`];
  * its FAQ sends a DJ whose iTunes library does not show here to choose the
  * XML. The file chosen is read once to check it is an iTunes library, then
- * kept, and the Sync Manager reads it each time it opens. Empty is the file
- * at its usual place.
+ * kept, and the Sync Manager reads it each time it opens. Empty is the
+ * library at its usual place: on macOS the Music app's own, read through the
+ * iTunesLibrary framework. Clear File empties it again, which rekordbox has
+ * no button for, so a file once chosen does not hide the Music library for
+ * good.
  */
 function ItunesSection() {
   const t = useTranslation();
@@ -434,6 +437,8 @@ function ItunesSection() {
           <option value={advanced.itunesLibrary}>{advanced.itunesLibrary || t("(no recently selected files)")}</option>
         </select>
         <Button disabled={choosing} onClick={() => void browse()}>{t("Browse")}</Button>
+        <Button disabled={choosing || advanced.itunesLibrary === ""}
+          onClick={() => { setError(""); update("advanced", { itunesLibrary: "" }); }}>{t("Clear File")}</Button>
       </div>
       {error && <Note failed>{error}</Note>}
     </Section>

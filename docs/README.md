@@ -33,7 +33,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [Homebrew](user/homebrew.md): installing and removing RBXport on macOS with a cask.
 - [APT repository](user/apt.md): installing and updating the Debian/Ubuntu package with `apt`.
 - [Nix](user/nix.md): installing, running, developing, and removing the flake.
-- [FAQ](user/faq.md): what RBXport is for, and why DJ controllers are not registered or mapped.
+- [FAQ](user/faq.md): what RBXport is for, why DJ controllers are not registered or mapped, and where the Sync Manager's iTunes column reads the Music library from.
 
 ## Technical references
 

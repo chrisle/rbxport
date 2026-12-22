@@ -510,6 +510,16 @@ describe("iTunes Library File (#1375)", () => {
     expect(update).toHaveBeenCalledWith("advanced", { itunesLibrary: path });
   });
 
+  it("empties the kept file with Clear File, and offers it only while one is kept", async () => {
+    const clearButton = (section: Element) =>
+      [...section.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Clear File");
+    expect(clearButton(await mountItunes("", {}))?.disabled).toBe(true);
+    const section = await mountItunes("D:/iTunes/iTunes Music Library.xml", {});
+    expect(clearButton(section)?.disabled).toBe(false);
+    act(() => clearButton(section)?.click());
+    expect(update).toHaveBeenCalledWith("advanced", { itunesLibrary: "" });
+  });
+
   it("leaves the file as it was when Browse is cancelled or the file is not a library", async () => {
     const section = await mountItunes("", { chooseItunesLibrary: vi.fn().mockRejectedValue(new Error("That is not an iTunes or Music library file.")) });
     await act(async () => {
