@@ -43,14 +43,21 @@ fn client_options(dsn: Option<sentry::types::Dsn>) -> sentry::ClientOptions {
             // The SDK's backtrace integration can attach absolute compiler
             // paths when symbols exist. Keep stack addresses, not build paths.
             if event.message.as_deref() == Some("internal backend error") {
-                for stack in
-                    event.stacktrace.iter_mut().chain(
-                        event.threads.values.iter_mut().flat_map(|t| {
-                            t.stacktrace.iter_mut().chain(t.raw_stacktrace.iter_mut())
-                        }),
-                    )
-                {
+                let threads = event
+                    .threads
+                    .values
+                    .iter_mut()
+                    .flat_map(|t| t.stacktrace.iter_mut().chain(t.raw_stacktrace.iter_mut()));
+                let exceptions = event
+                    .exception
+                    .values
+                    .iter_mut()
+                    .flat_map(|e| e.stacktrace.iter_mut().chain(e.raw_stacktrace.iter_mut()));
+                for stack in event.stacktrace.iter_mut().chain(threads).chain(exceptions) {
                     for frame in &mut stack.frames {
+                        // The SDK may populate either field from a symbol file.
+                        // The scoped backend_site tag already identifies our source.
+                        frame.filename = None;
                         frame.abs_path = None;
                     }
                 }
@@ -156,6 +163,67 @@ mod tests {
         ] {
             assert_eq!(source_module(file, "/build/repo/src-tauri"), None);
         }
+    }
+
+    #[test]
+    fn internal_stack_frames_drop_both_path_fields_but_keep_debug_addresses() {
+        use sentry::protocol::{Event, Exception, Frame, Stacktrace, Thread};
+
+        let stack = Stacktrace {
+            frames: vec![Frame {
+                filename: Some(r"C:\PrivateMarker\workspace\file.rs".to_owned()),
+                abs_path: Some("/PrivateMarker/workspace/file.rs".to_owned()),
+                function: Some("rbxport_lib::operation".to_owned()),
+                instruction_addr: Some(0x1234_u64.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let event = Event {
+            message: Some("internal backend error".to_owned()),
+            stacktrace: Some(stack.clone()),
+            threads: vec![Thread {
+                stacktrace: Some(stack.clone()),
+                raw_stacktrace: Some(stack.clone()),
+                ..Default::default()
+            }]
+            .into(),
+            exception: vec![Exception {
+                ty: "Error".to_owned(),
+                stacktrace: Some(stack.clone()),
+                raw_stacktrace: Some(stack),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let events = sentry::test::with_captured_events_options(
+            || {
+                sentry::capture_event(event);
+            },
+            sentry::apply_defaults(super::client_options(None)),
+        );
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let stacks = [
+            event.stacktrace.as_ref(),
+            event.threads[0].stacktrace.as_ref(),
+            event.threads[0].raw_stacktrace.as_ref(),
+            event.exception[0].stacktrace.as_ref(),
+            event.exception[0].raw_stacktrace.as_ref(),
+        ];
+        for stack in stacks {
+            let frames = stack.map(|s| s.frames.as_slice()).unwrap_or_default();
+            assert_eq!(frames.len(), 1);
+            let frame = &frames[0];
+            assert_eq!(frame.filename, None);
+            assert_eq!(frame.abs_path, None);
+            assert_eq!(frame.instruction_addr, Some(0x1234_u64.into()));
+            assert_eq!(frame.function.as_deref(), Some("rbxport_lib::operation"));
+        }
+        let serialized = serde_json::to_string(event).unwrap_or_default();
+        assert!(!serialized.is_empty());
+        assert!(!serialized.contains("PrivateMarker"));
     }
 
     #[test]
