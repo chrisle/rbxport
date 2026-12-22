@@ -14,6 +14,23 @@ pub fn eject(path: &Path) -> io::Result<()> {
 }
 
 pub fn eject_if_volume(path: &Path, expected_volume_id: Option<&str>) -> io::Result<()> {
+    eject_checked(path, expected_volume_id).map_err(|error| match error {
+        EjectError::VolumeGone => io::Error::new(io::ErrorKind::NotFound, error),
+        EjectError::System(error) => error,
+    })
+}
+
+/// An absent/replaced mount is a normal race. A system helper that is missing
+/// also returns NotFound, but indicates a failure to perform safe ejection.
+#[derive(Debug, thiserror::Error)]
+pub enum EjectError {
+    #[error("The USB volume is no longer connected.")]
+    VolumeGone,
+    #[error(transparent)]
+    System(#[from] io::Error),
+}
+
+pub fn eject_checked(path: &Path, expected_volume_id: Option<&str>) -> Result<(), EjectError> {
     // Enumerate real volumes: test directories and arbitrary paths must never
     // turn into an eject request for the disk containing them.
     let disks = sysinfo::Disks::new_with_refreshed_list();
@@ -22,12 +39,9 @@ pub fn eject_if_volume(path: &Path, expected_volume_id: Option<&str>) -> io::Res
         .any(|device| device.mount_point == path
             && expected_volume_id.is_none_or(|expected| device.volume_id == expected))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "The USB volume is no longer connected.",
-        ));
+        return Err(EjectError::VolumeGone);
     }
-    platform_eject(path)
+    platform_eject(path).map_err(EjectError::System)
 }
 
 #[cfg(not(windows))]
@@ -36,12 +50,15 @@ fn run(command: &mut std::process::Command) -> io::Result<std::process::Output> 
     if output.status.success() {
         Ok(output)
     } else {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        Err(io::Error::other(if detail.is_empty() {
-            "The system could not eject the device. It may be in use.".to_owned()
-        } else {
-            detail
-        }))
+        // A helper may explain a refusal on stdout even with a nonzero exit.
+        // Keep that detail local; do not infer a busy drive from an empty stream.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = [stderr.trim(), stdout.trim()].into_iter().find(|s| !s.is_empty());
+        Err(io::Error::other(detail.map_or_else(
+            || format!("The system command failed ({}).", output.status),
+            str::to_owned,
+        )))
     }
 }
 
@@ -331,6 +348,19 @@ fn platform_eject(_: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn failed_helper_preserves_the_right_diagnostic_without_guessing_busy() {
+        let run = |script| super::run(std::process::Command::new("/bin/sh").args(["-c", script]));
+        let error = run("printf stdout; printf stderr >&2; exit 17").unwrap_err();
+        assert_eq!(error.to_string(), "stderr");
+        assert_eq!(run("printf 'stdout only'; exit 17").unwrap_err().to_string(), "stdout only");
+        let empty = run("exit 17").unwrap_err().to_string();
+        assert!(empty.contains("17") && !empty.contains("in use"));
+        assert_eq!(run("printf ok").unwrap().stdout, b"ok");
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_directory_is_never_treated_as_a_volume_to_eject() {
