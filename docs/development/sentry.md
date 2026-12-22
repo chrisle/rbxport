@@ -13,6 +13,14 @@ errors. Backend error messages are omitted because they can contain library
 paths or track metadata. User/request context and breadcrumbs are removed;
 performance tracing and session replay are not enabled.
 
+For new native internal-error events, `backend_site` names the Rust source file
+relative to `src-tauri/src/` plus line and column. Repeated reports from the
+same site group together; the full error text stays in the local application.
+Use the event release (or `build_sha` if provided by CI), `build_os`, and
+`build_arch` to locate the call. A call site identifies where the application
+reported the error, not necessarily its cause. Unknown paths are omitted;
+existing events cannot be retroactively attributed this way.
+
 The implementations are `src/lib/sentry.ts` and `src-tauri/src/sentry.rs`.
 Check them when changing telemetry; do not broaden collection incidentally.
 
