@@ -75,6 +75,8 @@ tempfile = "3"
 fs2 = "0.4"
 
 [dev-dependencies]
+# Isolated in-memory transport for the backend error telemetry regression test.
+sentry = { version = "0.46", default-features = false, features = ["test"] }
 # `test` gives a mock app, so the native menu can be built and inspected
 # without opening a window — which cannot be screenshotted on this machine.
 tauri = { version = "2", features = ["test"] }

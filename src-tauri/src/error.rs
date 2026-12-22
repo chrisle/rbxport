@@ -59,10 +59,11 @@ impl AppError {
         }
     }
 
+    #[track_caller]
     pub fn internal(detail: impl Into<String>) -> Self {
         let detail = detail.into();
         tracing::error!(error.detail = %detail, "internal error");
-        crate::sentry::capture_internal_error();
+        crate::sentry::capture_internal_error(std::panic::Location::caller());
         Self::new(ErrorKind::Internal, "Something went wrong inside rbxport.").with_detail(detail)
     }
 }
