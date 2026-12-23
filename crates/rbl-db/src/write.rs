@@ -3653,6 +3653,19 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
+    /// The offset in milliseconds between rekordbox's stored cue timeline and
+    /// rbxport's true-audio timeline for a track (zero for everything but MP3
+    /// with an untrimmed delay/frame map).
+    #[must_use]
+    pub fn cue_offset_ms(&self, content: &str) -> i64 {
+        self.library
+            .stored_path(content)
+            .ok()
+            .flatten()
+            .map(|stored| self.library.track_paths().resolve(&stored))
+            .map_or(0, |path| rbl_core::mpeg::rekordbox_offset_ms(std::path::Path::new(&path)))
+    }
+
     /// The track a live cue belongs to, or `None` for a cue that is not there.
     ///
     /// A read, so nothing is prepared or gated: a caller that is about to move

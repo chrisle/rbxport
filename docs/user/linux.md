@@ -86,7 +86,10 @@ rekordbox is running.
 - [OBS `src-tauri/src/menu.rs`] **Import** (Ctrl+O) adds audio files and
   **Import Folder…** (Ctrl+Shift+O) adds every audio file under a folder.
 - [OBS `crates/rbl-db/src/import.rs`] The extensions imported are mp3, m4a,
-  aac, flac, wav, aiff, aif, ogg and opus.
+  aac, flac, wav, aiff, aif, ogg and opus. Ogg Vorbis (`.ogg`) and Ogg Opus
+  (`.opus`) decode for analysis, waveform, range export and playback; other
+  common formats (WMA/ASF, APE, WavPack, Musepack, DSD) are not yet supported
+  ([formats plan](../plans/audio-formats.md)).
 - [OBS `src/lib/contextMenus.ts`] Right-click the collection to **Create New
   Playlist**, **Create New Intelligent Playlist** or **Create New Folder**.
   Tracks are added to a playlist with the Add To Playlist command
