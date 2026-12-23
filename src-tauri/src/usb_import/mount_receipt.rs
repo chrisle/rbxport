@@ -801,7 +801,7 @@ fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 
 /// Receipt paths contain full identity digests. Even below the default Windows
-/// profile directory they can exceed MAX_PATH. tempfile's Win32 persist calls
+/// profile directory they can exceed `MAX_PATH`. tempfile's Win32 persist calls
 /// need both sibling paths in extended-length form. Resolve the existing
 /// directory only: the final entry must be atomically replaced, not followed.
 fn write_receipt_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -988,7 +988,7 @@ mod tests {
         let store = Store::new(
             &root,
             &temp.path().join("master.db"),
-            12345678,
+            12_345_678,
             Some("volume"),
             "epoch",
             "mount".into(),
