@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.14.1",
+    "date": "2026-12-23",
+    "changes": [
+      "(Fixed) Starting a second export to the same USB drive now tells you that an export is already running.",
+      "(Fixed) Eject now distinguishes a missing drive from a failed system eject command and keeps the reason for the failure.",
+      "(Fixed) Eject and editing stay disabled until all pending writes to devices finish.",
+      "(Fixed) On Windows, importing USB play history now saves local receipts even when your user profile path is long.",
+      "(Improved) Internal error reports now pinpoint where an error occurred in the code without sending private error details."
+    ]
+  },
+  {
     "version": "1.14.0",
     "date": "2026-12-21",
     "changes": [
