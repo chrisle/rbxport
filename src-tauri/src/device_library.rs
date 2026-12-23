@@ -1887,6 +1887,11 @@ pub async fn open_view(state: &State<'_, Arc<AppState>>, path: String, format: S
     .await
 }
 
+#[cfg(test)]
+pub(crate) fn browsed_row_id_for_test(mount: &Path, track: &device::Track) -> String {
+    row_dto(&device_row(mount, track, 0)).id
+}
+
 fn device_row(mount: &Path, track: &device::Track, at: usize) -> DeviceRow {
     DeviceRow {
         id: track.id,

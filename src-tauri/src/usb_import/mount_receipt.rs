@@ -797,7 +797,25 @@ fn clear_attempt(path: &Path) -> io::Result<()> {
 
 fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    crate::durable::write(path, &bytes)
+    write_receipt_bytes(path, &bytes)
+}
+
+/// Receipt paths contain full identity digests. Even below the default Windows
+/// profile directory they can exceed MAX_PATH. tempfile's Win32 persist calls
+/// need both sibling paths in extended-length form. Resolve the existing
+/// directory only: the final entry must be atomically replaced, not followed.
+fn write_receipt_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    let path = &{
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid USB history receipt path"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid USB history receipt name"))?;
+        std::fs::canonicalize(parent)?.join(name)
+    };
+    crate::durable::write(path, bytes)
 }
 
 fn uuid_from_digest(digest: &str) -> String {
@@ -886,7 +904,7 @@ fn guard_legacy(marker: &Path, uuid: &str) -> io::Result<bool> {
         .parent()
         .ok_or_else(|| io::Error::other("invalid USB history marker path"))?;
     crate::durable::create_dir_all(folder)?;
-    crate::durable::write(marker, uuid.as_bytes())?;
+    write_receipt_bytes(marker, uuid.as_bytes())?;
     Ok(true)
 }
 
@@ -958,6 +976,42 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 #[allow(clippy::unwrap_used, clippy::panic, reason = "disposable mount fixtures fail immediately on setup errors")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_receipt_paths_support_first_write_and_atomic_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp
+            .path()
+            .join("local-roaming-profile-for-this-test")
+            .join("rbxport")
+            .join("backups");
+        let store = Store::new(
+            &root,
+            &temp.path().join("master.db"),
+            12345678,
+            Some("volume"),
+            "epoch",
+            "mount".into(),
+        );
+        let target = attempt_path(&store.receipt_path((1, 7)));
+        let parent = target.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        assert!(target.as_os_str().len() > 260);
+        save(&target, &"first").unwrap();
+        assert_eq!(read::<String>(&target).unwrap().as_deref(), Some("first"));
+        save(&target, &"second").unwrap();
+        assert_eq!(read::<String>(&target).unwrap().as_deref(), Some("second"));
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+
+        let seen = seen_source(
+            &store.collection_folder,
+            store.volume.as_deref().unwrap(),
+            (1, 7),
+        );
+        assert!(guard_legacy(&seen, "marker").unwrap());
+        assert!(!guard_legacy(&seen, "other").unwrap());
+        assert_eq!(std::fs::read_to_string(seen).unwrap(), "marker");
+    }
 
     #[test]
     fn a_renumbered_play_needs_the_managed_owner_recording_and_original_position() {

@@ -446,8 +446,10 @@ mod tests {
         for part in ["PIONEER", "Artwork", "a1.jpg", "artwork.jpg", "00a", ".hidden", "a.b.c"] {
             assert!(plain_part(part, true), "{part:?}");
         }
-        // Elsewhere ':' is an ordinary character, but `..` is still refused.
-        assert!(plain_part("a:b", false));
+        assert!(!plain_part("a:b", true));
+        // Even without the extra Windows rules, the native path parser on
+        // Windows still recognizes a drive prefix; Unix treats ':' as ordinary.
+        assert_eq!(plain_part("a:b", false), !cfg!(windows));
         assert!(!plain_part("..", false));
         assert!(!plain_part("/abs", false));
     }
