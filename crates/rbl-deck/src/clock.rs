@@ -323,7 +323,7 @@ impl DeckClock {
     }
 
     pub fn pass_pre_roll(&self, frames: u64) {
-        #[allow(deprecated)] // `try_update` requires Rust 1.95; the workspace MSRV is 1.89.
+        #[allow(deprecated)] // `try_update` requires Rust 1.95; the workspace MSRV is 1.90.
         let _ = self
             .pre_roll
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -364,7 +364,7 @@ impl DeckClock {
         self.transport() & 1 != 0
     }
 
-    #[allow(deprecated, reason = "fetch_update supports the workspace Rust 1.89 minimum")]
+    #[allow(deprecated, reason = "fetch_update supports the workspace Rust 1.90 minimum")]
     pub fn set_playing(&self, playing: bool) {
         // The low bits hold playing and played-out. Advance the revision
         // even for consecutive Play commands so an old callback cannot stop one.
@@ -543,7 +543,7 @@ impl DeckClock {
         self.end_of_stream.load(Ordering::Acquire)
     }
 
-    #[allow(deprecated, reason = "fetch_update supports the workspace Rust 1.89 minimum")]
+    #[allow(deprecated, reason = "fetch_update supports the workspace Rust 1.90 minimum")]
     pub fn set_end_of_stream(&self, ended: bool) {
         // More to come again — a seek, a load, a loop — so the deck is no
         // longer stopped at the end.

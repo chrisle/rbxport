@@ -116,8 +116,8 @@ midir = "0.11"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_Foundation", "Win32_Globalization", "Win32_System_Time"] }
 # The paths of files dropped from Explorer (`file_drop.rs`): WebView2 hands
 # them to the host for `File`s the page posts. The versions Tauri's wry uses.
-webview2-com = "0.38"
-windows-core = "0.61"
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

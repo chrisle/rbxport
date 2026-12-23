@@ -8,7 +8,7 @@ backend, so you can learn the UI without opening a rekordbox library.
 ## Prerequisites
 
 The repository pins pnpm 10.17.1 in `package.json`; CI uses Node 24.
-Desktop development also requires Rust (workspace MSRV 1.89), a C/C++ build
+Desktop development also requires Rust (workspace MSRV 1.90), a C/C++ build
 toolchain for native dependencies, and the Tauri 2 platform prerequisites.
 
 | Platform | Desktop requirements |

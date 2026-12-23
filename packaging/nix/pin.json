@@ -4,8 +4,7 @@
   "source": {
     "pnpmDepsHash": "sha256-D9yTAZ/D4+oZfRtPhk9NvNFweU1o7qe6z7HJkNjmP2w=",
     "cargoOutputHashes": {
-      "alphatheta-connect-0.28.6": "sha256-zpFla7FWpM0ruB+L8fnoP1KaEOaPEKcOwXtLO4RKADQ=",
-      "wry-0.55.1": "sha256-zL3WmQGgp9xMW7rMPrQVtoRYv5aebhszL7o1asZ51/w="
+      "alphatheta-connect-0.28.6": "sha256-zpFla7FWpM0ruB+L8fnoP1KaEOaPEKcOwXtLO4RKADQ="
     }
   }
 }
