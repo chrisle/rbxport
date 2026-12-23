@@ -5819,9 +5819,8 @@ mod tests {
         let app = tauri::test::mock_app();
         let first = super::reserve_export(app.handle(), destination, None).unwrap();
         let events = sentry::test::with_captured_events(|| {
-            let refused = match super::reserve_export(app.handle(), destination, None) {
-                Err(error) => error,
-                Ok(_) => panic!("the duplicate reservation was accepted"),
+            let Err(refused) = super::reserve_export(app.handle(), destination, None) else {
+                panic!("the duplicate reservation was accepted");
             };
             assert_eq!(refused.kind, crate::error::ErrorKind::Busy);
             assert_eq!(refused.full_message(), "An export to this device is already running.");

@@ -222,7 +222,7 @@ mod tests {
             assert_eq!(frame.function.as_deref(), Some("rbxport_lib::operation"));
         }
         let serialized = serde_json::to_string(event).unwrap_or_default();
-        assert!(!serialized.is_empty());
+        assert_ne!(serialized, "");
         assert!(!serialized.contains("PrivateMarker"));
     }
 
@@ -250,7 +250,7 @@ mod tests {
             assert!(event.tags["backend_site"].starts_with("sentry.rs:"));
             assert_eq!(event.fingerprint[1], event.tags["backend_site"]);
             let serialized = serde_json::to_string(event).unwrap_or_default();
-            assert!(!serialized.is_empty());
+            assert_ne!(serialized, "");
             assert!(!serialized.contains("abs_path"));
             assert!(!serialized.contains(PRIVATE));
             assert!(!serialized.contains("another private diagnostic"));

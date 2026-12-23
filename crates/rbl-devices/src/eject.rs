@@ -21,7 +21,7 @@ pub fn eject_if_volume(path: &Path, expected_volume_id: Option<&str>) -> io::Res
 }
 
 /// An absent/replaced mount is a normal race. A system helper that is missing
-/// also returns NotFound, but indicates a failure to perform safe ejection.
+/// also returns `NotFound`, but indicates a failure to perform safe ejection.
 #[derive(Debug, thiserror::Error)]
 pub enum EjectError {
     #[error("The USB volume is no longer connected.")]

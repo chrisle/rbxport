@@ -13,7 +13,7 @@ const held = vi.hoisted(() => ({
   backend: null as Backend | null,
   devices: [] as Device[],
   devicesChanged: null as (() => void) | null,
-  exportPlaylist: vi.fn(),
+  exportPlaylist: vi.fn<Backend["exportPlaylist"]>(),
   script: null as Parameters<Backend["serveScripts"]>[0] | null,
   menuKind: "playlist",
   historyNode: null as TreeNode | null,
@@ -167,7 +167,7 @@ it.each(["same destination refused", "different destination succeeds"] as const)
     const busy = () => host.querySelector("[data-device-busy]")?.getAttribute("data-device-busy");
     expect(busy()).toBe("false");
 
-    await act(async () => { held.menuChoice?.(); });
+    await act(async () => { held.menuChoice?.(); await Promise.resolve(); });
     expect(held.exportPlaylist).toHaveBeenCalledTimes(1);
     expect(busy()).toBe("true");
     // Script requests are independent of the tree menu. Completing this
@@ -179,7 +179,7 @@ it.each(["same destination refused", "different destination succeeds"] as const)
     });
     expect(held.exportPlaylist.mock.calls.map((c) => c[1])).toEqual([device.path, second.path]);
     expect(busy()).toBe("true");
-    await act(async () => { finishFirst(success); });
+    await act(async () => { finishFirst(success); await Promise.resolve(); });
     expect(busy()).toBe("false");
   },
 );
