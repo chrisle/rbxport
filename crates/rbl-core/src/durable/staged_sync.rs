@@ -659,11 +659,15 @@ mod tests {
             Raw(i32),
             Fallback,
         }
+        // The raw code `durable::unsupported` treats as "unsupported": ENOTSUP
+        // on macOS, EOPNOTSUPP on Linux. Elsewhere (Windows) no raw code is,
+        // so the injected 95 must propagate like any other error.
         let raw_unsupported = if cfg!(target_vendor = "apple") {
             45
         } else {
             95
         };
+        let raw_falls_back = cfg!(any(target_vendor = "apple", target_os = "linux"));
         for failure in 0..3 {
             for inject in [
                 Inject::Kind(io::ErrorKind::PermissionDenied),
@@ -692,7 +696,9 @@ mod tests {
                     Inject::Kind(io::ErrorKind::Unsupported) | Inject::Fallback => {
                         assert!(!result.unwrap());
                     }
-                    Inject::Raw(code) if code == raw_unsupported => assert!(!result.unwrap()),
+                    Inject::Raw(code) if raw_falls_back && code == raw_unsupported => {
+                        assert!(!result.unwrap());
+                    }
                     Inject::Raw(code) => assert_eq!(result.unwrap_err().raw_os_error(), Some(code)),
                     Inject::Kind(kind) => assert_eq!(result.unwrap_err().kind(), kind),
                 }

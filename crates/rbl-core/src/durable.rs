@@ -2011,9 +2011,15 @@ mod tests {
         sync_dirs(&[]).unwrap();
         sync_dirs(&[&a]).unwrap();
         sync_dirs(&[&a, &b, root.path()]).unwrap();
-        let missing = root.path().join("missing");
-        assert!(sync_dirs(&[&missing, &a]).is_err());
-        assert!(sync_dirs(&[&a, &missing]).is_err());
+        // Only Unix opens a directory to flush it; on Windows `sync_dir` and
+        // `sync_dirs` do no I/O (see `sync_dir`), so a missing path is not
+        // seen there.
+        #[cfg(unix)]
+        {
+            let missing = root.path().join("missing");
+            assert!(sync_dirs(&[&missing, &a]).is_err());
+            assert!(sync_dirs(&[&a, &missing]).is_err());
+        }
     }
 
     #[test]
