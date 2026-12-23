@@ -3870,7 +3870,7 @@ mod tests {
         assert_mixed_new_generation(root.path());
     }
 
-
+    /// A publish rename that fails (a stick pulled, a full directory) stops
     /// the publication with every file it had not reached still in place,
     /// then replays to the new generation.
     #[cfg(unix)]
