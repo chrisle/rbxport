@@ -2292,7 +2292,10 @@ mod tests {
             let s = exported();
             let source = |format: &str| crate::dto::DeviceTrackSourceDto { path: s.dest.path().to_string_lossy().into_owned(), format: format.into(), track_id: 1 };
             let original_assets = s.assets(Format::DeviceLibrary);
-            let track = rbl_index::folder::loose_id(&original_assets.audio_file().unwrap());
+            // Use the ID actually supplied to the UI, not the display spelling of
+            // a separately resolved file (separators can differ on Windows).
+            let catalog = stick::read(s.dest.path(), Format::DeviceLibrary).unwrap();
+            let track = crate::device_library::browsed_row_id_for_test(s.dest.path(), catalog.track(1).unwrap());
             let original_dat = original_assets.analysis_dat().unwrap();
             let alternate = s.dest.path().join("PIONEER/USBANLZ/alternate/ANLZ0000.DAT");
             std::fs::create_dir_all(alternate.parent().unwrap()).unwrap();

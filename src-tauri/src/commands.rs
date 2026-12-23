@@ -6111,11 +6111,14 @@ mod tests {
 
     #[test]
     fn a_permission_refusal_alone_does_not_blame_the_drive() {
-        let denied = std::io::Error::from_raw_os_error(1);
+        // EPERM on Unix; ERROR_ACCESS_DENIED on Windows. Keep the actual
+        // local OS wording rather than asserting an English Unix message.
+        let denied = std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 1 });
         assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        let original_message = denied.to_string();
         let error = super::sync_error(&rbl_export::ExportError::Io(denied));
         assert!(!error.message.contains("Removable Volumes"), "{}", error.message);
-        assert_eq!(error.message, "Operation not permitted (os error 1)");
+        assert_eq!(error.message, original_message);
     }
 
     #[test]
