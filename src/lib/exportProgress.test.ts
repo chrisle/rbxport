@@ -28,6 +28,14 @@ describe("export stage feedback", () => {
       expect(isExportActive({ ...job, state })).toBe(true);
     }
   });
+  it("measures publication by the files it has saved", () => {
+    const saving = { ...job, state: "publishing" as const, unit: "files" as const, done: 263, total: 526, canCancel: false };
+    expect(stagePercent(saving)).toBe(50);
+    expect(stagePercent({ ...saving, done: 0, total: 0 })).toBeUndefined();
+    expect(stagePercent({ ...saving, unit: "" })).toBeUndefined();
+    expect(stageLabel(saving, (text: string) => text)).toBe("Saving verified export");
+    expect(canStopExport(saving)).toBe(false);
+  });
   it("distinguishes the optional full scan from staged verification", () => {
     const t = (text: string) => text;
     const full = { ...job, state: "verifying-all" as const, canCancel: false };

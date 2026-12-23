@@ -122,9 +122,13 @@ fn successful_export_records_fixed_save_subphases_without_paths_and_repeat_does_
     let track = fixture(source.path());
     let original = std::fs::read(&track.source_path).unwrap();
     let mut stages = Vec::new();
+    let mut saved_files = Vec::new();
     let mut copy_complete = false;
     let (report, log) = capture(|| {
         export(usb.path(), &track, &mut |progress| {
+            if progress.stage == "publishing" && progress.unit == "files" {
+                saved_files.push((progress.done, progress.total));
+            }
             if progress.stage == "copying" && progress.unit == "bytes"
                 && progress.bytes_total > 0 && progress.bytes_done == progress.bytes_total
             {
@@ -133,7 +137,7 @@ fn successful_export_records_fixed_save_subphases_without_paths_and_repeat_does_
             if progress.stage == "database" {
                 assert!(copy_complete, "the copied bytes reach 100% before the save stages");
             }
-            if matches!(progress.stage, "database" | "verifying" | "publishing" | "finalizing") {
+            if matches!(progress.stage, "database" | "verifying" | "publishing" | "finalizing") && progress.unit != "files" {
                 stages.push(progress.stage);
             }
             if progress.stage == "finalizing" {
@@ -172,6 +176,38 @@ fn successful_export_records_fixed_save_subphases_without_paths_and_repeat_does_
         assert_eq!(pair[1]["ok"], "true");
     }
     assert_fixed_fields(&records);
+    // "Saving verified export" counts its files up to the total (#1417).
+    let total = saved_files.last().unwrap().1;
+    assert!(total > 0);
+    assert_eq!(saved_files.first(), Some(&(0, total)));
+    assert_eq!(saved_files.last(), Some(&(total, total)));
+    assert!(saved_files.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    // One path-free breakdown of the publication's time.
+    let timing: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("USB publication timing"))
+        .collect();
+    assert_eq!(timing.len(), 1, "{log}");
+    let fields: Fields = timing[0]
+        .split_whitespace()
+        .map(|field| {
+            let (key, value) = field.split_once('=').unwrap();
+            (key.into(), value.into())
+        })
+        .collect();
+    let keys: Vec<_> = fields.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "create_dirs_ms", "dir_flushes_ms", "entries", "images", "intent_ms",
+            "publish_ms", "renames_ms", "staged_flush_ms", "staged_synced",
+        ]
+    );
+    assert_eq!(
+        fields["entries"].parse::<usize>().unwrap() + fields["images"].parse::<usize>().unwrap(),
+        total
+    );
+    assert!(!timing[0].contains("PRIVATE_SAVE_PHASE_PATH") && !timing[0].contains('/'));
     let (repeat, repeated_log) = capture(|| {
         export(usb.path(), &track, &mut |progress| {
             assert_ne!(
@@ -182,6 +218,7 @@ fn successful_export_records_fixed_save_subphases_without_paths_and_repeat_does_
     });
     assert!(repeat.unwrap().up_to_date);
     assert_eq!(phases(&repeated_log), []);
+    assert!(!repeated_log.contains("USB publication timing"));
     assert_eq!(std::fs::read(&track.source_path).unwrap(), original);
     assert!(rbl_export::verify(usb.path()).unwrap().is_ok());
 }
@@ -206,7 +243,7 @@ fn publication_failure_records_only_fixed_fields_and_preserves_the_old_generatio
     let (result, log) = capture(|| {
         export(usb.path(), &track, &mut |progress| {
             assert_ne!(progress.stage, "finalizing", "publication failed before read-back");
-            if progress.stage == "publishing" {
+            if progress.stage == "publishing" && progress.unit != "files" {
                 let staging = std::fs::read_dir(usb.path())
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
@@ -261,7 +298,7 @@ fn published_verification_failure_is_logged_before_unchanged_rollback() {
             if progress.stage == "finalizing" {
                 finalizing = true;
             }
-            if progress.stage == "publishing" {
+            if progress.stage == "publishing" && progress.unit != "files" {
                 let staging = std::fs::read_dir(usb.path())
                     .unwrap()
                     .map(|entry| entry.unwrap().path())

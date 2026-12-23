@@ -642,6 +642,44 @@ pub struct Publication {
     root_handle: same_file::Handle,
 }
 
+/// Where one publication spent its time, for diagnostics. Durations are
+/// wall-clock; the step totals are parts of `publish`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublicationTiming {
+    /// Staged images flushed before intent.
+    pub images: usize,
+    /// Journal entries published.
+    pub entries: usize,
+    /// Whether the batched pre-intent barriers were used.
+    pub staged_synced: bool,
+    /// Pre-intent barriers for the staged images and directories.
+    pub staged_flush: Duration,
+    /// Writing intent, the caller's input check and making the journal visible.
+    pub intent: Duration,
+    /// The ordered roll-forward over the journal.
+    pub publish: Duration,
+    /// Creating destination folders during `publish`.
+    pub create_dirs: Duration,
+    /// Flushing destination and source folders during `publish`.
+    pub dir_flushes: Duration,
+    /// Renaming files into place or aside during `publish`.
+    pub renames: Duration,
+}
+
+#[derive(Default)]
+struct PublishSteps {
+    create_dirs: std::cell::Cell<Duration>,
+    dir_flushes: std::cell::Cell<Duration>,
+    renames: std::cell::Cell<Duration>,
+}
+
+fn timed<T>(slot: &std::cell::Cell<Duration>, step: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let result = step();
+    slot.set(slot.get() + started.elapsed());
+    result
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FinishMode {
     Publish,
@@ -837,8 +875,21 @@ impl Publication {
         &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
         check: impl FnOnce() -> Result<(), E>,
     ) -> Result<bool, E> {
+        self.commit_retained_staged_observed(paths, expected_absent, check, &mut |_, _| {})
+            .map(|timing| timing.staged_synced)
+    }
+
+    /// [`Self::commit_retained_staged_checked`], reporting how far through
+    /// the publication it is and where its time went. `progress` receives
+    /// the files done and the total: each staged image flushed before
+    /// intent, then each journal entry published. It changes no barrier.
+    pub fn commit_retained_staged_observed<E: From<std::io::Error>>(
+        &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
+        check: impl FnOnce() -> Result<(), E>,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<PublicationTiming, E> {
         write(&self.stage.path().join(".verification-required"), b"1")?;
-        self.commit_with_staged_check(paths, expected_absent, staged_sync::flush, check)
+        self.commit_with_staged_check(paths, expected_absent, staged_sync::flush, check, progress)
     }
 
     /// Mark independently verified files committed before reclaiming old images.
@@ -1046,7 +1097,7 @@ impl Publication {
         &self, paths: &[PathBuf], expected_absent: &std::collections::BTreeSet<PathBuf>,
         check: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        self.commit_with_staged_check(paths, expected_absent, |_, _, _| Ok(false), check).map(|_| ())
+        self.commit_with_staged_check(paths, expected_absent, |_, _, _| Ok(false), check, &mut |_, _| {}).map(|_| ())
     }
 
     /// Refuse to start if a destination the caller found free is occupied.
@@ -1070,7 +1121,8 @@ impl Publication {
         expected_absent: &std::collections::BTreeSet<PathBuf>,
         sync: impl FnOnce(&Self, &[PathBuf], &[PathBuf]) -> std::io::Result<bool>,
     ) -> std::io::Result<bool> {
-        self.commit_with_staged_check(paths, expected_absent, sync, || Ok(()))
+        self.commit_with_staged_check(paths, expected_absent, sync, || Ok(()), &mut |_, _| {})
+            .map(|timing| timing.staged_synced)
     }
 
     fn commit_with_staged_check<E: From<std::io::Error>>(
@@ -1079,7 +1131,8 @@ impl Publication {
         expected_absent: &std::collections::BTreeSet<PathBuf>,
         sync: impl FnOnce(&Self, &[PathBuf], &[PathBuf]) -> std::io::Result<bool>,
         check: impl FnOnce() -> Result<(), E>,
-    ) -> Result<bool, E> {
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<PublicationTiming, E> {
         self.check_root()?;
         validate_paths(paths)?;
         self.prepare_overlapping_moves(paths)?;
@@ -1124,21 +1177,31 @@ impl Publication {
         }
         // Children before parents; the stage itself (the empty path) last.
         let directories: Vec<PathBuf> = directories.into_iter().rev().collect();
+        let total = images.len() + entries.len();
+        let mut timing = PublicationTiming { images: images.len(), entries: entries.len(), ..PublicationTiming::default() };
+        progress(0, total);
+        let flushing = std::time::Instant::now();
         // The images recorded in intent are exactly those synchronized.
         let staged_synced = sync(self, &images, &directories)?;
-        if !staged_synced {
-            for path in &images {
+        if staged_synced {
+            progress(images.len(), total);
+        } else {
+            for (done, path) in images.iter().enumerate() {
                 let image = self.stage.path().join(path);
                 std::fs::OpenOptions::new()
                     .write(true)
                     .open(&image)
                     .and_then(|file| flush(&file))
                     .map_err(at("flush", &image))?;
+                progress(done + 1, total);
             }
             for directory in &directories {
                 sync_dir(&self.stage.path().join(directory))?;
             }
         }
+        timing.staged_synced = staged_synced;
+        timing.staged_flush = flushing.elapsed();
+        let intent = std::time::Instant::now();
         self.check_root()?;
         if staged_synced {
             // The batch synchronized the images it was given: nothing may
@@ -1166,10 +1229,18 @@ impl Publication {
         }
         std::fs::rename(self.stage.path(), &self.journal).map_err(at("start publishing to", &self.root))?;
         sync_dir(&self.root)?;
+        timing.intent = intent.elapsed();
         // This publisher still holds the lock and can apply its own intent
         // without interpreting FAT timestamps as evidence of a second writer.
-        Self::finish(&self.root, &self.journal, FinishMode::Publish)?;
-        Ok(staged_synced)
+        let steps = PublishSteps::default();
+        let publishing = std::time::Instant::now();
+        let flushed = images.len();
+        Self::finish_observed(&self.root, &self.journal, FinishMode::Publish, &steps, &mut |done| progress(flushed + done, total))?;
+        timing.publish = publishing.elapsed();
+        timing.create_dirs = steps.create_dirs.get();
+        timing.dir_flushes = steps.dir_flushes.get();
+        timing.renames = steps.renames.get();
+        Ok(timing)
     }
 
     pub fn recover(root: &Path, name: &str) -> std::io::Result<()> {
@@ -1374,8 +1445,17 @@ impl Publication {
         Ok(Some(kept_paths))
     }
 
-    #[allow(clippy::too_many_lines, reason = "one ordered roll-forward over the journal")]
     fn finish(root: &Path, journal: &Path, mode: FinishMode) -> std::io::Result<()> {
+        Self::finish_observed(root, journal, mode, &PublishSteps::default(), &mut |_| {})
+    }
+
+    /// [`Self::finish`], adding the time spent in each kind of file-system
+    /// step to `steps` and reporting each journal entry done to `progress`.
+    #[allow(clippy::too_many_lines, reason = "one ordered roll-forward over the journal")]
+    fn finish_observed(
+        root: &Path, journal: &Path, mode: FinishMode,
+        steps: &PublishSteps, progress: &mut dyn FnMut(usize),
+    ) -> std::io::Result<()> {
         if journal.join(".rollback").try_exists()? { return Self::rollback_at(root, journal); }
         let record = journal.join("publication.json");
         let entries: Vec<PublicationEntry> = serde_json::from_slice(
@@ -1420,10 +1500,10 @@ impl Publication {
             if let Some(from) = moves.get(&entry.path) {
                 let source = root.join(from);
                 if source.try_exists()? && !target.try_exists()? {
-                    if let Some(parent) = target.parent() { create_dir_all(parent)?; }
-                    rename(&source, &target)?;
-                    sync_dir(source.parent().unwrap_or(root))?;
-                    sync_dir(target.parent().unwrap_or(root))?;
+                    if let Some(parent) = target.parent() { timed(&steps.create_dirs, || create_dir_all(parent))?; }
+                    timed(&steps.renames, || rename(&source, &target))?;
+                    timed(&steps.dir_flushes, || sync_dir(source.parent().unwrap_or(root)))?;
+                    timed(&steps.dir_flushes, || sync_dir(target.parent().unwrap_or(root)))?;
                 } else if source.try_exists()? || !target.try_exists()? {
                     return Err(std::io::Error::other("Relocated audio is ambiguous; recovery data retained"));
                 }
@@ -1436,10 +1516,10 @@ impl Publication {
                 // restore it. Never let a sidecar block real library recovery.
                 if !target.try_exists()? && previous.try_exists()? {
                     if let Some(parent) = target.parent() {
-                        create_dir_all(parent)?;
+                        timed(&steps.create_dirs, || create_dir_all(parent))?;
                     }
-                    rename(&previous, &target).map_err(at("restore", &target))?;
-                    sync_dir(target.parent().unwrap_or(root))?;
+                    timed(&steps.renames, || rename(&previous, &target)).map_err(at("restore", &target))?;
+                    timed(&steps.dir_flushes, || sync_dir(target.parent().unwrap_or(root)))?;
                 }
                 return Ok(());
             }
@@ -1479,16 +1559,16 @@ impl Publication {
                             )));
                         }
                         if let Some(parent) = previous.parent() {
-                            create_dir_all(parent)?;
+                            timed(&steps.create_dirs, || create_dir_all(parent))?;
                         }
-                        rename(&target, &previous).map_err(at("set aside the previous", &target))?;
-                        sync_dir(target.parent().unwrap_or(root))?;
+                        timed(&steps.renames, || rename(&target, &previous)).map_err(at("set aside the previous", &target))?;
+                        timed(&steps.dir_flushes, || sync_dir(target.parent().unwrap_or(root)))?;
                     }
                     if let Some(parent) = target.parent() {
-                        create_dir_all(parent).map_err(at("create the folder", parent))?;
+                        timed(&steps.create_dirs, || create_dir_all(parent)).map_err(at("create the folder", parent))?;
                     }
-                    rename(&image, &target).map_err(at("publish", &target))?;
-                    sync_dir(target.parent().unwrap_or(root))?;
+                    timed(&steps.renames, || rename(&image, &target)).map_err(at("publish", &target))?;
+                    timed(&steps.dir_flushes, || sync_dir(target.parent().unwrap_or(root)))?;
                 } else if !target.try_exists()?
                     || (entry.had_target == Some(true) && !previous.try_exists()?)
                 {
@@ -1499,7 +1579,7 @@ impl Publication {
                     write(&incomplete, entry.path.to_string_lossy().as_bytes())?;
                     if previous.try_exists()? && !target.try_exists()? {
                         if let Some(parent) = target.parent() {
-                            create_dir_all(parent)?;
+                            timed(&steps.create_dirs, || create_dir_all(parent))?;
                         }
                         copy(&previous, &target)?;
                     }
@@ -1522,14 +1602,14 @@ impl Publication {
                     )));
                 }
                 if let Some(parent) = previous.parent() {
-                    create_dir_all(parent)?;
+                    timed(&steps.create_dirs, || create_dir_all(parent))?;
                 }
-                rename(&target, &previous).map_err(at("remove", &target))?;
-                sync_dir(target.parent().unwrap_or(root))?;
+                timed(&steps.renames, || rename(&target, &previous)).map_err(at("remove", &target))?;
+                timed(&steps.dir_flushes, || sync_dir(target.parent().unwrap_or(root)))?;
             }
             Ok(())
         };
-        for entry in &entries {
+        for (done, entry) in entries.iter().enumerate() {
             publish(entry).map_err(|error| {
                 // Every failure names the file it was publishing.
                 if error.to_string().contains(&*entry.path.to_string_lossy()) {
@@ -1538,6 +1618,7 @@ impl Publication {
                     at("publish", &entry.path)(error)
                 }
             })?;
+            progress(done + 1);
         }
         if mode != FinishMode::Verified && journal.join(".verification-required").try_exists()? { return Ok(()); }
         check_rollback_journal_guards(root, &rollback_journals)?;
@@ -3765,7 +3846,31 @@ mod tests {
         assert!(!root.join(".journal").exists());
     }
 
-    /// A publish rename that fails (a stick pulled, a full directory) stops
+    /// The save stage reports every staged flush and every published entry,
+    /// in order, and accounts its time, without changing what is published.
+    #[test]
+    fn observed_publication_reports_progress_and_step_timing() {
+        let root = tempfile::tempdir().unwrap();
+        let (publication, paths) = mixed_publication(root.path());
+        let mut seen = Vec::new();
+        let timing = publication
+            .commit_retained_staged_observed(&paths, &BTreeSet::new(), || std::io::Result::Ok(()), &mut |done, total| seen.push((done, total)))
+            .unwrap();
+        assert_eq!((timing.images, timing.entries), (4, 6));
+        let total = timing.images + timing.entries;
+        assert_eq!(seen.first(), Some(&(0, total)));
+        assert_eq!(seen.last(), Some(&(total, total)));
+        assert!(seen.windows(2).all(|pair| pair[0].0 <= pair[1].0 && pair[1].1 == total), "{seen:?}");
+        // Every entry is reported once it is published.
+        assert!((timing.images + 1..=total).all(|done| seen.contains(&(done, total))), "{seen:?}");
+        assert!(timing.create_dirs + timing.dir_flushes + timing.renames <= timing.publish);
+        assert!(Publication::validation_pending(root.path(), ".journal"));
+        publication.finalize().unwrap();
+        drop(publication);
+        assert_mixed_new_generation(root.path());
+    }
+
+
     /// the publication with every file it had not reached still in place,
     /// then replays to the new generation.
     #[cfg(unix)]
@@ -3906,6 +4011,7 @@ mod tests {
                     assert!(publication.stage().join("publication.json").is_file());
                     Err(std::io::Error::other("Input changed"))
                 },
+                &mut |_, _| {},
             );
             assert_eq!(result.unwrap_err().to_string(), "Input changed");
             assert!(!root.path().join(".journal").exists());
