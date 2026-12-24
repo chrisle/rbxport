@@ -63,6 +63,12 @@ and `XDG_SESSION_TYPE` were set, and what to change. Common causes:
 - `GDK_BACKEND` naming a backend your session does not have, such as `x11` in
   a Wayland session without XWayland.
 
+[OBS `src-tauri/src/appimage_wayland.rs`] The AppImage's GTK hook sets
+`GDK_BACKEND=x11` on every start. In a Wayland session with no XWayland (no
+`DISPLAY`), the AppImage restarts itself once with `GDK_BACKEND=wayland`,
+because x11 cannot work there. [UNKNOWN] Starting on such a session has not
+been tested on a physical machine.
+
 ## WebKitGTK 2.52 can crash when the app quits
 
 [OBS] Upstream WebKit bugs 305909 and 315577 describe an EGL/GBM heap
