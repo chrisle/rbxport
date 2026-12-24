@@ -228,7 +228,17 @@ impl Visit for Fields {
 
 /// Keeps the file writer's background thread alive for the life of the
 /// process; dropped, it would flush and stop.
-static FILE_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
+static FILE_GUARD: OnceLock<Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>> =
+    OnceLock::new();
+
+/// Writes out what the log file has buffered and stops writing it, for a
+/// process about to `exit` without unwinding (statics are never dropped).
+pub fn flush_and_stop() {
+    if let Some(guard) = FILE_GUARD.get() {
+        let taken = guard.lock().ok().and_then(|mut guard| guard.take());
+        drop(taken);
+    }
+}
 
 /// The directory the log files are written to.
 pub fn log_dir() -> PathBuf {
@@ -287,7 +297,7 @@ pub fn install() {
         Ok(appender) => {
             let (writer, guard) = tracing_appender::non_blocking(appender);
             // Set once per process; a second install (a test's) keeps the first.
-            if FILE_GUARD.set(guard).is_err() {
+            if FILE_GUARD.set(Mutex::new(Some(guard))).is_err() {
                 eprintln!("rbxport: the logger was installed twice");
             }
             Some(tracing_subscriber::fmt::layer().with_writer(writer).with_ansi(false))

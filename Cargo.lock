@@ -4241,6 +4241,7 @@ dependencies = [
  "dirs 5.0.1",
  "drag",
  "fs2",
+ "gtk",
  "icu_collator",
  "icu_locale_core",
  "libc",
