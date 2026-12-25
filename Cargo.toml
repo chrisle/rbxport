@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "1.14.1"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.90"
 license = "GPL-2.0-or-later"
 
 [workspace.dependencies]
@@ -67,4 +67,5 @@ strip = "none"
 # Keep macOS updater path quoting compatible with the current Tauri version.
 tauri-plugin-updater = { path = "vendor/tauri-plugin-updater" }
 # Let WebView2 deliver object messages to the dropped-file path listener.
-wry = { git = "https://github.com/chrisle/wry", rev = "ccd50e685b7d0ee6775a8e6c5021afcd9a0c4e2e" }
+# wry 0.57.0 with that one change; see vendor/wry/README.rbxport.md.
+wry = { path = "vendor/wry" }
