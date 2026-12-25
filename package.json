@@ -28,6 +28,7 @@
     "desktop:test": "node scripts/desktop/run.mjs"
   },
   "dependencies": {
+    "@juggle/resize-observer": "3.4.0",
     "@sentry/react": "^11.0.0",
     "@tanstack/react-table": "^8.21.3",
     "@tanstack/react-virtual": "^3.13.12",

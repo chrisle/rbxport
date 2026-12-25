@@ -23,6 +23,13 @@ separate evidence.
   in the reset is hidden content. New layers and important declarations need
   a precedence review. The SVG view boxes supply intrinsic ratios for stars
   and records. Native controls retain their system colors without accent-color.
+- Archived WebKitLegacy 610.1.12+ lacked ResizeObserver and failed at the
+  first waveform ref. Load the pinned Apache-2.0 @juggle/resize-observer
+  chunk only when needed, before importing the application. The license
+  ships under public/licenses. The pane test removes the native observer
+  before loading the built app. Older WebKit also paints raised or opaque
+  controls over the playlist title and search fields, so their legacy
+  styles switch off native appearance.
 - A one-pixel layout probe enables margin fallbacks only when flex gap is
   missing. Grid gap is independent. Wrap anonymous text next to icons and
   checkboxes in a span so spacing has a real element to act on. Check custom

@@ -1,8 +1,11 @@
 // React and the catalog provider may themselves have failed to load. Paint
 // immediately, then use the same local catalog as useTranslation if available.
 export function startupFailure(error: unknown) {
+  // Multiple failed refs in a single commit can report the same error.
+  if (document.querySelector("[data-startup-failure]")) return;
   const message = "An error occurred. Please try later.";
   const alert = document.createElement("p");
+  alert.dataset.startupFailure = "";
   alert.setAttribute("role", "alert");
   alert.style.cssText = "position:fixed;top:0;left:0;right:0;padding:16px;background:#111;color:white;z-index:2147483647";
   alert.textContent = message;

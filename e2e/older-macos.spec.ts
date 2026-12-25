@@ -17,9 +17,12 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("production bootstrap precedes the app and fallback dialog isolates and restores focus", async ({ page }) => {
+  const requests: string[] = [];
+  page.on("request", request => { requests.push(request.url()); });
   await page.goto(preview + "?writable=1");
   const row = page.locator('[role="gridcell"][data-col="title"]').nth(3);
   await row.click();
+  expect(requests.some(url => url.includes("/assets/resize-observer-"))).toBe(false);
   await page.evaluate(() => document.activeElement?.setAttribute("data-return-focus", ""));
   await page.keyboard.press("Shift+Meta+A");
   const dialog = page.getByRole("dialog", { name: "Analysis Setting" });
@@ -69,7 +72,10 @@ test("a failed application import paints a localized startup error", async ({ pa
 });
 
 test("independent pane breakpoints follow visibility and resizing", async ({ page }) => {
+  await page.addInitScript(() => { Reflect.deleteProperty(window, "ResizeObserver"); });
+  const observer = page.waitForResponse(/\/assets\/resize-observer-.*\.js$/);
   await page.goto(preview);
+  expect((await observer).ok()).toBe(true);
   const pane = page.locator('[data-browser-side="main"][data-browser-pane="list"]');
   // The initial library load replaces the empty pane. Resize the populated list.
   await expect(pane.locator('[role="gridcell"][data-col="title"]').nth(3)).toBeVisible();

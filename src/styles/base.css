@@ -53,3 +53,8 @@ body {
 [data-modal-fallback]:not([open]) { display: none !important; }
 
 [data-modal-blocked], [data-modal-blocked] * { pointer-events: none !important; }
+
+/* Legacy WebKit paints an opaque rounded field over the search background. */
+@supports not (aspect-ratio: 1) {
+  input[type="search"] { appearance: none; }
+}

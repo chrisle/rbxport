@@ -45,6 +45,7 @@ async function capture(browser, dir, name, forced) {
         advanced: { protectLibrary: false }, view: { locale: name === "translated" ? "de" : "en" },
       }));
       if (forced) {
+        delete window.ResizeObserver;
         delete Array.prototype.at;
         delete Object.hasOwn;
         delete Crypto.prototype.randomUUID;

@@ -81,6 +81,7 @@ export default defineConfig(({ mode }) => ({
         onlyExplicitManualChunks: true,
         manualChunks(id) {
           // Third-party code gains no protection from obfuscation.
+          if (id.includes("/@juggle/resize-observer/")) return "resize-observer";
           if (id.includes("/node_modules/")) return "vendor";
           // Share wrappers and compression across the small, related lazy dialogs.
           // Their imports remain lazy; no dialog is added to the initial entry.
