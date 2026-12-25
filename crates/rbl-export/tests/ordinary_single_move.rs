@@ -161,7 +161,7 @@ fn run(old: &str, new: &str, mode: ExportRoot) {
     let mut planned_moves = Vec::new();
     let result =
         rbl_export::export_with_options(&root, &tracks, &lists, &[], &options, &mut |progress| {
-            if progress.stage == "publishing" {
+            if progress.stage == "publishing" && progress.unit != "files" {
                 for entry in fs::read_dir(&root).unwrap().map(Result::unwrap) {
                     if entry
                         .file_name()
