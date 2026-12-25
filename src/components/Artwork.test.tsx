@@ -148,3 +148,18 @@ describe("Artwork", () => {
     expect(image()?.getAttribute("src")).toBe("rbl://localhost/artwork/8");
   });
 });
+
+it("keeps the record beneath decoded artwork and hides it again for a recycled row", () => {
+  const render = (id: string | undefined) => act(() =>
+    root.render(<Artwork trackId={id}><span data-record="" /></Artwork>));
+  render(undefined);
+  expect(host.querySelector("[data-record]")).not.toBeNull();
+  render("7");
+  expect(host.querySelector("[data-record]")).toBeNull();
+  const original = image();
+  act(() => { original?.dispatchEvent(new Event("load")); });
+  expect(image()).toBe(original);
+  expect(image()?.previousElementSibling?.hasAttribute("data-record")).toBe(true);
+  render("8");
+  expect(host.querySelector("[data-record]")).toBeNull();
+});

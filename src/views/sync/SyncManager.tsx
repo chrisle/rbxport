@@ -195,7 +195,7 @@ function playlistRows(
         <button type="button" className={styles.twisty} data-open={open ? "" : undefined}
           data-leaf={folder ? undefined : ""} aria-label={folder ? `${open ? "Collapse" : "Expand"} ${node.name}` : undefined}
           tabIndex={folder ? 0 : -1} onClick={() => folder && setCollapsed(current => toggle(current, node.id))} />
-        <label className={styles.rowSelection}>
+        <label className={styles.rowSelection} data-disabled={busy || undefined}>
           <Icon className={styles.icon} />
           <span className={styles.name}>{node.name}</span>
           <TickBox state={state} label={node.name} disabled={busy} onChange={on => setSelected(current => {
@@ -1167,7 +1167,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             aria-label="Import selected iTunes playlists"
             aria-busy={operation === "itunes" || undefined}
           >
-            {operation === "itunes" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Importing…</> : <>SYNC <ArrowRight size={16} aria-hidden="true" /></>}
+            {operation === "itunes" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Importing…</> : <><span>SYNC</span><ArrowRight size={16} aria-hidden="true" /></>}
           </button>
         </div>
         </> : null}
@@ -1202,7 +1202,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                   aria-label={allOpen ? `Collapse ${t("Playlists")}` : `Expand ${t("Playlists")}`}
                   onClick={() => setAllOpen((open) => !open)}
                 />
-                <label className={styles.rowSelection}>
+                <label className={styles.rowSelection} data-disabled={busy || playlists.length === 0 || undefined}>
                   <FolderIcon className={styles.icon} />
                   <span className={styles.name}>{t("Playlists")}</span>
                   <TickBox state={allState} label={t("Playlists")} disabled={busy || playlists.length === 0}
@@ -1232,17 +1232,17 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             aria-busy={busy || undefined}
             aria-describedby="sync-selection-hint"
           >
-            {operation === "sync" || operation === "sync-refresh" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> {operation === "sync-refresh" ? t("Refreshing…") : "Syncing…"}</> : <>SYNC <ArrowRight size={16} aria-hidden="true" /></>}
+            {operation === "sync" || operation === "sync-refresh" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /><span>{operation === "sync-refresh" ? t("Refreshing…") : "Syncing…"}</span></> : <><span>SYNC</span><ArrowRight size={16} aria-hidden="true" /></>}
           </button>
           <button type="button" className={`${styles.button} ${styles.actionPreferences}`} onClick={() => openUsbExportPreferences("usbExportSync")}
             aria-label={t("Change sync preferences")} title={t("Change sync preferences")}>
             <Settings2 size={14} aria-hidden="true" />
           </button>
           </div>
-          <label className={styles.option}>
+          <label className={styles.option} data-disabled={busy || undefined}>
             <input type="checkbox" className={styles.tick} checked={ejectAfterSync} disabled={busy}
               aria-label="Eject after syncing" onChange={e => setEjectAfterSync(e.currentTarget.checked)} />
-            Eject after syncing
+            <span>Eject after syncing</span>
           </label>
           </div>
           <div className={styles.importActions}>
@@ -1251,7 +1251,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             disabled={busy || tickedDevices.size === 0 || importKinds.length === 0}
             aria-describedby={importDeadReason ? "import-blocked-hint" : undefined}
             title={importTitle}>
-            {operation === "import" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> {t("Importing…")}</> : <><ArrowLeft size={16} aria-hidden="true" /> {t("Import")}</>}
+            {operation === "import" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /><span>{t("Importing…")}</span></> : <><ArrowLeft size={16} aria-hidden="true" /><span>{t("Import")}</span></>}
           </button>
           <button type="button" className={`${styles.button} ${styles.actionPreferences}`} onClick={() => openUsbExportPreferences("usbExportImport")}
             aria-label={t("Change import preferences")} title={t("Change import preferences")}>
@@ -1323,7 +1323,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                       setExpandedDevices(current => toggle(current, device.path));
                       if (!expanded) void readDevice(device.path);
                     }} />
-                  <label className={styles.rowSelection}>
+                  <label className={styles.rowSelection} data-disabled={busy || undefined}>
                   <span className={styles.name} title={device.path}>{device.name}</span>
                   <TickBox state={on ? "on" : "off"} label={device.name} disabled={busy} onChange={(next) => tickDevice(device.path, next)} />
                   </label>
@@ -1349,10 +1349,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                     {addPercent > 0 ? <span className={styles.pending} data-over={overBy > 0 || undefined} style={{ width: `${addPercent}%` }} /> : null}
                   </div>
                   <div className={styles.storageLabels}>
-                    {usedPercent !== null ? <span><i aria-hidden="true" />{used} used</span> : null}
-                    {adding > 0 ? <span className={styles.pendingLabel} data-over={overBy > 0 || undefined}><i aria-hidden="true" />{overBy > 0
+                    {usedPercent !== null ? <span><i aria-hidden="true" /><span>{used} used</span></span> : null}
+                    {adding > 0 ? <span className={styles.pendingLabel} data-over={overBy > 0 || undefined}><i aria-hidden="true" /><span>{overBy > 0
                       ? t("{size} to add, {over} more than fits", { size: `${approx}${formatSpace(adding)}`, over: formatSpace(overBy) })
-                      : t("{size} to add", { size: `${approx}${formatSpace(adding)}` })}</span> : null}
+                      : t("{size} to add", { size: `${approx}${formatSpace(adding)}` })}</span></span> : null}
                     {adding === 0 && freeing > 0 ? <span>{t("Frees {size}", { size: formatSpace(freeing) })}</span> : null}
                     <span>{free}</span>
                   </div>

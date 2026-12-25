@@ -194,7 +194,7 @@ const Channel = memo(function Channel({
             straight up, and the top of the travel down-right. */}
         <span
           className={styles.tick}
-          style={{ rotate: `${(trim / 2) * 300 - 150}deg` }}
+          style={{ transform: `rotate(${(trim / 2) * 300 - 150}deg)` }}
           aria-hidden
         />
       </div>

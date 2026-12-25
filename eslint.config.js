@@ -6,6 +6,7 @@
  * only in `src/ipc/`, nothing polls. A rule here catches those on the way in
  * rather than in review.
  */
+import { readFileSync } from "node:fs";
 import js from "@eslint/js";
 import reactHooks from "eslint-plugin-react-hooks";
 import tseslint from "typescript-eslint";
@@ -17,6 +18,7 @@ import tseslint from "typescript-eslint";
  * `no-restricted-syntax` *replaces* this list rather than adding to it — the
  * views block below would otherwise silently drop all of these.
  */
+const compatibility = JSON.parse(readFileSync(new URL("./config/compatibility.json", import.meta.url)));
 const BANNED_SYNTAX = [
   {
     selector: "CallExpression[callee.name='setInterval']",
@@ -101,6 +103,15 @@ export default tseslint.config(
           message: "Rust orders and filters the list; a view only renders the window it fetched.",
         },
       ],
+    },
+  },
+  {
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["**/*.test.*", "**/backend-mock.ts"],
+    rules: {
+      "no-restricted-properties": ["error", ...compatibility.protected.map(property => ({
+        property, message: "Use a reviewed baseline implementation for older WebKit.",
+      }))],
     },
   },
   {

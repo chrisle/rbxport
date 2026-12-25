@@ -1,0 +1,13 @@
+{
+  "experimentalIntel": { "macOS": "10.13.6", "webkit": "13.1.2" },
+  "armMacOS": "11.0",
+  "ecmaVersion": 2020,
+  "expandCSS": ["inset", "translate", "rotate", "scale", "padding-block", "padding-inline"],
+  "unsupportedSelectors": ["has", "is", "where"],
+  "targets": ["safari13.1", "edge110"],
+  "browsers": ["Safari 13.1", "Edge 110", "Chrome 110"],
+  "shims": ["Array.prototype.at", "Object.hasOwn", "crypto.randomUUID", "dialog", "flex-gap"],
+  "protected": ["structuredClone", "findLast", "findLastIndex", "toSorted", "toReversed", "toSpliced", "withResolvers", "groupBy", "replaceAll", "throwIfAborted"],
+  "owners": ["rbxport frontend maintainers"],
+  "checks": ["pnpm lint", "pnpm build", "pnpm test", "pnpm budget", "pnpm e2e"]
+}

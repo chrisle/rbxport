@@ -189,7 +189,7 @@
 
   @supports (not ((-webkit-appearance: -apple-pay-button))) or (contain-intrinsic-size: 1px) {
     ::placeholder {
-      color: currentColor;
+      color: rgba(230, 230, 230, .5); /* --c-text at half opacity */
     }
 
     @supports (color: color-mix(in lab, red, red)) {
@@ -279,6 +279,8 @@
   ::-webkit-outer-spin-button {
     height: auto;
   }
+
+  [data-tempo-toggle] { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: default; }
 
   [hidden]:where(:not([hidden="until-found"])) {
     display: none !important;

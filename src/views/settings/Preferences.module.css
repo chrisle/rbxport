@@ -742,6 +742,7 @@ button.keyBadge:hover { background: var(--c-button-hover, var(--c-raised)); }
 .analysisField p { max-width: 480px; margin: 10px 0 0; color: var(--c-text-dim); font-size: var(--f-size-sm); line-height: 1.5; }
 .analysisSwitch { padding: 0 0 20px; margin-bottom: 20px; border-bottom: 1px solid var(--c-raised); }
 .analysisSwitch:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: 0; }
+.analysisSwitch .row, .linkAutoJoin .row { gap: 0; }
 .analysisSwitch .row { margin: 0; font-weight: 700; }
 .analysisSwitch .row .toggle { order: 1; margin-left: auto; }
 .analysisSwitch p { max-width: 480px; margin: 6px 0 0; padding-right: calc(var(--s-pref-toggle-w) + 16px); color: var(--c-text-dim); font-size: var(--f-size-sm); line-height: 1.5; font-weight: 400; }

@@ -37,3 +37,19 @@ body {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* Gap overrides are local to the item, never its descendants. */
+* { --flex-start: initial; --flex-top: initial; }
+
+/* A body portal avoids transformed ancestors and local stacking contexts. */
+[data-modal-fallback] {
+  display: block;
+  position: fixed;
+  top: 0; right: 0; bottom: 0; left: 0;
+  margin: auto;
+  height: fit-content;
+  box-shadow: 0 0 0 200vmax var(--c-modal-scrim);
+}
+[data-modal-fallback]:not([open]) { display: none !important; }
+
+[data-modal-blocked], [data-modal-blocked] * { pointer-events: none !important; }

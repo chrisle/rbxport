@@ -20,7 +20,8 @@ const rows: string[] = [];
 for (const f of readdirSync(dir).filter((f) => f.endsWith(".js"))) {
   const gz = gzipSync(readFileSync(join(dir, f))).length / 1024;
   total += gz;
-  if (/index-/.test(f)) initial = Math.max(initial, gz);
+  // The former entry is now split into a bootstrap and the application.
+  if (/^(index|application)-/.test(f)) initial += gz;
   rows.push(`  ${f}  ${gz.toFixed(1)} KB gz  (raw ${(statSync(join(dir, f)).size / 1024).toFixed(1)} KB)`);
 }
 console.log(rows.sort().join("\n"));

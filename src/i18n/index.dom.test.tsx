@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import de from "../../public/locales/de.json";
-import { Localization } from ".";
+import { Localization, useTranslation } from ".";
 
 it("keeps literal own text and tooltip while translating ordinary and descendant control attributes", async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,5 +39,21 @@ it("keeps literal own text and tooltip while translating ordinary and descendant
     host.remove();
     localStorage.clear();
     vi.unstubAllGlobals();
+  }
+});
+
+it("replaces repeated Unicode keys literally and preserves replacement-string semantics", () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  function Example() {
+    const t = useTranslation();
+    return <span>{t("{楽.*} {楽.*} {楽曲}", { "楽.*": "$$ $&" })}</span>;
+  }
+  try {
+    act(() => root.render(<Example />));
+    expect(host.textContent).toBe("$ {楽.*} $ {楽.*} {楽曲}");
+  } finally {
+    act(() => root.unmount());
   }
 });

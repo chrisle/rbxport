@@ -191,6 +191,7 @@
   align-items: center;
   gap: var(--s-player-dual-ctrl-gap);
   flex: none;
+  --flex-start: var(--s-player-dual-ctrl-loop-gap);
   margin-left: calc(var(--s-player-dual-ctrl-loop-gap) - var(--s-player-dual-ctrl-group-gap));
 }
 

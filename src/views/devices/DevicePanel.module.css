@@ -131,7 +131,7 @@
 .radio[data-dim] input:checked::after { background: var(--c-device-disabled-ring); }
 
 /* Image On-Jog Display: the group grows to hold the disc. */
-.group:has(.jog) { height: auto; }
+.group[data-jog] { height: auto; }
 .jog {
   display: flex;
   gap: 16px;
@@ -414,11 +414,12 @@
 }
 .preferenceJog .imageButton {
   font-size: 13.5px;
-  gap: 11px;
+  gap: 0;
   color: var(--c-icon-on);
 }
 .preferenceJog .imageButton::before {
   content: "";
+  margin-inline-end: 11px;
   width: var(--s-device-image-btn-w);
   height: var(--s-device-image-btn-h);
   background: #555 url("./jog-import.svg") center no-repeat;

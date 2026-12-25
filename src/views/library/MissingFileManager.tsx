@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 /**
  * The Missing File Manager: File › Display All Missing Files.
  *
@@ -459,11 +460,11 @@ export function MissingFileManager({ readOnly, requireWritable, search, searchin
   }
 
   return (
-    <dialog
+    <Modal
       ref={dialog}
       className={styles.dialog}
       data-clean={clean || undefined}
-      style={box ? { inset: "auto", margin: 0, left: box.left, top: box.top, width: box.width, height: box.height } : undefined}
+      style={box ? { right: "auto", bottom: "auto", margin: 0, left: box.left, top: box.top, width: box.width, height: box.height } : undefined}
       aria-labelledby="missing-file-manager-title"
       onCancel={(event) => { event.preventDefault(); setMenu(null); }}
       onKeyDown={(event) => {
@@ -560,6 +561,6 @@ export function MissingFileManager({ readOnly, requireWritable, search, searchin
           onClose={() => setMenu(null)}
         />
       ) : null}
-    </dialog>
+    </Modal>
   );
 }

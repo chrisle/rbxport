@@ -1,4 +1,5 @@
 import { defineConfig } from "vite";
+import compatibility from "./config/compatibility.json";
 import react from "@vitejs/plugin-react";
 import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { fileURLToPath, URL } from "node:url";
@@ -70,8 +71,9 @@ export default defineConfig(({ mode }) => ({
   },
   clearScreen: false,
   build: {
-    // WKWebView (macOS 13+) and WebView2 (Edge 110+) are the only targets we ship to.
-    target: ["safari16", "edge110"],
+    target: compatibility.targets,
+    minify: "terser",
+    terserOptions: { ecma: 2020, compress: { passes: 2 }, maxWorkers: 3 },
     sourcemap: sentryAuthToken ? "hidden" : false,
     rollupOptions: {
       output: {

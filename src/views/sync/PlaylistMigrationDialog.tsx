@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { useTranslation } from "@/i18n";
@@ -28,7 +29,7 @@ export function PlaylistMigrationDialog({ device, inspection, onChoose }: {
     };
   }, []);
   return (
-    <dialog ref={dialog} className={styles.dialog} aria-labelledby={title}
+    <Modal ref={dialog} className={styles.dialog} aria-labelledby={title}
       onCancel={event => { event.preventDefault(); if (!working) onChoose(null); }}
       onKeyDown={event => event.stopPropagation()}>
       <h2 id={title} className={styles.title}>{t("Review playlists on {device}", { device: device.name })}</h2>
@@ -38,6 +39,6 @@ export function PlaylistMigrationDialog({ device, inspection, onChoose }: {
       <div className={styles.buttons}>
         <button type="button" disabled={working} onClick={() => onChoose(null)}>{t("Cancel export")}</button>
       </div>
-    </dialog>
+    </Modal>
   );
 }

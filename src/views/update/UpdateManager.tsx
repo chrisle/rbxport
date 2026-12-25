@@ -64,7 +64,7 @@ function Block({ block }: { block: ChangelogBlock }) {
     case "release":
       return (
         <h3 className={styles.release}>
-          Version {block.version}
+          <span>Version {block.version}</span>
           {block.date ? <span className={styles.date}>{block.date}</span> : null}
         </h3>
       );

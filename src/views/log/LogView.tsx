@@ -19,6 +19,28 @@ const LEVEL_CHOICES: readonly { level: LogLevel; label: string }[] = [
   { level: "trace", label: "Everything" },
 ];
 
+// WKWebView may omit the async clipboard API on a custom scheme.
+// Stay in the user gesture and leave focus and selection where they were.
+async function copyText(value: string, failure: string) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(value);
+  const previous = document.activeElement;
+  const selection = window.getSelection();
+  const ranges = selection ? Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i)) : [];
+  const field = document.createElement("textarea");
+  field.value = value;
+  field.style.cssText = "position:fixed;left:-9999px;top:0";
+  document.body.append(field);
+  try {
+    field.select();
+    if (!document.execCommand("copy")) throw new Error(failure);
+  } finally {
+    field.remove();
+    if (previous instanceof HTMLElement) previous.focus();
+    selection?.removeAllRanges();
+    for (const range of ranges) selection?.addRange(range);
+  }
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -81,7 +103,7 @@ export function LogView({ windowed = false, onClose }: { windowed?: boolean; onC
 
   const text = () => visible.map(formatLogLine).join("\n") + (visible.length > 0 ? "\n" : "");
   const copy = () => {
-    void navigator.clipboard.writeText(text())
+    void copyText(text(), t("An error occurred. Please try later."))
       .then(() => setNotice({ text: t(visible.length === 1 ? "Copied {count} line." : "Copied {count} lines.", { count: visible.length }), failed: false }))
       .catch((error: unknown) => setNotice({ text: message(error), failed: true }));
   };

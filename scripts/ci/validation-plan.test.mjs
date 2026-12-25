@@ -161,3 +161,11 @@ test("manual validation enables every lane", () => {
     validationKeys,
   );
 });
+
+test("changes to WebKit compatibility policy, transforms or startup validate built windows", () => {
+  for (const file of ["config/compatibility.json", "postcss.config.mjs", "stylelint.config.mjs", "scripts/check-compatibility.mjs", "src/main.tsx", "src/compat/runtime.ts", "src/components/Modal.tsx"]) {
+    assert.deepEqual(enabled(file), [
+      "frontend_lint", "frontend_typecheck", "frontend_build", "frontend_unit", "frontend_e2e", "frontend_budget", "scripts",
+    ]);
+  }
+});

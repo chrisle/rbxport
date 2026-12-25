@@ -147,22 +147,17 @@
 
 /* Both lists can be narrow independently of the window. Give the title
    and search field room by tightening the fixed controls first. */
-@container (width < 470px) {
-  .browserHead { gap: 5px; padding-inline: 5px; }
-  .artworkModes { gap: 4px; }
-  .browserHead > .filterToggle { margin-right: 0; }
-  .trafficBox { gap: 2px; }
-  .trafficMaster { width: 52px; }
-}
+.browser[data-compact] .browserHead { gap: 5px; padding-inline: 5px; }
+.browser[data-compact] .artworkModes { gap: 4px; }
+.browser[data-compact] .browserHead > .filterToggle { margin-right: 0; }
+.browser[data-compact] .trafficBox { gap: 2px; }
+.browser[data-compact] .trafficMaster { width: 52px; }
 
-@container (width < 280px) {
-  .browserHead { gap: 2px; padding-inline: 2px; }
-  /* The master button opens the same menu as the adjoining arrow. */
-  .trafficChevron { display: none; }
-  .artworkModes { gap: 2px; }
-  .browserHead .search { min-width: 54px; }
-  .title { overflow: hidden; }
-}
+.browser[data-narrow] .browserHead { gap: 2px; padding-inline: 2px; }
+.browser[data-narrow] .trafficChevron { display: none; }
+.browser[data-narrow] .artworkModes { gap: 2px; }
+.browser[data-narrow] .browserHead .search { min-width: 54px; }
+.browser[data-narrow] .title { overflow: hidden; }
 
 .colHead {
   display: grid;
@@ -473,10 +468,6 @@
   font-size: calc(var(--f-size-ui) - 2px);
   line-height: 1;
 }
-/* Nothing at all while it decodes — not a record that is about to be covered
-   by the sleeve anyway. The record comes back only once the image has given
-   up. */
-.artwork:has(.artworkImage[data-state="pending"]) > .record { visibility: hidden; }
 
 /* The waveform sits on a band a fifth of the row's height down and as far
    up from the bottom, as rekordbox's `PreviewComponent::resized` insets it:

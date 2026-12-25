@@ -1,4 +1,5 @@
 /** Beat-grid controls recovered from rekordbox's BeatGridAdjustment/TapButton. */
+import { randomUUID } from "@/compat/runtime";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DeckId, DeviceTrackSource, GridEdit, GridEditOptions, GridState } from "@/ipc/types";
 import { getBackend } from "@/ipc/client";
@@ -66,7 +67,7 @@ export function useGridEditor(deck: GridEditorDeck): GridEditorActions {
   const tapsRef = useRef<number[]>([]);
   const tapAnchor = useRef(0);
   const tapRun = useRef(0);
-  const session = useRef(crypto.randomUUID());
+  const session = useRef(randomUUID());
   const tapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queue = useRef(Promise.resolve());
   // The shift presses not saved yet. One save runs at a time and the presses

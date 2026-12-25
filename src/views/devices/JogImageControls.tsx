@@ -64,14 +64,14 @@ export function JogImageControls({ device, busy = false, onError, children, onDe
   };
   const selected = state?.mode;
   return (
-    <fieldset aria-label={device ? undefined : t("Image On-Jog Display")} className={device ? styles.group : styles.preferenceJog} disabled={state === null || working === owner || busy}>
+    <fieldset data-jog="" aria-label={device ? undefined : t("Image On-Jog Display")} className={device ? styles.group : styles.preferenceJog} disabled={state === null || working === owner || busy}>
       {device && <legend className={styles.caption}>{t("Image On-Jog Display")}</legend>}
       {children?.(Boolean(state?.image))}
       {device && <div className={styles.radios}>
         {([ ["artwork", "ARTWORK"], ["custom", "CUSTOMIMAGE"] ] as const).map(([value, label]) => (
           <label key={value} className={styles.radio}>
             <input type="radio" name={device ? "device-jog-image" : "preference-jog-image"} checked={selected === value} onChange={() => { void change(value); }} />
-            {t(label)}
+            <span>{t(label)}</span>
           </label>
         ))}
       </div>}

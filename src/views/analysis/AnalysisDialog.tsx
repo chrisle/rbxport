@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 import { useEffect, useRef, useState } from "react";
 import type { AnalysisSettings, AnalysisStageDescriptor } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
@@ -79,7 +80,7 @@ export function AnalysisDialog({ count, auto = false, initialMode, initialBpmRan
   const canAnalyse = order.length > 0 && !dependency && !stageLoadFailed;
 
   return (
-    <dialog ref={dialog} className={styles.dialog} aria-labelledby="analysis-title"
+    <Modal ref={dialog} className={styles.dialog} aria-labelledby="analysis-title"
       onCancel={event => { event.preventDefault(); onCancel(); }}
       onKeyDown={event => event.stopPropagation()}>
       <form onSubmit={event => { event.preventDefault(); if (!canAnalyse) return; const chosen = { ...settings, stageOrder: order }; if (!auto) rememberAnalysisChoice(chosen); onConfirm(chosen); }}>
@@ -88,15 +89,15 @@ export function AnalysisDialog({ count, auto = false, initialMode, initialBpmRan
           <p className={styles.selection}>{count} {count === 1 ? t("track selected") : t("tracks selected")}</p>
         )}
         <div className={styles.options}>
-          <label className={styles.check}>
+          <label className={styles.check} data-disabled={auto || undefined}>
             <input type="checkbox" checked={settings.bpmGrid} disabled={auto}
               onChange={event => update({ bpmGrid: event.target.checked })} />
-            {t("BPM / Grid")}
+            <span>{t("BPM / Grid")}</span>
           </label>
           <fieldset className={styles.gridOptions} disabled={!settings.bpmGrid}>
             <label className={styles.check}>
               <input type="checkbox" checked={settings.highPrecision} onChange={event => update({ highPrecision: event.target.checked })} />
-              {t("High precision analysis")}
+              <span>{t("High precision analysis")}</span>
             </label>
             <label className={styles.field}>
               <span>{t("Analysis Mode")}</span>
@@ -120,14 +121,14 @@ export function AnalysisDialog({ count, auto = false, initialMode, initialBpmRan
           </fieldset>
           <label className={styles.check}>
             <input type="checkbox" checked={settings.key} onChange={event => update({ key: event.target.checked })} />
-            {t("KEY")}
+            <span>{t("KEY")}</span>
           </label>
           {stages.filter(stage => !["grid", "key", "waveform"].includes(stage.id)).map(stage => (
             <div key={stage.id}>
               <label className={styles.check}>
                 <input type="checkbox" checked={settings.extensionStages?.includes(stage.id) ?? false}
                   onChange={event => update({ extensionStages: event.target.checked ? [...(settings.extensionStages ?? []), stage.id] : (settings.extensionStages ?? []).filter(id => id !== stage.id) })} />
-                {t(stage.label)}
+                <span>{t(stage.label)}</span>
               </label>
               {stage.description && <p className={styles.stageDescription}>{t(stage.description)}</p>}
             </div>
@@ -147,6 +148,6 @@ export function AnalysisDialog({ count, auto = false, initialMode, initialBpmRan
           <button type="button" onClick={onCancel}>{t("Cancel")}</button>
         </div>
       </form>
-    </dialog>
+    </Modal>
   );
 }

@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { setConfirmHandler, type ConfirmLabels } from "@/ipc/confirmHost";
 import { useTranslation } from "@/i18n";
@@ -69,7 +70,7 @@ export function ConfirmHost() {
 
   const title = current?.labels?.title ?? "rbxport";
   return (
-    <dialog ref={dialog} className={styles.dialog} role="alertdialog" aria-label={title}
+    <Modal ref={dialog} className={styles.dialog} role="alertdialog" aria-label={title}
       aria-describedby="confirm-message"
       // The native Escape-to-cancel default would close the dialog without
       // settling the pending promise; the window listener above does both.
@@ -88,6 +89,6 @@ export function ConfirmHost() {
           </div>
         </>
       ) : null}
-    </dialog>
+    </Modal>
   );
 }

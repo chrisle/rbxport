@@ -1,3 +1,4 @@
+import { randomUUID } from "@/compat/runtime";
 import { useLoadedTracks } from "@/store/useLoadedTracks";
 import type { LoadedTrack } from "@/ipc/types";
 import { ImportSkipsDialog } from "@/components/ImportSkipsDialog";
@@ -1356,7 +1357,7 @@ function AppBody() {
           let added = 0;
           let processed = 0;
           // Every slice of this add is one step of Edit › Undo (#499).
-          const transaction = crypto.randomUUID();
+          const transaction = randomUUID();
           try {
             for (const slice of slices(trackIds, ADD_SLICE)) {
               if (signal.aborted) break;
@@ -1486,7 +1487,7 @@ function AppBody() {
             let processed = 0;
             // Every slice of this add is one step of Edit › Undo (#499); the
             // import before it is not in the history.
-            const transaction = crypto.randomUUID();
+            const transaction = randomUUID();
             for (const slice of slices(toAdd, ADD_SLICE)) {
               if (signal.aborted || allowDuplicates === null) break;
               const result = await backend.edits.addTracksToPlaylist(playlistId, slice, allowDuplicates, transaction);

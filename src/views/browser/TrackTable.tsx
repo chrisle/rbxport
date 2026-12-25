@@ -683,10 +683,9 @@ const TrackRow = memo(function TrackRow({
                 queueing a fetch for every row it passes.
               */}
               {fallback && !titleMarker ? fallback : null}
-              <RecordIcon className={styles.record} aria-hidden />
-              {row.hasArtwork ? (
-                <Artwork trackId={row.id} className={styles.artworkImage} lazy />
-              ) : null}
+              <Artwork trackId={row.hasArtwork ? row.id : undefined} className={styles.artworkImage} lazy>
+                <RecordIcon className={styles.record} aria-hidden />
+              </Artwork>
             </div>
           );
         }
@@ -2233,6 +2232,19 @@ export const TrackTable = memo(function TrackTable({
   // nowhere else since — not the tree, the other list, a deck, a waveform or
   // a button. A menu or a dialog opened from here gives the focus back.
   const rootRef = useRef<HTMLDivElement>(null);
+  // Each pane has its own width. ResizeObserver is available before CSS
+  // container queries and updates the header without re-rendering the rows.
+  useLayoutEffect(() => {
+    const pane = rootRef.current;
+    if (!pane || headless || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry) return;
+      pane.toggleAttribute("data-compact", entry.contentRect.width < 470);
+      pane.toggleAttribute("data-narrow", entry.contentRect.width < 280);
+    });
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, [headless]);
   const engaged = useRef(false);
   useEffect(() => {
     const onDown = (event: MouseEvent) => {

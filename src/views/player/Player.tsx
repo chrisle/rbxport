@@ -1251,7 +1251,7 @@ export const Player = memo(function Player({
       detailHead.current.style.width = headWidth;
       detailHead.current.style.transform = `translateX(${snapOffset(x, ratio)}px)`;
     }
-    if (barsLabel.current) barsLabel.current.style.transform = `translateX(${x}px)`;
+    if (barsLabel.current) barsLabel.current.style.transform = `translateX(${x}px) translateX(-100%)`;
     // The deck overview's head is two device pixels wide and slides by whole
     // device pixels, as rekordbox draws it (#570): two CSS pixels at 1x, one
     // at 2x. The simple player shares this ref but keeps its own 1pt head from
@@ -2569,7 +2569,7 @@ export const Player = memo(function Player({
             setJumpMenu((open) => (open ? null : { x: box.right + 6, y: box.top }));
           }}
         >
-          {jumpSizeById(jumpSizeId).label}
+          <span>{jumpSizeById(jumpSizeId).label}</span>
           <span className={styles.chevron} aria-hidden />
         </button>
   );
@@ -2661,10 +2661,9 @@ export const Player = memo(function Player({
             {/* The record underneath, the way the track list draws a row
                 without artwork: the same asset, so one record looks the same
                 everywhere. */}
-            <RecordIcon className={styles.disc} aria-hidden />
-            {track?.hasArtwork ? (
-              <Artwork trackId={track.id} className={styles.sleeve} />
-            ) : null}
+            <Artwork trackId={track?.hasArtwork ? track.id : undefined} className={styles.sleeve}>
+              <RecordIcon className={styles.disc} aria-hidden />
+            </Artwork>
             {/* Shown on hover, over a scrim: what the sleeve does when clicked
                 is not otherwise guessable from a sleeve. */}
             {track ? <EjectIcon className={styles.eject} /> : null}

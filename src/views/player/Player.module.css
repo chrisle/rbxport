@@ -487,7 +487,6 @@
   height: 100%;
   color: var(--c-simple-disc);
 }
-.artwork:has(.sleeve[data-state="pending"]) > .disc { visibility: hidden; }
 
 /* The band is not one waveform stretched to fill it. In the capture it is the
    vocal strip, then a 30pt waveform, then the position bar, with the rest of
@@ -868,8 +867,7 @@
   position: absolute;
   top: 4px;
   left: 0;
-  /* Its own offset, so the frame loop owns `transform` alone. */
-  translate: -100% 0;
+  /* The frame loop includes the label width in its transform. */
   will-change: transform;
   padding: 3px 8px;
   background: var(--c-black);

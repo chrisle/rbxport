@@ -53,7 +53,7 @@ export function TempoToggle({ bpmX100, baseBpmX100, onBpmChange, className }: {
   );
 
   return (
-    <button type="button" className={`${styles.tempoToggle} ${className ?? ""}`}
+    <button type="button" data-tempo-toggle="" className={`${styles.tempoToggle} ${className ?? ""}`}
       aria-label="Toggle tempo slider"
       aria-expanded={preferences.view.tempoSlider}
       title="Double-click to enter BPM"

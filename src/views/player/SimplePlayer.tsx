@@ -121,10 +121,9 @@ export const SimplePlayer = memo(function SimplePlayer({
       >
         {/* The record on the dark well: the capture's empty sleeve, and the
             same asset the track list and the full deck draw. */}
-        <RecordIcon className={styles.disc} aria-hidden />
-        {track?.hasArtwork ? (
-          <Artwork trackId={track.id} className={styles.sleeve} />
-        ) : null}
+        <Artwork trackId={track?.hasArtwork ? track.id : undefined} className={styles.sleeve}>
+          <RecordIcon className={styles.disc} aria-hidden />
+        </Artwork>
         {track ? <EjectIcon className={styles.eject} /> : null}
       </button>
 

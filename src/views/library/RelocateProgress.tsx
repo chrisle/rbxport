@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { useTranslation } from "@/i18n";
 import { getBackend } from "@/ipc/client";
@@ -57,7 +58,7 @@ export function RelocateWindow({ ref }: { ref: Ref<Search> }) {
   };
   const title = saving ? t("Saving...") : t("Searching...");
   return (
-    <dialog className={styles.window} ref={dialog} aria-label={title} data-relocate-progress=""
+    <Modal className={styles.window} ref={dialog} aria-label={title} data-relocate-progress=""
       onCancel={event => { event.preventDefault(); cancel(); }}>
       <header>{title}</header>
       <progress aria-label={title} max={Math.max(1, total - 1)}
@@ -67,6 +68,6 @@ export function RelocateWindow({ ref }: { ref: Ref<Search> }) {
       <button type="button" disabled={saving || stopping} onClick={cancel}>
         {stopping ? t("Cancelling...") : t("Cancel")}
       </button>
-    </dialog>
+    </Modal>
   );
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from "@/compat/runtime";
 /**
  * The only module that talks to Tauri.
  *
@@ -151,7 +152,7 @@ const WEBVIEW2_DROP_TIMEOUT_MS = 10_000;
  * answers with the paths in the same order, tagged with this request's id.
  */
 function webview2FilePaths(webview: WebView2Bridge, files: File[]): Promise<string[]> {
-  const id = crypto.randomUUID();
+  const id = randomUUID();
   return new Promise<string[]>((resolve, reject) => {
     const finish = () => {
       clearTimeout(timer);

@@ -16,18 +16,25 @@
  * of attempts covers the second the library takes to come up; past that the
  * file really is unreadable and the tint stands in for good.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { artworkUrl, attemptUrl, retryDelay } from "@/ipc/artwork";
 
 export interface ArtworkProps {
-  trackId: string;
+  trackId: string | undefined;
+  /** The record underneath, hidden only while the image is pending. */
+  children?: ReactNode;
   className?: string | undefined;
   /** Rows are virtualised, so their sleeves are worth deferring. */
   lazy?: boolean;
 }
 
-export function Artwork({ trackId, className, lazy = false }: ArtworkProps) {
+export function Artwork(props: ArtworkProps) {
+  if (props.trackId === undefined) return props.children ?? null;
+  return <ArtworkImage {...props} trackId={props.trackId} />;
+}
+
+function ArtworkImage({ trackId, className, lazy = false, children }: ArtworkProps & { trackId: string }) {
   const ref = useRef<HTMLImageElement>(null);
   const [state, setState] = useState<"pending" | "shown" | "failed">("pending");
   /** Bumped to ask again, and part of the `src` so the browser really does. */
@@ -82,22 +89,23 @@ export function Artwork({ trackId, className, lazy = false }: ArtworkProps) {
   }, []);
 
   // Outside Tauri there is no scheme to fetch from, so there is no image.
-  if (src === undefined) return null;
+  if (src === undefined) return children ?? null;
 
   return (
-    <img
-      ref={ref}
-      className={className}
-      src={attemptUrl(src, attempt)}
-      alt=""
-      // Read by CSS: hidden unless shown, and the ground behind it is only
-      // drawn once this has given up rather than while it is still trying.
-      data-state={state}
-      draggable={false}
-      decoding="async"
-      {...(lazy ? { loading: "lazy" as const } : {})}
-      onLoad={() => setState("shown")}
-      onError={onError}
-    />
+    <>
+      {state !== "pending" && children}
+      <img
+        ref={ref}
+        className={className}
+        src={attemptUrl(src, attempt)}
+        alt=""
+        data-state={state}
+        draggable={false}
+        decoding="async"
+        {...(lazy ? { loading: "lazy" as const } : {})}
+        onLoad={() => setState("shown")}
+        onError={onError}
+      />
+    </>
   );
 }

@@ -69,7 +69,7 @@ function RadioGroup<T extends string>({
               checked={value === option.value}
               onChange={() => onChange?.(option.value)}
             />
-            {option.label}
+            <span>{option.label}</span>
           </label>
         ))}
       </div>

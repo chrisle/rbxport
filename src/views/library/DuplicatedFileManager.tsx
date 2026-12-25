@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 /**
  * The Duplicated File Manager: File › Display All Duplicated Files.
  *
@@ -130,7 +131,7 @@ export function DuplicatedFileManager({ readOnly, onWrote, onFailed, onClose, on
 
   const shown = found?.shown ?? [];
   return (
-    <dialog
+    <Modal
       ref={dialog}
       className={styles.dialog}
       aria-labelledby="duplicated-file-manager-title"
@@ -190,6 +191,6 @@ export function DuplicatedFileManager({ readOnly, onWrote, onFailed, onClose, on
         </span>
         <button type="button" onClick={onClose}>{t("OK")}</button>
       </footer>
-    </dialog>
+    </Modal>
   );
 }

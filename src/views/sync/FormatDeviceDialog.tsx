@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 import { useEffect, useRef, useState } from "react";
 
 import { useTranslation } from "@/i18n";
@@ -46,7 +47,7 @@ export function FormatDeviceDialog({ device, onFormat, onClose }: {
   };
 
   return (
-    <dialog ref={dialog} className={styles.dialog} aria-labelledby="format-device-title"
+    <Modal ref={dialog} className={styles.dialog} aria-labelledby="format-device-title"
       aria-describedby="format-device-warning"
       onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}
       onKeyDown={event => event.stopPropagation()}>
@@ -81,6 +82,6 @@ export function FormatDeviceDialog({ device, onFormat, onClose }: {
           </button>
         </div>
       </form>
-    </dialog>
+    </Modal>
   );
 }

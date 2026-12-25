@@ -81,8 +81,8 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
  * `\` read as `/` [OBS `$_1` @0x1012a789c..0x1012a798c].
  */
 export function movedRoots(oldFolder: string, newFolder: string): [from: string, to: string] {
-  let from = oldFolder.replaceAll("\\", "/");
-  let to = newFolder.replaceAll("\\", "/");
+  let from = oldFolder.replace(/\\/g, "/");
+  let to = newFolder.replace(/\\/g, "/");
   for (;;) {
     const a = from.lastIndexOf("/");
     const b = to.lastIndexOf("/");

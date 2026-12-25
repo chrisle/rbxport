@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 import { useEffect, useRef, useState } from "react";
 
 import { useTranslation } from "@/i18n";
@@ -44,7 +45,7 @@ export function MissingFilesDialog({ files, onChoose, onRepair }: {
   };
 
   return (
-    <dialog ref={dialog} className={styles.dialog} aria-labelledby="missing-files-title"
+    <Modal ref={dialog} className={styles.dialog} aria-labelledby="missing-files-title"
       aria-describedby="missing-files-summary"
       onCancel={event => { event.preventDefault(); if (!held.current) onChoose(false); }}
       onKeyDown={event => event.stopPropagation()}>
@@ -72,6 +73,6 @@ export function MissingFilesDialog({ files, onChoose, onRepair }: {
         <button type="button" disabled={opening} onClick={() => void repair()}>{t("Display All Missing Files")}</button>
         <button type="button" disabled={opening} className={styles.primary} onClick={() => { if (!held.current) onChoose(true); }}>{t("Keep available copies and sync")}</button>
       </div>
-    </dialog>
+    </Modal>
   );
 }

@@ -1,3 +1,4 @@
+import { Modal } from "@/components/Modal";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "@/i18n";
 import type { LibraryProblem } from "@/ipc/types";
@@ -67,7 +68,7 @@ export function NewLibraryDialog({ problem, onCreate, onUseDefault, onConfirm, o
       await onUseDefault();
     }, t("Failed to switch Master Database."));
     return (
-      <dialog ref={dialog} className={styles.dialog} aria-labelledby="master-db-missing-text"
+      <Modal ref={dialog} className={styles.dialog} aria-labelledby="master-db-missing-text"
         onCancel={event => event.preventDefault()}
         onKeyDown={event => event.stopPropagation()}>
         <form onSubmit={event => { event.preventDefault(); if (!busy) switchToDefault(); }}>
@@ -82,13 +83,13 @@ export function NewLibraryDialog({ problem, onCreate, onUseDefault, onConfirm, o
             <button type="button" onClick={onQuit} disabled={busy}>{t("No")}</button>
           </div>
         </form>
-      </dialog>
+      </Modal>
     );
   }
 
   const create = () => run(onCreate, t("Could not create the database."));
   return (
-    <dialog ref={dialog} className={styles.dialog} aria-labelledby="new-library-title"
+    <Modal ref={dialog} className={styles.dialog} aria-labelledby="new-library-title"
       aria-describedby="new-library-text"
       onCancel={event => event.preventDefault()}
       onKeyDown={event => event.stopPropagation()}>
@@ -105,7 +106,7 @@ export function NewLibraryDialog({ problem, onCreate, onUseDefault, onConfirm, o
           <button type="button" onClick={onQuit} disabled={busy}>Quit</button>
         </div>
       </form>
-    </dialog>
+    </Modal>
   );
 }
 

@@ -103,7 +103,6 @@
 .end[data-end="top"] { top: 0; }
 .end[data-end="bottom"] { bottom: 0; }
 
-:where(.tempoToggle) { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: default; }
 .tempoToggle:focus-visible { outline: 1px solid var(--c-accent); outline-offset: 2px; }
 .tempoInput {
   box-sizing: border-box;

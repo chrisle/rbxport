@@ -131,7 +131,7 @@ export function BackupsPane() {
         </tr>;
       })}</tbody>
     </table></div> : null}
-    <section className={`${styles.destination} ${styles.restoreFile}`} aria-label={t("Restore a backup")}>
+    <section className={styles.restoreFile} aria-label={t("Restore a backup")}>
       <div>
         <h4 className={styles.sectionHeading}>{t("Restore a backup")}</h4>
         <p className={layout.help}>{t("To restore, quit RBXport and open RBXport Restore. It shows what each backup holds and lets you restore all of it or only some parts.")}</p>

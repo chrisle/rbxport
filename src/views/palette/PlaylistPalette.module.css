@@ -79,7 +79,7 @@
 .menu[aria-expanded="true"] { color: var(--c-icon-on); }
 .sort { color: var(--c-accent); }
 .sortGlyph { width: 8px; height: 10px; }
-.sort[data-descending] .sortGlyph { rotate: 180deg; }
+.sort[data-descending] .sortGlyph { transform: rotate(180deg); }
 .menuGlyph { width: 13px; height: 13px; }
 
 .list { display: grid; min-width: 0; min-height: 0; border-top: 1px solid var(--c-black); }

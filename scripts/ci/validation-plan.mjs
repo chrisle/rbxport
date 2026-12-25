@@ -136,6 +136,12 @@ export function planValidation(paths, { all = false } = {}) {
       continue;
     }
 
+    if (/^(config\/compatibility\.json|(?:postcss|stylelint)\.config\.mjs|scripts\/check-compatibility\.mjs|src\/(?:compat\/.*|main\.tsx|application\.tsx|components\/Modal\.tsx))$/.test(path)) {
+      enableFrontend(plan);
+      enable(plan, "frontend_build", "frontend_e2e", "frontend_budget", "scripts");
+      continue;
+    }
+
     if (/^(package\.json|pnpm-lock\.yaml|eslint\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|vite\.config\.[cm]?[jt]s|tsconfig(?:\.[^.]+)?\.json)$/.test(path)) {
       enableFrontend(plan);
       enable(plan, "frontend_build");

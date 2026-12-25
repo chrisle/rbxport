@@ -12,7 +12,8 @@
 .actions .deleteButton:hover:not(:disabled) { color: var(--c-error); border-color: var(--c-error); }
 .sectionHeading { margin: 0; font-size: inherit; font-weight: 600; }
 .sectionHeading.savedHeading { margin: 24px 0 12px; }
-.destination.restoreFile { margin-top: 24px; padding: 0; border: 0; border-radius: 0; }
+.restoreFile { margin-top: 24px; }
+.restoreFile p { margin-bottom: 0; }
 .table th:last-child { width: 150px; }
 .table th:nth-child(2) { white-space: nowrap; }
 .error { color: var(--c-error); line-height: 1.5; }

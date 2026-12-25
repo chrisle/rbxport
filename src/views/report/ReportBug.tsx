@@ -78,7 +78,7 @@ function ReportSent({ receipt, onClose }: { receipt: BugReportReceipt; onClose: 
       <div className={styles.fields}>
         <p className={styles.thanks}>Thank you for your report.</p>
         {url ? (
-          <label>Bookmark this URL and check back to get updates of your report.
+          <label><span>Bookmark this URL and check back to get updates of your report.</span>
             <input readOnly value={url} onFocus={e => e.currentTarget.select()} autoFocus />
           </label>
         ) : <p>Report {receipt.key} submitted.</p>}
@@ -164,13 +164,13 @@ export function ReportBug({ onClose, windowed = false }: { onClose: () => void; 
             <span>Your email <span className={styles.optional}>(optional)</span></span>
             <input type="email" autoComplete="email" placeholder="you@example.com" maxLength={320} disabled={busy || retry !== null} value={email} onChange={e => setEmail(e.target.value)} />
           </label>
-          <label className={styles.description}>What happened?
+          <label className={styles.description}><span>What happened?</span>
             <textarea required maxLength={30000} rows={7} placeholder="What were you doing, what went wrong, and what did you expect?" disabled={busy || retry !== null} value={description} onChange={e => setDescription(e.target.value)} />
           </label>
           <p className={styles.hint}>What you write here is posted publicly on GitHub. Your email and the log are kept private.</p>
           <div className={styles.attachments}>
             <div className={styles.attachmentControls}>
-              <label className={styles.toggle}><input type="checkbox" disabled={busy || retry !== null} checked={include} onChange={e => setInclude(e.target.checked)} />Attach log and system information</label>
+              <label className={styles.toggle}><input type="checkbox" disabled={busy || retry !== null} checked={include} onChange={e => setInclude(e.target.checked)} /><span>Attach log and system information</span></label>
               <button type="button" className={styles.previewToggle} disabled={!include || attachment === null || opening} onClick={() => {
                 if (attachment === null) return;
                 const generation = diagnosticGeneration.current;

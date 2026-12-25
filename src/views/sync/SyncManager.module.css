@@ -130,7 +130,7 @@
 .row:hover { background: var(--c-raised); }
 .row[aria-selected="true"] { background: var(--c-raised); }
 .rowSelection { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; align-self: stretch; cursor: pointer; }
-.rowSelection:has(input:disabled) { cursor: default; }
+.rowSelection[data-disabled] { cursor: default; }
 .ejectButton { display: grid; place-items: center; flex: none; width: 26px; height: 26px; padding: 6px; border: 0; border-radius: 3px; background: none; color: var(--c-text-dim); cursor: pointer; }
 .ejectButton svg { width: 12px; height: 14px; }
 .ejectButton:hover:not(:disabled) { background: var(--c-raised); color: var(--c-text); }
@@ -306,7 +306,7 @@
 .importActions { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; }
 .syncActions { display: flex; flex-direction: column; align-items: center; gap: 12px; width: 100%; }
 .option { display: flex; align-items: center; gap: 6px; font-size: var(--f-size-pref-small); cursor: pointer; }
-.option:has(input:disabled) { color: var(--c-text-dim); cursor: default; }
+.option[data-disabled] { color: var(--c-text-dim); cursor: default; }
 /* SYNC and Import, each with the way to Preferences › USB Export beside it,
    where how it syncs and what Import brings back are chosen. */
 .actionRow { display: flex; align-items: stretch; gap: 4px; width: 100%; }
@@ -320,7 +320,7 @@
 .spaceBar > .pending { background: var(--c-sync-pending); }
 .spaceBar > .pending[data-over] { background: var(--c-error); }
 .storageLabels { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; margin-top: 6px; color: var(--c-text-dim); font-size: var(--f-size-pref-small); font-variant-numeric: tabular-nums; }
-.storageLabels span:first-child { display: flex; align-items: center; gap: 5px; }
+.storageLabels > span:first-child { display: flex; align-items: center; gap: 5px; }
 .storageLabels i { width: 7px; height: 7px; border-radius: 1px; background: var(--c-accent); }
 .storageLabels .pendingLabel { display: flex; align-items: center; gap: 5px; }
 .storageLabels .pendingLabel i { background: var(--c-sync-pending); }
@@ -350,6 +350,7 @@
   margin-top: 7px;
   padding: 6px 8px;
   border-radius: 3px;
+  background: rgba(50, 50, 50, .45); /* --c-raised */
   background: color-mix(in srgb, var(--c-raised) 45%, transparent);
   color: var(--c-text-dim);
   font-size: var(--f-size-xs);

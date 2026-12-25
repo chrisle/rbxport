@@ -58,7 +58,10 @@ export function useTranslation(): (text: string, values?: Readonly<Record<string
   const catalog = useContext(TranslationContext);
   return useCallback((text, values = {}) => {
     let result = translate(text, catalog);
-    for (const [name, value] of Object.entries(values)) result = result.replaceAll(`{${name}}`, String(value));
+    for (const [name, value] of Object.entries(values)) {
+      const literal = `{${name}}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      result = result.replace(new RegExp(literal, "g"), String(value));
+    }
     return result;
   }, [catalog]);
 }

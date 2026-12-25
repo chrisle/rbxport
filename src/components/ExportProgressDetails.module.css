@@ -30,6 +30,7 @@
 /* A stage with no measure moves rather than sitting empty. */
 .progress progress:indeterminate,
 .progress progress:indeterminate::-webkit-progress-bar {
+  background: repeating-linear-gradient(135deg, rgba(237, 183, 81, .55) 0 4px, transparent 4px 8px); /* --c-cue-ring */
   background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--c-cue-ring) 55%, transparent) 0 4px, transparent 4px 8px);
   background-size: 11.3px 100%;
   animation: exportBusy 0.8s linear infinite;
