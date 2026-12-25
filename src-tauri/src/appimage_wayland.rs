@@ -11,6 +11,8 @@
 //! `LD_PRELOAD` only takes effect at process start, so when running from an
 //! `AppImage` we re-exec ourselves once with the host's
 //! library preloaded. Anything unexpected falls through to a normal start.
+//! The same re-exec moves a Wayland session that has no X server off the GTK
+//! hook's forced `GDK_BACKEND=x11` ([`backend_fallback`], #1419).
 //! [UNKNOWN] Not verifiable off Linux; see the PR's Hardware/OS check.
 
 #[cfg(target_os = "linux")]
@@ -66,6 +68,9 @@ pub struct LaunchEnv<'a> {
     pub desktop_integration: Option<&'a str>,
     pub guard: Option<&'a str>,
     pub ld_preload: Option<&'a str>,
+    pub gdk_backend: Option<&'a str>,
+    pub display: Option<&'a str>,
+    pub wayland_display: Option<&'a str>,
 }
 
 /// The `LD_PRELOAD` value to re-exec with, or `None` to start normally.
@@ -90,6 +95,22 @@ pub fn wants_desktop_integration(env: &LaunchEnv) -> bool {
     set(env.appimage) && !set(env.guard) && env.desktop_integration.is_none()
 }
 
+/// The `GDK_BACKEND` to re-exec with, or `None` to keep it (#1419).
+///
+/// The bundled GTK hook (`packaging/appimage/linuxdeploy-plugin-gtk.sh`)
+/// exports `GDK_BACKEND=x11` on every start, over whatever was set before. In
+/// a Wayland session with no X server (no `XWayland`, so no `DISPLAY`) GTK then
+/// cannot open any display and the app cannot start at all. Wayland is the
+/// only display there is, so use it; the host `libwayland-client` preload
+/// above is what lets `WebKitGTK` run on it (#337). Every other launch keeps
+/// the hook's x11 unchanged.
+pub fn backend_fallback(env: &LaunchEnv) -> Option<&'static str> {
+    let set = |v: Option<&str>| v.is_some_and(|s| !s.is_empty());
+    let forced_x11 = env.gdk_backend.is_some_and(|b| b.trim() == "x11");
+    (set(env.appimage) && !set(env.guard) && forced_x11 && !set(env.display) && set(env.wayland_display))
+        .then_some("wayland")
+}
+
 /// Re-exec with the host's `libwayland-client` preloaded when needed. Returns
 /// only if no re-exec was needed or it failed.
 #[cfg(target_os = "linux")]
@@ -103,11 +124,15 @@ pub fn reexec_with_host_wayland_if_needed() {
         get(GUARD),
         get("LD_PRELOAD"),
     );
+    let (backend, display, wayland) = (get("GDK_BACKEND"), get("DISPLAY"), get("WAYLAND_DISPLAY"));
     let env = LaunchEnv {
         appimage: appimage.as_deref(),
         desktop_integration: integration.as_deref(),
         guard: guard.as_deref(),
         ld_preload: preload.as_deref(),
+        gdk_backend: backend.as_deref(),
+        display: display.as_deref(),
+        wayland_display: wayland.as_deref(),
     };
     let host_lib = CANDIDATES
         .iter()
@@ -116,7 +141,8 @@ pub fn reexec_with_host_wayland_if_needed() {
         .map(|p| p.to_string_lossy().into_owned());
     let value = preload_value(&env, host_lib.as_deref());
     let integration = wants_desktop_integration(&env);
-    if value.is_none() && !integration {
+    let backend = backend_fallback(&env);
+    if value.is_none() && !integration && backend.is_none() {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -129,6 +155,9 @@ pub fn reexec_with_host_wayland_if_needed() {
     }
     if integration {
         cmd.env("DESKTOPINTEGRATION", "1");
+    }
+    if let Some(backend) = backend {
+        cmd.env("GDK_BACKEND", backend);
     }
     let err = cmd.exec();
     eprintln!("could not restart with the host libwayland-client: {err}");
@@ -147,6 +176,9 @@ mod tests {
             desktop_integration: None,
             guard: None,
             ld_preload: None,
+            gdk_backend: Some("x11"),
+            display: Some(":0"),
+            wayland_display: Some("wayland-0"),
         }
     }
     const LIB: Option<&str> = Some("/usr/lib/libwayland-client.so.0");
@@ -191,6 +223,24 @@ mod tests {
             preload_value(&e, LIB).as_deref(),
             Some("/usr/lib/libwayland-client.so.0:/opt/x.so")
         );
+    }
+
+    #[test]
+    fn uses_wayland_only_when_the_hooks_x11_has_no_display() {
+        // #1419: Wayland without XWayland, where x11 cannot open anything.
+        let no_x = LaunchEnv { display: None, ..env() };
+        assert_eq!(backend_fallback(&no_x), Some("wayland"));
+        let empty_x = LaunchEnv { display: Some(""), ..env() };
+        assert_eq!(backend_fallback(&empty_x), Some("wayland"));
+        // XWayland or Xorg present: the hook's x11 stands.
+        assert_eq!(backend_fallback(&env()), None);
+        // Nothing to fall back to, or the user's own choice.
+        assert_eq!(backend_fallback(&LaunchEnv { wayland_display: None, ..no_x }), None);
+        assert_eq!(backend_fallback(&LaunchEnv { gdk_backend: Some("wayland"), ..no_x }), None);
+        assert_eq!(backend_fallback(&LaunchEnv { gdk_backend: None, ..no_x }), None);
+        // Not an AppImage, or already restarted.
+        assert_eq!(backend_fallback(&LaunchEnv { appimage: None, ..no_x }), None);
+        assert_eq!(backend_fallback(&LaunchEnv { guard: Some("1"), ..no_x }), None);
     }
 
     fn header(class: u8, machine: u16) -> Vec<u8> {

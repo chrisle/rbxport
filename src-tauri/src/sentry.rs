@@ -133,6 +133,30 @@ pub fn capture_unsupported_link_database_command(transaction: u32, command: u16,
     );
 }
 
+/// Sends what is queued, for a process about to `exit` past the guard.
+#[cfg(target_os = "linux")]
+pub fn flush() {
+    if let Some(client) = sentry::Hub::current().client() {
+        client.flush(Some(std::time::Duration::from_secs(2)));
+    }
+}
+
+/// Records that GTK could not open a display at startup (#1419), in place of
+/// the unexplained tao panic it used to be. Only the fixed-value facts go.
+#[cfg(any(target_os = "linux", test))]
+pub fn capture_gtk_startup_failure(facts: &crate::gtk_startup::DisplayFacts) {
+    sentry::with_scope(
+        |scope| {
+            scope.set_tag("component", "gtk_startup");
+            for (key, value) in facts.tags() {
+                scope.set_tag(key, value);
+            }
+            scope.set_fingerprint(Some(&["gtk-startup-display"]));
+        },
+        || sentry::capture_message("GTK could not open a display", sentry::Level::Error),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::source_module;
@@ -258,5 +282,39 @@ mod tests {
         assert_eq!(events[0].fingerprint, events[1].fingerprint);
         assert_ne!(events[0].fingerprint, events[2].fingerprint);
         assert!(!events[3].tags.contains_key("backend_site"));
+    }
+}
+
+#[cfg(test)]
+mod gtk_startup_tests {
+    #[test]
+    fn gtk_startup_failure_sends_only_fixed_facts() {
+        let facts = crate::gtk_startup::DisplayFacts::read(
+            |key| match key {
+                "WAYLAND_DISPLAY" => Some("private-socket".to_owned()),
+                "GDK_BACKEND" => Some("x11".to_owned()),
+                "XDG_SESSION_TYPE" => Some("wayland".to_owned()),
+                "APPIMAGE" => Some("/home/private/rbxport.AppImage".to_owned()),
+                _ => None,
+            },
+            false,
+        );
+        let events = sentry::test::with_captured_events_options(
+            || super::capture_gtk_startup_failure(&facts),
+            sentry::apply_defaults(super::client_options(None)),
+        );
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.message.as_deref(), Some("GTK could not open a display"));
+        assert_eq!(event.level, sentry::Level::Error);
+        assert_eq!(event.tags["component"], "gtk_startup");
+        assert_eq!(event.tags["display"], "unset");
+        assert_eq!(event.tags["wayland_display"], "set");
+        assert_eq!(event.tags["gdk_backend"], "x11");
+        assert_eq!(event.tags["session_type"], "wayland");
+        assert_eq!(event.tags["appimage"], "yes");
+        assert_eq!(event.fingerprint[0], "gtk-startup-display");
+        let serialized = serde_json::to_string(event).unwrap_or_default();
+        assert!(!serialized.contains("private"), "{serialized}");
     }
 }

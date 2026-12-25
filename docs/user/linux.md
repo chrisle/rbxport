@@ -48,6 +48,27 @@ after selecting **Create**. If you can reproduce it from a terminal, include
 any error output. The cause of the desktop freeze in
 [issue #848](https://github.com/chrisle/rbxport/issues/848) remains [UNKNOWN].
 
+## "GTK could not open a display"
+
+[OBS `src-tauri/src/gtk_startup.rs`] When GTK cannot connect to a desktop
+display, RBXport exits before opening a window and prints a line beginning
+`rbxport could not start: GTK could not open a display.` to the terminal and
+its log. The line says whether `DISPLAY`, `WAYLAND_DISPLAY`, `GDK_BACKEND`
+and `XDG_SESSION_TYPE` were set, and what to change. Common causes:
+
+- Starting it outside a desktop session: from a text console, over SSH
+  without X forwarding, or as a system service.
+- Starting it with `sudo` or as another user, which usually cannot use your
+  session's display. Run it as your own user.
+- `GDK_BACKEND` naming a backend your session does not have, such as `x11` in
+  a Wayland session without XWayland.
+
+[OBS `src-tauri/src/appimage_wayland.rs`] The AppImage's GTK hook sets
+`GDK_BACKEND=x11` on every start. In a Wayland session with no XWayland (no
+`DISPLAY`), the AppImage restarts itself once with `GDK_BACKEND=wayland`,
+because x11 cannot work there. [UNKNOWN] Starting on such a session has not
+been tested on a physical machine.
+
 ## WebKitGTK 2.52 can crash when the app quits
 
 [OBS] Upstream WebKit bugs 305909 and 315577 describe an EGL/GBM heap

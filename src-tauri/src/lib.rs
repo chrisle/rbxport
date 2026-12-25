@@ -6,6 +6,7 @@
 //! against the real one.
 
 pub mod appimage_wayland;
+pub mod gtk_startup;
 pub mod webkit_baseline;
 mod windowfit;
 mod file_drop;
@@ -439,6 +440,19 @@ pub fn run() {
     // chance to be delivered during shutdown.  The build injects the DSN;
     // without one this intentionally becomes a no-op client.
     let _sentry = sentry::install();
+
+    // tao `expect`s GTK's display connection and would panic with nothing a
+    // person can act on (#1419). Make the same call here, handled.
+    #[cfg(target_os = "linux")]
+    if let Err(facts) = gtk_startup::init() {
+        let message = facts.explain();
+        tracing::error!("{message}");
+        eprintln!("{message}");
+        sentry::capture_gtk_startup_failure(&facts);
+        sentry::flush();
+        logging::flush_and_stop();
+        std::process::exit(1);
+    }
 
     let mut context = tauri::generate_context!();
     #[cfg(target_os = "macos")]

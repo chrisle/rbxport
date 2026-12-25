@@ -21,6 +21,13 @@ Use the event release (or `build_sha` if provided by CI), `build_os`, and
 reported the error, not necessarily its cause. Unknown paths are omitted;
 existing events cannot be retroactively attributed this way.
 
+On Linux, a start where GTK cannot open a display is reported as the error
+event `GTK could not open a display` (`component=gtk_startup`) instead of a
+panic. Its tags say only whether `DISPLAY` and `WAYLAND_DISPLAY` were set,
+`GDK_BACKEND` and `XDG_SESSION_TYPE` reduced to the values GTK and logind
+define (anything else is `other`), and whether it ran from an AppImage or as
+root. No display address or path is sent.
+
 The implementations are `src/lib/sentry.ts` and `src-tauri/src/sentry.rs`.
 Check them when changing telemetry; do not broaden collection incidentally.
 

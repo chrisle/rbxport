@@ -120,6 +120,9 @@ webview2-com = "0.38"
 windows-core = "0.61"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The GTK Tauri's event loop uses, initialised first so a display that cannot
+# be opened is reported instead of panicking in tao (`gtk_startup.rs`, #1419).
+gtk = "0.18"
 libc = "0.2"
 # ALSA sequencer backend: the XDJ-RX3's USB-MIDI output, for its Link Export
 # activation lease (`rx3_link.rs`).
