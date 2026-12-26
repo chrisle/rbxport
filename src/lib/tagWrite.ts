@@ -1,25 +1,18 @@
-/**
- * "Write metadata edits to the audio file's tags" (#1238): what an edit sends
- * the backend, and what it says back about the files.
- */
-import type { EditHistoryState } from "@/ipc/types";
+import type { EditHistoryState, TrackField } from "@/ipc/types";
 import type { Preferences } from "@/lib/preferences";
 
 type Translate = (text: string, values?: Readonly<Record<string, string | number>>) => string;
 
 /**
- * The tag options of one field edit. The metadata setting is off unless
- * stored on, and off under Library Protection, which refuses the edit before
- * it is sent: a protected library never has a file written for it.
+ * Send file writeback only for the edited field and only in a writable library.
  */
 export function tagWriteOptions(
-  preferences: Pick<Preferences, "advanced" | "analysis">,
-  field: string,
-): { writeKeyTag: boolean; writeMetadataTags: boolean } {
-  const { writeMetadataTags, protectLibrary } = preferences.advanced;
+  preferences: Pick<Preferences, "advanced" | "rekordbox">,
+  field: TrackField,
+): { writeMetadataTags: boolean } {
   return {
-    writeKeyTag: field === "key" && preferences.analysis.writeKeyTag,
-    writeMetadataTags: writeMetadataTags === true && !protectLibrary,
+    writeMetadataTags: !preferences.advanced.protectLibrary &&
+      preferences.rekordbox.audioTagFields.some(tag => tag === field),
   };
 }
 

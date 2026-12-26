@@ -367,8 +367,6 @@ interface InfoFormProps {
 
 function InfoForm({ view, lookups, readOnly, onRate, onComment, onEdit, colorOwner }: InfoFormProps) {
   const { ids, text } = view;
-  // Key Analysis > "Write the value to the ID3 tag": an edited key also goes
-  // into each file, as rekordbox's `modifyTrack` writes it.
   const preferences = usePreferences();
   const colorNames = useColorNames(colorOwner);
   // Add "My Tag" to the "Comments" (#605): a toggle here rewrites the

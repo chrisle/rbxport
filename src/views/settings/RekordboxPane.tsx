@@ -1,13 +1,21 @@
 import { useId } from "react";
+import { useTranslation } from "@/i18n";
+import { WRITABLE_AUDIO_TAGS } from "@/lib/preferences";
+import { FIELD_LABEL } from "@/views/info/fieldLabel";
 import { usePreferencesContext } from "@/store/usePreferences";
-import { Section } from "./controls";
+import { Section, Toggle } from "./controls";
 import layout from "./PaneLayout.module.css";
 import controls from "./Preferences.module.css";
 import option from "./UsbExportPane.module.css";
+import tags from "./RekordboxPane.module.css";
 
 export function RekordboxPane() {
   const { preferences, update } = usePreferencesContext();
   const id = useId();
+  const t = useTranslation();
+  const { audioTagFields, writeDetectedKey } = preferences.rekordbox;
+  const allSelected = audioTagFields.length === WRITABLE_AUDIO_TAGS.length;
+  const partiallySelected = audioTagFields.length > 0 && !allSelected;
   return (
     <>
     <Section title="Browse settings">
@@ -40,6 +48,36 @@ export function RekordboxPane() {
           checked={preferences.rekordbox.syncColorSettings}
           onChange={(event) => update("rekordbox", { syncColorSettings: event.target.checked })} />
       </label>
+    </Section>
+    <Section title={t("Audio file tags")}>
+      <p className={layout.help}>{t("Write selected changes back to MP3, AIFF, and FLAC files.")}</p>
+      <fieldset className={tags.fields}>
+        <legend>{t("Manual edits")}</legend>
+        <label className={tags.selectAll}>
+          <input type="checkbox"
+            checked={allSelected}
+            ref={(input) => { if (input) input.indeterminate = partiallySelected; }}
+            onChange={(event) => update("rekordbox", {
+              audioTagFields: event.target.checked ? WRITABLE_AUDIO_TAGS : [],
+            })} />
+          {t("Select All")}
+        </label>
+        <div className={tags.grid}>
+          {WRITABLE_AUDIO_TAGS.map((field) => (
+            <label key={field}>
+              <input type="checkbox" checked={audioTagFields.includes(field)}
+                onChange={(event) => update("rekordbox", {
+                  audioTagFields: event.target.checked
+                    ? [...audioTagFields, field]
+                    : audioTagFields.filter(tag => tag !== field),
+                })} />
+              {t(FIELD_LABEL[field])}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <Toggle label={t("Write keys detected during analysis")} checked={writeDetectedKey}
+        onChange={(writeDetectedKey) => update("rekordbox", { writeDetectedKey })} />
     </Section>
     </>
   );

@@ -7,26 +7,26 @@ const t = (text: string, values: Readonly<Record<string, string | number>> = {})
   Object.entries(values).reduce((out, [name, value]) => out.replaceAll(`{${name}}`, String(value)), text);
 
 describe("tagWriteOptions", () => {
-  const on = sanitisePreferences({ advanced: { writeMetadataTags: true, protectLibrary: false } });
+  const selected = sanitisePreferences({ rekordbox: { audioTagFields: ["title", "key"] } });
 
   it("sends nothing to the files by default", () => {
-    expect(tagWriteOptions(DEFAULT_PREFERENCES, "title")).toEqual({ writeKeyTag: false, writeMetadataTags: false });
+    expect(tagWriteOptions(DEFAULT_PREFERENCES, "title")).toEqual({ writeMetadataTags: false });
   });
 
-  it("sends the metadata setting for every field once it is on", () => {
-    expect(tagWriteOptions(on, "title").writeMetadataTags).toBe(true);
-    expect(tagWriteOptions(on, "genre").writeMetadataTags).toBe(true);
+  it("sends writeback only for the selected field", () => {
+    expect(tagWriteOptions(selected, "title").writeMetadataTags).toBe(true);
+    expect(tagWriteOptions(selected, "key").writeMetadataTags).toBe(true);
+    expect(tagWriteOptions(selected, "genre").writeMetadataTags).toBe(false);
   });
 
-  it("never sends it while Library Protection is on, whatever is stored", () => {
-    const protectedLibrary = sanitisePreferences({ advanced: { writeMetadataTags: true, protectLibrary: true } });
+  it("never sends writeback while Library Protection is on", () => {
+    const protectedLibrary = { ...selected, advanced: { ...selected.advanced, protectLibrary: true } };
     expect(tagWriteOptions(protectedLibrary, "title").writeMetadataTags).toBe(false);
   });
 
-  it("keeps the key's own setting to the key field", () => {
-    const keyOnly = sanitisePreferences({ analysis: { writeKeyTag: true } });
-    expect(tagWriteOptions(keyOnly, "key")).toEqual({ writeKeyTag: true, writeMetadataTags: false });
-    expect(tagWriteOptions(keyOnly, "title").writeKeyTag).toBe(false);
+  it("keeps detected-key writeback independent of manual key edits", () => {
+    const detectedOnly = sanitisePreferences({ rekordbox: { writeDetectedKey: true } });
+    expect(tagWriteOptions(detectedOnly, "key").writeMetadataTags).toBe(false);
   });
 });
 

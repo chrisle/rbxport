@@ -16,7 +16,7 @@ import { KEY_PRESETS, type KeyPreset } from "./keyPresets";
 import type { KeyChord } from "./shortcuts";
 import { fromCamelot, toCamelot, type TrafficLightReach } from "./camelot";
 import type {
-  KeyDisplay, MenuSlot, OverviewWaveform, WaveformColor, WaveformPosition,
+  KeyDisplay, MenuSlot, OverviewWaveform, TrackField, WaveformColor, WaveformPosition,
 } from "@/ipc/types";
 
 /** BEAT SYNC matches the tempo and the bar; BPM SYNC the tempo alone. */
@@ -249,13 +249,6 @@ export interface AnalysisPreferences {
   /** The tempo range automatic analysis searches; also the Analysis Setting default. */
   bpmRange: BpmRange;
   /**
-   * Key Analysis > "Write the value to the ID3 tag": a key analysis finds,
-   * or an edited key, also goes into the track's audio file (MP3 and AIFF
-   * `TKEY`, FLAC `INITIALKEY`), as rekordbox's `writeKeyInTag` does. Off by
-   * default, as it is in rekordbox.
-   */
-  writeKeyTag: boolean;
-  /**
    * Key Analysis > "Analyze key": off keeps the keys a track already has, such
    * as ones from Mixed In Key, for automatic analysis and as the default of
    * the Analysis Setting window's KEY box. On by default.
@@ -360,15 +353,6 @@ export interface AdvancedPreferences {
   myTagComments: boolean;
   /** Library Protection: refuse every edit, whatever rekordbox is doing. */
   protectLibrary: boolean;
-  /**
-   * Browse › "Write metadata edits to the audio file's tags" (#1238): an
-   * edited title, artist, album, year, track or disc number, original artist,
-   * composer, remixer, lyricist, genre, label or key is also written into the
-   * track's file (MP3, AIFF and FLAC). RBXport's own opt-in, not
-   * rekordbox's; it changes music files, so it is off by default, and off
-   * for every existing user: a preference saved before it existed has none.
-   */
-  writeMetadataTags: boolean;
   /** Edit Library › Double-click to edit; off is a click on a selected row. */
   doubleClickToEdit: boolean;
   /** Adding tracks a playlist already holds: asked each time, or always skipped or added again. */
@@ -413,9 +397,17 @@ export interface KeyboardPreferences {
   overrides: Record<string, KeyChord>;
 }
 
+export const WRITABLE_AUDIO_TAGS = [
+  "title", "artist", "album", "year", "trackNumber", "discNumber", "originalArtist",
+  "composer", "remixer", "lyricist", "genre", "label", "key",
+] as const satisfies readonly TrackField[];
+export type WritableAudioTag = typeof WRITABLE_AUDIO_TAGS[number];
+
 export interface Preferences {
   rekordbox: {
     syncBrowseSettings: boolean;
+    audioTagFields: readonly WritableAudioTag[];
+    writeDetectedKey: boolean;
     /** Follow rekordbox's View › Color: Waveform color and HOT CUE color. */
     syncColorSettings: boolean;
   };
@@ -448,7 +440,7 @@ export type PreferencePane = keyof Preferences;
  * is the measured size, and a stick's rows default to the reference rows.
  */
 export const DEFAULT_PREFERENCES: Preferences = {
-  rekordbox: { syncBrowseSettings: true, syncColorSettings: true },
+  rekordbox: { syncBrowseSettings: true, syncColorSettings: true, audioTagFields: [], writeDetectedKey: false },
   view: {
     locale: "en",
     showBpmChanges: true,
@@ -495,7 +487,6 @@ export const DEFAULT_PREFERENCES: Preferences = {
     auto: false,
     firstBeatCue: false,
     bpmRange: "70-180",
-    writeKeyTag: false,
     detectKey: true,
     stageOrder: [],
   },
@@ -524,7 +515,6 @@ export const DEFAULT_PREFERENCES: Preferences = {
     relocateUserFolders: false,
     myTagComments: false,
     protectLibrary: true,
-    writeMetadataTags: false,
     doubleClickToEdit: false,
     duplicateTracks: "ask",
     deviceImportMissing: "ask",
@@ -652,17 +642,23 @@ export function sanitisePreferences(value: unknown): Preferences {
   );
   const view = part<ViewPreferences>(raw.view);
   const audio = part<AudioPreferences>(raw.audio);
-  const analysis = part<AnalysisPreferences>(raw.analysis);
+  const analysis = part<AnalysisPreferences & { writeKeyTag: boolean }>(raw.analysis);
   const dj = part<DjSystemPreferences>(raw.djSystem);
-  const advanced = part<AdvancedPreferences>(raw.advanced);
+  const advanced = part<AdvancedPreferences & { writeMetadataTags: boolean }>(raw.advanced);
   const keyboard = part<KeyboardPreferences>(raw.keyboard);
   const usb = part<Preferences["usbExport"]>(raw.usbExport);
   const rekordbox = part<Preferences["rekordbox"]>(raw.rekordbox);
   const d = DEFAULT_PREFERENCES;
+  const legacyKey = analysis.writeKeyTag === true;
+  const storedTags = rekordbox.audioTagFields;
   return {
     rekordbox: {
       syncBrowseSettings: bool(rekordbox.syncBrowseSettings, true),
       syncColorSettings: bool(rekordbox.syncColorSettings, true),
+      audioTagFields: Array.isArray(storedTags)
+        ? WRITABLE_AUDIO_TAGS.filter(field => storedTags.includes(field))
+        : advanced.writeMetadataTags === true ? WRITABLE_AUDIO_TAGS : legacyKey ? ["key"] : [],
+      writeDetectedKey: bool(rekordbox.writeDetectedKey, legacyKey),
     },
     usbExport: { xdjR1Support: bool(usb.xdjR1Support, false), deleteUnlistedMusic: bool(usb.deleteUnlistedMusic, false), maximumCompatibility: bool(usb.maximumCompatibility, false), conversionFormat: oneOf(usb.conversionFormat, ["wav", "aiff", "mp3"] as const, "wav"), verifyAllFiles: bool(usb.verifyAllFiles, false), hideItunes: bool(usb.hideItunes, false), importButtonCues: bool(usb.importButtonCues, true), importButtonHistory: bool(usb.importButtonHistory, true), importButtonSettings: bool(usb.importButtonSettings, false), importButtonRatings: bool(usb.importButtonRatings, true) },
     view: {
@@ -716,7 +712,6 @@ export function sanitisePreferences(value: unknown): Preferences {
       auto: bool(analysis.auto, d.analysis.auto),
       firstBeatCue: bool(analysis.firstBeatCue, d.analysis.firstBeatCue),
       bpmRange: oneOf(analysis.bpmRange, BPM_RANGES, d.analysis.bpmRange),
-      writeKeyTag: bool(analysis.writeKeyTag, d.analysis.writeKeyTag),
       detectKey: bool(analysis.detectKey, d.analysis.detectKey),
       stageOrder: [...new Set(strings(analysis.stageOrder))],
     },
@@ -757,8 +752,6 @@ export function sanitisePreferences(value: unknown): Preferences {
       // A stored object predates this switch when the key is absent. Preserve
       // that user's writable library; only a truly empty store gets defaults.
       protectLibrary: bool(advanced.protectLibrary, hasStoredSection ? false : d.advanced.protectLibrary),
-      // Never inherited: anything but a stored `true` is off (#1238).
-      writeMetadataTags: bool(advanced.writeMetadataTags, false),
       doubleClickToEdit: bool(advanced.doubleClickToEdit, d.advanced.doubleClickToEdit),
       myTagComments: bool(advanced.myTagComments, d.advanced.myTagComments),
       duplicateTracks: oneOf(advanced.duplicateTracks, DUPLICATE_TRACKS, d.advanced.duplicateTracks),

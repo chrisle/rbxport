@@ -132,13 +132,12 @@ Move Cue, Undo Delete Cue, Undo Convert Memory Cues to Hot Cues, and so on.
 
 ### Metadata tag Undo (#1238)
 
-Preferences > Advanced > Browse > "Write metadata edits to the audio file's
-tags" is RBXport's own opt-in (rekordbox writes only the key), off by default
-and off for every existing user. With it on, an Info panel edit of a title,
+Preferences > RBX > rekordbox > **Audio file tags** controls writeback
+for individual fields. When a field is selected, an edit to that field
+also goes into each changed track's file. Supported fields include title,
 artist, album, year, track or disc number, original artist, composer,
-remixer, lyricist, genre, label or key also goes into each changed track's
-file (`rbl_db::tag_fields`: MP3 and AIFF `ID3v2.4` frames, FLAC Vorbis
-comments), through the key writer's safe replacement.
+remixer, lyricist, genre, label and key. The writer uses ID3v2.4 frames for
+MP3 and AIFF and Vorbis comments for FLAC (`rbl_db::tag_fields`).
 
 - The library is written first, so Library Protection, a running rekordbox
   or an unfinished restore refuse the edit before any file is opened.
@@ -161,11 +160,9 @@ comments), through the key writer's safe replacement.
 
 ### Key tag Undo (#507)
 
-With Preferences > Analysis > "Write the value to the ID3 tag" on, a key
-edited in the Info panel goes into each changed track's file (`TKEY` in an
-MP3's or AIFF's `ID3v2`, the first `INITIALKEY` in a FLAC), as rekordbox's
-`modifyTrack` → `modifyTagData` writes it. Policy chosen by Chris on
-2026-10-22 (#507, option A):
+The legacy `write_key_tag` command flag writes a key edit to each changed
+track's file using the dedicated key writer. The current Audio file tags
+settings use the metadata tag path above for manual key edits.
 
 - The files are written under the edit gate, right after the library. The
   entry (`LibraryEdit::KeyEdit`) keeps the library's steps and, for each file
@@ -314,8 +311,8 @@ holds their ids.
 | --- | --- | --- | --- | --- | --- |
 | Rating, colour, comment (one or many tracks) | `set_track_rating`, `set_track_color`, `set_track_comment` | `djmdContent` columns | Undo, one entry per selection | `library_history_names_and_reverses_each_supported_edit`; `a_failure_partway_through_several_tracks_puts_the_earlier_ones_back` (`commands.rs` unit) | No |
 | Info panel fields (title, artist, album, genre, key, year…) | `details::set_track_field` | `djmdContent` columns, interned names | Undo | same test (title); multi-track genre unit test | No |
-| Key with "Write the value to the ID3 tag" | same, `write_key_tag` | also the audio file's key tag | Undo, one entry: the library's key and each written file's previous key tag; refused if either changed since; a file that cannot be written back changes nothing | `undo_and_redo_of_a_key_edit_restore_the_files_tag_with_the_library`, `undo_of_a_key_written_into_a_file_without_one_takes_the_key_out_again`, `undo_of_a_key_edit_is_refused_when_the_files_tag_changed_since`, `a_failed_tag_write_undoes_nothing_and_keeps_the_entry` (`src-tauri/tests/commands.rs`) | No while the entry lives (#507) |
-| Info panel fields with "Write metadata edits to the audio file's tags" (#1238) | same, `write_metadata_tags` | also the audio file's tag items for the field | Undo, one entry (`LibraryEdit::TagEdit`): the library's steps and each written file's items before and after; refused if either changed since; an enabled edit a file refuses is not made at all | `an_enabled_metadata_edit_writes_each_supported_field_and_survives_a_reload`, `undo_and_redo_of_an_enabled_edit_step_the_file_with_the_library`, `a_failing_file_in_a_multi_track_edit_puts_back_the_files_written_and_the_library` (`src-tauri/tests/commands.rs`) | No while the entry lives |
+| Key edit via the legacy key writer | same, `write_key_tag` | also the audio file's key tag | Undo, one entry: the library's key and each written file's previous key tag; refused if either changed since; a file that cannot be written back changes nothing | `undo_and_redo_of_a_key_edit_restore_the_files_tag_with_the_library`, `undo_of_a_key_written_into_a_file_without_one_takes_the_key_out_again`, `undo_of_a_key_edit_is_refused_when_the_files_tag_changed_since`, `a_failed_tag_write_undoes_nothing_and_keeps_the_entry` (`src-tauri/tests/commands.rs`) | No while the entry lives (#507) |
+| Info panel fields selected under Audio file tags (#1238) | same, `write_metadata_tags` | also the audio file's tag items for the field | Undo, one entry (`LibraryEdit::TagEdit`): the library's steps and each written file's items before and after; refused if either changed since; an enabled edit a file refuses is not made at all | `an_enabled_metadata_edit_writes_each_supported_field_and_survives_a_reload`, `undo_and_redo_of_an_enabled_edit_step_the_file_with_the_library`, `a_failing_file_in_a_multi_track_edit_puts_back_the_files_written_and_the_library` (`src-tauri/tests/commands.rs`) | No while the entry lives |
 | BPM in the info panel | `set_track_field` `bpm` → `grid::set_tempo` | `.DAT/.EXT` grid, `BPM` | One "Set Tempo" entry in the track's grid history, as the grid editor's own; earlier grid entries stay; ends the library redo branch | `a_typed_bpm_is_one_grid_undo_step_and_keeps_the_earlier_ones` (`grid.rs` unit) | No (#505) |
 | My Tags (Info tab, My Tag panel tick, AppleScript `add my tags` / `remove my tags`) | `details::set_my_tags`, `put_my_tag`, `scripting::my_tags::update` | `djmdSongMyTag`; with Add "My Tag" to the "Comments" on (not from AppleScript), also each selected track's `Commnt` | Undo, one entry per track edit or per panel tick over the selection, comments included (`LibraryEdit::TrackTags`); refused if a tag set or a comment changed since | `a_my_tag_panel_tick_tags_the_whole_selection_as_one_step`, `my_tag_comments_follow_ticks_renames_deletes_and_the_setting_with_undo` (`src-tauri/tests/commands.rs`) | No |
 | Add "My Tag" to the "Comments" switched on or off (Preferences › Advanced › Browse) | `details::write_my_tag_comments` → `Writer::write_my_tag_comments_with_undo` | `Commnt` of every track with a My Tag, one transaction | Undo, one "Track Edit" entry for the whole run, undone and redone in one transaction; refused, writing nothing, if any of those comments changed since. The setting itself is a preference and stays as switched | `turning_my_tag_comments_on_and_off_rewrites_every_tagged_track_and_undoes_at_once`, `undo_of_a_my_tag_comment_run_writes_nothing_when_one_track_changed_since` (`crates/rbl-db/tests/writes.rs`), `my_tag_comments_follow_ticks_renames_deletes_and_the_setting_with_undo` | No while the entry lives (#605) |

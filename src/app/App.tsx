@@ -575,7 +575,7 @@ function AppBody() {
   const openSupport = useCallback(() => {
     void getBackend().then(backend => backend.openUrl("https://www.paypal.com/donate/?hosted_button_id=H6GGU8PHP8CJE")).catch(() => {});
   }, []);
-  const { view: viewPrefs, advanced: advancedPrefs, analysis: analysisPrefs } = prefs.preferences;
+  const { view: viewPrefs, advanced: advancedPrefs, analysis: analysisPrefs, rekordbox: rekordboxPrefs } = prefs.preferences;
   // Every write path reads this one flag: rekordbox holding the database,
   // or Library Protection in Preferences, refuse the same way.
   const backupJob = useBackupProgress();
@@ -753,7 +753,7 @@ function AppBody() {
     useCallback(() => {
       void getBackend().then((backend) => backend.reloadLibrary());
     }, []),
-    analysisPrefs,
+    prefs.preferences,
     analysisHeld,
   );
   // What is in flight out of the browser: a playlist takes the ids, a deck
@@ -1277,10 +1277,10 @@ function AppBody() {
       // belong to the information panel and arrive with the re-read.
       if (ROW_FIELDS.has(field)) showPending(id, { [field]: value });
       void runEdit(`${FIELD_LABEL[field]} saved.`, (b) =>
-        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, analysis: analysisPrefs }, field)),
+        b.edits.setTrackField([id], field, value, tagWriteOptions({ advanced: advancedPrefs, rekordbox: rekordboxPrefs }, field)),
       );
     },
-    [runEdit, showPending, refuseLoose, analysisPrefs, advancedPrefs],
+    [runEdit, showPending, refuseLoose, rekordboxPrefs, advancedPrefs],
   );
 
   // Tracks a playlist already holds: left out, added again, or asked about

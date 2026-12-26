@@ -11,7 +11,7 @@ import { getBackend } from "@/ipc/client";
 import { usePreferences } from "./usePreferences";
 import type { AnalysisResult } from "@/ipc/types";
 import { BUILTIN_ANALYSIS_STAGES, selectedStageOrder } from "@/lib/analysisStages";
-import { bpmRangeLimits, type AnalysisPreferences } from "@/lib/preferences";
+import { bpmRangeLimits, type Preferences } from "@/lib/preferences";
 import {
   cancel as cancelQueue,
   emptyQueue,
@@ -48,7 +48,7 @@ export function useAnalysis(
   onAnalysed?: (trackId: string, result: AnalysisResult) => void,
   /** Called once when a run ends, whether it finished, failed or was stopped. */
   onDrained?: () => void,
-  preferences?: AnalysisPreferences,
+  preferences?: Pick<Preferences, "analysis" | "rekordbox" | "view">,
   /**
    * A library job that moves files (Auto Relocate) is running: no track
    * starts until it ends, so none is read from where its file used to be.
@@ -56,18 +56,19 @@ export function useAnalysis(
   held = false,
 ): Analysis {
   const stored = usePreferences();
-  const storedPreferences = stored.analysis;
-  const { mode, concurrentTracks, firstBeatCue, bpmRange, writeKeyTag, detectKey, stageOrder } = preferences ?? storedPreferences;
-  // "Write the value to the ID3 tag" is read when a track's analysis is
+  const { analysis, rekordbox, view } = preferences ?? stored;
+  const { mode, concurrentTracks, firstBeatCue, bpmRange, detectKey, stageOrder } = analysis;
+  // The detected-key writeback preference is read when a track's analysis is
   // sent, not when it was queued: rekordbox reads `writeKeyInTag` as each
   // analysis completes. The key display format decides the notation.
   const keyTag = useRef<"classic" | "alphanumeric" | undefined>(undefined);
-  const keyDisplay = stored.view.keyDisplay;
+  const keyDisplay = view.keyDisplay;
+  const { writeDetectedKey } = rekordbox;
   const keyDisplayRef = useRef(keyDisplay);
   useEffect(() => {
-    keyTag.current = writeKeyTag ? keyDisplay : undefined;
+    keyTag.current = writeDetectedKey ? keyDisplay : undefined;
     keyDisplayRef.current = keyDisplay;
-  }, [writeKeyTag, keyDisplay]);
+  }, [writeDetectedKey, keyDisplay]);
   const [state, setState] = useState<QueueState>(emptyQueue);
   // The tracks whose request is in flight, so the effect below never sends
   // one twice.

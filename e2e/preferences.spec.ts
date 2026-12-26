@@ -32,6 +32,33 @@ test("Rekordbox browse sync starts enabled and can be disabled", async ({ page }
   await expect(again.getByRole("switch", { name: "Keep browse settings synchronized" })).not.toBeChecked();
 });
 
+test("audio tag writeback selections persist under Rekordbox preferences", async ({ page }) => {
+  await open(page);
+  async function openTags() {
+    const dialog = await prefs(page);
+    await dialog.getByRole("tab", { name: "Rekordbox", exact: true }).click();
+    return dialog.getByRole("region", { name: "Audio file tags" });
+  }
+  const tags = await openTags();
+  const artist = tags.getByRole("checkbox", { name: "Artist", exact: true });
+  const selectAll = tags.getByRole("checkbox", { name: "Select All" });
+  const detectedKey = tags.getByRole("switch", { name: "Write keys detected during analysis" });
+  await expect(artist).not.toBeChecked();
+  await artist.check();
+  await expect(selectAll).toBeChecked({ indeterminate: true });
+
+  await page.reload();
+  await openTags();
+  await expect(artist).toBeChecked();
+  await selectAll.check();
+  await expect(tags.getByRole("checkbox", { name: "Key", exact: true })).toBeChecked();
+  await expect(detectedKey).not.toBeChecked();
+  await selectAll.uncheck();
+  await expect(artist).not.toBeChecked();
+  await detectedKey.check();
+  await expect(tags.getByRole("checkbox", { name: "Key", exact: true })).not.toBeChecked();
+});
+
 const player = (page: Page) => page.getByRole("region", { name: "Preview player" });
 
 test("View VU Meter switches modes and persists the selection", async ({ page }) => {

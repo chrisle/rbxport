@@ -1,9 +1,6 @@
 /**
  * @vitest-environment jsdom
  *
- * Key Analysis > "Write the value to the ID3 tag" on the Analysis pane
- * (#204): rekordbox's `writeKeyInTag`, off by default, under its own
- * tab alongside Track Analysis.
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -38,8 +35,6 @@ function keySwitch(label: string): HTMLInputElement {
   return input;
 }
 
-const writeSwitch = () => keySwitch("Write the value to the ID3 tag");
-
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   update = vi.fn();
@@ -53,21 +48,6 @@ afterEach(() => {
   host.remove();
   __setBackend(null);
   vi.unstubAllGlobals();
-});
-
-it("offers Write the value to the ID3 tag under Key Analysis, off by default", () => {
-  mount(DEFAULT_PREFERENCES);
-  const input = writeSwitch();
-  expect(input.closest("label")?.textContent).toContain("Write the value to the ID3 tag");
-  expect(input.checked).toBe(false);
-
-  act(() => input.click());
-  expect(update).toHaveBeenCalledWith("analysis", { writeKeyTag: true });
-});
-
-it("shows the saved choice", () => {
-  mount({ ...DEFAULT_PREFERENCES, analysis: { ...DEFAULT_PREFERENCES.analysis, writeKeyTag: true } });
-  expect(writeSwitch().checked).toBe(true);
 });
 
 it("offers Analyze key under Key Analysis, on by default, with the Mixed In Key reason", () => {
@@ -85,7 +65,7 @@ it("shows Analyze key off when saved off", () => {
   expect(keySwitch("Analyze key").checked).toBe(false);
 });
 
-it("moves stages from Advanced and keeps the key switches on their own tab", async () => {
+it("moves stages from Advanced and keeps key detection on its own tab", async () => {
   __setBackend({ ...createMockBackend(), analysisStages: () => Promise.resolve(BUILTIN_ANALYSIS_STAGES) });
   mount(DEFAULT_PREFERENCES, "track");
   expect(host.querySelector('section[aria-label="Analysis order"]')).toBeNull();
@@ -104,5 +84,5 @@ it("moves stages from Advanced and keeps the key switches on their own tab", asy
   expect([...section!.querySelectorAll("li")].map(stage => stage.textContent)).toEqual(["Waveform", "KEY", "BPM / Grid"]);
   mount(DEFAULT_PREFERENCES, "key");
   expect(host.querySelector('section[aria-label="Analysis order"]')).toBeNull();
-  expect(writeSwitch().checked).toBe(false);
+  expect(keySwitch("Analyze key").checked).toBe(true);
 });

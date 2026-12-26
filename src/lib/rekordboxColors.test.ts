@@ -39,7 +39,7 @@ describe("rekordbox view colours", () => {
 
   it("keeps other preferences as they are", () => {
     const before = loadPreferences();
-    savePreferences({ ...before, rekordbox: { syncBrowseSettings: false, syncColorSettings: true } });
+    savePreferences({ ...before, rekordbox: { ...before.rekordbox, syncBrowseSettings: false, syncColorSettings: true } });
     applyRekordboxColours({ hotCueColorType: 1, waveformColorType: null });
     const after = loadPreferences();
     expect(after.rekordbox.syncBrowseSettings).toBe(false);

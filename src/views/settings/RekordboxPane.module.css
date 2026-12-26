@@ -1,0 +1,36 @@
+.fields {
+  min-width: 0;
+  margin: 16px 0;
+  padding: 12px 16px 16px;
+  border: 1px solid var(--c-raised);
+  border-radius: 4px;
+}
+
+.fields legend {
+  padding: 0 6px;
+  font-weight: 600;
+}
+
+.fields label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.fields input {
+  margin: 0;
+  accent-color: var(--c-pref-select);
+}
+
+.selectAll {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 4px 16px;
+}

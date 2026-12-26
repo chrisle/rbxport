@@ -9,6 +9,7 @@ import {
   browserKeyDisplay,
   BROWSE_SCALE_DEFAULT,
   DEFAULT_PREFERENCES,
+  WRITABLE_AUDIO_TAGS,
   formatKey,
   quantizeFraction,
   sanitisePreferences,
@@ -91,11 +92,6 @@ describe("sanitisePreferences", () => {
     expect(DEFAULT_PREFERENCES.analysis.firstBeatCue).toBe(false);
     expect(sanitisePreferences({ analysis: { firstBeatCue: "yes" } }).analysis.firstBeatCue).toBe(false);
     expect(sanitisePreferences({ analysis: { firstBeatCue: true } }).analysis.firstBeatCue).toBe(true);
-    // "Write the value to the ID3 tag" is off until asked for, as rekordbox's
-    // `writeKeyInTag` is (#204).
-    expect(DEFAULT_PREFERENCES.analysis.writeKeyTag).toBe(false);
-    expect(sanitisePreferences({ analysis: { writeKeyTag: "yes" } }).analysis.writeKeyTag).toBe(false);
-    expect(sanitisePreferences({ analysis: { writeKeyTag: true } }).analysis.writeKeyTag).toBe(true);
   });
 
   it("leaves Add My Tag to the Comments off until it is switched on", () => {
@@ -105,23 +101,22 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { myTagComments: true } }).advanced.myTagComments).toBe(true);
   });
 
-  it("leaves audio-file tag writing off for fresh and existing users until it is switched on (#1238)", () => {
-    expect(DEFAULT_PREFERENCES.advanced.writeMetadataTags).toBe(false);
-    // Nothing stored: a fresh user.
-    expect(sanitisePreferences({}).advanced.writeMetadataTags).toBe(false);
-    // Preferences saved by a version without the setting: the section is
-    // there, the key is not, and the user stays off after the upgrade.
-    const upgraded = sanitisePreferences({ advanced: { protectLibrary: false, myTagComments: true, doubleClickToEdit: true } });
-    expect(upgraded.advanced.writeMetadataTags).toBe(false);
-    expect(upgraded.advanced.myTagComments).toBe(true);
-    // Anything but a stored true is off.
-    for (const stored of ["yes", 1, null, "true", {}]) {
-      expect(sanitisePreferences({ advanced: { writeMetadataTags: stored } }).advanced.writeMetadataTags).toBe(false);
-    }
-    expect(sanitisePreferences({ advanced: { writeMetadataTags: true } }).advanced.writeMetadataTags).toBe(true);
-    // And it survives a save and load.
-    const on = sanitisePreferences({ advanced: { writeMetadataTags: true } });
-    expect(sanitisePreferences({ ...on }).advanced.writeMetadataTags).toBe(true);
+  it("migrates the old audio file tag settings independently", () => {
+    expect(sanitisePreferences({}).rekordbox).toMatchObject({ audioTagFields: [], writeDetectedKey: false });
+    expect(sanitisePreferences({ advanced: { writeMetadataTags: true } }).rekordbox)
+      .toMatchObject({ audioTagFields: WRITABLE_AUDIO_TAGS, writeDetectedKey: false });
+    expect(sanitisePreferences({ analysis: { writeKeyTag: true } }).rekordbox)
+      .toMatchObject({ audioTagFields: ["key"], writeDetectedKey: true });
+    expect(sanitisePreferences({ advanced: { writeMetadataTags: "true" }, analysis: { writeKeyTag: "true" } }).rekordbox)
+      .toMatchObject({ audioTagFields: [], writeDetectedKey: false });
+  });
+
+  it("honors explicit selections over legacy settings and drops unsupported fields", () => {
+    const legacy = { advanced: { writeMetadataTags: true }, analysis: { writeKeyTag: true } };
+    const cleared = sanitisePreferences({ ...legacy, rekordbox: { audioTagFields: [], writeDetectedKey: false } });
+    expect(cleared.rekordbox).toMatchObject({ audioTagFields: [], writeDetectedKey: false });
+    const selected = sanitisePreferences({ rekordbox: { audioTagFields: ["title", "title", "bpm", null, "label"] } });
+    expect(sanitisePreferences(selected).rekordbox.audioTagFields).toEqual(["title", "label"]);
   });
 
   it("analyses the key unless Analyze key is switched off", () => {

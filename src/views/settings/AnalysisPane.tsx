@@ -29,11 +29,6 @@ export function AnalysisPane({ tab }: { tab: AnalysisTab }) {
             onChange={(detectKey) => update("analysis", { detectKey })} />
           <p>{t("Turn off to keep keys from Mixed In Key or another source. RBXport will not overwrite them.")}</p>
         </div>
-        <div className={styles.analysisSwitch}>
-          <Toggle label={t("Write the value to the ID3 tag")} checked={preferences.analysis.writeKeyTag}
-            onChange={(writeKeyTag) => update("analysis", { writeKeyTag })} />
-          <p>{t("Store the detected key in the ID3 tag.")}</p>
-        </div>
       </Section>
     );
   }

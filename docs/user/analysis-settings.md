@@ -50,17 +50,16 @@ so RBXport never overwrites them:
 
 ## Write the key into the audio file
 
-Preferences > Analysis > **Key Analysis** > **Write the value to the ID3 tag**
-is rekordbox's setting of the same name (`writeKeyInTag`), and is off by
-default as it is there. With it on, the key also goes into the track's own
-file at the two moments rekordbox writes it:
+Open Preferences > **RBX** > **rekordbox** > **Audio file tags**. Under
+**Manual edits**, choose the fields to write back when you edit a track.
+**Select All** selects every supported field, including **Key**. A manual key
+edit writes only the tracks whose key changed. Clearing the key removes it
+from those files.
 
-- when an analysis with KEY selected finds a key, and
-- when the key is edited in the information panel (a cleared key empties the
-  file's key). Only the tracks whose key the edit changed are written: a
-  selected track that already had that key, or had no key to clear, keeps its
-  file as it was, as in rekordbox. Analysis writes the key it finds each time,
-  even when it is the key the track already had, as rekordbox does.
+Turn on **Write keys detected during analysis** to save the key when an
+analysis with KEY selected finds one. Analysis writes the key it finds even
+when the track already has that key. Both ways of writing tags are off by
+default.
 
 | File | Where the key goes |
 | --- | --- |
@@ -71,9 +70,9 @@ file at the two moments rekordbox writes it:
 
 After analysis the key is written in View > Key display format: `Dbm` under
 Classic, `12A` under Alphanumeric, as rekordbox writes it. An edited key is
-written as edited. Files you may not write (read-only, or owned by another
-user without write access for you) are passed over, as rekordbox passes them
-over; the log says so.
+written as edited. Analysis logs files it cannot write and keeps the library
+result. If a supported file fails during a manual edit, RBXport cancels that
+edit and reports the failed file.
 
 The file is never rewritten in place. A copy beside it is written, read back
 and compared with the original — the audio byte for byte and every other tag
@@ -100,7 +99,7 @@ stays. If a file cannot be written back (it has been made read-only), nothing
 is changed, and the Undo can be tried again once it can be written. Undo of
 a key edit that wrote no file (the setting off, or a WAV or M4A) changes the
 library only. Analysis is not undone. Details:
-[Library Undo coverage](../reference/library-undo.md#key-tag-undo-507).
+[Library Undo coverage](../reference/library-undo.md#metadata-tag-undo-1238).
 
 ## Queued settings
 
