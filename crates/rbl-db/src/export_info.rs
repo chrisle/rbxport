@@ -158,6 +158,55 @@ pub fn owner_db_id(conn: &Connection) -> Result<u64> {
     }
 }
 
+/// The live tracks a device names by their stored `MasterSongID` rather than
+/// their `ID`, keyed by that `MasterSongID`: the `ID` it stands for, or `None`
+/// when more than one live track of this library carries it.
+///
+/// rekordbox 7.2.19 `RowDataTrack::getMasterContentID` returns the stored
+/// master song id when it is nonzero and the row's own id otherwise, and an
+/// export writes that into the stick's `masterContentId`, so an imported or
+/// merged track with an older `MasterSongID` comes back under that id (#1421).
+/// Only rows whose effective master library is `db_id` count: a zero or
+/// missing `MasterDBID` is the local library, as an export treats it. Rows
+/// whose `MasterSongID` is their own `ID` are left out; the `ID` finds them.
+pub fn master_song_ids(conn: &Connection, db_id: u64) -> Result<HashMap<u64, Option<String>>> {
+    let mut out: HashMap<u64, Option<String>> = HashMap::new();
+    if !has_table(conn, "djmdContent") {
+        return Ok(out);
+    }
+    let (has_master_db, has_master_song): (bool, bool) = conn.query_row(
+        "SELECT COALESCE(MAX(name='MasterDBID' COLLATE NOCASE),0),
+                COALESCE(MAX(name='MasterSongID' COLLATE NOCASE),0)
+         FROM pragma_table_info('djmdContent')",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !has_master_song {
+        return Ok(out);
+    }
+    let master_db = if has_master_db { "MasterDBID" } else { "NULL" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ID, {master_db}, MasterSongID FROM djmdContent
+         WHERE rb_local_deleted=0 AND MasterSongID IS NOT NULL"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        // The same width and zero fallbacks as the export's master origin.
+        let owner = u32::try_from(whole(r.get_ref(1)?)).unwrap_or(0);
+        let song = u32::try_from(whole(r.get_ref(2)?)).unwrap_or(0);
+        Ok((text(r.get_ref(0)?), owner, song))
+    })?;
+    for row in rows {
+        let (Some(id), owner, song) = row? else { continue };
+        let owner = if owner == 0 { db_id } else { u64::from(owner) };
+        if song == 0 || owner != db_id || id.trim() == song.to_string() {
+            continue;
+        }
+        out.entry(u64::from(song))
+            .and_modify(|found| *found = None)
+            .or_insert(Some(id));
+    }
+    Ok(out)
+}
+
 /// What rekordbox 7 calls the library's cloud database id: the `ID` of the
 /// live `djmdCloudProperty` row whose `Reserved1` is `SyncService`, or 0 when
 /// there is none. A stored id that is not a positive whole number within 32
@@ -605,6 +654,42 @@ mod tests {
         // An INTEGER above 2^53 is exact.
         let conn = library_with("", "9007199254740993");
         assert_eq!(db_id(&conn).unwrap(), 9_007_199_254_740_993);
+    }
+
+    /// #1421: a device names a track by its `MasterSongID` when it has one,
+    /// as rekordbox's master-content-id getter does. Only live rows of this
+    /// library count, and two rows sharing one song id name neither.
+    #[test]
+    fn master_song_ids_map_this_librarys_live_song_ids_to_their_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE djmdContent (ID VARCHAR(255), MasterDBID VARCHAR(255), MasterSongID VARCHAR(255), rb_local_deleted INTEGER DEFAULT 0);
+             INSERT INTO djmdContent VALUES
+               ('123456789', '42', '970', 0),
+               ('223456789', NULL, '975', 0),
+               ('323456789', '0', ' 976 ', 0),
+               ('423456789', '99', '977', 0),
+               ('523456789', '42', '978', 1),
+               ('623456789', '42', '623456789', 0),
+               ('723456789', '42', '979', 0),
+               ('823456789', '42', '979', 0),
+               ('923456789', '42', NULL, 0),
+               ('113456789', '42', '', 0);",
+        )
+        .unwrap();
+        let ids = super::master_song_ids(&conn, 42).unwrap();
+        let expected: std::collections::HashMap<u64, Option<String>> = [
+            (970, Some("123456789".to_owned())),
+            (975, Some("223456789".to_owned())),
+            (976, Some("323456789".to_owned())),
+            (979, None),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(ids, expected, "another library's (977), deleted (978), self (623456789) and empty rows are left out");
+        let no_column = Connection::open_in_memory().unwrap();
+        no_column.execute_batch("CREATE TABLE djmdContent (ID VARCHAR(255), rb_local_deleted INTEGER)").unwrap();
+        assert!(super::master_song_ids(&no_column, 42).unwrap().is_empty());
     }
 
     /// No id is 0: no table, no row, NULL. Anything else present that is not

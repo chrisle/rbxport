@@ -436,7 +436,7 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         }
     }
     // Checked before the manifest's entries join: theirs are already checked.
-    let gone = if history_only { 0 } else { retain_live(state, &mut tracks)? };
+    let gone = if history_only { 0 } else { retain_live(state, &mut tracks, db_id)? };
     // Our manifest also works on legacy-only exports; validate its source path against master.db.
     let manifest = rbl_export::Manifest::load(root).filter(|m| m.db_id == 0 || m.db_id == db_id);
     let rating_tracks = if let Some(manifest) = manifest.as_ref().filter(|_| !history_only) {
@@ -802,13 +802,19 @@ fn import_locked(state: &AppState, editor: &crate::grid::GridEditor, root: &Path
         let history_tracks = state.read_db(|db| {
             let paths = db.track_paths();
             let mut query = db.connection().prepare("SELECT FolderPath FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0")?;
+            let mut catalog_ids = LiveIds::new(db.connection(), db_id)?;
             history::match_tracks(&catalogs, &histories, manifest.as_ref(), db_id, |id, source| {
-                let row = query.query_row([id.to_string()], |r| r.get::<_, Option<String>>(0)).optional()?;
+                let id = id.to_string();
                 Ok::<_, rbl_db::DbError>(match source {
-                    None => row.is_some(),
-                    Some(source) => row.flatten().is_some_and(|path| {
-                        history::matches_manifest_source(&paths.stored_to_local(&path), source)
-                    }),
+                    // The stick's own id: an `ID`, or the `MasterSongID` rekordbox exports for it (#1421).
+                    None => catalog_ids.resolve(&id)?,
+                    // Our manifest records the `ID` and the source path it had.
+                    Some(source) => {
+                        let row = query.query_row([&id], |r| r.get::<_, Option<String>>(0)).optional()?;
+                        row.flatten().is_some_and(|path| {
+                            history::matches_manifest_source(&paths.stored_to_local(&path), source)
+                        }).then_some(id)
+                    }
                 })
             })
         }).map_err(write_error)?;
@@ -1068,20 +1074,52 @@ fn resolve_duplicate_rows(tracks: &mut HashMap<u32, (String, String)>, owned: &H
 /// failed the whole import part-way, with "Query returned no rows" for cues
 /// and "USB history contains an unknown track" for history, and so every
 /// sync that imports history first (#138).
-fn retain_live(state: &AppState, tracks: &mut HashMap<u32, (String, String)>) -> AppResult<usize> {
+///
+/// The id is the track's `ID` or, failing that, the `MasterSongID` that
+/// rekordbox exports in its place (#1421); each kept entry is rewritten to
+/// the `ID` it resolved to, which every later step looks the track up by.
+fn retain_live(state: &AppState, tracks: &mut HashMap<u32, (String, String)>, db_id: u64) -> AppResult<usize> {
     if tracks.is_empty() { return Ok(0); }
     let before = tracks.len();
     let ids: Vec<String> = tracks.values().map(|(id, _)| id.clone()).collect();
-    let live: HashSet<String> = state.read_db(|db| {
-        let mut q = db.connection().prepare("SELECT 1 FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0")?;
-        let mut live = HashSet::new();
+    let live: HashMap<String, String> = state.read_db(|db| {
+        let mut resolver = LiveIds::new(db.connection(), db_id)?;
+        let mut live = HashMap::new();
         for id in ids {
-            if q.exists([&id])? { live.insert(id); }
+            if let Some(resolved) = resolver.resolve(&id)? { live.insert(id, resolved); }
         }
         Ok(live)
     }).map_err(write_error)?;
-    tracks.retain(|_, (id, _)| live.contains(id));
+    tracks.retain(|_, (id, _)| match live.get(id) {
+        Some(resolved) => { id.clone_from(resolved); true }
+        None => false,
+    });
     Ok(before - tracks.len())
+}
+
+/// Finds the live `djmdContent.ID` a stick's `masterContentId` names: the
+/// row with that `ID`, else the one row of this library whose
+/// `MasterSongID` it is. rekordbox 7.2.19 `RowDataTrack::getMasterContentID`
+/// exports the nonzero stored master song id in place of the row's id, so a
+/// track merged or imported from an older library returns under that id
+/// (#1421). An `ID` match wins; a song id two rows share names neither.
+struct LiveIds<'c> {
+    by_id: rusqlite::Statement<'c>,
+    by_song: HashMap<u64, Option<String>>,
+}
+
+impl<'c> LiveIds<'c> {
+    fn new(connection: &'c rusqlite::Connection, db_id: u64) -> rbl_db::Result<Self> {
+        Ok(Self {
+            by_id: connection.prepare("SELECT 1 FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0")?,
+            by_song: rbl_db::export_info::master_song_ids(connection, db_id)?,
+        })
+    }
+
+    fn resolve(&mut self, id: &str) -> rbl_db::Result<Option<String>> {
+        if self.by_id.exists([id])? { return Ok(Some(id.to_owned())); }
+        Ok(id.parse::<u64>().ok().and_then(|song| self.by_song.get(&song).cloned().flatten()))
+    }
 }
 
 /// Match the recorded source path against one live master-library reader.
@@ -1916,6 +1954,90 @@ mod tests {
             Ok(rows)
         }).unwrap();
         assert_eq!(imported, vec![live]);
+    }
+
+    /// #1421: rekordbox exports a track's nonzero `MasterSongID` as the
+    /// stick's `masterContentId` (`RowDataTrack::getMasterContentID`), so a
+    /// track merged or imported from an older library comes back under that
+    /// short id rather than its `ID`. It is found by the `MasterSongID`; an
+    /// `ID` match still wins over another row's `MasterSongID`, and a song
+    /// id two rows share names neither.
+    #[test]
+    fn tracks_named_by_their_master_song_id_import_their_cues_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let db_id = rbl_db::export_info::db_id(db.connection()).unwrap();
+        let state = AppState::with_backups(dir.path().join("backups"));
+        state.set_library(library, false, db.schema().db_version, 0, location.clone());
+        drop(db);
+        let song = rbl_db::fixture::track_id(0);
+        let by_id = rbl_db::fixture::track_id(1);
+        let collides = rbl_db::fixture::track_id(2);
+        let shared = [rbl_db::fixture::track_id(3), rbl_db::fixture::track_id(4)];
+        for id in [&song, &by_id, &collides, &shared[0], &shared[1]] {
+            let relative = state.write(|w| w.analysis_data_path_for(id)).unwrap();
+            state.write(|w| w.register_analysis(id, &rbl_db::write::AnalysisRegistration { bpm_x100: 12800, key: None, analysis_data_path: &relative })).unwrap();
+            let target = rbl_anlz::resolve(&location.share_root, &relative).unwrap();
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let mut original = rbl_anlz::write::AnlzBuilder::new();
+            original.path("/original.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(true);
+            std::fs::write(&target, original.finish()).unwrap();
+        }
+        let writable = rbl_db::Library::open(location, rbl_db::OpenMode::ReadWrite).unwrap();
+        for (id, owner, master_song) in [
+            (&song, db_id.to_string(), "970".to_owned()),
+            // Another row's song id is track 1's own ID.
+            (&collides, db_id.to_string(), by_id.clone()),
+            (&shared[0], db_id.to_string(), "975".to_owned()),
+            (&shared[1], String::new(), "975".to_owned()),
+        ] {
+            assert_eq!(writable.connection().execute("UPDATE djmdContent SET MasterDBID=?1, MasterSongID=?2 WHERE ID=?3", [&owner, &master_song, id]).unwrap(), 1);
+        }
+        drop(writable);
+
+        let usb = dir.path().join("usb");
+        let one = usb.join(".PIONEER/rekordbox/exportLibrary.db");
+        std::fs::create_dir_all(one.parent().unwrap()).unwrap();
+        let mut builder = rbl_onelibrary::build::Builder::create(&one).unwrap();
+        for (content_id, master, at) in [(1, "970", 2000), (2, by_id.as_str(), 3000), (3, "975", 4000)] {
+            let analysis = format!("/.PIONEER/USBANLZ/P000/{content_id:08X}/ANLZ0000.DAT");
+            let parent = usb.join(analysis.trim_start_matches('/')).parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&parent).unwrap();
+            write_stick(&parent, &[stick_cue(1, at, None, 22, "")]);
+            builder.add_track(&rbl_onelibrary::build::Track {
+                content_id, master_db_id: i64::try_from(db_id).unwrap(), master_content_id: master.parse().unwrap(),
+                title: format!("Track {content_id}"), path: format!("/Contents/{content_id}.mp3"), analysis_path: analysis,
+                ..Default::default()
+            }).unwrap();
+        }
+        builder.add_history(1, "Song ids", 0, 1, false).unwrap();
+        builder.add_history_track(1, 1, 1).unwrap();
+        builder.add_history_track(1, 2, 2).unwrap();
+        builder.finish("Playlist 1 HFS+", "2026-12-25", 0).unwrap();
+
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let cues = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        assert_eq!((cues.tracks, cues.skipped), (2, 1), "song id 970 and ID {by_id} come in; the shared song id 975 is skipped: {:?}", cues.warnings);
+        let hot_cues = |id: &str| state.read_db(|db| {
+            let mut q = db.connection().prepare("SELECT InMsec FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0 AND Kind=1")?;
+            let rows = q.query_map([id], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap();
+        assert_eq!(hot_cues(&song), vec![2000], "found by its MasterSongID");
+        assert_eq!(hot_cues(&by_id), vec![3000], "the ID match wins");
+        assert!(hot_cues(&collides).is_empty(), "the row whose MasterSongID collides is left alone");
+        assert!(hot_cues(&shared[0]).is_empty() && hot_cues(&shared[1]).is_empty(), "an ambiguous song id names neither row");
+
+        let history = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        assert_eq!((history.histories, history.skipped), (2, 0), "both plays come in: {:?}", history.warnings);
+        let imported: Vec<String> = state.read_db(|db| {
+            let mut q = db.connection().prepare("SELECT s.ContentID FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID WHERE h.Name LIKE 'Song ids (USB %' AND s.rb_local_deleted=0 ORDER BY s.TrackNo")?;
+            let rows = q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap();
+        assert_eq!(imported, vec![song, by_id]);
     }
 
     /// Two stick rows can name one library track (rekordbox writes the

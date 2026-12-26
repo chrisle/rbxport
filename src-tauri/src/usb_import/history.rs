@@ -269,12 +269,15 @@ pub(super) fn matches_manifest_source(live: &str, saved: &str) -> bool {
     }
 }
 
+/// `live_id` gets the library id a played track names, with the manifest's
+/// recorded source when the id came from there, and returns the live
+/// `djmdContent.ID` it resolves to, if any.
 pub(super) fn match_tracks<E>(
     catalogs: &Snapshot,
     sessions: &[HistoryImport],
     manifest: Option<&Manifest>,
     db_id: u64,
-    mut is_live: impl FnMut(u64, Option<&str>) -> Result<bool, E>,
+    mut live_id: impl FnMut(u64, Option<&str>) -> Result<Option<String>, E>,
 ) -> Result<Matches, E> {
     let mut one_ids = HashSet::new();
     let mut legacy_ids = HashSet::new();
@@ -325,8 +328,8 @@ pub(super) fn match_tracks<E>(
                 };
                 (entry.library_id, Some(entry.source.as_str()))
             };
-            if is_live(master, source)? {
-                matched.insert(id, master.to_string());
+            if let Some(library) = live_id(master, source)? {
+                matched.insert(id, library);
             }
         }
         Ok(matched)
