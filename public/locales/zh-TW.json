@@ -556,14 +556,10 @@
   "The Police Essentials": "警察要領",
   "That track is no longer in the library.": "該曲目已不再在圖書館。",
   "Situation": "情況",
-  "t-peak": "t峰",
   "Peak": "巔峰",
-  "t-warm": "溫暖",
   "Warm-up": "熱身",
   "Components": "組件",
-  "t-synth": "t-合成器",
   "Synth": "合成器",
-  "t-vocal": "人聲",
   "Vocal": "Vocal",
   "playlistFixture": "播放清單夾具",
   "link": "連結",
@@ -2026,5 +2022,9 @@
   "Leave the iTunes column out of Sync Manager.": "Leave the iTunes column out of Sync Manager.",
   "Manual edits": "Manual edits",
   "Write keys detected during analysis": "Write keys detected during analysis",
-  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files."
+  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files.",
+  "Verification failed ({code}).": "驗證失敗（{code}）。",
+  "Retry verification": "重新驗證",
+  "Open GitHub bug form": "開啟 GitHub 錯誤回報表單",
+  "Copy your description into the public form. Your email and log stay here.": "請將問題描述複製到公開表單中。您的電子郵件地址和記錄會留在這裡。"
 }

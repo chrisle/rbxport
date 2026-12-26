@@ -133,6 +133,18 @@ preserving the source-build hashes) and pushes `chore(nix): seed <version>` to
 `dev`, so the Nix package ships that release. That pin is the only way a Nix
 install updates: the built-in updater is unavailable under Nix (#177).
 
+## Intel macOS builds
+
+Use `pnpm tauri build --target x86_64-apple-darwin --bundles app,dmg`.
+The project wrapper selects 10.13.6 for the Intel DMG and updater archive.
+Direct calls to the upstream Tauri CLI bypass the wrapper and need
+`--config src-tauri/tauri.high-sierra.conf.json` on Intel. Apple Silicon
+continues to use the 11.0 base config.
+
+Keep one Intel download. Describe High Sierra support as **experimental**
+until the [native tests](../plans/older-macos-support.md) pass. Check the
+app inside each package with the SDK audit before release.
+
 ## Homebrew Cask
 
 The macOS installer step also validates the DMGs for the Homebrew Cask, which

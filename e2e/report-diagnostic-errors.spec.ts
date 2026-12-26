@@ -149,3 +149,47 @@ test("a closed report ignores its pending diagnostic preparation", async ({ page
   await expect(report.getByRole("button", { name: "Send report" })).toBeDisabled();
   expect(requests).toEqual(["GET /verify", "GET /verify"]);
 });
+
+test("a failed verification keeps the draft private and offers a fresh verification", async ({ page }) => {
+  const requests = await isolateReportRequests(page);
+  await page.goto("/");
+  await expect(page.getByTestId("browser-title")).toContainText("Tracks)");
+  await page.evaluate(async () => {
+    const moduleUrl = "/src/ipc/client.ts";
+    const { getBackend } = await import(moduleUrl) as typeof import("../src/ipc/client");
+    (await getBackend()).openUrl = url => {
+      document.body.dataset.openedUrl = url;
+      return Promise.resolve();
+    };
+  });
+  const report = await openReport(page);
+  const send = report.getByRole("button", { name: "Send report" });
+  await report.getByLabel("Your email (optional)").fill("private@example.test");
+  await report.getByLabel("What happened?").fill("Keep this draft in the app");
+  await deliverVerification(page, report, { type: "token", token: "initial-token" });
+  await expect(send).toBeEnabled();
+  await deliverVerification(page, report, { type: "error", code: "unsupported" });
+  await expect(send).toBeDisabled();
+  await report.getByRole("button", { name: "Open GitHub bug form" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-opened-url", "https://github.com/chrisle/rbxport/issues/new?template=bug.yml");
+  await report.getByRole("button", { name: "Retry verification" }).click();
+  await expect(report.getByLabel("What happened?")).toHaveValue("Keep this draft in the app");
+  await expect(report.getByLabel("Your email (optional)")).toHaveValue("private@example.test");
+  await expect(send).toBeDisabled();
+  await deliverVerification(page, report, { type: "token", token: "fresh-token" });
+  await expect(send).toBeEnabled();
+  await expect(report.getByRole("button", { name: "Open GitHub bug form" })).toHaveCount(0);
+  expect(requests).toEqual(["GET /verify", "GET /verify"]);
+});
+
+test("a silent verification frame offers the same fallback without submitting", async ({ page }) => {
+  const requests = await isolateReportRequests(page);
+  await page.clock.install();
+  await page.goto("/");
+  const report = await openReport(page);
+  await expect(report.frameLocator("iframe").locator("body")).toContainText("Local verification fixture");
+  await page.clock.fastForward(21_000);
+  await expect(report.getByRole("button", { name: "Open GitHub bug form" })).toBeVisible();
+  await expect(report.getByRole("button", { name: "Send report" })).toBeDisabled();
+  expect(requests).toEqual(["GET /verify"]);
+});

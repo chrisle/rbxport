@@ -528,14 +528,10 @@
   "The Police Essentials": "경찰 필수품",
   "That track is no longer in the library.": "해당 트랙은 더 이상 라이브러리에 없습니다.",
   "Situation": "상황",
-  "t-peak": "t-피크",
   "Peak": "피크",
-  "t-warm": "t-따뜻하다",
   "Warm-up": "워밍업",
   "Components": "구성요소",
-  "t-synth": "t-합성",
   "Synth": "신디사이저",
-  "t-vocal": "티보컬",
   "Vocal": "보컬",
   "playlistFixture": "재생 목록 고정물",
   "link": "링크",
@@ -2021,5 +2017,9 @@
   "Leave the iTunes column out of Sync Manager.": "Leave the iTunes column out of Sync Manager.",
   "Manual edits": "Manual edits",
   "Write keys detected during analysis": "Write keys detected during analysis",
-  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files."
+  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files.",
+  "Verification failed ({code}).": "인증에 실패했습니다({code}).",
+  "Retry verification": "인증 다시 시도",
+  "Open GitHub bug form": "GitHub 오류 신고 양식 열기",
+  "Copy your description into the public form. Your email and log stay here.": "설명을 공개 양식에 복사하세요. 이메일 주소와 로그는 여기에 남습니다."
 }

@@ -7,7 +7,7 @@
   "targets": ["safari13.1", "edge110"],
   "browsers": ["Safari 13.1", "Edge 110", "Chrome 110"],
   "shims": ["Array.prototype.at", "Object.hasOwn", "crypto.randomUUID", "dialog", "flex-gap", "ResizeObserver"],
-  "protected": ["structuredClone", "findLast", "findLastIndex", "toSorted", "toReversed", "toSpliced", "withResolvers", "groupBy", "replaceAll", "throwIfAborted"],
+  "protected": ["BigInt", "asIntN", "asUintN", "structuredClone", "findLast", "findLastIndex", "toSorted", "toReversed", "toSpliced", "withResolvers", "groupBy", "replaceAll", "throwIfAborted"],
   "owners": ["rbxport frontend maintainers"],
   "checks": ["pnpm lint", "pnpm build", "pnpm test", "pnpm budget", "pnpm e2e"]
 }

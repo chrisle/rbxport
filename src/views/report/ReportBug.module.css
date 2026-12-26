@@ -47,6 +47,8 @@
 .form footer .hint { margin-right: auto; }
 .form footer button { flex: 0 0 96px; width: 96px; height: 40px; padding: 0; white-space: nowrap; }
 .dialog .save { background: var(--c-accent); border-color: var(--c-accent); color: var(--c-icon-on); }
+.fallback { display: flex; flex-wrap: wrap; gap: 8px; }
+.fallback .hint { width: 100%; }
 .form .error { color: var(--c-error); }
 .form .thanks { font-size: var(--f-size-pref-window-title); font-weight: 700; }
 .form .sentFooter { justify-content: flex-end; }

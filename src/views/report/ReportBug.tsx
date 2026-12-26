@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "@/i18n";
 import { getBackend } from "@/ipc/client";
 import {
   BugReportSubmissionError, formatBugReportAttachment, submitBugReport, type BugReportReceipt,
@@ -18,6 +19,8 @@ import { useShowWindowWhenReady } from "@/lib/windowReady";
  * (`report-worker/src/index.ts`, `/verify`) and hands each token to the origin
  * named here — this one.
  */
+// Never put a draft, email, log or private retry receipt in the public URL.
+const BUG_FORM = "https://github.com/chrisle/rbxport/issues/new?template=bug.yml";
 const VERIFY_ORIGIN = "https://report.rbxport.com";
 
 /** How long without a word from the page before verification counts as failed. */
@@ -37,28 +40,34 @@ function isVerifyMessage(data: unknown): data is VerifyMessage {
 
 function Turnstile({ onToken, onError, resetCount }: { onToken: (token: string) => void; onError: (code: string) => void; resetCount: number }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const silence = useRef<number | undefined>(undefined);
+  const waitForToken = useCallback(() => {
+    window.clearTimeout(silence.current);
+    silence.current = window.setTimeout(() => onError("timeout"), VERIFY_SILENCE_MS);
+  }, [onError]);
   useEffect(() => {
     // A page that never loads (offline, blocked) sends nothing at all, and a
     // frame reports no load error; say so rather than leave Send disabled.
-    let heard = false;
-    const silence = window.setTimeout(() => { if (!heard) onError("no response"); }, VERIFY_SILENCE_MS);
+    waitForToken();
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== VERIFY_ORIGIN || event.source !== frame.current?.contentWindow || !isVerifyMessage(event.data)) return;
-      heard = true;
+      window.clearTimeout(silence.current);
       if (event.data.type === "token") onToken(event.data.token);
-      else if (event.data.type === "expired") onToken("");
+      else if (event.data.type === "expired") { onToken(""); waitForToken(); }
       else onError(event.data.code);
     };
     window.addEventListener("message", onMessage);
     return () => {
-      window.clearTimeout(silence);
+      window.clearTimeout(silence.current);
       window.removeEventListener("message", onMessage);
     };
-  }, [onError, onToken]);
+  }, [onError, onToken, waitForToken]);
   // A token is spent by one submission; ask the page for the next.
   useEffect(() => {
-    if (resetCount > 0) frame.current?.contentWindow?.postMessage({ source: "rbxport-verify", type: "reset" }, VERIFY_ORIGIN);
-  }, [resetCount]);
+    if (!resetCount) return;
+    waitForToken();
+    frame.current?.contentWindow?.postMessage({ source: "rbxport-verify", type: "reset" }, VERIFY_ORIGIN);
+  }, [resetCount, waitForToken]);
   return (
     <iframe
       ref={frame}
@@ -98,6 +107,8 @@ function ReportSent({ receipt, onClose }: { receipt: BugReportReceipt; onClose: 
 }
 
 export function ReportBug({ onClose, windowed = false }: { onClose: () => void; windowed?: boolean }) {
+  const t = useTranslation();
+  const [verificationAttempt, setVerificationAttempt] = useState(0);
   const [email, setEmail] = useState("");
   const [description, setDescription] = useState("");
   const [include, setInclude] = useState(true);
@@ -118,9 +129,10 @@ export function ReportBug({ onClose, windowed = false }: { onClose: () => void; 
     if (token) setVerificationError("");
   }, []);
   // Turnstile's own code, so a report of this message says which failure it was.
-  const reportTurnstileError = useCallback((code: string) => setVerificationError(
-    `Human verification could not load (${code}). Check your connection and try again.`,
-  ), []);
+  const reportTurnstileError = useCallback((code: string) => {
+    setTurnstileToken("");
+    setVerificationError(code || "unknown");
+  }, []);
   useEffect(() => {
     const generation = ++diagnosticGeneration.current;
     setOpening(false);
@@ -136,7 +148,7 @@ export function ReportBug({ onClose, windowed = false }: { onClose: () => void; 
     }
     return () => { diagnosticGeneration.current = generation + 1; };
   }, [include]);
-  const currentError = [error, verificationError].filter(Boolean).join(" ");
+  const currentError = [error, verificationError && t("Verification failed ({code}).", { code: verificationError })].filter(Boolean).join(" ");
   const body = (
     <section className={styles.dialog} role="dialog" aria-label="Report bug" aria-modal={windowed ? undefined : true}>
       <header className={styles.title} onMouseDown={windowed ? startWindowDrag : undefined}>
@@ -188,9 +200,25 @@ export function ReportBug({ onClose, windowed = false }: { onClose: () => void; 
             </div>
             <p className={styles.hint}>The log may include library paths and track titles.</p>
           </div>
-          <Turnstile onToken={receiveTurnstileToken} onError={reportTurnstileError} resetCount={resetCount} />
+          <Turnstile key={verificationAttempt} onToken={receiveTurnstileToken} onError={reportTurnstileError} resetCount={resetCount} />
           {diagnosticError ? <p className={styles.error} role="alert">{diagnosticError}</p> : null}
           {currentError ? <p className={styles.error} role="alert">{currentError}</p> : null}
+          {verificationError && !busy ? (
+            <div className={styles.fallback}>
+              <button type="button" onClick={() => {
+                setVerificationError("");
+                setResetCount(0);
+                setVerificationAttempt(n => n + 1);
+              }}>{t("Retry verification")}</button>
+              {retry ? null : <>
+                <button type="button" onClick={() => {
+                  void getBackend().then(backend => backend.openUrl(BUG_FORM))
+                    .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+                }}>{t("Open GitHub bug form")}</button>
+                <p className={styles.hint}>{t("Copy your description into the public form. Your email and log stay here.")}</p>
+              </>}
+            </div>
+          ) : null}
         </div>
         <footer>
           <span className={styles.hint}>Reports are sent to TRIODE. I read every report, but please don’t expect a personal reply.</span>

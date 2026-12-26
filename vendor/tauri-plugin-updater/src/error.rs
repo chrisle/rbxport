@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+use reqwest_legacy as reqwest;
+
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 

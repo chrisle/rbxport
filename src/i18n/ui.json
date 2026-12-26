@@ -1771,10 +1771,6 @@
   "store",
   "submitted.",
   "summary",
-  "t-peak",
-  "t-synth",
-  "t-vocal",
-  "t-warm",
   "tap",
   "tempo",
   "that would put a folder inside itself",
@@ -1958,5 +1954,9 @@
   "the track disappeared during relocation",
   "unsafe analysis file location",
   "{error}. Analysis rollback also failed: {restore}",
-  "{path} is not an absolute file path"
+  "{path} is not an absolute file path",
+  "Verification failed ({code}).",
+  "Retry verification",
+  "Open GitHub bug form",
+  "Copy your description into the public form. Your email and log stay here."
 ]

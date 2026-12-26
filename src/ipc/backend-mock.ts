@@ -745,10 +745,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   const colorNames: string[] = [...STOCK_COLOR_NAMES];
   const libraryColors = () => colorNames.map((name, i) => ({ id: i + 1, name }));
   const myTagCategories: { id: string; name: string; tags: { id: string; name: string }[] }[] = [
-    { id: "3", name: "Situation", tags: [{ id: "t-peak", name: "Peak" }, { id: "t-warm", name: "Warm-up" }] },
-    { id: "2", name: "Components", tags: [{ id: "t-synth", name: "Synth" }, { id: "t-vocal", name: "Vocal" }] },
+    { id: "3", name: "Situation", tags: [{ id: "4294967295", name: "Peak" }, { id: "102", name: "Warm-up" }] },
+    { id: "2", name: "Components", tags: [{ id: "103", name: "Synth" }, { id: "104", name: "Vocal" }] },
   ];
-  let nextMyTag = 0;
+  let nextMyTag = 104;
 
   /**
    * An add's or a reorder's Undo or Redo (#499): refused, as the real
@@ -1551,7 +1551,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const into = myTagCategories.find((c) => c.id === category);
       if (!into) throw new Error(`no My Tag category ${category}`);
       if (into.tags.length >= MY_TAG_LIMIT) throw new Error(`a My Tag category holds at most ${MY_TAG_LIMIT} tags`);
-      const made = { id: `t-new-${(nextMyTag += 1)}`, name: newMyTagName(into.tags.map((t) => t.name)) };
+      const made = { id: String(nextMyTag += 1), name: newMyTagName(into.tags.map((t) => t.name)) };
       into.tags.push(made);
       await bump();
       return { ...made };
@@ -2004,7 +2004,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       hotCueAutoLoad: true,
       publish: false,
       hasArtwork: false,
-      myTags: seed % 4 === 0 ? ["t-peak"] : [],
+      myTags: seed % 4 === 0 ? ["4294967295"] : [],
     };
     details.set(row.id, d);
     return d;

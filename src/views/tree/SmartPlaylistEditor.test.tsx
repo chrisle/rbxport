@@ -179,6 +179,16 @@ describe("a My Tag condition", () => {
     { id: "3", name: "Situation", tags: [{ id: "201", name: "Peak" }] },
   ];
 
+  it.each(["-1", "4294967295", "  +18446744073709551615suffix", "-18446744073709551617"])(
+    "matches the low 32 bits of %s without losing digits", left => {
+      open({
+        myTags: [{ id: "1", name: "Tags", tags: [{ id: "4294967295", name: "Peak" }] }],
+        rule: { logic: "all", conditions: [{ property: "myTag", operator: "8", left, right: "", unit: "" }] },
+      });
+      expect(sel(1, "Value")?.value).toBe("4294967295");
+    },
+  );
+
   it("opens on the tag a saved rule names, with the two operators rekordbox answers", () => {
     open({
       myTags,

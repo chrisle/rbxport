@@ -1,10 +1,24 @@
 # Older macOS frontend candidate
 
 The experimental frontend target is Safari 13.1 on fully patched Intel macOS
-10.13.6 with WebKit 13.1.2. Apple Silicon retains macOS 11. The shipping bundle
-minimum remains 11.0. This work covers the web frontend of the older macOS plan
-in #145. A native release and a change to the public support contract require
-separate evidence.
+10.13.6 with WebKit 13.1.2. Apple Silicon retains macOS 11. The [native build and
+verification plan](../plans/older-macos-support.md) covers both Intel packages.
+High Sierra support remains experimental pending tests on that OS.
+
+## Compatibility checks for the Intel build
+
+- The playlist editor parses decimal tag and color IDs one digit at a time
+  with signed 32-bit wrapping, matching `rbl_index::smart::my_tag_key`.
+  The build rejects BigInt calls and literals. The browser test removes
+  BigInt and chooses two numeric tags from the built mock application.
+- On Intel macOS before 11, the artwork handler converts WebP bytes to
+  PNG for display, including cached covers and covers with misleading
+  extensions. It limits input to 4096 pixels per side and previews to
+  1024 pixels per side. It never rewrites the source artwork.
+- If report verification fails or stays silent for 20 seconds, the user
+  can retry with the draft intact or open the public GitHub bug form.
+  The external link contains no draft, email, logs or private receipt.
+  Automated tests use a local verification fixture and intercept the link.
 
 ## Architecture
 

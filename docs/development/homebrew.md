@@ -16,8 +16,14 @@ notarization steps in `.github/actions/verify-installer`.
 - `scripts/homebrew-cask.test.mjs`: focused tests
   (`node --test scripts/homebrew-cask.test.mjs`).
 
+Published versions through 1.14.1 require Big Sur on both architectures.
+For subsequent releases, the generator scopes Big Sur to ARM. Homebrew
+disables the High Sierra version symbol, so the Intel app enforces 10.13.6
+via its plist. Verify the packaged app before updating the cask. High
+Sierra users should download the Intel DMG directly.
+
 The cask pins one version with per-architecture SHA-256 values, installs
-`rbxport.app` (bundle identifier `com.rbxport.app`, macOS 11 or later), quits
+`rbxport.app` (bundle identifier `com.rbxport.app`), quits
 the app on uninstall, and has a `livecheck` on `latest.json`. `zap` removes
 only caches, preferences, saved window state and
 `~/Library/Application Support/rbxport/logs`. The rest of that folder

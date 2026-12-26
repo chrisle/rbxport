@@ -21,10 +21,25 @@ test("the cask points at the canonical signed DMGs and verifies both checksums",
   assert.match(cask, /arch arm: "aarch64", intel: "x86_64"/);
   assert.match(cask, new RegExp(`sha256 arm:   "${ARM}",\\n\\s+intel: "${INTEL}"`));
   assert.match(cask, /app "rbxport\.app"/);
-  assert.match(cask, /depends_on macos: ">= :big_sur"/);
+  assert.match(cask, /on_arm do\n    depends_on macos: :big_sur\n  end/);
   assert.match(cask, /auto_updates true/);
   assert.deepEqual(parseCask(cask), input);
   assert.deepEqual(checkCask(cask), []);
+});
+
+test("only future Intel packages drop the Big Sur gate", () => {
+  for (const version of ["1.9.9", "1.11.0", "1.14.1"]) {
+    const text = renderCask({ ...input, version });
+    assert.match(text, /^  depends_on macos: ">= :big_sur"$/m);
+    assert.doesNotMatch(text, /on_arm/);
+  }
+  for (const version of ["1.14.2", "1.15.0", "2.0.0"]) {
+    const text = renderCask({ ...input, version });
+    assert.equal(text.match(/depends_on macos:/g)?.length, 1);
+    assert.match(text, /on_arm do\n    depends_on macos: :big_sur\n  end/);
+    assert.doesNotMatch(text, /:high_sierra/);
+    assert.deepEqual(checkCask(text), []);
+  }
 });
 
 test("the cask never trashes user libraries or app data beyond logs and caches", () => {

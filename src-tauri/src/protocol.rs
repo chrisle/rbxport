@@ -110,15 +110,8 @@ fn file_response(path: &Path) -> Response<Vec<u8>> {
         }
     };
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", content_type(path))
-        .header("Access-Control-Allow-Origin", "*")
-        // Artwork for a given track never changes without the library
-        // reloading, and the frontend re-requests with a new generation then.
-        .header("Cache-Control", "max-age=31536000, immutable")
-        .body(bytes)
-        .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR))
+    // Re-requested with a new generation when the library reloads.
+    artwork_response(bytes, content_type(path), "max-age=31536000, immutable")
 }
 
 /// The track id in `/artwork/<id>`, or `None` for a path that asks for
@@ -150,15 +143,53 @@ fn percent_decoded(text: &str) -> Option<String> {
 fn image_response(bytes: Vec<u8>) -> Response<Vec<u8>> {
     let content_type = if bytes.starts_with(b"\x89PNG") { "image/png" }
         else if bytes.starts_with(b"GIF8") { "image/gif" }
-        else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { "image/webp" }
         else { "image/jpeg" };
+    // A startup placeholder must never displace the live library's artwork.
+    artwork_response(bytes, content_type, "no-store")
+}
+
+fn artwork_response(bytes: Vec<u8>, mime: &'static str, cache: &'static str) -> Response<Vec<u8>> {
+    // A cover can have a .jpg filename regardless of the format on disk.
+    let webp = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP");
+    let mime = if webp { "image/webp" } else { mime };
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let (bytes, mime) = if webp && !objc2::available!(macos = 11.0) {
+        let Some(png) = webp_preview(&bytes) else {
+            return status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        };
+        (png, "image/png")
+    } else {
+        (bytes, mime)
+    };
     Response::builder().status(StatusCode::OK)
-        .header("Content-Type", content_type)
+        .header("Content-Type", mime)
         .header("Access-Control-Allow-Origin", "*")
-        // This is a startup placeholder. The table remounts once the live
-        // library is ready and must be allowed to fetch the authoritative art.
-        .header("Cache-Control", "no-store")
+        .header("Cache-Control", cache)
         .body(bytes).unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+#[cfg(any(test, all(target_os = "macos", target_arch = "x86_64")))]
+fn webp_preview(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::{ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+
+    // Limit decoded pixels as well as the compressed file. Artwork may come
+    // from an external drive. Keep the alpha channel in the generated PNG.
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::WebP);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let preview = if image.width().max(image.height()) > 1024 {
+        image.thumbnail(1024, 1024)
+    } else {
+        image
+    };
+    let mut png = Cursor::new(Vec::new());
+    preview.write_to(&mut png, ImageFormat::Png).ok()?;
+    Some(png.into_inner())
 }
 
 /// The first artwork file that could not be read, logged once a session.
@@ -469,6 +500,27 @@ mod tests {
                 assert!(resolve_under(root, attempt).is_none(), "{attempt}");
             }
         }
+    }
+
+    #[test]
+    fn webp_artwork_has_a_bounded_transparent_png_preview_for_legacy_webkit() {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        let pixels = RgbaImage::from_pixel(2, 3, Rgba([12, 34, 56, 128]));
+        pixels.write_to(&mut encoded, ImageFormat::WebP).unwrap();
+        let bytes = encoded.into_inner();
+        let png = webp_preview(&bytes).unwrap();
+        assert_eq!(image::load_from_memory_with_format(&png, ImageFormat::Png).unwrap().to_rgba8(), pixels);
+        let cached = image_response(bytes.clone());
+        let live = artwork_response(bytes, "image/jpeg", "max-age=31536000, immutable");
+        assert_eq!(cached.headers()["Cache-Control"], "no-store");
+        assert_eq!(live.headers()["Cache-Control"], "max-age=31536000, immutable");
+        assert_eq!(cached.body(), live.body());
+        assert_eq!(cached.headers()["Content-Type"], live.headers()["Content-Type"]);
+        assert!(webp_preview(b"RIFF....WEBP").is_none());
+        let mut wide = std::io::Cursor::new(Vec::new());
+        RgbaImage::new(4097, 1).write_to(&mut wide, ImageFormat::WebP).unwrap();
+        assert!(webp_preview(wide.get_ref()).is_none());
     }
 
     #[test]

@@ -27,6 +27,15 @@ function assertInputs({ version, arm, intel }) {
 /** The complete cask text for one published version. */
 export function renderCask({ version, arm, intel }) {
   assertInputs({ version, arm, intel });
+  // 1.14.1 was the last published Intel build requiring Big Sur. Homebrew
+  // rejects :high_sierra, so leave the Intel floor to the app's own plist.
+  const [major, minor, patch] = version.split(".").map(Number);
+  const legacyIntel = major > 1 || (major === 1 && (minor > 14 || (minor === 14 && patch > 1)));
+  const minimum = legacyIntel
+    ? `  on_arm do
+    depends_on macos: :big_sur
+  end`
+    : '  depends_on macos: ">= :big_sur"';
   return `cask "rbxport" do
   arch arm: "${ARCHES.arm}", intel: "${ARCHES.intel}"
 
@@ -48,7 +57,7 @@ export function renderCask({ version, arm, intel }) {
 
   # RBXport updates itself; \`brew upgrade --greedy\` still tracks new releases.
   auto_updates true
-  depends_on macos: ">= :big_sur"
+${minimum}
 
   app "rbxport.app"
 

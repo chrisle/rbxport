@@ -576,14 +576,10 @@
   "The Police Essentials": "Lo esencial de la policía",
   "That track is no longer in the library.": "Esa pista ya no está en la biblioteca.",
   "Situation": "Situación",
-  "t-peak": "pico t",
   "Peak": "pico",
-  "t-warm": "t-caliente",
   "Warm-up": "Calentamiento",
   "Components": "Componentes",
-  "t-synth": "sintetizador t",
   "Synth": "sintetizador",
-  "t-vocal": "t-vocal",
   "Vocal": "voces",
   "playlistFixture": "lista de reproducciónAccesorio",
   "link": "enlace",
@@ -2025,5 +2021,9 @@
   "Leave the iTunes column out of Sync Manager.": "Leave the iTunes column out of Sync Manager.",
   "Manual edits": "Manual edits",
   "Write keys detected during analysis": "Write keys detected during analysis",
-  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files."
+  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files.",
+  "Verification failed ({code}).": "Error de verificación ({code}).",
+  "Retry verification": "Reintentar la verificación",
+  "Open GitHub bug form": "Abrir formulario de GitHub",
+  "Copy your description into the public form. Your email and log stay here.": "Copia tu descripción en el formulario público. Tu correo y el registro se quedan aquí."
 }

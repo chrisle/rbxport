@@ -10,9 +10,123 @@ Keep one product, one frontend source tree, and the existing separate Intel/ARM 
 
 Support means installation, visible usable windows, library operations, playback, analysis, export, LINK, backup/restore, and secure updating pass the gates below. A live process, successful cross-build, or modern Playwright run alone is insufficient. Modern features may have cosmetic fallbacks; correctness, accessibility, data integrity, and transport security must remain intact.
 
-The configured release minimum stays 11.0 until the compatibility candidate passes. This request authorizes planning; it does not change the issue's HOLD state or publish a lower support claim. The October 12 decision in #145 explicitly permits future research/implementation without another product decision.
+**High Sierra support is experimental.** Intel builds target 10.13.6.
+Native launch, WebKit behavior, audio and update installation on High Sierra
+still need testing. Published 1.14.1 requires macOS 11.
 
-## Evidence and current gaps
+## Build and check the Intel packages
+
+`pnpm tauri` selects `src-tauri/tauri.high-sierra.conf.json` for Intel macOS
+builds, including when cross-compiling from Apple Silicon. It sets both the
+deployment target and `LSMinimumSystemVersion`. The release command builds
+one app for the DMG and the signed updater archive.
+
+```sh
+pnpm tauri build --target x86_64-apple-darwin --bundles app,dmg
+```
+
+For an unsigned local DMG without updater credentials, add `--no-sign` and
+`--config '{"bundle":{"createUpdaterArtifacts":false}}'`. Check the mounted
+DMG and the unpacked updater separately. The audit uses Xcode tools, Python
+3.9+, PyYAML and local 10.13 SDK text stubs. It compares each import with
+its supplying library, following x86_64 re-exports, and checks the plist
+and executable minimums.
+
+```sh
+node --test scripts/tauri.test.mjs
+python3 scripts/check-high-sierra.py /path/to/rbxport.app /path/to/MacOSX10.13.sdk
+```
+
+CPAL 0.18.2 is patched in `vendor/cpal` to omit process-tap loopback
+recording on Intel macOS. RBXport uses ordinary output streams for playback.
+Apple Silicon retains CPAL's loopback implementation.
+
+The first 1.14.1 Intel candidate linked for 10.13.6 but still imported
+`SecTrustEvaluateWithError` from Security. Apple's SDK marks that symbol
+as available starting in macOS 10.14. The Intel updater now uses Rustls
+with bundled Mozilla trust roots. The rebuilt DMG declares 10.13.6 and its
+Intel executable no longer imports that symbol. An Intel probe under Rosetta
+fetched the stable feed and verified the signed Intel archive over TLS 1.2.
+It rejected a self-signed server certificate and a modified archive. Native
+High Sierra launch and update installation still need verification.
+
+### Intel recheck after the WebKit fixes, December 25, 2026
+
+The local ad hoc build, still using the 1.14.1 development version, passed
+the DMG and updater checks again. The executable SHA-256 in the mounted
+DMG, extracted archive and disposable updated app was
+`483c65906886acd0ff4b645fa2d1a6f77a0289c4d84f5837f5869563065ab1f2`.
+
+- [OBS] All three copies declared 10.13.6 and passed the 672-import audit.
+  The Intel updater verified the archive with a temporary test key,
+  rejected a tampered copy and installed the original. Both launch paths
+  completed six playback cycles under Rosetta without changing the fixture.
+- [OBS] The JavaScript tag conversion matched the Rust implementation for
+  5,013 inputs with BigInt disabled. The 90 focused Chromium and WebKit
+  tests covered numeric tags, report verification failures and older APIs.
+- [OBS] An isolated Intel test forced both WebP capability branches. Cached
+  and live artwork returned the same PNG preview on the legacy path and
+  the original WebP on the modern path. Homebrew's simulated Intel and ARM
+  environments selected their respective DMGs for a sample future cask.
+- [UNKNOWN] Actual High Sierra runtime behavior, production signing and
+  notarization, and live Turnstile verification remain untested here.
+
+### Intel verification after the CPAL patch, December 25, 2026
+
+Local 1.14.1 build from `9a5d9f15` with the working tree changes. The app
+used ad hoc signing and the archive used a temporary updater key. These
+artifacts have no production signature or notarization.
+
+- [OBS] The DMG passed `hdiutil verify`. Its app and the extracted updater
+  app passed strict code signature checks and had identical Info.plist
+  files and executables. Both the plist and Mach-O report 10.13.6.
+- [OBS] The audit reproduced the unsupported process tap in the earlier
+  build. The only removed imports were `AudioHardwareDestroyProcessTap`
+  and `AudioHardwareDestroyAggregateDevice`. All 672 remaining imports
+  matched the archived 10.13 SDK's x86_64 exports or re-exports.
+- [OBS] Under Rosetta on macOS 26.6.2 the Intel updater test harness used
+  the temporary public key and a localhost feed. It verified the archive,
+  rejected a modified copy and installed over a disposable app. The
+  installed executable matched the DMG. All ten updater tests passed,
+  including staging across filesystems.
+- [OBS] An initial playback probe sent its first load command before the
+  window was ready. After waiting for the track list to render, both the
+  DMG copy and the updated app loaded 40 fixture tracks and three playlists.
+  Each completed six silent WAV load, play and pause cycles at 48 kHz stereo.
+  The fixture database was byte-identical after each run.
+- [UNKNOWN] These checks cannot establish runtime behavior on High Sierra.
+  Verify the signed, notarized release on 10.13.6 with WebKit 13.1.2 before
+  removing the experimental label.
+
+### Earlier candidate before the CPAL patch, December 25, 2026
+
+The unsigned local 1.14.1 DMG built from `9a5d9f15` plus local changes had
+SHA-256 `1118495bd0ba90d45c0ff6e1666406854fab7b6c7a322f01cbd0cde7f4b39a47`.
+
+- [OBS] The image passed `hdiutil verify`. The packaged Intel app launched
+  under Rosetta on macOS 26.6.2, rendered fixture rows, and reported 40 tracks
+  and three playlists through AppleScript. CoreAudio opened at 48 kHz stereo.
+  One buffer warning occurred in the first playback run. Six more silent WAV
+  load, play and pause cycles completed without warnings. The fixture database
+  had the same SHA-256 before and after each run.
+- [OBS] Of 674 imports reported by `xcrun dyld_info -imports`, 673 matched
+  x86_64 exports or re-exports in the [archived 10.13 SDK](https://github.com/phracker/MacOSX-SDKs/tree/master/MacOSX10.13.sdk).
+  The exception was `AudioHardwareDestroyProcessTap` (macOS 14.2).
+  `dyld_info -fixups` reports lazy binding. CPAL 0.18.2 calls it on loopback
+  device destruction. The output stream used by `rbl-deck` sets its loopback
+  device to `None`. [UNKNOWN] High Sierra loader behavior and runtime
+  availability of Objective-C selectors still require native testing.
+- [OBS] The mock frontend rendered five views in WKWebView 21624.5.1.11.3.
+  All ten browser cases in `e2e/older-macos.spec.ts` passed across WebKit
+  and Chromium with selected APIs removed.
+- [OBS] All ten Intel updater tests passed, including staging on a separate
+  temporary HFS+ volume. An isolated Intel plugin harness simulated an old
+  version and installed the signed stable 1.14.1 archive over a disposable
+  app copy. The installed code signature verified. Both the stable app's
+  plist and executable require macOS 11.0. Verify the target of future Intel
+  update archives before offering them to High Sierra users.
+
+## Historical baseline and gaps at the start of the investigation
 
 Repository inspected at `96921d33ea3814a0da0af6549c48898e4b87e313` (local working tree, not a claim about every published artifact).
 

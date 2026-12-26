@@ -20,6 +20,8 @@ use futures_util::StreamExt;
 use http::{header::ACCEPT, HeaderName};
 use minisign_verify::{PublicKey, Signature};
 use percent_encoding::{AsciiSet, CONTROLS};
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+use reqwest_legacy as reqwest;
 use reqwest::{
     header::{HeaderMap, HeaderValue},
     ClientBuilder, StatusCode,

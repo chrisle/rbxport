@@ -65,13 +65,14 @@ default = [
     "system-proxy",
     "zip",
 ]
-native-tls = ["reqwest/native-tls"]
-native-tls-vendored = ["reqwest/native-tls-vendored"]
+native-tls = ["reqwest/native-tls", "reqwest-legacy/native-tls"]
+native-tls-vendored = ["reqwest/native-tls-vendored", "reqwest-legacy/native-tls-vendored"]
 rustls-tls = [
     "reqwest/rustls-no-provider",
+    "reqwest-legacy/rustls-tls-webpki-roots-no-provider",
     "dep:rustls",
 ]
-system-proxy = ["reqwest/system-proxy"]
+system-proxy = ["reqwest/system-proxy", "reqwest-legacy/system-proxy"]
 zip = [
     "dep:zip",
     "dep:tar",
@@ -102,14 +103,6 @@ version = "0.2"
 
 [dependencies.percent-encoding]
 version = "2.3"
-
-[dependencies.reqwest]
-version = "0.13"
-features = [
-    "json",
-    "stream",
-]
-default-features = false
 
 [dependencies.rustls]
 version = "0.23"
@@ -154,6 +147,25 @@ version = "2"
 [build-dependencies.tauri-plugin]
 version = "2.5"
 features = ["build"]
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies.reqwest]
+version = "0.13"
+features = [
+    "json",
+    "stream",
+]
+default-features = false
+
+# Intel macOS uses bundled roots because both reqwest 0.13 TLS backends
+# import SecTrustEvaluateWithError, which requires macOS 10.14.
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies.reqwest-legacy]
+package = "reqwest"
+version = "0.12"
+features = [
+    "json",
+    "stream",
+]
+default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.dirs]
 version = "6"

@@ -532,14 +532,10 @@
   "The Police Essentials": "Polisens väsentligheter",
   "That track is no longer in the library.": "Det spåret finns inte längre på biblioteket.",
   "Situation": "Situation",
-  "t-peak": "t-topp",
   "Peak": "Peak",
-  "t-warm": "t-varma",
   "Warm-up": "Uppvärmning",
   "Components": "Komponenter",
-  "t-synth": "t-synth",
   "Synth": "Synth",
-  "t-vocal": "t-vokal",
   "Vocal": "Vokal",
   "playlistFixture": "spellista Fixture",
   "link": "länk",
@@ -2021,5 +2017,9 @@
   "Leave the iTunes column out of Sync Manager.": "Leave the iTunes column out of Sync Manager.",
   "Manual edits": "Manual edits",
   "Write keys detected during analysis": "Write keys detected during analysis",
-  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files."
+  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files.",
+  "Verification failed ({code}).": "Verifieringen misslyckades ({code}).",
+  "Retry verification": "Försök verifiera igen",
+  "Open GitHub bug form": "Öppna GitHubs felformulär",
+  "Copy your description into the public form. Your email and log stay here.": "Kopiera din beskrivning till det offentliga formuläret. Din e-postadress och logg stannar här."
 }

@@ -6,7 +6,7 @@
   "packageManager": "pnpm@10.17.1",
   "type": "module",
   "scripts": {
-    "dev": "node scripts/sync-version.mjs && cross-env RUST_LOG=rbl_dbserver=trace,rbl_link=debug,rbxport_lib=debug tauri dev",
+    "dev": "node scripts/sync-version.mjs && cross-env RUST_LOG=rbl_dbserver=trace,rbl_link=debug,rbxport_lib=debug node scripts/tauri.mjs dev",
     "dev:web": "vite",
     "dev:mock": "cross-env RBL_MOCK=1 vite",
     "build": "tsc --noEmit && vite build && node scripts/check-compatibility.mjs",
@@ -16,7 +16,7 @@
     "perf:gate": "cross-env RBXPORT_PERF=1 playwright test e2e/frames.spec.ts --workers=1",
     "perf:measure": "pnpm build && node scripts/measure-performance.mjs",
     "preview": "vite preview",
-    "tauri": "tauri",
+    "tauri": "node scripts/tauri.mjs",
     "lint": "eslint src e2e --max-warnings 0 && stylelint \"src/**/*.css\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

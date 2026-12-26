@@ -38,10 +38,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 tokio = "1"
-reqwest = { version = "0.13", default-features = false, features = [
-  "json",
-  "stream",
-] }
 rustls = { version = "0.23", default-features = false, features = [
   "ring",
 ], optional = true }
@@ -56,6 +52,16 @@ tempfile = "3.20"
 infer = "0.19"
 percent-encoding = "2.3"
 
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = [
+  "json",
+  "stream",
+] }
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+reqwest-legacy = { package = "reqwest", version = "0.12", default-features = false, features = [
+  "json",
+  "stream",
+] }
 [target."cfg(target_os = \"windows\")".dependencies]
 zip = { version = "4", default-features = false, optional = true }
 windows-sys = { version = "0.60.0", features = [
@@ -77,7 +83,7 @@ osakit = { version = "0.3", features = ["full"] }
 [features]
 default = ["rustls-tls", "system-proxy", "zip"]
 zip = ["dep:zip", "dep:tar", "dep:flate2"]
-native-tls = ["reqwest/native-tls"]
-native-tls-vendored = ["reqwest/native-tls-vendored"]
-rustls-tls = ["reqwest/rustls-no-provider", "dep:rustls"]
-system-proxy = ["reqwest/system-proxy"]
+native-tls = ["reqwest/native-tls", "reqwest-legacy/native-tls"]
+native-tls-vendored = ["reqwest/native-tls-vendored", "reqwest-legacy/native-tls-vendored"]
+rustls-tls = ["reqwest/rustls-no-provider", "reqwest-legacy/rustls-tls-webpki-roots-no-provider", "dep:rustls"]
+system-proxy = ["reqwest/system-proxy", "reqwest-legacy/system-proxy"]

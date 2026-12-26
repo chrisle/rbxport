@@ -7,6 +7,13 @@ Published crate SHA-256:
 Its original source matches official tag `updater-v2.11.0`, commit
 `6aa2854f314481a459be1189b02c65a2450789ab`.
 
+The Intel macOS updater uses reqwest 0.12 with Rustls and Mozilla trust roots.
+Reqwest 0.13's macOS certificate-verification paths import
+`SecTrustEvaluateWithError`, which requires macOS 10.14. Intel updates still
+validate TLS certificates and hostnames and verify the downloaded artifact
+signature. A private CA installed only in Keychain does not grant trust to
+the Intel updater. Other platforms retain reqwest 0.13.
+
 `src/updater.rs` and `src/error.rs` differ from that published crate. The macOS fallback
 quotes each path for the shell and the resulting command for AppleScript,
 and handles compilation, dispatch and reply failures without panicking.

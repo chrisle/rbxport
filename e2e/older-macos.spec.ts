@@ -6,6 +6,7 @@ const preview = `http://localhost:${(Number(process.env.E2E_PORT) || 1420) + 1}/
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem("rbl.preferences", JSON.stringify({ advanced: { protectLibrary: false } }));
+    Reflect.deleteProperty(window, "BigInt");
     Reflect.deleteProperty(Array.prototype, "at");
     Reflect.deleteProperty(Object, "hasOwn");
     Reflect.deleteProperty(String.prototype, "replaceAll");
@@ -103,4 +104,18 @@ test("log copy without the async clipboard stays in the user gesture", async ({ 
   await page.getByRole("button", { name: "Copy" }).click();
   await expect(page.locator("body")).toHaveAttribute("data-copied", /logging to the browser preview/);
   await expect(page.locator("textarea")).toHaveCount(0);
+});
+
+test("numeric My Tags work in Intelligent Playlists without BigInt", async ({ page }) => {
+  await page.goto(preview + "?writable=1");
+  await page.getByRole("tree").first().getByRole("treeitem").filter({ hasText: "CURRENT" }).first().click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Create New Intelligent Playlist" }).click();
+  const dialog = page.getByRole("dialog", { name: "Create New Intelligent Playlist" });
+  await dialog.getByLabel("Property", { exact: true }).selectOption("myTag");
+  const value = dialog.getByLabel("Value", { exact: true });
+  await value.selectOption({ label: "Peak" });
+  await expect(value).toHaveValue("4294967295");
+  await value.selectOption({ label: "Warm-up" });
+  await expect(value).toHaveValue("102");
+  await expect(page.locator("[data-startup-failure]")).toHaveCount(0);
 });

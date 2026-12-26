@@ -557,14 +557,10 @@
   "The Police Essentials": "Главное в полиции",
   "That track is no longer in the library.": "Этого трека больше нет в библиотеке.",
   "Situation": "Ситуация",
-  "t-peak": "Т-пик",
   "Peak": "Пик",
-  "t-warm": "Т-теплый",
   "Warm-up": "Разминка",
   "Components": "Компоненты",
-  "t-synth": "Т-синтезатор",
   "Synth": "синтезатор",
-  "t-vocal": "Т-вокал",
   "Vocal": "Вокал",
   "playlistFixture": "плейлистПриспособление",
   "link": "ссылка",
@@ -2026,5 +2022,9 @@
   "Leave the iTunes column out of Sync Manager.": "Leave the iTunes column out of Sync Manager.",
   "Manual edits": "Manual edits",
   "Write keys detected during analysis": "Write keys detected during analysis",
-  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files."
+  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files.",
+  "Verification failed ({code}).": "Не удалось пройти проверку ({code}).",
+  "Retry verification": "Повторить проверку",
+  "Open GitHub bug form": "Открыть форму на GitHub",
+  "Copy your description into the public form. Your email and log stay here.": "Скопируйте описание в общедоступную форму. Адрес почты и журнал останутся здесь."
 }

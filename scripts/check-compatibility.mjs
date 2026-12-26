@@ -21,6 +21,7 @@ function checkScript(file, sourceType) {
   const work = [ast];
   while (work.length) {
     const node = work.pop();
+    if (node.bigint !== undefined) errors.push(`${file}:${node.start}: BigInt literal`);
     if (node.regex && /\(\?<[!=]/.test(node.regex.pattern)) errors.push(`${file}:${node.start}: regexp lookbehind`);
     if (node.type === "CallExpression" || node.type === "NewExpression") {
       const callee = node.callee;

@@ -128,8 +128,13 @@ function kindOf(property: string): Kind {
  * `rbl_index::smart::my_tag_key`.
  */
 function tagKey(id: string): number {
-  const match = /^\s*([+-]?\d+)/.exec(id);
-  return match?.[1] ? Number(BigInt.asIntN(32, BigInt(match[1]))) : 0;
+  // Wrap each digit like Rust's i32. Converting the whole ID to Number
+  // first would discard low bits for long decimal strings.
+  const match = /^\s*([+-]?)(\d+)/.exec(id);
+  if (!match) return 0;
+  let value = 0;
+  for (const digit of match[2]!) value = (value * 10 + Number(digit)) | 0;
+  return match[1] === "-" ? (-value | 0) : value;
 }
 
 /**

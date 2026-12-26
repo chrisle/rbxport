@@ -578,14 +578,10 @@
   "The Police Essentials": "De essentie van de politie",
   "That track is no longer in the library.": "Dat nummer staat niet meer in de bibliotheek.",
   "Situation": "Situatie",
-  "t-peak": "t-piek",
   "Peak": "Piek",
-  "t-warm": "t-warm",
   "Warm-up": "Opwarmen",
   "Components": "Componenten",
-  "t-synth": "t-synth",
   "Synth": "Synth",
-  "t-vocal": "t-vocaal",
   "Vocal": "Vocaal",
   "playlistFixture": "afspeellijstFixture",
   "link": "koppeling",
@@ -2020,5 +2016,9 @@
   "Leave the iTunes column out of Sync Manager.": "Leave the iTunes column out of Sync Manager.",
   "Manual edits": "Manual edits",
   "Write keys detected during analysis": "Write keys detected during analysis",
-  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files."
+  "Write selected changes back to MP3, AIFF, and FLAC files.": "Write selected changes back to MP3, AIFF, and FLAC files.",
+  "Verification failed ({code}).": "Verificatie mislukt ({code}).",
+  "Retry verification": "Opnieuw verifiëren",
+  "Open GitHub bug form": "GitHub-formulier openen",
+  "Copy your description into the public form. Your email and log stay here.": "Kopieer je beschrijving naar het openbare formulier. Je e-mailadres en logboek blijven hier."
 }
