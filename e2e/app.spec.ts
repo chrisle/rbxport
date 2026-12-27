@@ -1616,12 +1616,9 @@ test("Analysis settings save stage order and provide a separate Key Analysis tab
 
   await dialog.getByRole("tab", { name: "Key Analysis", exact: true }).click();
   await expect(order).toHaveCount(0);
-  // rekordbox's Key Analysis > Write the value to the ID3 tag: off by default (#204).
-  const writeKey = dialog.getByRole("region", { name: "Key Analysis" })
-    .getByRole("switch", { name: "Write the value to the ID3 tag" });
-  await expect(writeKey).not.toBeChecked();
-  await writeKey.click();
-  await expect(writeKey).toBeChecked();
+  // Writing detected keys to files is under Rekordbox > Audio file tags (preferences.spec.ts).
+  await expect(dialog.getByRole("region", { name: "Key Analysis" })
+    .getByRole("switch", { name: "Analyze key" })).toBeChecked();
 
   await page.reload();
   await analysisTabs.getByRole("tab", { name: "Advanced", exact: true }).click();
