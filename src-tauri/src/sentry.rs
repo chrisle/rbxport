@@ -72,6 +72,30 @@ fn client_options(dsn: Option<sentry::types::Dsn>) -> sentry::ClientOptions {
 /// exporting its message, which may contain a library path or track metadata.
 /// With `attach_stacktrace`, the call stack remains available for debugging.
 pub(crate) fn capture_internal_error(caller: &std::panic::Location<'_>) {
+    capture_backend_error(caller, |_| {});
+}
+
+/// Records a panic that `run_command` caught (#1423).
+///
+/// The catch site alone says only that some command panicked. The command
+/// name is a compile-time identifier, and the panic site is source metadata
+/// filtered by [`panic_source`]; neither the panic message nor the command's
+/// arguments are exported, since either can name a path or a track.
+pub(crate) fn capture_command_panic(
+    caller: &std::panic::Location<'_>,
+    command: &'static str,
+    panic_site: Option<&str>,
+) {
+    let command = if is_identifier(command) { command } else { "unknown" };
+    let panic_site = panic_site.unwrap_or("unknown");
+    capture_backend_error(caller, |scope| {
+        scope.set_tag("command", command);
+        scope.set_tag("panic_site", panic_site);
+        scope.set_fingerprint(Some(&["backend-command-panic", command, panic_site]));
+    });
+}
+
+fn capture_backend_error(caller: &std::panic::Location<'_>, extra: impl FnOnce(&mut sentry::Scope)) {
     // Only compiler-provided source metadata enters here. Never pass the
     // diagnostic string: even otherwise ordinary I/O errors can name tracks.
     sentry::with_scope(
@@ -89,9 +113,49 @@ pub(crate) fn capture_internal_error(caller: &std::panic::Location<'_>) {
                 scope.set_tag("backend_site", &site);
                 scope.set_fingerprint(Some(&["internal-backend-error", &site]));
             }
+            extra(scope);
         },
         || sentry::capture_message("internal backend error", sentry::Level::Error),
     );
+}
+
+fn is_identifier(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Where a panic was raised, as `file:line:column` relative to this crate's
+/// `src/` (`export/jobs.rs:1:2`) or to the workspace (`crates/rbl-index/src/lib.rs:1:2`).
+///
+/// Anything else, such as a dependency in the Cargo registry or the standard
+/// library, would expose a home directory or toolchain path, so it is reported
+/// only as `external`.
+pub(crate) fn panic_source(location: &std::panic::Location<'_>) -> String {
+    let file = source_module(location.file(), env!("CARGO_MANIFEST_DIR"))
+        .or_else(|| workspace_crate_module(location.file(), env!("CARGO_MANIFEST_DIR")));
+    match file {
+        Some(file) => format!("{file}:{}:{}", location.line(), location.column()),
+        None => "external".to_owned(),
+    }
+}
+
+// A workspace library crate's file as rustc names it: relative to the
+// workspace root (`crates/rbl-db/src/lib.rs`), or absolute under it.
+fn workspace_crate_module(file: &str, manifest_dir: &str) -> Option<String> {
+    let file = file.replace('\\', "/");
+    let root = manifest_dir.replace('\\', "/");
+    let workspace = root.strip_suffix("/src-tauri")?;
+    let relative = file
+        .strip_prefix(workspace)
+        .and_then(|f| f.strip_prefix('/'))
+        .unwrap_or(&file)
+        .strip_prefix("crates/")?;
+    let (krate, module) = relative.split_once("/src/")?;
+    let crate_ok = !krate.is_empty()
+        && krate.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let module_ok = module.strip_suffix(".rs").is_some_and(|m| {
+        m.split('/').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
+    (crate_ok && module_ok).then(|| format!("crates/{krate}/src/{module}"))
 }
 
 // Cargo can emit workspace-relative, crate-relative or absolute filenames
@@ -134,8 +198,9 @@ pub fn capture_unsupported_link_database_command(transaction: u32, command: u16,
 }
 
 #[cfg(test)]
+#[allow(clippy::panic, clippy::indexing_slicing, clippy::unwrap_used)]
 mod tests {
-    use super::source_module;
+    use super::{source_module, workspace_crate_module};
     use crate::error::{AppError, ErrorKind};
 
     #[test]
@@ -258,5 +323,94 @@ mod tests {
         assert_eq!(events[0].fingerprint, events[1].fingerprint);
         assert_ne!(events[0].fingerprint, events[2].fingerprint);
         assert!(!events[3].tags.contains_key("backend_site"));
+    }
+
+    #[test]
+    fn workspace_crate_sites_keep_only_the_crate_relative_module() {
+        let root = "/build/repo/src-tauri";
+        for file in ["crates/rbl-index/src/view/sort.rs", "/build/repo/crates/rbl-index/src/view/sort.rs"] {
+            assert_eq!(workspace_crate_module(file, root).as_deref(), Some("crates/rbl-index/src/view/sort.rs"));
+        }
+        assert_eq!(
+            workspace_crate_module(r"C:\private\repo\crates\rbl-db\src\lib.rs", r"C:\private\repo\src-tauri").as_deref(),
+            Some("crates/rbl-db/src/lib.rs")
+        );
+        for file in [
+            "/home/user/.cargo/registry/src/index/serde-1.0.0/src/de.rs",
+            "/rustc/0123abcd/library/core/src/slice/index.rs",
+            "/other/repo/crates/rbl-db/src/lib.rs",
+            "crates/../src/lib.rs",
+            "crates/rbl db/src/lib.rs",
+            "crates/rbl-db/src/Unreleased Title.rs",
+            "crates/rbl-db/src/lib.mp3",
+        ] {
+            assert_eq!(workspace_crate_module(file, root), None, "{file}");
+        }
+    }
+
+    fn command_panic_events(run: impl FnOnce()) -> Vec<sentry::protocol::Event<'static>> {
+        crate::error::install_panic_site_hook();
+        sentry::test::with_captured_events_options(run, sentry::apply_defaults(super::client_options(None)))
+            .into_iter()
+            .filter(|event| event.message.as_deref() == Some("internal backend error"))
+            .collect()
+    }
+
+    #[test]
+    fn a_command_panic_names_the_command_and_its_site_but_not_why() {
+        const PRIVATE: &str = "/private/library/Example Person/Unreleased Title.mp3";
+        let mut panic_line = 0;
+        let events = command_panic_events(|| {
+            let err = crate::error::run_command("library_summary", std::panic::AssertUnwindSafe(|| -> crate::error::AppResult<()> {
+                panic_line = line!() + 1;
+                panic!("could not read {PRIVATE}")
+            }))
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Internal);
+            assert!(err.detail.as_deref().unwrap_or_default().contains(PRIVATE), "the local log keeps the detail");
+        });
+        assert_eq!(events.len(), 1, "one event per caught panic, not a second one from AppError::internal");
+        let event = &events[0];
+        assert_eq!(event.tags["command"], "library_summary");
+        assert!(event.tags["panic_site"].starts_with(&format!("sentry.rs:{panic_line}:")), "{}", event.tags["panic_site"]);
+        assert!(event.tags["backend_site"].starts_with("sentry.rs:"));
+        assert_eq!(event.fingerprint.as_ref(), ["backend-command-panic", "library_summary", event.tags["panic_site"].as_str()]);
+        let serialized = serde_json::to_string(event).unwrap_or_default();
+        assert_ne!(serialized, "");
+        assert!(!serialized.contains("Unreleased Title"));
+        assert!(!serialized.contains("could not read"));
+        assert!(!serialized.contains("panicked"));
+    }
+
+    #[test]
+    fn a_runtime_panic_is_attributed_to_the_indexing_code_not_the_standard_library() {
+        let mut index_line = 0;
+        let events = command_panic_events(|| {
+            let tracks: Vec<u32> = Vec::new();
+            let _ = crate::error::run_command("track_cues", std::panic::AssertUnwindSafe(|| {
+                index_line = line!() + 1;
+                Ok(tracks[std::hint::black_box(3)])
+            }));
+        });
+        assert_eq!(events.len(), 1);
+        assert!(events[0].tags["panic_site"].starts_with(&format!("sentry.rs:{index_line}:")), "{}", events[0].tags["panic_site"]);
+        assert_eq!(events[0].tags["command"], "track_cues");
+    }
+
+    #[test]
+    fn command_panics_group_by_command_and_site_and_reject_odd_names() {
+        let events = command_panic_events(|| {
+            for name in ["first_command", "second_command", "a/b c", "first_command"] {
+                let _ = crate::error::run_command(name, || -> crate::error::AppResult<()> { panic!("same place") });
+            }
+            // Without a recorded site (a payload resumed without the hook) the tag says so.
+            super::capture_command_panic(std::panic::Location::caller(), "resumed", None);
+        });
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].tags["panic_site"], events[1].tags["panic_site"]);
+        assert_ne!(events[0].fingerprint, events[1].fingerprint);
+        assert_eq!(events[0].fingerprint, events[3].fingerprint);
+        assert_eq!(events[2].tags["command"], "unknown");
+        assert_eq!(events[4].tags["panic_site"], "unknown");
     }
 }

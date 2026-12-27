@@ -21,6 +21,15 @@ Use the event release (or `build_sha` if provided by CI), `build_os`, and
 reported the error, not necessarily its cause. Unknown paths are omitted;
 existing events cannot be retroactively attributed this way.
 
+A panic that a command catches (`run_command`) is reported as one such event
+with two more tags: `command`, the command's compile-time name, and
+`panic_site`, where the panic was raised. The site is `file:line:column`
+relative to `src-tauri/src/` or to the workspace (`crates/<crate>/src/...`);
+a panic raised in a dependency or the standard library is tagged `external`,
+and one whose site was not recorded is tagged `unknown`. These events group by
+command and panic site. The panic message and the command's arguments are not
+included in that event.
+
 The implementations are `src/lib/sentry.ts` and `src-tauri/src/sentry.rs`.
 Check them when changing telemetry; do not broaden collection incidentally.
 

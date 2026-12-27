@@ -439,6 +439,8 @@ pub fn run() {
     // chance to be delivered during shutdown.  The build injects the DSN;
     // without one this intentionally becomes a no-op client.
     let _sentry = sentry::install();
+    // Chained last so it sees every panic before the logger and Sentry do.
+    error::install_panic_site_hook();
 
     let mut context = tauri::generate_context!();
     #[cfg(target_os = "macos")]

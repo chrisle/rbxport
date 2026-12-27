@@ -26,6 +26,9 @@ pub enum ErrorKind {
     Internal,
 }
 
+/// What an internal error tells the user; the detail goes to the log pane.
+const INTERNAL_MESSAGE: &str = "Something went wrong inside rbxport.";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppError {
@@ -64,7 +67,7 @@ impl AppError {
         let detail = detail.into();
         tracing::error!(error.detail = %detail, "internal error");
         crate::sentry::capture_internal_error(std::panic::Location::caller());
-        Self::new(ErrorKind::Internal, "Something went wrong inside rbxport.").with_detail(detail)
+        Self::new(ErrorKind::Internal, INTERNAL_MESSAGE).with_detail(detail)
     }
 }
 
@@ -78,12 +81,47 @@ impl std::error::Error for AppError {}
 
 pub type AppResult<T> = Result<T, AppError>;
 
+thread_local! {
+    /// Where the last panic on this thread was raised, already reduced to
+    /// source metadata by [`crate::sentry::panic_source`].
+    static PANIC_SITE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Chains a panic hook that remembers where a panic was raised, so that
+/// `run_command` can report the panic's own site rather than only its catch
+/// site (#1423). Idempotent; call after every other hook is installed.
+pub fn install_panic_site_hook() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(location) = info.location() {
+                let site = crate::sentry::panic_source(location);
+                let _ = PANIC_SITE.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        *slot = Some(site);
+                    }
+                });
+            }
+            next(info);
+        }));
+    });
+}
+
+fn take_panic_site() -> Option<String> {
+    PANIC_SITE.try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take())).ok().flatten()
+}
+
 /// Runs a command body, converting a panic into an `AppError` instead of
 /// tearing down the app. Requires `panic = "unwind"` (see the root Cargo.toml).
-pub fn run_command<T, F>(name: &str, f: F) -> AppResult<T>
+#[track_caller]
+pub fn run_command<T, F>(name: &'static str, f: F) -> AppResult<T>
 where
     F: FnOnce() -> AppResult<T> + std::panic::UnwindSafe,
 {
+    let caller = std::panic::Location::caller();
+    // A site left by a panic caught elsewhere on this thread is not ours.
+    drop(take_panic_site());
     match std::panic::catch_unwind(f) {
         Ok(result) => result,
         Err(payload) => {
@@ -92,8 +130,11 @@ where
                 .map(|s| (*s).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_owned());
-            tracing::error!(command = name, panic = %what, "command panicked");
-            Err(AppError::internal(format!("{name} panicked: {what}")))
+            let site = take_panic_site();
+            let detail = format!("{name} panicked: {what}");
+            tracing::error!(command = name, panic = %what, panic_site = site.as_deref().unwrap_or("unknown"), "command panicked");
+            crate::sentry::capture_command_panic(caller, name, site.as_deref());
+            Err(AppError::new(ErrorKind::Internal, INTERNAL_MESSAGE).with_detail(detail))
         }
     }
 }
