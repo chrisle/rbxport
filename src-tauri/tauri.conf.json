@@ -34,7 +34,6 @@
     "active": true,
     "targets": [
       "app",
-      "dmg",
       "nsis",
       "appimage",
       "deb"
@@ -52,7 +51,7 @@
     "copyright": "Chris Le",
     "macOS": {
       "entitlements": "entitlements.plist",
-      "minimumSystemVersion": "11.0",
+      "minimumSystemVersion": "10.13.6",
       "files": {
         "Resources/rbxport.sdef": "rbxport.sdef"
       }

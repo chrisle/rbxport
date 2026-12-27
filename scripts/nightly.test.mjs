@@ -17,8 +17,7 @@ import {
 
 const VERSION = "1.14.0-nightly.202612190300";
 const SUFFIXES = [
-  "darwin-aarch64.dmg", "darwin-aarch64.app.tar.gz", "darwin-aarch64.app.tar.gz.sig",
-  "darwin-x86_64.dmg", "darwin-x86_64.app.tar.gz", "darwin-x86_64.app.tar.gz.sig",
+  "darwin-universal.pkg", "darwin-universal.app.tar.gz", "darwin-universal.app.tar.gz.sig",
   "windows-x86_64-setup.exe", "windows-x86_64-setup.exe.sig", "windows-x86_64.msix",
   "linux-x86_64.AppImage", "linux-x86_64.AppImage.sig", "linux-x86_64.deb", "linux-x86_64.deb.sig",
 ];
@@ -64,6 +63,11 @@ test("the feed points under nightly/ and needs every installer and signature", (
     assert.ok(url.startsWith(`https://example.test/nightly/rbxport-${VERSION}-`), url);
   }
   assert.equal(feed.platforms["linux-x86_64"].signature, `rbxport-${VERSION}-linux-x86_64.AppImage.sig`);
+  // Copies installed before the universal build still ask for their own architecture.
+  for (const arch of ["aarch64", "x86_64"]) {
+    assert.match(feed.platforms[`darwin-${arch}`].url, /-darwin-universal\.app\.tar\.gz$/);
+    assert.match(feed.downloads[`darwin-${arch}`].url, /-darwin-universal\.pkg$/);
+  }
   assert.throws(() => buildFeed({ ...input, files: FILES.filter(f => !f.endsWith(".exe.sig")) }), /missing/);
   assert.throws(() => buildFeed({ ...input, version: "1.14.0" }), /not a nightly/);
 });
@@ -147,15 +151,15 @@ test("publishing writes only under nightly/ and moves the fixed links last", t =
   const { status, stderr, log, feed, notes } = publish(t);
   assert.equal(status, 0, stderr);
   const uploads = log.filter(line => line.startsWith("aws s3 cp"));
-  assert.equal(uploads.length, SUFFIXES.length + 6, "every installer but the MSIX, the notes, the feed and five fixed links");
+  assert.equal(uploads.length, SUFFIXES.length + 5, "every installer but the MSIX, the notes, the feed and four fixed links");
   for (const line of uploads) assert.match(line, / s3:\/\/bucket\/nightly\//);
   assert.ok(!log.some(line => line.includes(".msix")));
-  assert.match(uploads.at(-6), /s3:\/\/bucket\/nightly\/latest\.json /, "the feed follows every installer");
-  assert.ok(uploads.at(-7).includes(` s3://bucket/nightly/rbxport-${VERSION}-release-notes.txt `));
+  assert.match(uploads.at(-5), /s3:\/\/bucket\/nightly\/latest\.json /, "the feed follows every installer");
+  assert.ok(uploads.at(-6).includes(` s3://bucket/nightly/rbxport-${VERSION}-release-notes.txt `));
   assert.match(readFileSync(notes, "utf8"), /^- \(New\) A thing\.$/m);
-  const links = uploads.slice(-5);
+  const links = uploads.slice(-4);
   for (const [index, suffix] of [
-    "darwin-aarch64.dmg", "darwin-x86_64.dmg", "windows-x86_64-setup.exe", "linux-x86_64.AppImage", "linux-x86_64.deb",
+    "darwin-universal.pkg", "windows-x86_64-setup.exe", "linux-x86_64.AppImage", "linux-x86_64.deb",
   ].entries()) {
     assert.ok(links[index].includes(`rbxport-${VERSION}-${suffix} s3://bucket/nightly/rbxport-nightly-${suffix} `), links[index]);
     assert.match(links[index], /max-age=60$/);

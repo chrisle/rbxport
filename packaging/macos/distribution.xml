@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Installer checks the macOS version before it copies anything. The version
+     comes from the app's Info.plist; see scripts/macos-pkg.sh. -->
+<installer-gui-script minSpecVersion="2">
+  <title>rbxport</title>
+  <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+  <volume-check>
+    <allowed-os-versions>
+      <os-version min="@MINIMUM@"/>
+    </allowed-os-versions>
+  </volume-check>
+  <choices-outline>
+    <line choice="rbxport"/>
+  </choices-outline>
+  <choice id="rbxport" title="rbxport">
+    <pkg-ref id="com.rbxport.app"/>
+  </choice>
+  <pkg-ref id="com.rbxport.app" version="@VERSION@">rbxport.pkg</pkg-ref>
+  <pkg-ref id="com.rbxport.app">
+    <must-close>
+      <app id="com.rbxport.app"/>
+    </must-close>
+  </pkg-ref>
+</installer-gui-script>

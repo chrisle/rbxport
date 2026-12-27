@@ -14,6 +14,9 @@ inputs:
   apple_signing_identity:
     description: Developer ID identity selected by Tauri.
     required: false
+  apple_installer_signing_identity:
+    description: Developer ID Installer identity that signs the macOS installer.
+    required: false
   apple_id:
     description: Apple account used for notarization.
     required: false
@@ -75,26 +78,22 @@ runs:
         TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.tauri_signing_private_key }}
         TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.tauri_signing_private_key_password }}
         CI: "true"
-        TAURI_BUNDLER_DMG_IGNORE_CI: "false"
         AZURE_CORE_ENCRYPT_TOKEN_CACHE: "false"
         APPIMAGE_EXTRACT_AND_RUN: "1"
       with:
         args: --target ${{ inputs.target }} --bundles ${{ inputs.bundles }} --verbose
 
-    - name: Verify Mac architecture
+    - name: Build the macOS installer
       if: runner.os == 'macOS'
       shell: bash
       env:
-        EXPECTED_ARCH: ${{ inputs.slug == 'darwin-aarch64' && 'arm64' || 'x86_64' }}
+        APPLE_INSTALLER_SIGNING_IDENTITY: ${{ inputs.apple_installer_signing_identity }}
         TARGET: ${{ inputs.target }}
       run: |
         set -euo pipefail
-        binary="${CARGO_TARGET_DIR:-target}/$TARGET/release/bundle/macos/rbxport.app/Contents/MacOS/rbxport"
-        actual="$(lipo -archs "$binary")"
-        if [ "$actual" != "$EXPECTED_ARCH" ]; then
-          echo "::error::Expected $EXPECTED_ARCH, got $actual"
-          exit 1
-        fi
+        bundle="${CARGO_TARGET_DIR:-target}/$TARGET/release/bundle"
+        mkdir -p "$bundle/pkg"
+        scripts/macos-pkg.sh build "$bundle/macos/rbxport.app" "$bundle/pkg/rbxport.pkg"
 
     - name: Build the Microsoft Store MSIX package
       if: runner.os == 'Windows'
@@ -116,7 +115,7 @@ runs:
         set -euo pipefail
         mkdir -p out
         find "${CARGO_TARGET_DIR:-target}/$TARGET/release/bundle" -type f ! -name 'rw.*' \
-          \( -path '*/bundle/dmg/*.dmg' -o -path '*/bundle/nsis/*-setup.exe' \
+          \( -path '*/bundle/pkg/*.pkg' -o -path '*/bundle/nsis/*-setup.exe' \
              -o -path '*/bundle/nsis/*-setup.exe.sig' \
              -o -path '*/bundle/msix/*.msix' \
              -o -path '*/bundle/macos/*.app.tar.gz' -o -path '*/bundle/macos/*.app.tar.gz.sig' \
@@ -126,7 +125,7 @@ runs:
 
         for f in out/*; do
           case "$f" in
-            *.dmg)            want="out/rbxport-${RELEASE_VERSION}-${SLUG}.dmg" ;;
+            *.pkg)            want="out/rbxport-${RELEASE_VERSION}-${SLUG}.pkg" ;;
             *.app.tar.gz)     want="out/rbxport-${RELEASE_VERSION}-${SLUG}.app.tar.gz" ;;
             *.app.tar.gz.sig) want="out/rbxport-${RELEASE_VERSION}-${SLUG}.app.tar.gz.sig" ;;
             *-setup.exe)      want="out/rbxport-${RELEASE_VERSION}-${SLUG}-setup.exe" ;;

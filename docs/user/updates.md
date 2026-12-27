@@ -21,8 +21,7 @@ To install a nightly yourself, use these links. They always give the newest one.
 
 | System | Latest nightly |
 | --- | --- |
-| Mac, Apple silicon | <https://download.rbxport.com/nightly/rbxport-nightly-darwin-aarch64.dmg> |
-| Mac, Intel | <https://download.rbxport.com/nightly/rbxport-nightly-darwin-x86_64.dmg> |
+| Mac | <https://download.rbxport.com/nightly/rbxport-nightly-darwin-universal.pkg> |
 | Windows | <https://download.rbxport.com/nightly/rbxport-nightly-windows-x86_64-setup.exe> |
 | Linux AppImage | <https://download.rbxport.com/nightly/rbxport-nightly-linux-x86_64.AppImage> |
 | Debian, Ubuntu | <https://download.rbxport.com/nightly/rbxport-nightly-linux-x86_64.deb> |

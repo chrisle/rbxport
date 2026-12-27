@@ -133,22 +133,46 @@ preserving the source-build hashes) and pushes `chore(nix): seed <version>` to
 `dev`, so the Nix package ships that release. That pin is the only way a Nix
 install updates: the built-in updater is unavailable under Nix (#177).
 
-## Intel macOS builds
+## macOS installer
 
-Use `pnpm tauri build --target x86_64-apple-darwin --bundles app,dmg`.
-The project wrapper selects 10.13.6 for the Intel DMG and updater archive.
-Direct calls to the upstream Tauri CLI bypass the wrapper and need
-`--config src-tauri/tauri.high-sierra.conf.json` on Intel. Apple Silicon
-continues to use the 11.0 base config.
+One universal app covers Intel and Apple silicon. People download it as an
+installer package, and the updater and Homebrew use the same app as
+`.app.tar.gz`.
 
-Keep one Intel download. Describe High Sierra support as **experimental**
-until the [native tests](../plans/older-macos-support.md) pass. Check the
-app inside each package with the SDK audit before release.
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+pnpm tauri build --target universal-apple-darwin --bundles app
+app=target/universal-apple-darwin/release/bundle/macos/rbxport.app
+scripts/macos-pkg.sh build "$app" rbxport.pkg
+scripts/macos-pkg.sh verify rbxport.pkg
+```
+
+For a local build without updater credentials, add
+`--config '{"bundle":{"createUpdaterArtifacts":false}}'`.
+
+- `minimumSystemVersion` in `src-tauri/tauri.conf.json` is the only place the
+  minimum macOS is set. `macos-pkg.sh` copies it from the built app into the
+  installer, which refuses older systems. Apple silicon code always targets
+  11.0, the first macOS those Macs can run.
+- `build` signs with `APPLE_INSTALLER_SIGNING_IDENTITY`, a **Developer ID
+  Installer** certificate. The app itself uses Developer ID Application.
+  Without the variable the package is unsigned and only good for local use.
+- The installer always writes to `/Applications` and asks to quit a running
+  copy. It can replace a newer version with an older one.
+- Its `postinstall` gives the app to the logged-in user. Otherwise root would
+  own it and every in-app update would need an administrator password.
+- `darwin-aarch64` and `darwin-x86_64` in the update feeds both name the
+  universal files. Keep both keys: installed copies look up their own
+  architecture.
+
+Describe High Sierra support as **experimental** until the
+[native tests](../plans/older-macos-support.md) pass. Check the app with the
+SDK audit before release.
 
 ## Homebrew Cask
 
-The macOS installer step also validates the DMGs for the Homebrew Cask, which
-installs those same signed DMGs. Updating and submitting the cask is described
+The macOS installer step also checks the app archive for the Homebrew Cask,
+which installs that same file. Updating and submitting the cask is described
 in [Homebrew packaging](homebrew.md).
 
 ## APT repository

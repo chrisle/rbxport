@@ -13,9 +13,9 @@ Its scope is limited to library management, USB exporting, and PRO DJ LINK.
 
 ## macOS compatibility
 
-Intel builds from this branch target macOS 10.13.6. **High Sierra support
-is experimental** and requires Safari 13.1.2. Use the same Intel DMG as
-on newer Intel Macs. Apple Silicon requires macOS 11 or later.
+One installer covers Intel and Apple silicon Macs. It requires macOS 10.13.6
+or later and refuses to install on anything older. **High Sierra support is
+experimental** and requires Safari 13.1.2.
 See [compatibility testing](docs/plans/older-macos-support.md) for the
 checks completed so far and remaining hardware tests.
 

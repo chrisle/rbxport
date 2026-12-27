@@ -6,7 +6,7 @@ Date: October 15, 2026. Related ticket: [#145](https://github.com/chrisle/rbxpor
 
 Target **macOS 10.13.6, fully patched with Safari/WebKit 13.1.2, on Intel x86_64**. Retain **macOS 11.0+ on Apple Silicon**. This is the oldest practical target while retaining Tauri 2 and its custom-protocol IPC architecture. Supporting 10.12 or earlier would require a different shell/transport project; it is outside this plan. Do not promise all installations of 10.13: the required OS patch and WebKit versions are part of the contract.
 
-Keep one product, one frontend source tree, and the existing separate Intel/ARM downloads. Prefer baseline-compatible implementations everywhere, with narrowly scoped capability fallbacks where necessary. Do not create a permanently frozen, unmaintained legacy branch.
+Keep one product, one frontend source tree, and one universal download. Prefer baseline-compatible implementations everywhere, with narrowly scoped capability fallbacks where necessary. Do not create a permanently frozen, unmaintained legacy branch.
 
 Support means installation, visible usable windows, library operations, playback, analysis, export, LINK, backup/restore, and secure updating pass the gates below. A live process, successful cross-build, or modern Playwright run alone is insufficient. Modern features may have cosmetic fallbacks; correctness, accessibility, data integrity, and transport security must remain intact.
 
@@ -14,26 +14,21 @@ Support means installation, visible usable windows, library operations, playback
 Native launch, WebKit behavior, audio and update installation on High Sierra
 still need testing. Published 1.14.1 requires macOS 11.
 
-## Build and check the Intel packages
+## Build and check the Intel code
 
-`pnpm tauri` selects `src-tauri/tauri.high-sierra.conf.json` for Intel macOS
-builds, including when cross-compiling from Apple Silicon. It sets both the
-deployment target and `LSMinimumSystemVersion`. The release command builds
-one app for the DMG and the signed updater archive.
+The Intel code ships in the universal app. Build it and its installer as
+described in [macOS installer](../development/releases.md#macos-installer).
+`minimumSystemVersion` in `src-tauri/tauri.conf.json` sets both the deployment
+target and `LSMinimumSystemVersion`. The dated results below come from the
+earlier Intel-only DMGs.
 
-```sh
-pnpm tauri build --target x86_64-apple-darwin --bundles app,dmg
-```
-
-For an unsigned local DMG without updater credentials, add `--no-sign` and
-`--config '{"bundle":{"createUpdaterArtifacts":false}}'`. Check the mounted
-DMG and the unpacked updater separately. The audit uses Xcode tools, Python
+Check the installed app and the unpacked updater separately. The audit uses Xcode tools, Python
 3.9+, PyYAML and local 10.13 SDK text stubs. It compares each import with
 its supplying library, following x86_64 re-exports, and checks the plist
 and executable minimums.
 
 ```sh
-node --test scripts/tauri.test.mjs
+scripts/macos-pkg.sh verify /path/to/rbxport.pkg
 python3 scripts/check-high-sierra.py /path/to/rbxport.app /path/to/MacOSX10.13.sdk
 ```
 

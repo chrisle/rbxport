@@ -3,8 +3,11 @@
 [Documentation](../README.md) · [Releases](releases.md) · [User guide](../user/homebrew.md)
 
 RBXport is distributed on macOS through a Homebrew Cask (#789). The cask
-installs the DMGs the release workflow already built, signed and notarized:
-`https://download.rbxport.com/rbxport-<version>-darwin-<aarch64|x86_64>.dmg`.
+installs the universal app the release workflow already built, signed and
+notarized:
+`https://download.rbxport.com/rbxport-<version>-darwin-universal.app.tar.gz`.
+It uses that archive and not the `.pkg`, which would need an administrator
+password.
 It never builds or re-signs the app, and nothing in it relaxes the signing or
 notarization steps in `.github/actions/verify-installer`.
 
@@ -16,13 +19,12 @@ notarization steps in `.github/actions/verify-installer`.
 - `scripts/homebrew-cask.test.mjs`: focused tests
   (`node --test scripts/homebrew-cask.test.mjs`).
 
-Published versions through 1.14.1 require Big Sur on both architectures.
-For subsequent releases, the generator scopes Big Sur to ARM. Homebrew
-disables the High Sierra version symbol, so the Intel app enforces 10.13.6
-via its plist. Verify the packaged app before updating the cask. High
-Sierra users should download the Intel DMG directly.
+Versions through 1.14.1 have one DMG per architecture and require Big Sur.
+The generator still renders those. Homebrew disables the High Sierra version
+symbol, so later casks leave the 10.13.6 minimum to the app's Info.plist.
+High Sierra users should download the installer directly.
 
-The cask pins one version with per-architecture SHA-256 values, installs
+The cask pins one version with its SHA-256, installs
 `rbxport.app` (bundle identifier `com.rbxport.app`), quits
 the app on uninstall, and has a `livecheck` on `latest.json`. `zap` removes
 only caches, preferences, saved window state and
@@ -32,14 +34,14 @@ listed.
 
 ## Release workflow integration
 
-The macOS `verify-installer` step runs, on the DMGs it just verified:
+The macOS `verify-installer` step runs, on the archive it just verified:
 
 ```sh
 node scripts/homebrew-cask.mjs check
-node scripts/homebrew-cask.mjs verify-dmg out/rbxport-<version>-darwin-<arch>.dmg --version <version>
+node scripts/homebrew-cask.mjs verify-archive out/rbxport-<version>-darwin-universal.app.tar.gz --version <version>
 ```
 
-`verify-dmg` fails if a DMG is not named exactly as the cask URL expects or
+`verify-archive` fails if the archive is not named exactly as the cask URL expects or
 is not the release version, and records its SHA-256 in the job summary.
 
 ## Updating the cask after a release
@@ -52,9 +54,9 @@ node scripts/homebrew-cask.mjs generate --version X.Y.Z --download \
 node scripts/homebrew-cask.mjs check --remote
 ```
 
-`--dmg-dir DIR` computes the checksums from local release DMGs instead, and
-`--arm-sha`/`--intel-sha` accept them directly. `check --remote` downloads
-the published DMGs and compares checksums. Commit the cask with
+`--dir DIR` computes the checksum from a local release instead, and `--sha`
+accepts it directly. `check --remote` downloads the published file and
+compares checksums. Commit the cask with
 `chore(homebrew): X.Y.Z`. Wiring this into the post-publication release tasks
 (as the Nix pin is) is a release-owner follow-up outside this repository.
 

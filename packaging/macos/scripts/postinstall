@@ -1,0 +1,12 @@
+#!/bin/bash
+# Installer leaves the app owned by root, so every in-app update would ask for
+# an administrator password. Give it to the person at the Mac, as dragging the
+# app to Applications does.
+set -euo pipefail
+app="$2/rbxport.app"
+user="$(/usr/bin/stat -f %Su /dev/console)"
+case "$user" in
+  root|loginwindow|_mbsetupuser|"") exit 0 ;;
+esac
+[ -d "$app" ] && [ ! -L "$app" ] || exit 0
+/usr/sbin/chown -RPh "$user" "$app"

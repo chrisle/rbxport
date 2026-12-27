@@ -69,7 +69,10 @@ export function nightlyChanges(commits) {
   return groupChanges([...new Set(changes)]);
 }
 
-/** The updater's feed, plus the installers people download. */
+/**
+ * The updater's feed, plus the installers people download. Both Mac entries
+ * name the universal build: installed copies ask for their own architecture.
+ */
 export function buildFeed({ version, files, signature, base, notes, date }) {
   if (!isNightlyVersion(version)) throw new Error(`not a nightly version: ${version}`);
   const url = file => `${base}/nightly/${file}`;
@@ -80,8 +83,8 @@ export function buildFeed({ version, files, signature, base, notes, date }) {
   };
   const platforms = {};
   for (const [platform, suffix] of [
-    ["darwin-aarch64", "darwin-aarch64.app.tar.gz"],
-    ["darwin-x86_64", "darwin-x86_64.app.tar.gz"],
+    ["darwin-aarch64", "darwin-universal.app.tar.gz"],
+    ["darwin-x86_64", "darwin-universal.app.tar.gz"],
     ["windows-x86_64", "windows-x86_64-setup.exe"],
     ["linux-x86_64", "linux-x86_64.AppImage"],
     ["linux-x86_64-deb", "linux-x86_64.deb"],
@@ -91,8 +94,8 @@ export function buildFeed({ version, files, signature, base, notes, date }) {
   }
   const downloads = {};
   for (const [platform, suffix] of [
-    ["darwin-aarch64", "darwin-aarch64.dmg"],
-    ["darwin-x86_64", "darwin-x86_64.dmg"],
+    ["darwin-aarch64", "darwin-universal.pkg"],
+    ["darwin-x86_64", "darwin-universal.pkg"],
     ["windows-x86_64", "windows-x86_64-setup.exe"],
     ["linux-x86_64", "linux-x86_64.AppImage"],
     ["linux-x86_64-deb", "linux-x86_64.deb"],

@@ -74,7 +74,7 @@ node -e '
 while IFS= read -r url; do download -I "$url" >/dev/null; done < "$work/urls"
 
 # The links people are given. Only now, so they never name a broken nightly.
-for suffix in darwin-aarch64.dmg darwin-x86_64.dmg windows-x86_64-setup.exe linux-x86_64.AppImage linux-x86_64.deb; do
+for suffix in darwin-universal.pkg windows-x86_64-setup.exe linux-x86_64.AppImage linux-x86_64.deb; do
   aws s3 cp "$name-$suffix" "s3://$BUCKET/nightly/rbxport-nightly-$suffix" "${s3[@]}" --no-progress \
     --cache-control "public, max-age=60"
   download -I "$CDN_BASE_URL/nightly/rbxport-nightly-$suffix" >/dev/null

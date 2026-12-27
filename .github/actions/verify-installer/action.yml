@@ -53,7 +53,7 @@ runs:
           throw "Unexpected MSIX languages: $($actualLanguages -join ', ')"
         }
 
-    - name: Notarize the disk image
+    - name: Notarize the macOS installer
       if: runner.os == 'macOS' && env.HAVE_APPLE == 'true'
       shell: bash
       env:
@@ -62,11 +62,11 @@ runs:
         APPLE_TEAM_ID: ${{ inputs.apple_team_id }}
       run: |
         set -euo pipefail
-        for dmg in out/*.dmg; do
-          xcrun notarytool submit "$dmg" \
+        for pkg in out/*.pkg; do
+          xcrun notarytool submit "$pkg" \
             --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
             --wait
-          xcrun stapler staple "$dmg"
+          xcrun stapler staple "$pkg"
         done
 
     - name: Verify macOS signatures
@@ -74,9 +74,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        for dmg in out/*.dmg; do
-          codesign --verify --strict --verbose=2 "$dmg"
-          spctl --assess --type open --context context:primary-signature -vv "$dmg"
+        for pkg in out/*.pkg; do
+          pkgutil --check-signature "$pkg"
+          spctl --assess --type install -vv "$pkg"
         done
         for tarball in out/*.app.tar.gz; do
           unpacked="$(mktemp -d)"
@@ -85,16 +85,25 @@ runs:
           rm -rf "$unpacked"
         done
 
+    - name: Verify the macOS installer contents
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        for pkg in out/*.pkg; do
+          scripts/macos-pkg.sh verify "$pkg"
+        done
+
     - name: Verify the Homebrew cask inputs
       if: runner.os == 'macOS'
       shell: bash
       run: |
         set -euo pipefail
-        # Reuses the DMGs built and notarized above; nothing is rebuilt. The
-        # cask installs these exact files, so their names must match its URL.
+        # Reuses the archive built above; nothing is rebuilt. The cask installs
+        # this exact file, so its name must match the cask URL.
         node scripts/homebrew-cask.mjs check
-        for dmg in out/*.dmg; do
-          node scripts/homebrew-cask.mjs verify-dmg "$dmg" --version "${RELEASE_VERSION:?}" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        for archive in out/*.app.tar.gz; do
+          node scripts/homebrew-cask.mjs verify-archive "$archive" --version "${RELEASE_VERSION:?}" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
         done
 
     - name: Verify Windows signatures

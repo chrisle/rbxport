@@ -1,4 +1,4 @@
-"""Check the packaged Intel app against local macOS 10.13 SDK v2 text stubs."""
+"""Check the packaged app's Intel code against local macOS 10.13 SDK v2 text stubs."""
 
 import argparse
 from collections import Counter
@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import tempfile
 
 import yaml
 
@@ -17,11 +18,16 @@ def inspect_app(app):
         info = plistlib.load(file)
     binary = contents / "MacOS" / info["CFBundleExecutable"]
 
+    with tempfile.TemporaryDirectory() as directory:
+        thin = Path(directory) / "x86_64"
+        subprocess.check_call(["xcrun", "lipo", binary, "-thin", "x86_64", "-output", thin])
+        return inspect_intel(info, thin)
+
+
+def inspect_intel(info, binary):
     def run(*args):
         return subprocess.check_output(["xcrun", *args, binary], text=True)
 
-    if run("lipo", "-archs").strip() != "x86_64":
-        raise SystemExit("Expected a thin Intel executable")
     if info["LSMinimumSystemVersion"] != "10.13.6" or not re.search(
         r"^\s*(?:version|minos) 10\.13\.6$", run("vtool", "-show-build"), re.M
     ):

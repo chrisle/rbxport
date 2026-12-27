@@ -1,7 +1,0 @@
-{
-  "bundle": {
-    "macOS": {
-      "minimumSystemVersion": "10.13.6"
-    }
-  }
-}
