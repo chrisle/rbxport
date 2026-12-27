@@ -41,6 +41,13 @@ unicode-normalization = "0.1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
+# The Music app's library through Apple's iTunesLibrary framework
+# (`itunes/framework.rs`), loaded at run time, as Music no longer writes a
+# shared Library.xml.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSString"] }
+
 [dev-dependencies]
 # The cue-colour probe reads an export's analysis files beside the library.
 rbl-anlz = { path = "../rbl-anlz" }

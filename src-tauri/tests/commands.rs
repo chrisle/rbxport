@@ -1646,6 +1646,64 @@ fn an_itunes_import_that_replaces_a_list_is_one_undo_and_one_redo() {
     assert_eq!(ids(&s.playlist_rows(&list)), [beta.as_str()]);
 }
 
+/// #1406: Import takes the ticked Music playlists from the library the iTunes
+/// column was shown, on both runs around the replace question, without
+/// reading the Music library through the framework again. A `Library.xml`
+/// chosen in the column is still read from its file.
+#[test]
+fn a_music_app_import_uses_the_library_the_column_showed() {
+    let s = shell();
+    let audio: Vec<PathBuf> =
+        ["Gamma", "Delta"].iter().map(|n| write_wav(&s._dir.path().join(format!("{n} 1406.wav")), 1)).collect();
+    let location = |p: &Path| format!("file://{}", p.to_string_lossy().replace(' ', "%20"));
+    let plist = |items: &[u32]| {
+        let items: String =
+            items.iter().map(|id| format!("<dict><key>Track ID</key><integer>{id}</integer></dict>")).collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Tracks</key><dict>
+<key>101</key><dict><key>Track ID</key><integer>101</integer><key>Name</key><string>Gamma</string><key>Location</key><string>{}</string></dict>
+<key>102</key><dict><key>Track ID</key><integer>102</integer><key>Name</key><string>Delta</string><key>Location</key><string>{}</string></dict>
+</dict>
+<key>Playlists</key><array>
+<dict><key>Name</key><string>Warm Up 1406</string><key>Playlist Persistent ID</key><string>P1</string><key>Playlist Items</key><array>{items}</array></dict>
+</array></dict></plist>"#,
+            location(&audio[0]),
+            location(&audio[1]),
+        )
+    };
+    let library = |items: &[u32]| rbl_db::itunes::parse(&plist(items)).unwrap();
+    let import = |source: &str, replace: Option<bool>| {
+        run(commands::import_itunes_selected(s.handle(), s.state(), source.to_owned(), vec!["itunes:0".to_owned()], replace))
+    };
+    let reads = commands::music_app_reads();
+
+    let first = commands::remember_music_library(library(&[101, 102]));
+    let report = import(&first, None).unwrap();
+    assert_eq!((report.imported, report.playlists), (2, 1));
+    let list = s.node("Warm Up 1406").id;
+    let id_of = |title: &str| report.tracks.iter().find(|t| t.title == title).unwrap().id.clone();
+    let (gamma, delta) = (id_of("Gamma"), id_of("Delta"));
+
+    // The column read again, for this window or another: each tree imports
+    // the library it was made from, on both runs around the question.
+    let second = commands::remember_music_library(library(&[102]));
+    assert_eq!(import(&second, None).unwrap().same_named, vec!["Warm Up 1406"]);
+    import(&second, Some(true)).unwrap();
+    assert_eq!(ids(&s.playlist_rows(&list)), [delta.as_str()]);
+    assert_eq!(commands::music_app_reads(), reads, "no import read the Music library through the framework");
+
+    let unknown = import("music-app:library#0", None).unwrap_err();
+    assert_eq!(unknown.kind, ErrorKind::NotFound);
+    assert!(unknown.message.contains("earlier read of the Music library"), "{}", unknown.message);
+
+    let file = s._dir.path().join("Library-1406.xml");
+    std::fs::write(&file, plist(&[101])).unwrap();
+    import(&file.display().to_string(), Some(true)).unwrap();
+    assert_eq!(ids(&s.playlist_rows(&list)), [gamma.as_str()]);
+}
+
 /// #501 under #506's policy: a replaced list changed since by something
 /// outside the history (another program here) is not overwritten. Undo is
 /// refused with a message, only that entry leaves the history, and the

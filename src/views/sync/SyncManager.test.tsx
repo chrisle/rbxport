@@ -754,6 +754,50 @@ describe("SyncManager", () => {
     expect([...host.querySelectorAll("section")].map((c) => c.getAttribute("aria-label"))).toEqual(["rbxport", "Device"]);
   });
 
+  it("says on macOS that the first read of the Music library can take a few minutes", async () => {
+    const hint = "The first read of the Music library can take a few minutes.";
+    act(() => root.unmount());
+    let answer: (library: ItunesLibrary | null) => void = () => {};
+    itunesDefault.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    const column = () => host.querySelector('section[aria-label="iTunes"]')?.textContent ?? "";
+    expect(column()).toContain("Reading iTunes library…");
+    expect(column()).toContain(hint);
+    act(() => { answer({ path: "music-app:library#1", tree: [{ id: "itunes:0", name: "From Music", kind: "playlist", depth: 1 }] }); });
+    await settle();
+    expect(column()).not.toContain(hint);
+    expect(column()).toContain("From Music");
+
+    // Not where there is no Music app to wait for.
+    act(() => root.unmount());
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
+    itunesDefault.mockImplementationOnce(() => new Promise(() => {}));
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    expect(column()).toContain("Reading iTunes library…");
+    expect(column()).not.toContain(hint);
+  });
+
+  it("does not say the Music library read takes minutes while a chosen file is read", async () => {
+    act(() => root.unmount());
+    let answer: (library: ItunesLibrary | null) => void = () => {};
+    __setBackend({ ...(await getBackend()), chooseItunesLibrary: () => new Promise((resolve) => { answer = resolve; }) });
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    const column = () => host.querySelector('section[aria-label="iTunes"]')?.textContent ?? "";
+    click([...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Choose…"));
+    await settle();
+    expect(column()).toContain("Reading iTunes library…");
+    expect(column()).not.toContain("The first read of the Music library can take a few minutes.");
+    act(() => { answer({ path: "/Users/dj/Music/Exported.xml", tree: [{ id: "itunes:0", name: "From File", kind: "playlist", depth: 1 }] }); });
+    await settle();
+    expect(column()).toContain("From File");
+  });
+
   it("imports only the ticked iTunes playlists and refreshes the library column", async () => {
     act(() => root.unmount());
     itunesLibrary = {
@@ -813,10 +857,43 @@ describe("SyncManager", () => {
   });
 
   it("offers a file picker when no iTunes library is detected", () => {
-    expect(host.textContent).toContain("No iTunes or Music library was found");
+    // macOS reads Music's library itself, so a miss there points at the
+    // permission and Export Library…, not the shared XML Music no longer offers.
+    expect(host.textContent).toContain("No Music library was found. Allow RBXport in System Settings > Privacy & Security > Media & Apple Music");
+    expect(host.textContent).toContain("File > Library > Export Library…");
+    expect(host.textContent).not.toContain("Share Library XML");
     const choose = [...host.querySelectorAll("button")].find((button) => button.textContent === "Choose…");
     expect(choose).toBeDefined();
     expect(host.querySelector('button[aria-label="Import selected iTunes playlists"]')).toHaveProperty("disabled", true);
+  });
+
+  it("still points iTunes for Windows at its shared library XML", async () => {
+    act(() => root.unmount());
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+    expect(host.textContent).toContain("No iTunes or Music library was found. Turn on “Share Library XML with other applications”");
+  });
+
+  it("imports from the Music app's own library when there is no XML", async () => {
+    act(() => root.unmount());
+    // What the backend names a library read through the iTunesLibrary
+    // framework: not a file, passed back as is to import from.
+    itunesLibrary = {
+      path: "music-app:library#1",
+      tree: [{ id: "itunes:0", name: "Peak Time", kind: "playlist", depth: 1 }],
+    };
+    root = createRoot(host);
+    act(() => root.render(<SyncManager onClose={onClose} />));
+    await settle();
+
+    expect(host.textContent).not.toContain("No Music library was found");
+    click(box("Peak Time"));
+    await settle();
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Import selected iTunes playlists"]'));
+    await settle();
+    expect(importItunesSelected).toHaveBeenCalledWith("music-app:library#1", ["itunes:0"], expect.any(Function));
   });
 
   it("shows used space as the filled portion and labels the remaining free space", () => {
@@ -2280,6 +2357,33 @@ describe("SyncManager with Hide iTunes panel on", () => {
     expect(itunesDefault).not.toHaveBeenCalled();
     expect([...host.querySelectorAll("section")].map((c) => c.getAttribute("aria-label"))).toEqual(["rbxport", "Device"]);
   });
+
+  it("does not read the Music library or a kept file on macOS until the panel is shown again", async () => {
+    const hint = "The first read of the Music library can take a few minutes.";
+    act(() => root.unmount());
+    itunesDefault.mockClear();
+    const itunesLibraryAt = vi.fn(() => new Promise<ItunesLibrary>(() => {}));
+    __setBackend({ ...(await getBackend()), itunesLibraryAt });
+    root = createRoot(host);
+    const shown = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } };
+    const render = (preferences: typeof shown) => act(() => {
+      root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>);
+    });
+    render({ ...shown, usbExport: { ...shown.usbExport, hideItunes: true }, advanced: { ...shown.advanced, itunesLibrary: "/Users/dj/Music/Exported.xml" } });
+    await settle();
+    render({ ...shown, usbExport: { ...shown.usbExport, hideItunes: true } });
+    await settle();
+    expect(itunesDefault).not.toHaveBeenCalled();
+    expect(itunesLibraryAt).not.toHaveBeenCalled();
+    expect(host.textContent).not.toContain(hint);
+
+    // Shown again, the column reads the Music library and says it may take a while.
+    itunesDefault.mockImplementationOnce(() => new Promise(() => {}));
+    render(shown);
+    await settle();
+    expect(itunesDefault).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('section[aria-label="iTunes"]')?.textContent).toContain(hint);
+  });
 });
 
 describe("SyncManager's iTunes Library File (#1375)", () => {
@@ -2316,6 +2420,42 @@ describe("SyncManager's iTunes Library File (#1375)", () => {
     expect(alert?.textContent).toContain(KEPT);
     expect(alert?.textContent).toContain("That file could not be read.");
     expect([...host.querySelectorAll("button")].some((button) => button.textContent === "Choose…")).toBe(true);
+  });
+
+  it("reads the Music library again once the kept file is cleared", async () => {
+    const itunesLibraryAt = vi.fn(() => Promise.resolve(kept));
+    await reopen(KEPT, { itunesLibraryAt });
+    expect(host.querySelector('[aria-label="iTunes playlists"]')?.textContent).toContain("Warm up");
+    itunesDefault.mockClear();
+    itunesLibrary = { path: "music-app:library#1", tree: [{ id: "itunes:0", name: "From Music", kind: "playlist", depth: 1 }] };
+    // Clear File in Preferences: the same manager, the setting now empty.
+    const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false, itunesLibrary: "" } };
+    act(() => {
+      root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>);
+    });
+    await settle();
+    expect(itunesDefault).toHaveBeenCalledTimes(1);
+    const playlists = host.querySelector('[aria-label="iTunes playlists"]')?.textContent;
+    expect(playlists).toContain("From Music");
+    expect(playlists).not.toContain("Warm up");
+  });
+
+  it("drops the kept file's playlists when it is cleared and no library is at the usual place", async () => {
+    const itunesLibraryAt = vi.fn(() => Promise.resolve(kept));
+    await reopen(KEPT, { itunesLibraryAt });
+    expect(host.querySelector('[aria-label="iTunes playlists"]')?.textContent).toContain("Warm up");
+    itunesDefault.mockClear();
+    itunesLibrary = null;
+    const preferences = { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false, itunesLibrary: "" } };
+    act(() => {
+      root.render(<PreferencesProvider value={{ preferences, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>);
+    });
+    await settle();
+    expect(itunesDefault).toHaveBeenCalledTimes(1);
+    const column = host.querySelector('section[aria-label="iTunes"]')?.textContent;
+    expect(column).toMatch(/No (iTunes or )?Music library was found/);
+    expect(column).not.toContain("Warm up");
+    expect(column).toContain("No iTunes library");
   });
 
   it("keeps a file chosen in the column as the iTunes Library File", async () => {
