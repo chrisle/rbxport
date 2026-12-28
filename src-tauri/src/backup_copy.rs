@@ -93,8 +93,8 @@ impl TreeCopyPlan {
     }
 
     pub fn compress(self, progress: &mut TreeProgress<'_>) -> io::Result<u64> {
-        let workers = std::thread::available_parallelism().map_or(2, usize::from);
-        self.copy_with_workers(progress, workers, true)
+        let available = std::thread::available_parallelism().map_or(2, usize::from);
+        self.copy_with_workers(progress, compression_workers(available), true)
     }
 
     fn copy_with_workers(
@@ -127,6 +127,13 @@ impl TreeCopyPlan {
                 let next = &next;
                 let stopped = &stopped;
                 scope.spawn(move || {
+                    // A fresh scoped thread that ends with the copy, so the
+                    // lowered priority never leaks into a pooled thread.
+                    lower_current_thread_priority();
+                    #[cfg(test)]
+                    if !priority::is_lowered() {
+                        tests::UNLOWERED_WORKERS.fetch_add(1, Ordering::Relaxed);
+                    }
                     while !stopped.load(Ordering::Acquire) {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some((source, target)) = files.get(index) else {
@@ -181,6 +188,124 @@ impl TreeCopyPlan {
             crate::durable::sync_dir(directory)?;
         }
         Ok(bytes)
+    }
+}
+
+/// Deflate at level 9 keeps every worker busy. Leave two logical cores for
+/// playback, its decoders and the UI, so a backup taken while a track plays
+/// cannot occupy every core (#1426).
+fn compression_workers(available: usize) -> usize {
+    available.saturating_sub(2).max(1)
+}
+
+/// Run backup work below normal priority, so the audio output thread and the
+/// deck decoders, which run at normal priority, are always scheduled first.
+/// Best effort: a backup that cannot lower its priority still completes.
+fn lower_current_thread_priority() {
+    let lowered = priority::lower();
+    if let Err(error) = lowered {
+        tracing::debug!(%error, "backup worker priority unchanged");
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod priority {
+    use std::io;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+
+    pub(super) fn lower() -> io::Result<()> {
+        // The pseudo-handle names the calling thread and needs no closing.
+        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_lowered() -> bool {
+        use windows_sys::Win32::System::Threading::GetThreadPriority;
+        unsafe { GetThreadPriority(GetCurrentThread()) <= THREAD_PRIORITY_BELOW_NORMAL }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod priority {
+    use std::io;
+
+    /// `QOS_CLASS_UTILITY` from `<sys/qos.h>`.
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+
+    extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+        #[cfg(test)]
+        fn pthread_get_qos_class_np(
+            thread: libc::pthread_t,
+            class: *mut u32,
+            relative: *mut i32,
+        ) -> i32;
+    }
+
+    pub(super) fn lower() -> io::Result<()> {
+        match unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) } {
+            0 => Ok(()),
+            code => Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_lowered() -> bool {
+        let (mut class, mut relative) = (0, 0);
+        let result = unsafe {
+            pthread_get_qos_class_np(libc::pthread_self(), &raw mut class, &raw mut relative)
+        };
+        result == 0 && class == QOS_CLASS_UTILITY
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod priority {
+    use std::io;
+
+    /// Linux applies a thread id's nice value to that thread alone.
+    const NICE: libc::c_int = 10;
+
+    fn thread_id() -> libc::id_t {
+        // gettid(2) always succeeds and returns a positive id.
+        let id = unsafe { libc::syscall(libc::SYS_gettid) };
+        libc::id_t::try_from(id).unwrap_or(0)
+    }
+
+    pub(super) fn lower() -> io::Result<()> {
+        let id = thread_id();
+        if id == 0 {
+            return Err(io::Error::other("no thread id"));
+        }
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, id, NICE) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_lowered() -> bool {
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, thread_id()) >= NICE }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+mod priority {
+    pub(super) fn lower() -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_lowered() -> bool {
+        true
     }
 }
 
@@ -365,6 +490,50 @@ mod windows {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Workers that ran at their inherited priority, across every test here.
+    pub(super) static UNLOWERED_WORKERS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn compression_leaves_two_cores_for_playback() {
+        assert_eq!(
+            compression_workers(8),
+            6,
+            "the reporter's 4-core, 8-thread i7"
+        );
+        assert_eq!(compression_workers(4), 2);
+        assert_eq!(compression_workers(3), 1);
+        assert_eq!(compression_workers(2), 1);
+        assert_eq!(compression_workers(1), 1);
+        assert_eq!(compression_workers(0), 1);
+    }
+
+    #[test]
+    fn lowering_priority_affects_only_the_calling_thread() {
+        let lowered = std::thread::spawn(|| {
+            lower_current_thread_priority();
+            priority::is_lowered()
+        })
+        .join()
+        .unwrap();
+        assert!(lowered, "the backup worker still runs at normal priority");
+        let untouched = std::thread::spawn(priority::is_lowered).join().unwrap();
+        assert!(!untouched || cfg!(not(any(windows, target_os = "macos", target_os = "linux"))));
+    }
+
+    #[test]
+    fn compression_workers_run_below_normal_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = tree_fixture(dir.path(), 8);
+        let target = dir.path().join("backup");
+        let plan = TreeCopyPlan::prepare(&source, &target, &mut |_| Ok(())).unwrap();
+        plan.compress(&mut |_, _| Ok(())).unwrap();
+        assert_eq!(
+            UNLOWERED_WORKERS.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
 
     fn tree_fixture(root: &Path, count: usize) -> std::path::PathBuf {
         let source = root.join("source");
