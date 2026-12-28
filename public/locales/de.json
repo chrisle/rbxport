@@ -2020,5 +2020,21 @@
   "Verification failed ({code}).": "Überprüfung fehlgeschlagen ({code}).",
   "Retry verification": "Erneut überprüfen",
   "Open GitHub bug form": "GitHub-Fehlerformular öffnen",
-  "Copy your description into the public form. Your email and log stay here.": "Kopiere deine Beschreibung in das öffentliche Formular. Deine E-Mail-Adresse und dein Protokoll bleiben hier."
+  "Copy your description into the public form. Your email and log stay here.": "Kopiere deine Beschreibung in das öffentliche Formular. Deine E-Mail-Adresse und dein Protokoll bleiben hier.",
+  "Desktop, Documents, Downloads and Music folders": "Ordner „Schreibtisch“, „Dokumente“, „Downloads“ und „Musik“",
+  "To play, analyze and export the music you keep there.": "Zum Abspielen, Analysieren und Exportieren der dort gespeicherten Musik.",
+  "External and network drives": "Externe und Netzwerklaufwerke",
+  "To export to USB drives and play music stored on other drives.": "Zum Exportieren auf USB-Laufwerke und zum Abspielen von Musik, die auf anderen Laufwerken gespeichert ist.",
+  "Local network": "Lokales Netzwerk",
+  "To connect to CDJs, XDJs and mixers with LINK.": "Zum Anschluss an CDJs, XDJs und Mixer mit LINK.",
+  "Waiting for your answer…": "Warten auf Ihre Antwort…",
+  "Allowed": "Erlaubt",
+  "Not allowed": "Nicht erlaubt",
+  "Open System Settings": "Systemeinstellungen öffnen",
+  "Allow access on this Mac": "Zugriff auf diesem Mac erlauben",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS fragt Sie nach jedem dieser Punkte. Klicken Sie auf „Erlauben“, damit RBXport sie verwenden kann.",
+  "Done": "Fertig",
+  "Not Now": "Nicht jetzt",
+  "System Settings could not be opened.": "Die Systemeinstellungen konnten nicht geöffnet werden.",
+  "Allow Access": "Zugriff erlauben"
 }

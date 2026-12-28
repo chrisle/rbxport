@@ -2021,5 +2021,21 @@
   "Verification failed ({code}).": "Verifieringen misslyckades ({code}).",
   "Retry verification": "Försök verifiera igen",
   "Open GitHub bug form": "Öppna GitHubs felformulär",
-  "Copy your description into the public form. Your email and log stay here.": "Kopiera din beskrivning till det offentliga formuläret. Din e-postadress och logg stannar här."
+  "Copy your description into the public form. Your email and log stay here.": "Kopiera din beskrivning till det offentliga formuläret. Din e-postadress och logg stannar här.",
+  "Desktop, Documents, Downloads and Music folders": "Mapparna Skrivbord, Dokument, Hämtade filer och Musik",
+  "To play, analyze and export the music you keep there.": "För att spela, analysera och exportera musiken du har där.",
+  "External and network drives": "Externa och nätverksenheter",
+  "To export to USB drives and play music stored on other drives.": "För att exportera till USB-enheter och spela musik lagrad på andra enheter.",
+  "Local network": "Lokalt nätverk",
+  "To connect to CDJs, XDJs and mixers with LINK.": "För att ansluta till CDJ, XDJ och mixer med LINK.",
+  "Waiting for your answer…": "Väntar på ditt svar…",
+  "Allowed": "Tillåtet",
+  "Not allowed": "Inte tillåtet",
+  "Open System Settings": "Öppna Systeminställningar",
+  "Allow access on this Mac": "Tillåt åtkomst på denna Mac",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS kommer att fråga dig om var och en av dessa. Klicka på Tillåt så att RBXport kan använda dem.",
+  "Done": "Klar",
+  "Not Now": "Inte nu",
+  "System Settings could not be opened.": "Systeminställningar kunde inte öppnas.",
+  "Allow Access": "Tillåt åtkomst"
 }

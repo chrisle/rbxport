@@ -2024,5 +2024,21 @@
   "Verification failed ({code}).": "Ověření se nezdařilo ({code}).",
   "Retry verification": "Opakovat ověření",
   "Open GitHub bug form": "Otevřít formulář na GitHubu",
-  "Copy your description into the public form. Your email and log stay here.": "Zkopírujte popis do veřejného formuláře. Váš e-mail a protokol zůstanou zde."
+  "Copy your description into the public form. Your email and log stay here.": "Zkopírujte popis do veřejného formuláře. Váš e-mail a protokol zůstanou zde.",
+  "Desktop, Documents, Downloads and Music folders": "Složky Plocha, Dokumenty, Stahování a Hudba",
+  "To play, analyze and export the music you keep there.": "Chcete-li přehrávat, analyzovat a exportovat hudbu, kterou tam máte.",
+  "External and network drives": "Externí a síťové disky",
+  "To export to USB drives and play music stored on other drives.": "Pro export na USB disky a přehrávání hudby uložené na jiných discích.",
+  "Local network": "Místní síť",
+  "To connect to CDJs, XDJs and mixers with LINK.": "Pro připojení k CDJ, XDJ a mixážním pultům pomocí LINK.",
+  "Waiting for your answer…": "Čekání na vaši odpověď…",
+  "Allowed": "Povoleno",
+  "Not allowed": "Není povoleno",
+  "Open System Settings": "Otevřít Nastavení systému",
+  "Allow access on this Mac": "Povolit přístup na tomto Macu",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS se vás zeptá na každý z nich. Klikněte na Povolit, aby je RBXport mohl používat.",
+  "Done": "Dokončit",
+  "Not Now": "Teď ne",
+  "System Settings could not be opened.": "Nastavení systému nelze otevřít.",
+  "Allow Access": "Povolit přístup"
 }

@@ -2026,5 +2026,21 @@
   "Verification failed ({code}).": "Не удалось пройти проверку ({code}).",
   "Retry verification": "Повторить проверку",
   "Open GitHub bug form": "Открыть форму на GitHub",
-  "Copy your description into the public form. Your email and log stay here.": "Скопируйте описание в общедоступную форму. Адрес почты и журнал останутся здесь."
+  "Copy your description into the public form. Your email and log stay here.": "Скопируйте описание в общедоступную форму. Адрес почты и журнал останутся здесь.",
+  "Desktop, Documents, Downloads and Music folders": "Папки «Рабочий стол», «Документы», «Загрузки» и «Музыка»",
+  "To play, analyze and export the music you keep there.": "Чтобы воспроизводить, анализировать и экспортировать музыку, которую вы там храните.",
+  "External and network drives": "Внешние и сетевые диски",
+  "To export to USB drives and play music stored on other drives.": "Для экспорта на USB-накопители и воспроизведения музыки, хранящейся на других дисках.",
+  "Local network": "Локальная сеть",
+  "To connect to CDJs, XDJs and mixers with LINK.": "Для подключения к CDJ, XDJ и микшерам с помощью LINK.",
+  "Waiting for your answer…": "Ожидание вашего ответа…",
+  "Allowed": "Разрешено",
+  "Not allowed": "Не разрешено",
+  "Open System Settings": "Открыть Системные настройки",
+  "Allow access on this Mac": "Разрешить доступ на этом Mac",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS спросит вас о каждом из них. Нажмите «Разрешить», чтобы RBXport мог их использовать.",
+  "Done": "Готово",
+  "Not Now": "Не сейчас",
+  "System Settings could not be opened.": "Системные настройки не удалось открыть.",
+  "Allow Access": "Разрешить доступ"
 }

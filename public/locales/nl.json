@@ -2020,5 +2020,21 @@
   "Verification failed ({code}).": "Verificatie mislukt ({code}).",
   "Retry verification": "Opnieuw verifiëren",
   "Open GitHub bug form": "GitHub-formulier openen",
-  "Copy your description into the public form. Your email and log stay here.": "Kopieer je beschrijving naar het openbare formulier. Je e-mailadres en logboek blijven hier."
+  "Copy your description into the public form. Your email and log stay here.": "Kopieer je beschrijving naar het openbare formulier. Je e-mailadres en logboek blijven hier.",
+  "Desktop, Documents, Downloads and Music folders": "Mappen Bureaublad, Documenten, Downloads en Muziek",
+  "To play, analyze and export the music you keep there.": "Om de muziek die je daar bewaart af te spelen, analyseren en exporteren.",
+  "External and network drives": "Externe en netwerkschijven",
+  "To export to USB drives and play music stored on other drives.": "Om te exporteren naar USB-drives en muziek af te spelen die op andere drives is opgeslagen.",
+  "Local network": "Lokaal netwerk",
+  "To connect to CDJs, XDJs and mixers with LINK.": "Om verbinding te maken met CDJ's, XDJ's en mixers met LINK.",
+  "Waiting for your answer…": "Wachten op uw antwoord…",
+  "Allowed": "Toegestaan",
+  "Not allowed": "Niet toegestaan",
+  "Open System Settings": "Open Systeeminstellingen",
+  "Allow access on this Mac": "Toegang op deze Mac toestaan",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS vraagt u om elk van deze. Klik op Sta toe zodat RBXport ze kan gebruiken.",
+  "Done": "Voltooid",
+  "Not Now": "Niet nu",
+  "System Settings could not be opened.": "Systeeminstellingen kunnen niet worden geopend.",
+  "Allow Access": "Toegang toestaan"
 }

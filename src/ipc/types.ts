@@ -186,6 +186,11 @@ export interface TreeNode {
   deviceEditRevision?: string;
 }
 
+/** A group of macOS privacy permissions asked for on the first launch. */
+export type Permission = "folders" | "drives" | "network";
+/** `unknown`: there was nothing to ask with, such as no network connection. */
+export type PermissionAccess = "allowed" | "denied" | "unknown";
+
 /** Why the library did not load at startup. */
 export type LibraryProblem =
   /** No library configured anywhere; one can be made at `masterDb`. */
@@ -400,6 +405,13 @@ export interface Backend {
    * up before the window has subscribed.
    */
   libraryProblem(): Promise<LibraryProblem | null>;
+
+  /** The macOS permissions to ask for on this computer; empty elsewhere. */
+  permissionsWanted(): Promise<Permission[]>;
+  /** Makes macOS ask, if it has not already, and waits for the answer. */
+  requestPermission(permission: Permission): Promise<PermissionAccess>;
+  /** Opens System Settings where the permission is changed. */
+  openPermissionSettings(permission: Permission): Promise<void>;
 
   /**
    * Makes a new, empty library where rekordbox keeps one and loads it;

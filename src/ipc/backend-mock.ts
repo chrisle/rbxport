@@ -17,7 +17,7 @@ import { shiftByGridBeats } from "@/lib/player";
 
 import type {
   AppErrorDto, Backend, JogImageState, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
-  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, RelatedCriterion, RowDto, SortKey,
+  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, Permission, PermissionAccess, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateProgress, RelocateReport, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, DeviceTrackSource, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
@@ -3287,6 +3287,12 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return () => problemListeners.delete(listener);
     },
     libraryProblem: () => wait<LibraryProblem | null>(problem),
+    // `?permissions` is a Mac that has not been asked; `?permissions=denied`
+    // answers Don't Allow for the network.
+    permissionsWanted: () => wait<Permission[]>(readFlagFromUrl("permissions") ? ["folders", "drives", "network"] : []),
+    requestPermission: (permission) => wait<PermissionAccess>(
+      permission === "network" && new URLSearchParams(location.search).get("permissions") === "denied" ? "denied" : "allowed"),
+    openPermissionSettings: () => wait(undefined),
     createLibrary: async () => {
       await wait(undefined);
       libraryFound();

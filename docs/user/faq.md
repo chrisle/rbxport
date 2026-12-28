@@ -68,8 +68,8 @@ Try these in order, and stop at the first that works:
 1. Open **System Settings → Privacy & Security → Files & Folders**, find
    RBXport, and turn on the folder or drive the track is in (for example
    Desktop, Documents, Downloads, a removable drive or a network volume).
-   macOS asks the first time RBXport reads a protected location; if you
-   chose Don't Allow, change it here.
+   RBXport asks for these the first time it opens. If you chose Don't Allow
+   or Not Now, change it here.
 2. If RBXport is not listed or the track is somewhere else (for example under
    `~/Music`), open **Privacy & Security → Full Disk Access**, turn RBXport
    on, and restart RBXport.

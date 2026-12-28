@@ -2021,5 +2021,21 @@
   "Verification failed ({code}).": "인증에 실패했습니다({code}).",
   "Retry verification": "인증 다시 시도",
   "Open GitHub bug form": "GitHub 오류 신고 양식 열기",
-  "Copy your description into the public form. Your email and log stay here.": "설명을 공개 양식에 복사하세요. 이메일 주소와 로그는 여기에 남습니다."
+  "Copy your description into the public form. Your email and log stay here.": "설명을 공개 양식에 복사하세요. 이메일 주소와 로그는 여기에 남습니다.",
+  "Desktop, Documents, Downloads and Music folders": "데스크탑, 문서, 다운로드 및 음악 폴더",
+  "To play, analyze and export the music you keep there.": "해당 폴더에 있는 음악을 재생, 분석하고 내보냅니다.",
+  "External and network drives": "외부 및 네트워크 드라이브",
+  "To export to USB drives and play music stored on other drives.": "USB 드라이브로 내보내고 다른 드라이브에 저장된 음악을 재생합니다.",
+  "Local network": "로컬 네트워크",
+  "To connect to CDJs, XDJs and mixers with LINK.": "LINK를 사용하여 CDJ, XDJ 및 믹서에 연결합니다.",
+  "Waiting for your answer…": "응답을 기다리는 중…",
+  "Allowed": "허용됨",
+  "Not allowed": "허용되지 않음",
+  "Open System Settings": "시스템 설정 열기",
+  "Allow access on this Mac": "이 Mac에서 접근 허용",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS가 각 항목에 대해 묻습니다. RBXport에서 사용할 수 있도록 허용을 클릭하십시오.",
+  "Done": "완료",
+  "Not Now": "나중에",
+  "System Settings could not be opened.": "시스템 설정을 열 수 없습니다.",
+  "Allow Access": "접근 허용"
 }

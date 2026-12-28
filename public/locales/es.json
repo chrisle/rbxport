@@ -2025,5 +2025,21 @@
   "Verification failed ({code}).": "Error de verificación ({code}).",
   "Retry verification": "Reintentar la verificación",
   "Open GitHub bug form": "Abrir formulario de GitHub",
-  "Copy your description into the public form. Your email and log stay here.": "Copia tu descripción en el formulario público. Tu correo y el registro se quedan aquí."
+  "Copy your description into the public form. Your email and log stay here.": "Copia tu descripción en el formulario público. Tu correo y el registro se quedan aquí.",
+  "Desktop, Documents, Downloads and Music folders": "Carpetas Escritorio, Documentos, Descargas y Música",
+  "To play, analyze and export the music you keep there.": "Para reproducir, analizar y exportar la música que guardas allí.",
+  "External and network drives": "Unidades externas y de red",
+  "To export to USB drives and play music stored on other drives.": "Para exportar a unidades USB y reproducir música almacenada en otras unidades.",
+  "Local network": "Red local",
+  "To connect to CDJs, XDJs and mixers with LINK.": "Para conectarse a CDJ, XDJ y mezcladores con LINK.",
+  "Waiting for your answer…": "Esperando tu respuesta…",
+  "Allowed": "Permitido",
+  "Not allowed": "No permitido",
+  "Open System Settings": "Abrir Ajustes del Sistema",
+  "Allow access on this Mac": "Permitir el acceso en este Mac",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS le preguntará por cada uno de estos permisos. Haga clic en Permitir para que RBXport pueda usarlos.",
+  "Done": "Listo",
+  "Not Now": "Ahora no",
+  "System Settings could not be opened.": "No se pudo abrir la configuración del sistema.",
+  "Allow Access": "Permitir acceso"
 }

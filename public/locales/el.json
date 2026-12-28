@@ -2025,5 +2025,21 @@
   "Verification failed ({code}).": "Η επαλήθευση απέτυχε ({code}).",
   "Retry verification": "Νέα επαλήθευση",
   "Open GitHub bug form": "Άνοιγμα φόρμας σφάλματος GitHub",
-  "Copy your description into the public form. Your email and log stay here.": "Αντιγράψτε την περιγραφή σας στη δημόσια φόρμα. Το email και το αρχείο καταγραφής σας παραμένουν εδώ."
+  "Copy your description into the public form. Your email and log stay here.": "Αντιγράψτε την περιγραφή σας στη δημόσια φόρμα. Το email και το αρχείο καταγραφής σας παραμένουν εδώ.",
+  "Desktop, Documents, Downloads and Music folders": "Φάκελοι επιφάνειας εργασίας, εγγράφων, λήψεων και μουσικής",
+  "To play, analyze and export the music you keep there.": "Για αναπαραγωγή, ανάλυση και εξαγωγή της μουσικής που διατηρείτε εκεί.",
+  "External and network drives": "Εξωτερικές μονάδες και μονάδες δίσκου δικτύου",
+  "To export to USB drives and play music stored on other drives.": "Για εξαγωγή σε μονάδες USB και αναπαραγωγή μουσικής που είναι αποθηκευμένη σε άλλες μονάδες.",
+  "Local network": "Τοπικό δίκτυο",
+  "To connect to CDJs, XDJs and mixers with LINK.": "Για σύνδεση σε CDJ, XDJ και μίκτες με LINK.",
+  "Waiting for your answer…": "Αναμονή για την απάντησή σας…",
+  "Allowed": "Επιτρέπεται",
+  "Not allowed": "Δεν επιτρέπεται",
+  "Open System Settings": "Άνοιγμα Ρυθμίσεων συστήματος",
+  "Allow access on this Mac": "Να επιτραπεί η πρόσβαση σε αυτόν τον Mac",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "Το macOS θα σας ρωτήσει για καθένα από αυτά. Κάντε κλικ στο Allow ώστε το RBXport να τα χρησιμοποιήσει.",
+  "Done": "Ολοκλήρωση",
+  "Not Now": "Όχι τώρα",
+  "System Settings could not be opened.": "Δεν ήταν δυνατό το άνοιγμα των ρυθμίσεων συστήματος.",
+  "Allow Access": "Να επιτραπεί η πρόσβαση"
 }

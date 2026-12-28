@@ -11,6 +11,18 @@
   <key>NSRemovableVolumesUsageDescription</key>
   <string>rbxport needs access to removable drives to sync your rekordbox library to a USB stick or external SSD.</string>
 
+  <!-- Explain the system prompts for the folders music is often kept in. -->
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>rbxport needs access to your Desktop to play, analyze and export music you keep there.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>rbxport needs access to your Documents folder to play, analyze and export music you keep there.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>rbxport needs access to your Downloads folder to play, analyze and export music you keep there.</string>
+
+  <!-- Explain the system prompt shown before LINK can reach players and mixers. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>rbxport needs access to your local network to connect to CDJs, XDJs and mixers with LINK.</string>
+
   <!-- Turn on Cocoa Scripting and point it at the bundled dictionary. -->
   <key>NSAppleScriptEnabled</key>
   <true/>

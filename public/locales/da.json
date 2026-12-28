@@ -2019,5 +2019,21 @@
   "Verification failed ({code}).": "Bekræftelsen mislykkedes ({code}).",
   "Retry verification": "Prøv at bekræfte igen",
   "Open GitHub bug form": "Åbn GitHubs fejlformular",
-  "Copy your description into the public form. Your email and log stay here.": "Kopiér din beskrivelse til den offentlige formular. Din e-mailadresse og log bliver her."
+  "Copy your description into the public form. Your email and log stay here.": "Kopiér din beskrivelse til den offentlige formular. Din e-mailadresse og log bliver her.",
+  "Desktop, Documents, Downloads and Music folders": "Mapperne Skrivebord, Dokumenter, Overførsler og Musik",
+  "To play, analyze and export the music you keep there.": "For at afspille, analysere og eksportere den musik, du har der.",
+  "External and network drives": "Eksterne og netværksdrev",
+  "To export to USB drives and play music stored on other drives.": "For at eksportere til USB-drev og afspille musik gemt på andre drev.",
+  "Local network": "Lokalt netværk",
+  "To connect to CDJs, XDJs and mixers with LINK.": "For at forbinde til CDJ'er, XDJ'er og mixere med LINK.",
+  "Waiting for your answer…": "Venter på dit svar…",
+  "Allowed": "Tilladt",
+  "Not allowed": "Ikke tilladt",
+  "Open System Settings": "Åbn Systemindstillinger",
+  "Allow access on this Mac": "Tillad adgang på denne Mac",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS vil spørge dig om hver af disse. Klik på Tillad, så RBXport kan bruge dem.",
+  "Done": "Udført",
+  "Not Now": "Ikke nu",
+  "System Settings could not be opened.": "Systemindstillinger kunne ikke åbnes.",
+  "Allow Access": "Tillad adgang"
 }

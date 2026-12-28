@@ -2030,5 +2030,21 @@
   "Verification failed ({code}).": "認証に失敗しました（{code}）。",
   "Retry verification": "認証を再試行",
   "Open GitHub bug form": "GitHub の不具合報告フォームを開く",
-  "Copy your description into the public form. Your email and log stay here.": "公開フォームに説明をコピーしてください。メールアドレスとログはここに残ります。"
+  "Copy your description into the public form. Your email and log stay here.": "公開フォームに説明をコピーしてください。メールアドレスとログはここに残ります。",
+  "Desktop, Documents, Downloads and Music folders": "デスクトップ、書類、ダウンロード、ミュージックフォルダ",
+  "To play, analyze and export the music you keep there.": "そこに保存した音楽を再生、分析、エクスポートします。",
+  "External and network drives": "外部ドライブとネットワークドライブ",
+  "To export to USB drives and play music stored on other drives.": "USB ドライブにエクスポートし、他のドライブに保存されている音楽を再生します。",
+  "Local network": "ローカルネットワーク",
+  "To connect to CDJs, XDJs and mixers with LINK.": "LINKでCDJ、XDJ、ミキサーに接続します。",
+  "Waiting for your answer…": "回答を待っています…",
+  "Allowed": "許可済み",
+  "Not allowed": "許可されていません",
+  "Open System Settings": "システム設定を開く",
+  "Allow access on this Mac": "このMacでのアクセスを許可",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOSがそれぞれについて確認します。RBXportで使用できるように「許可」をクリックしてください。",
+  "Done": "完了",
+  "Not Now": "後で",
+  "System Settings could not be opened.": "システム設定を開けませんでした。",
+  "Allow Access": "アクセスを許可"
 }

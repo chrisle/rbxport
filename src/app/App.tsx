@@ -104,6 +104,7 @@ import { continuesFrom, playedToEnd, skipRowIndex, type ListPosition } from "@/l
 import { useAnalysis } from "@/store/useAnalysis";
 import type { AnalysisChoice } from "@/views/analysis/AnalysisDialog";
 import { autoAnalysisOffer, takeRemainingPages } from "@/lib/autoAnalysis";
+import { usePermissions } from "@/store/usePermissions";
 import type { LibraryQuestion } from "@/views/library/NewLibraryDialog";
 import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
@@ -141,6 +142,7 @@ const DuplicateTracksDialog = lazy(() => import("@/components/DuplicateTracksDia
 const FolderClashDialog = lazy(() => import("@/components/FolderClashDialog").then(m => ({ default: m.FolderClashDialog })));
 const DeviceImportCopyDialog = lazy(() => import("@/components/DeviceImportCopyDialog").then(m => ({ default: m.DeviceImportCopyDialog })));
 const AnalysisDialog = lazy(() => import("@/views/analysis/AnalysisDialog").then(m => ({ default: m.AnalysisDialog })));
+const PermissionsDialog = lazy(() => import("@/views/library/PermissionsDialog").then(m => ({ default: m.PermissionsDialog })));
 const NewLibraryDialog = lazy(() => import("@/views/library/NewLibraryDialog").then(m => ({ default: m.NewLibraryDialog })));
 const DevicePanel = lazy(() => import("@/views/devices/DevicePanel").then(m => ({ default: m.DevicePanel })));
 const InfoPanel = lazy(() => import("@/views/info/InfoPanel").then(m => ({ default: m.InfoPanel })));
@@ -299,6 +301,8 @@ function AppBody() {
   // What to ask when there is no library to load: none anywhere, or one
   // configured on a drive that is not connected.
   const [missingLibrary, setMissingLibrary] = useState<LibraryQuestion | null>(null);
+  // macOS's permissions, asked for before LINK or a library question needs one.
+  const permissions = usePermissions();
   /** File › Display All Missing Files: the Missing File Manager is open. */
   /** File › Display All Duplicated Files: the Duplicated File Manager is open. */
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
@@ -1036,7 +1040,7 @@ function AppBody() {
   const autoStartLink = useCallback(() => setLinkOn(true), [setLinkOn]);
 
   useAutoJoinLink(
-    stickDefaults.autoJoinLink,
+    stickDefaults.autoJoinLink && permissions.settled,
     linkPeers,
     link,
     linkBusy,
@@ -4204,7 +4208,13 @@ function AppBody() {
           onError={(error) => refuse(error instanceof Error ? t(error.message) : t("That folder could not be found."))}
         />
       ) : null}
-      {missingLibrary !== null ? (
+      {permissions.wanted.length > 0 ? (
+        <Suspense fallback={null}><PermissionsDialog wanted={permissions.wanted}
+          onRequest={async (permission) => (await getBackend()).requestPermission(permission)}
+          onOpenSettings={async (permission) => (await getBackend()).openPermissionSettings(permission)}
+          onDone={permissions.finish} /></Suspense>
+      ) : null}
+      {missingLibrary !== null && permissions.settled ? (
         <NewLibraryDialog key={missingLibrary.kind} problem={missingLibrary}
           // The command schedules loading. The ready or problem event owns
           // the dialog after that, regardless of when the command replies.

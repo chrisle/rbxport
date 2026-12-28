@@ -2024,5 +2024,21 @@
   "Verification failed ({code}).": "Doğrulama başarısız oldu ({code}).",
   "Retry verification": "Doğrulamayı yeniden dene",
   "Open GitHub bug form": "GitHub hata formunu aç",
-  "Copy your description into the public form. Your email and log stay here.": "Açıklamanızı herkese açık forma kopyalayın. E-posta adresiniz ve günlük burada kalır."
+  "Copy your description into the public form. Your email and log stay here.": "Açıklamanızı herkese açık forma kopyalayın. E-posta adresiniz ve günlük burada kalır.",
+  "Desktop, Documents, Downloads and Music folders": "Masaüstü, Belgeler, İndirilenler ve Müzik klasörleri",
+  "To play, analyze and export the music you keep there.": "Orada sakladığınız müziği çalmak, analiz etmek ve dışa aktarmak için.",
+  "External and network drives": "Harici sürücüler ve ağ sürücüleri",
+  "To export to USB drives and play music stored on other drives.": "USB sürücülerine aktarmak ve diğer sürücülerde depolanan müziği çalmak için.",
+  "Local network": "Yerel ağ",
+  "To connect to CDJs, XDJs and mixers with LINK.": "LINK ile CDJ'lere, XDJ'lere ve mikserlere bağlanmak için.",
+  "Waiting for your answer…": "Yanıtınız bekleniyor…",
+  "Allowed": "İzin verildi",
+  "Not allowed": "İzin verilmiyor",
+  "Open System Settings": "Sistem Ayarlarını Aç",
+  "Allow access on this Mac": "Bu Mac'te erişime izin ver",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS size bunların her birini soracaktır. RBXport'un bunları kullanabilmesi için İzin Ver'i tıklayın.",
+  "Done": "Bitti",
+  "Not Now": "Şimdi Değil",
+  "System Settings could not be opened.": "Sistem Ayarları açılamadı.",
+  "Allow Access": "Erişime İzin Ver"
 }

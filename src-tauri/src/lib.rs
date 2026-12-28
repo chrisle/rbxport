@@ -47,6 +47,7 @@ pub mod menu;
 pub mod player;
 pub mod preview;
 mod path_mappings;
+mod permissions;
 mod preferences;
 mod browse_settings;
 mod protocol;
@@ -604,6 +605,9 @@ pub fn run() {
             menu::set_menu_targets,
             commands::library_summary,
             commands::disable_read_only,
+            permissions::permissions_wanted,
+            permissions::request_permission,
+            permissions::open_permission_settings,
             new_library::library_problem,
             new_library::create_library,
             new_library::use_default_library,

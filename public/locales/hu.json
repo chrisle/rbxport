@@ -2023,5 +2023,21 @@
   "Verification failed ({code}).": "Sikertelen ellenőrzés ({code}).",
   "Retry verification": "Ellenőrzés újra",
   "Open GitHub bug form": "GitHub hibabejelentő megnyitása",
-  "Copy your description into the public form. Your email and log stay here.": "Másolja a leírást a nyilvános űrlapra. Az e-mail-cím és a napló itt marad."
+  "Copy your description into the public form. Your email and log stay here.": "Másolja a leírást a nyilvános űrlapra. Az e-mail-cím és a napló itt marad.",
+  "Desktop, Documents, Downloads and Music folders": "Asztal, Dokumentumok, Letöltések és Zene mappák",
+  "To play, analyze and export the music you keep there.": "Az ott tárolt zenék lejátszásához, elemzéséhez és exportálásához.",
+  "External and network drives": "Külső és hálózati meghajtók",
+  "To export to USB drives and play music stored on other drives.": "Exportáláshoz USB-meghajtókra és más meghajtókon tárolt zenék lejátszásához.",
+  "Local network": "Helyi hálózat",
+  "To connect to CDJs, XDJs and mixers with LINK.": "Csatlakozás CDJ-khez, XDJ-khez és keverőkhöz a LINK segítségével.",
+  "Waiting for your answer…": "Várakozás a válaszára…",
+  "Allowed": "Engedélyezve",
+  "Not allowed": "Nincs engedélyezve",
+  "Open System Settings": "Rendszerbeállítások megnyitása",
+  "Allow access on this Mac": "Hozzáférés engedélyezése ezen a Mac-en",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "A macOS mindegyikről rákérdez. Kattintson az Engedélyezés gombra, hogy az RBXport használni tudja őket.",
+  "Done": "Kész",
+  "Not Now": "Most nem",
+  "System Settings could not be opened.": "A rendszerbeállításokat nem sikerült megnyitni.",
+  "Allow Access": "Hozzáférés engedélyezése"
 }

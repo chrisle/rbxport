@@ -2026,5 +2026,21 @@
   "Verification failed ({code}).": "驗證失敗（{code}）。",
   "Retry verification": "重新驗證",
   "Open GitHub bug form": "開啟 GitHub 錯誤回報表單",
-  "Copy your description into the public form. Your email and log stay here.": "請將問題描述複製到公開表單中。您的電子郵件地址和記錄會留在這裡。"
+  "Copy your description into the public form. Your email and log stay here.": "請將問題描述複製到公開表單中。您的電子郵件地址和記錄會留在這裡。",
+  "Desktop, Documents, Downloads and Music folders": "桌面、文件、下載和音樂資料夾",
+  "To play, analyze and export the music you keep there.": "播放、分析和匯出您保存在那裡的音樂。",
+  "External and network drives": "外部和網路驅動器",
+  "To export to USB drives and play music stored on other drives.": "匯出到 USB 隨身碟並播放儲存在其他磁碟機上的音樂。",
+  "Local network": "本地網路",
+  "To connect to CDJs, XDJs and mixers with LINK.": "透過 LINK 連接到 CDJ、XDJ 和混音器。",
+  "Waiting for your answer…": "正在等待您的回答…",
+  "Allowed": "已允許",
+  "Not allowed": "不允許",
+  "Open System Settings": "開啟系統設定",
+  "Allow access on this Mac": "允許在此 Mac 上存取",
+  "macOS will ask you about each of these. Click Allow so RBXport can use them.": "macOS 會逐一詢問您。請按一下「允許」，讓 RBXport 使用這些項目。",
+  "Done": "完成",
+  "Not Now": "稍後",
+  "System Settings could not be opened.": "無法開啟系統設定。",
+  "Allow Access": "允許存取"
 }

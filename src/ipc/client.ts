@@ -15,7 +15,7 @@ import type {
   ExportProgress, ExportReport, ExplorerChildren, ExplorerRoot, FilterValues, FolderPlaylistReport, Phrase, ImportReport,
   DatabaseDrive, EditHistoryState, ItunesLibrary, LibraryProblem, LibrarySummary, LinkPeerSeen, Meters,
   LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateProgress, RelocateReport, RowDto, ScriptRequest, Tick,
-  TreeNode, ViewHandle,
+  Permission, PermissionAccess, TreeNode, ViewHandle,
   MappedPathWritePlan, MappedPathWriteReport, PathMappingPreview, PathMappingsState, PathRoot, PathRule,
   SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist, RekordboxViewColors,
 } from "./types";
@@ -574,6 +574,9 @@ async function realBackend(): Promise<Backend> {
     onLibraryReady: (listener) => subscribe("library:ready", () => listener()),
     onLibraryProblem: (listener) => subscribe<LibraryProblem>("library:problem", listener),
     libraryProblem: () => invoke<LibraryProblem | null>("library_problem"),
+    permissionsWanted: () => invoke<Permission[]>("permissions_wanted"),
+    requestPermission: (permission) => invoke<PermissionAccess>("request_permission", { permission }),
+    openPermissionSettings: (permission) => invoke<void>("open_permission_settings", { permission }),
     createLibrary: () => invoke<void>("create_library"),
     useDefaultLibrary: () => invoke<void>("use_default_library"),
     databaseDrives: () => invoke<DatabaseDrive[]>("database_drives"),
