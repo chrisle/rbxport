@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "rbxport",
-  "version": "1.14.1",
+  "version": "1.15.0-nightly.202612281100",
   "identifier": "com.rbxport.app",
   "build": {
     "beforeDevCommand": "pnpm dev:web",
