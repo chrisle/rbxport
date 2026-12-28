@@ -867,7 +867,7 @@ pub fn run() {
             crate::update::Updates::clear_stale(app.handle());
             app.run(|handle, event| {
                 // An update downloaded this run and waiting for the quit
-                // (Windows) is installed now, silently.
+                // (Windows, macOS) is installed now, silently.
                 if matches!(event, tauri::RunEvent::Exit) {
                     crate::screen_cache::save(handle);
                     crate::update::on_exit(handle);

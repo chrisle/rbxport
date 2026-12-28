@@ -107,8 +107,8 @@ impl UpdateChannel {
 enum Placement {
     /// On disk in the app's place; a restart runs it.
     Installed,
-    /// An installer at this path, to run when the app quits (Windows) or on
-    /// request (a Linux package).
+    /// An installer or app archive at this path, to put in place when the app
+    /// quits (Windows, macOS) or on request (a Linux package).
     Staged(PathBuf),
 }
 
@@ -191,8 +191,18 @@ fn previous_failure(outcome: &elevated_update::Outcome) -> Option<String> {
 
 /// Whether the bundle this process runs from can be swapped on disk while
 /// it runs, so an update is in place the moment it is downloaded.
-fn swaps_in_place() -> bool {
-    matches!(bundle_type(), Some(BundleType::App | BundleType::AppImage))
+///
+/// Not a macOS app. After its bundle was replaced under it, a running copy
+/// was refused the Desktop folder it had just been allowed, on every read
+/// until it quit [OBS macOS 26.6].
+fn swaps_in_place(bundle: Option<&BundleType>) -> bool {
+    matches!(bundle, Some(BundleType::AppImage))
+}
+
+/// Whether the quit can install a staged update by itself. A Linux package
+/// would prompt for a password, and waits for [`restart_to_update`].
+fn installs_at_quit(bundle: Option<&BundleType>) -> bool {
+    cfg!(windows) || matches!(bundle, Some(BundleType::App))
 }
 
 /// `GetCurrentPackageFullName` results, as `winerror.h` numbers them. Kept
@@ -589,7 +599,7 @@ pub fn ready_update(updates: tauri::State<'_, std::sync::Arc<Updates>>) -> Optio
 /// Downloads the update the last check found and puts it in place.
 ///
 /// Progress goes out as `update:progress`. Where the bundle can be swapped
-/// while the app runs (macOS, an `AppImage`) the download is installed at
+/// while the app runs (an `AppImage`) the download is installed at
 /// once and the next launch runs it; elsewhere the installer is staged on
 /// disk for [`on_exit`] or [`restart_to_update`]. Returns what happened, or
 /// what already had when the same version was downloaded earlier this run.
@@ -668,7 +678,7 @@ pub async fn download_update(
 /// them. The install itself is file I/O the plugin does synchronously, so
 /// it runs on a blocking worker rather than the async runtime.
 async fn place(app: &AppHandle, update: &Update, bytes: Vec<u8>) -> AppResult<Placement> {
-    if swaps_in_place() {
+    if swaps_in_place(bundle_type().as_ref()) {
         let update = update.clone();
         tauri::async_runtime::spawn_blocking(move || update.install(bytes))
             .await
@@ -764,8 +774,8 @@ pub async fn restart_to_update(
             }
             let bytes = std::fs::read(&path).map_err(|e| updater_error("The update could not be read back.", e))?;
             // On Windows this spawns the installer and ends the process; a
-            // Linux package is installed in place and the process is still
-            // here, so a restart runs it.
+            // macOS app or a Linux package is installed in place and the
+            // process is still here, so a restart runs it.
             let to_install = update.clone();
             let outcome = tauri::async_runtime::spawn_blocking(move || to_install.install(bytes))
                 .await
@@ -797,11 +807,10 @@ fn keep_staged(updates: &Updates, version: &str, path: PathBuf) {
 }
 
 /// The quit: a staged installer runs now, silently, and does not bring the
-/// app back — the person closed it. Only Windows stages an installer the
-/// quit can run; a Linux package would prompt for a password, and stays for
-/// [`restart_to_update`].
+/// app back — the person closed it. See [`installs_at_quit`] for which
+/// updates the quit can run.
 pub fn on_exit(app: &AppHandle) {
-    if !cfg!(windows) || store_install() {
+    if !installs_at_quit(bundle_type().as_ref()) || store_install() {
         return;
     }
     let Some(updates) = app.try_state::<std::sync::Arc<Updates>>() else { return };
@@ -829,7 +838,8 @@ pub fn on_exit(app: &AppHandle) {
     }
     match std::fs::read(&path) {
         Ok(bytes) => {
-            // `install` spawns the installer and ends this process itself.
+            // On Windows `install` spawns the installer and ends this process
+            // itself; on macOS it returns once the app is replaced.
             if let Err(e) = update.restart_after_install(false).install(bytes) {
                 tracing::warn!(error = %e, "the staged update could not be installed at quit");
             }
@@ -952,6 +962,14 @@ mod tests {
         let running = v("1.14.0-nightly.202612190300");
         assert!(!UpdateChannel::Stable.offers(&running, &v("1.13.0")), "no downgrade");
         assert!(UpdateChannel::Stable.offers(&running, &v("1.14.0")));
+    }
+
+    #[test]
+    fn a_running_mac_app_is_replaced_at_quit_and_not_before() {
+        assert!(!swaps_in_place(Some(&BundleType::App)));
+        assert!(installs_at_quit(Some(&BundleType::App)));
+        assert!(swaps_in_place(Some(&BundleType::AppImage)));
+        assert_eq!(installs_at_quit(Some(&BundleType::Deb)), cfg!(windows));
     }
 
     #[test]
