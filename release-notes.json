@@ -1,5 +1,20 @@
 [
   {
+    "version": "1.15.0-nightly.202612291100",
+    "date": "2026-12-29",
+    "changes": [
+      "(New) Ask for Mac file and network access on first launch.",
+      "(New) Let users choose which audio file tags to write in rekordbox settings.",
+      "(Fixed) Keep backup compression from starving playback.",
+      "(Fixed) Keep Mac file access working after an update downloads.",
+      "(Fixed) Report which command panicked and where in backend errors.",
+      "(Fixed) Import device tracks named by their MasterSongID.",
+      "(Fixed) Support macOS 10.13.6 in Intel builds and updates.",
+      "(Fixed) Load the resize observer fallback in older WebKit views.",
+      "(Fixed) Support older WebKit in the desktop frontend."
+    ]
+  },
+  {
     "version": "1.14.1",
     "date": "2026-12-23",
     "changes": [
