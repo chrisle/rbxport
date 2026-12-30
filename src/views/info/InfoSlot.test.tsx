@@ -1,4 +1,6 @@
 /** @vitest-environment jsdom */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -87,7 +89,6 @@ describe("InfoSlot", () => {
     expect(onWidthChange).toHaveBeenLastCalledWith(bounds.min + 64);
   });
 
-
   it("names the handle for another panel when given a label", () => {
     act(() => {
       root.render(
@@ -97,5 +98,10 @@ describe("InfoSlot", () => {
       );
     });
     expect(host.querySelector('[role="separator"]')!.getAttribute("aria-label")).toBe("Resize the My Tag panel");
+  });
+
+  it("clips a section panel as well as an aside", () => {
+    const css = readFileSync(resolve(__dirname, "InfoSlot.module.css"), "utf8");
+    expect(css).toMatch(/\.slot > section[^{]*\{[^}]*overflow:\s*hidden/);
   });
 });

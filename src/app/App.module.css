@@ -230,7 +230,8 @@
 }
 
 /* The My Tag window in the information window's place, at --s-mytag-w until
-   its left edge is dragged (#1430). */
+   its left edge is dragged. [OBS 7.2.14: not draggable in rekordbox;
+   resizable here by user request #1430] */
 .body[data-mytag] {
   grid-template-columns:
     var(--tree-w, var(--s-tree-w)) var(--s-tree-gutter-w) minmax(0, 1fr)
