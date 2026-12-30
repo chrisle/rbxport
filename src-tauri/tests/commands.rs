@@ -5169,3 +5169,99 @@ fn an_enabled_key_edit_is_written_once_whatever_the_key_setting() {
     run(commands::undo_edit(s.handle(), s.state())).unwrap();
     assert_eq!(rbl_db::key_tag::read_key(&audio).unwrap(), None);
 }
+
+// ------------------------------------- #1433: a file lofty cannot rewrite
+
+/// An AIFF whose odd-sized `ID3 ` chunk is the last one and lacks its pad
+/// byte, imported: the file, its bytes and the track's id. lofty 0.22 cut
+/// such a chunk one byte past the end of the file and panicked inside
+/// `set_track_field`, after the library row was written.
+fn unpadded_aiff(s: &Shell, name: &str) -> (PathBuf, Vec<u8>, String) {
+    use lofty::config::WriteOptions;
+    use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+    use lofty::prelude::TagExt;
+    let frames = 4_410_u32;
+    let mut comm = Vec::new();
+    comm.extend_from_slice(&1_u16.to_be_bytes());
+    comm.extend_from_slice(&frames.to_be_bytes());
+    comm.extend_from_slice(&16_u16.to_be_bytes());
+    comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+    let mut ssnd = vec![0; 8];
+    ssnd.extend((0..frames * 2).map(|i| (i.wrapping_mul(31) % 251) as u8));
+    let mut bytes = b"FORM\0\0\0\0AIFF".to_vec();
+    for (id, chunk) in [(b"COMM", &comm), (b"SSND", &ssnd)] {
+        bytes.extend_from_slice(id);
+        bytes.extend_from_slice(&u32::try_from(chunk.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(chunk);
+    }
+    let mut tag = Id3v2Tag::new();
+    for (id, value) in [("TIT2", "Before"), ("TKEY", "Am"), ("TCON", "House")] {
+        tag.insert(Frame::Text(TextInformationFrame::new(FrameId::Valid(id.into()), lofty::TextEncoding::UTF8, value.into())));
+    }
+    let mut raw = Vec::new();
+    tag.dump_to(&mut raw, WriteOptions::default().preferred_padding(0)).unwrap();
+    if raw.len() % 2 == 0 {
+        raw.push(0);
+        let size = raw.len() - 10;
+        raw[6..10].copy_from_slice(&[(size >> 21) as u8 & 0x7f, (size >> 14) as u8 & 0x7f, (size >> 7) as u8 & 0x7f, size as u8 & 0x7f]);
+    }
+    bytes.extend_from_slice(b"ID3 ");
+    bytes.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_be_bytes());
+    bytes.extend_from_slice(&raw);
+    let form = u32::try_from(bytes.len() - 8).unwrap();
+    bytes[4..8].copy_from_slice(&form.to_be_bytes());
+    let audio = s._dir.path().join(name);
+    std::fs::write(&audio, &bytes).unwrap();
+    let report = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
+    assert_eq!(report.imported, 1, "{:?}", report.skipped);
+    (audio, bytes, report.tracks[0].id.clone())
+}
+
+/// With "Write metadata edits to the audio file's tags" on, the edit of such
+/// a file is refused with the file named, a recoverable error rather than a
+/// panic: the library row the edit wrote first is put back, the file keeps
+/// its bytes and nothing is left to Undo. With the setting off it is the
+/// library edit it always was.
+#[test]
+fn a_file_lofty_cannot_rewrite_refuses_an_enabled_edit_and_changes_neither_side() {
+    let s = shell();
+    let (audio, bytes, id) = unpadded_aiff(&s, "issue-1433 Unpadded.aiff");
+    let before = details_of(&s, &id);
+    let title = before.title.clone();
+
+    for (field, value) in [("title", "Never saved"), ("genre", "Techno"), ("year", "2020")] {
+        let error = edit_field(&s, &[&id], field, value, Some(true)).unwrap_err();
+        assert!(!error.message.contains("panicked"), "{}", error.message);
+        assert!(error.message.contains("issue-1433 Unpadded.aiff") && error.message.contains("Nothing was changed"), "{}", error.message);
+    }
+    let held = details_of(&s, &id);
+    assert_eq!((&held.title, &held.genre, held.year), (&before.title, &before.genre, before.year), "the library does not claim a save the file did not get");
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes, "the file is unchanged");
+    assert!(!commands::current_history(&s.state()).can_undo, "a refused edit is not in the history");
+    assert_eq!(std::fs::read_dir(s._dir.path()).unwrap().filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".rbx-key-")).count(), 0, "no temporary copy is left");
+
+    edit_field(&s, &[&id], "title", "Library only", None).unwrap();
+    assert_eq!(details_of(&s, &id).title, "Library only");
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes);
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(details_of(&s, &id).title, title, "Undo puts back the library's title");
+}
+
+/// "Write the value to the ID3 tag" passes such a file over, as it does any
+/// file whose key cannot be written: the library takes the key, the file
+/// keeps its bytes, and Undo is a library-only Undo.
+#[test]
+fn a_key_edit_passes_over_a_file_lofty_cannot_rewrite() {
+    let s = shell();
+    let (audio, bytes, id) = unpadded_aiff(&s, "issue-1433 Key.aiff");
+    s.state().write(|w| w.ensure_detected_key("Fm")).unwrap();
+
+    run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true), None)).unwrap();
+
+    assert_eq!(details_of(&s, &id).key, "Fm");
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes, "the file is unchanged");
+    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_ne!(details_of(&s, &id).key, "Fm");
+    assert_eq!(std::fs::read(&audio).unwrap(), bytes);
+}

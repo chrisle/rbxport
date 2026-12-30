@@ -47,15 +47,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
 
-use lofty::config::WriteOptions;
 use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame, TimestampFrame};
 use lofty::tag::items::Timestamp;
-use lofty::prelude::TagExt;
 use lofty::TextEncoding;
 
 use crate::key_tag::{
     can_write, format_of, frame_prints, keep_created, keep_owner, links, lofty_read_everything, raw_id3, read_flac, read_id3,
-    remove_stale_temps, same_aiff_chunks, same_mp3_audio, same_tail, sync_parent, temp_beside, Comments, Flac, FlacBlock,
+    remove_stale_temps, same_aiff_chunks, save_id3, same_mp3_audio, same_tail, sync_parent, temp_beside, Comments, Flac, FlacBlock,
     Format, KeyTagError, Result, FLAC_MAX_BLOCK, FLAC_PADDING, FLAC_VORBIS_COMMENT, WRITING,
 };
 use crate::write::TrackField;
@@ -409,11 +407,7 @@ fn write_id3(original: &Path, temp: &Path, format: Format, changes: &[FieldChang
             None => drop(tag.remove(&frame_id(change.field)).count()),
         }
     }
-    let mut file = OpenOptions::new().read(true).write(true).open(temp)?;
-    file.seek(SeekFrom::Start(0))?;
-    tag.save_to(&mut file, WriteOptions::default())?;
-    std::io::Write::flush(&mut file)?;
-    Ok(())
+    save_id3(&tag, temp, format)
 }
 
 fn fail<T>(what: String) -> Result<T> {

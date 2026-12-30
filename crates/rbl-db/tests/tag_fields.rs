@@ -389,3 +389,78 @@ fn fields_without_a_tag_have_none() {
     assert_eq!(TagField::of(rbl_db::write::TrackField::Bpm), None);
     assert_eq!(TagField::of(rbl_db::write::TrackField::Genre), Some(TagField::Genre));
 }
+
+/// An AIFF whose `ID3 ` chunk is the last chunk, has an odd size and was
+/// written without the pad byte the format asks for, its `FORM` size
+/// counting only what is there: a layout some taggers leave (#1433).
+fn write_aiff_with_unpadded_id3(path: &Path) -> Vec<u8> {
+    write_aiff(path, None);
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut tag = Vec::new();
+    full_tag().dump_to(&mut tag, WriteOptions::default().preferred_padding(0)).unwrap();
+    if tag.len() % 2 == 0 {
+        // One byte of padding makes the size odd.
+        tag.push(0);
+        let size = tag.len() - 10;
+        tag[6..10].copy_from_slice(&[(size >> 21) as u8 & 0x7f, (size >> 14) as u8 & 0x7f, (size >> 7) as u8 & 0x7f, size as u8 & 0x7f]);
+    }
+    assert_eq!(tag.len() % 2, 1);
+    bytes.extend_from_slice(b"ID3 ");
+    bytes.extend_from_slice(&u32::try_from(tag.len()).unwrap().to_be_bytes());
+    bytes.extend_from_slice(&tag);
+    let form = u32::try_from(bytes.len() - 8).unwrap();
+    bytes[4..8].copy_from_slice(&form.to_be_bytes());
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+/// lofty 0.22 cut such a chunk one byte past the end of the file and
+/// panicked inside `set_track_field` (#1433). The write is refused with an
+/// error instead, the file untouched and no copy left beside it; the tag
+/// still reads.
+#[test]
+fn an_aiff_whose_last_odd_chunk_lacks_its_pad_byte_is_refused_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issue-1433-unpadded.aiff");
+    let bytes = write_aiff_with_unpadded_id3(&path);
+    assert_eq!(get(&path, TagField::Title).as_deref(), Some("Transmission"), "lofty reads the tag");
+
+    for (field, value) in [(TagField::Title, "Edited"), (TagField::Key, "F#m"), (TagField::Album, ""), (TagField::Year, "2020")] {
+        let outcome = std::panic::catch_unwind(|| write_fields(&path, &[(field, value)]));
+        let error = outcome.expect("no panic").expect_err("refused");
+        assert!(error.to_string().contains("no pad byte"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is unchanged");
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(leftovers.len(), 1, "no temporary file is left behind");
+}
+
+/// A truncated file of each format, cut anywhere in its first bytes, its tag
+/// or the end of its audio: every write is an error or a clean write, never
+/// a panic, and a refused file keeps its bytes.
+#[test]
+fn truncated_files_are_refused_or_written_never_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let seeds: Vec<(&str, Vec<u8>)> = {
+        let mp3 = dir.path().join("seed.mp3");
+        write_mp3(&mp3, Some(&full_tag()), true);
+        let aiff = dir.path().join("seed.aiff");
+        write_aiff(&aiff, Some(&full_tag()));
+        let flac = dir.path().join("seed.flac");
+        write_flac(&flac, Some(&["TITLE=T", "INITIALKEY=Am"]), 64);
+        vec![("mp3", std::fs::read(&mp3).unwrap()), ("aiff", std::fs::read(&aiff).unwrap()), ("flac", std::fs::read(&flac).unwrap())]
+    };
+    for (ext, seed) in &seeds {
+        let path = dir.path().join(format!("issue-1433-cut.{ext}"));
+        let cuts = (0..seed.len().min(160)).step_by(3).chain((seed.len().saturating_sub(24)..seed.len()).step_by(1));
+        for cut in cuts {
+            let bytes = &seed[..cut];
+            std::fs::write(&path, bytes).unwrap();
+            let outcome = std::panic::catch_unwind(|| write_fields(&path, &[(TagField::Title, "Edited")]));
+            match outcome.unwrap_or_else(|_| panic!("{ext} cut at {cut} panicked")) {
+                Err(_) | Ok(TagSwap::Unsupported) => assert_eq!(std::fs::read(&path).unwrap(), bytes, "{ext} cut at {cut}"),
+                Ok(_) => {}
+            }
+        }
+    }
+}

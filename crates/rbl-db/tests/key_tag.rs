@@ -702,3 +702,36 @@ fn a_swap_of_a_read_only_or_unsupported_file_says_so_and_writes_nothing() {
     std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/silent.m4a"), &m4a).unwrap();
     assert_eq!(swap_key(&m4a, None, Some("Am")).unwrap(), KeySwap::Unsupported);
 }
+
+/// The key writer shares the tag writer's AIFF save: an odd-sized last `ID3 `
+/// chunk without its pad byte panicked lofty 0.22 (#1433). It is refused,
+/// the file unchanged; the key edit's library side stands, as for any file
+/// a key cannot be written into.
+#[test]
+fn an_aiff_whose_last_odd_chunk_lacks_its_pad_byte_is_refused_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issue-1433-unpadded.aiff");
+    write_aiff(&path, None);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mut tag = Vec::new();
+    busy_tag(Some("Am")).dump_to(&mut tag, WriteOptions::default().preferred_padding(0)).unwrap();
+    if tag.len() % 2 == 0 {
+        tag.push(0);
+        let size = tag.len() - 10;
+        tag[6..10].copy_from_slice(&[(size >> 21) as u8 & 0x7f, (size >> 14) as u8 & 0x7f, (size >> 7) as u8 & 0x7f, size as u8 & 0x7f]);
+    }
+    bytes.extend_from_slice(b"ID3 ");
+    bytes.extend_from_slice(&u32::try_from(tag.len()).unwrap().to_be_bytes());
+    bytes.extend_from_slice(&tag);
+    let form = u32::try_from(bytes.len() - 8).unwrap();
+    bytes[4..8].copy_from_slice(&form.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(read_key(&path).unwrap().as_deref(), Some("Am"));
+
+    let written = std::panic::catch_unwind(|| write_key(&path, "F#m")).expect("no panic");
+    assert!(written.unwrap_err().to_string().contains("no pad byte"));
+    let swapped = std::panic::catch_unwind(|| swap_key(&path, None, None)).expect("no panic");
+    assert!(swapped.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is unchanged");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left behind");
+}

@@ -29,7 +29,8 @@
 //! file whose tag cannot be read strictly is left alone, since rewriting a
 //! tag that was only partly understood is how other frames get lost; so is
 //! an ID3 tag that repeats a frame lofty cannot keep twice (two `TKEY`s, two
-//! `COMM`s with one description), a file with other hard links (a
+//! `COMM`s with one description), an AIFF whose chunks do not tile the file
+//! (an odd-sized last chunk without its pad byte, #1433), a file with other hard links (a
 //! replacement would split them off, where the in-place write keeps them),
 //! and a file another user owns that cannot be handed back to them.
 
@@ -358,11 +359,45 @@ fn parse_options() -> ParseOptions {
 
 pub(crate) fn read_id3(path: &Path, format: Format) -> Result<Option<Id3v2Tag>> {
     let mut file = BufReader::new(File::open(path)?);
-    Ok(match format {
-        Format::Mp3 => lofty::mpeg::MpegFile::read_from(&mut file, parse_options())?.id3v2().cloned(),
-        Format::Aiff => lofty::iff::aiff::AiffFile::read_from(&mut file, parse_options())?.id3v2().cloned(),
-        Format::Flac => None,
+    lofty_call("read", || {
+        Ok(match format {
+            Format::Mp3 => lofty::mpeg::MpegFile::read_from(&mut file, parse_options())?.id3v2().cloned(),
+            Format::Aiff => lofty::iff::aiff::AiffFile::read_from(&mut file, parse_options())?.id3v2().cloned(),
+            Format::Flac => None,
+        })
     })
+}
+
+/// Runs one lofty read or write of a file, a panic in it being an error of
+/// the file rather than of the edit (#1433): lofty 0.22 slices past the end
+/// of some malformed files, and a panic would skip the caller's rollback of
+/// the library rows it wrote first. The temp copy a failed write leaves is
+/// removed by the caller, as for any other failure.
+fn lofty_call<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        tracing::error!(what, "lofty panicked on an audio file's tag; the file is left as it was");
+        Err(KeyTagError::Tag(format!("the tag could not be {what} (the tag library failed on this file)")))
+    })
+}
+
+/// Saves `tag` into the copy `temp`, as lofty does in place: at the start of
+/// an MP3, in the `ID3 ` chunk of an AIFF.
+///
+/// An AIFF is first walked chunk by chunk: lofty 0.22 drops the old `ID3 `
+/// chunk by its size plus the pad byte an odd size takes, so an odd-sized
+/// last chunk written without its pad byte, which some taggers leave, ran its
+/// cut one byte past the end of the file and panicked (#1433). Such a file,
+/// and any other whose chunks do not tile it, is left alone, as a tag that
+/// cannot be read strictly is.
+pub(crate) fn save_id3(tag: &Id3v2Tag, temp: &Path, format: Format) -> Result<()> {
+    if format == Format::Aiff {
+        walk_aiff(temp, false, |what| KeyTagError::Tag(format!("AIFF: {what}")))?;
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(temp)?;
+    file.seek(SeekFrom::Start(0))?;
+    lofty_call("written", || Ok(tag.save_to(&mut file, WriteOptions::default())?))?;
+    file.flush()?;
+    Ok(())
 }
 
 /// The first `TKEY` frame's text and encoding.
@@ -542,11 +577,7 @@ fn write_id3(original: &Path, temp: &Path, format: Format, key: Option<&str>) ->
         // with no frames is written as no tag at all.
         None => drop(tag.remove(&FrameId::Valid(TKEY.into())).count()),
     }
-    let mut file = OpenOptions::new().read(true).write(true).open(temp)?;
-    file.seek(SeekFrom::Start(0))?;
-    tag.save_to(&mut file, WriteOptions::default())?;
-    file.flush()?;
-    Ok(())
+    save_id3(&tag, temp, format)
 }
 
 /// Each frame as something comparable: its id and everything in it.
@@ -885,7 +916,14 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 
 /// An AIFF's chunks other than its ID3 chunk, in order.
 fn aiff_chunks(path: &Path) -> Result<Vec<([u8; 4], Vec<u8>)>> {
-    let bad = |what: &str| KeyTagError::Verify(format!("AIFF: {what}"));
+    walk_aiff(path, true, |what| KeyTagError::Verify(format!("AIFF: {what}")))
+}
+
+/// Walks an AIFF's chunks, each with its pad byte, refusing with `bad` a file
+/// whose `FORM` size is not its length or whose chunks run past its end.
+/// With `keep`, answers the chunks other than its ID3 chunk, in order; without,
+/// reads only their headers.
+fn walk_aiff(path: &Path, keep: bool, bad: impl Fn(&str) -> KeyTagError) -> Result<Vec<([u8; 4], Vec<u8>)>> {
     let mut file = BufReader::new(File::open(path)?);
     let len = file.get_ref().metadata()?.len();
     let mut head = [0u8; 12];
@@ -906,9 +944,13 @@ fn aiff_chunks(path: &Path) -> Result<Vec<([u8; 4], Vec<u8>)>> {
         let size = u64::from(u32::from_be_bytes([header[4], header[5], header[6], header[7]]));
         let padded = size + (size & 1);
         if at + 8 + padded > len {
-            return Err(bad("a chunk runs past the end"));
+            return Err(bad(if padded > size && at + 8 + size == len {
+                "the last chunk has an odd size and no pad byte"
+            } else {
+                "a chunk runs past the end"
+            }));
         }
-        if id.eq_ignore_ascii_case(b"ID3 ") {
+        if !keep || id.eq_ignore_ascii_case(b"ID3 ") {
             file.seek(SeekFrom::Current(i64::try_from(padded).map_err(|_| bad("chunk too large"))?))?;
         } else {
             let data = read_exact_vec(&mut file, usize::try_from(padded).map_err(|_| bad("chunk too large"))?)?;
