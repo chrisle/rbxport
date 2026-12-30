@@ -400,11 +400,21 @@ fn enrich_from_db(state: &AppState, rows: &mut [RowDto], wanted: &[&str]) -> App
             if row.id.starts_with("file:") { continue; }
             let Some(details) = rbl_db::details::browser_details(db.connection(), &row.id)? else { continue };
             let cloud = details.path.starts_with("/contents_");
+            let mut values = serde_json::Map::new();
             let location = match &track_paths {
-                Some(paths) => db.stored_path(&row.id)?.map_or_else(|| details.path.clone(), |stored| paths.location(&stored)),
+                Some(paths) => match db.stored_path(&row.id)? {
+                    Some(stored) => {
+                        let shown = paths.location(&stored);
+                        // The part a path mapping put there, sent only then.
+                        if let Some(root) = paths.mapped_root(&stored, &shown) {
+                            values.insert("locationMappedRoot".to_owned(), json!(root));
+                        }
+                        shown
+                    }
+                    None => details.path.clone(),
+                },
                 None => String::new(),
             };
-            let mut values = serde_json::Map::new();
             for &column in wanted {
                 let value: Value = match column {
                     "size" => json!(details.file_size),

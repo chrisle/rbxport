@@ -641,6 +641,10 @@ mod tests {
         assert_eq!(w.resolved(0), format!("{}/a.mp3", w.local()));
         assert_eq!(w.resolved(1), format!("{}/gone.mp3", w.local()));
         assert_eq!(w.resolved(2), "D:/Other/x.mp3", "a path no rule covers resolves as before");
+        // Location says which part the mapping put there, and only where it did.
+        let shown = |n: usize| w.state().read_db(|db| db.track_details(&rbl_db::fixture::track_id(n))).unwrap().unwrap();
+        assert_eq!((shown(0).path, shown(0).mapped_root), (format!("{}/a.mp3", w.local()), Some(w.local())));
+        assert_eq!(shown(2).mapped_root, None);
         // Stored paths unchanged; history empty; the rules are saved locally.
         assert_eq!((w.stored(0).as_str(), w.stored(1).as_str()), ("E:/Music/a.mp3", "E:/Music/gone.mp3"));
         assert_eq!(w.undo_label(), None);

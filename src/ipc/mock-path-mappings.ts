@@ -71,6 +71,11 @@ export function createMockPathMappings() {
     .filter((entry): entry is { track: FakeTrack; mapped: { local: string; rule: number } } => entry.mapped !== null);
 
   return {
+    /** `path` as the library shows it, and the part a saved rule put there. */
+    shown: (path: string): { path: string; mappedRoot?: string } => {
+      const mapped = translate(path, rules);
+      return mapped ? { path: mapped.local, mappedRoot: slashes(rules[mapped.rule]!.target) } : { path };
+    },
     getPathMappings: (): PathMappingsState => state(),
     discoverPathRoots: (parent?: string | null): PathRoot[] => {
       const candidates = unresolved();

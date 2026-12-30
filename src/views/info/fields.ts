@@ -12,6 +12,8 @@ import { formatBitrate, formatBpm, formatBytes, formatDuration } from "@/lib/for
 export interface Fact {
   label: string;
   value: string;
+  /** Location only: the start of the path that a path mapping put there. */
+  mappedRoot?: string | undefined;
 }
 
 /**
@@ -75,7 +77,7 @@ export function summaryFacts(row: RowDto, details: TrackDetails | null): Fact[] 
     { label: "Sample Rate", value: file?.sampleRate ?? "" },
     { label: "Bitrate", value: file?.bitrate ?? "" },
     { label: "DJ Play Count", value: d ? String(d.playCount) : "" },
-    { label: "Location", value: d?.path ?? "" },
+    { label: "Location", value: d?.path ?? "", mappedRoot: d?.mappedRoot },
   ];
 }
 

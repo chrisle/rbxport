@@ -1,0 +1,3 @@
+/* RBXport's own: rekordbox has no path mappings. The green is the Color tab's
+   dot, which reads on the list's black, its selected row and the Info panel. */
+.mapped { color: var(--c-label-green); }

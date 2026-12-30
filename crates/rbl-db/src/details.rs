@@ -94,10 +94,22 @@ pub struct TrackDetails {
     pub release_date: String,
     /// `FolderPath`: the absolute path of the audio file.
     pub path: String,
+    /// The start of `path` that an explicit path mapping put there
+    /// ([`crate::TrackPaths::mapped_root`]).
+    pub mapped_root: Option<String>,
     /// `HotCueAutoLoad == "on"`.
     pub hot_cue_auto_load: bool,
     /// `DeliveryControl == "on"`.
     pub publish: bool,
+}
+
+impl TrackDetails {
+    /// Makes `path` the one the browser shows, and says which part of it a
+    /// path mapping put there.
+    fn show_location(&mut self, paths: &crate::TrackPaths, stored: &crate::StoredPath) {
+        self.path = paths.location(stored);
+        self.mapped_root = paths.mapped_root(stored, &self.path).map(str::to_owned);
+    }
 }
 
 /// A Hot Cue Bank row from rekordbox's master database.
@@ -360,7 +372,7 @@ impl crate::Library {
             return Ok(None);
         };
         if let Some(stored) = self.stored_path(id)? {
-            details.path = self.track_paths().location(&stored);
+            details.show_location(&self.track_paths(), &stored);
         }
         Ok(Some(details))
     }
@@ -501,7 +513,7 @@ impl crate::Library {
             return Ok(None);
         };
         if let Some(stored) = self.stored_path(&selection.first.id)? {
-            selection.first.path = self.track_paths().location(&stored);
+            selection.first.show_location(&self.track_paths(), &stored);
         }
         Ok(Some(selection))
     }
@@ -664,6 +676,7 @@ fn track_row(conn: &Connection, id: &str) -> Result<Option<TrackDetails>> {
                 date_created: text(r, 35),
                 release_date: text(r, 36),
                 path: text(r, 37),
+                mapped_root: None,
                 hot_cue_auto_load: text(r, 38) == "on",
                 publish: text(r, 39) == "on",
             })

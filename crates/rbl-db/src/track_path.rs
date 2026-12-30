@@ -348,6 +348,19 @@ impl TrackPaths {
         self.rules.translate(&row.folder_path).unwrap_or_else(|| self.drive_path(row).into_owned())
     }
 
+    /// The start of `shown`, this row's [`Self::location`], that an explicit
+    /// mapping put there: the mapping's local folder. `None` when the path
+    /// shown did not come from a mapping, even if it lies in that folder.
+    #[must_use]
+    pub fn mapped_root(&self, row: &StoredPath, shown: &str) -> Option<&str> {
+        let stored = self.own_local_copy(row).unwrap_or(&row.folder_path);
+        // A cloud-shared track can be shown at a copy no mapping names.
+        if self.rules.translate(stored)? != shown {
+            return None;
+        }
+        self.rules.local_root(stored).filter(|root| !root.is_empty())
+    }
+
     fn drive_path<'a>(&self, row: &'a StoredPath) -> Cow<'a, str> {
         if row.content_link & DRIVE_EXEMPT != 0 {
             return Cow::Borrowed(&row.folder_path);
@@ -606,6 +619,11 @@ mod tests {
         assert_eq!(resolver.resolve(&plain("E:/Music/a.mp3")), "/srv/music/a.mp3");
         assert_eq!(resolver.location(&plain("E:/Music/a.mp3")), "/srv/music/a.mp3");
         assert_eq!(resolver.stored_to_local("E:/Music/a.mp3"), "/srv/music/a.mp3");
+        assert_eq!(resolver.mapped_root(&plain("E:/Music/a.mp3"), "/srv/music/a.mp3"), Some("/srv/music"));
+        // Stored in the mapping's local folder already: nothing was mapped.
+        assert_eq!(resolver.mapped_root(&plain("/srv/music/a.mp3"), "/srv/music/a.mp3"), None);
+        // The automatic drive substitution is not an explicit mapping.
+        assert_eq!(resolver.mapped_root(&plain("E:/Other/b.mp3"), "/mnt/e/Other/b.mp3"), None);
         // Not covered: the automatic mapping stands.
         assert_eq!(resolver.resolve(&plain("E:/Other/b.mp3")), "/mnt/e/Other/b.mp3");
         // Without rules the resolver is the automatic one.
@@ -620,6 +638,8 @@ mod tests {
         let own = shared("/contents_1/a.mp3", "/Volumes/Music/a.mp3", SERVICE_DROPBOX, OWN);
         assert_eq!(resolver.resolve(&own), "/mnt/music/a.mp3");
         assert_eq!(resolver.location(&own), "/mnt/music/a.mp3");
+        assert_eq!(resolver.mapped_root(&own, "/mnt/music/a.mp3"), Some("/mnt/music"));
+        assert_eq!(resolver.mapped_root(&own, "/D/rekordbox/contents_1/a.mp3"), None, "shown at its Dropbox copy");
         // A cloud path no rule covers keeps the Dropbox resolution.
         let other = shared("/contents_1/a.mp3", "/Volumes/X/a.mp3", SERVICE_DROPBOX, "other");
         assert_eq!(resolver.resolve(&other), "/D/rekordbox/contents_1/a.mp3");

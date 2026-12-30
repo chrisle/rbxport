@@ -264,6 +264,16 @@ impl PathRules {
         Some(out)
     }
 
+    /// The local folder [`Self::translate`] puts `stored` under, spelled as
+    /// the translated path starts; `None` when no rule covers it.
+    #[must_use]
+    pub fn local_root(&self, stored: &str) -> Option<&str> {
+        if self.compiled.is_empty() {
+            return None;
+        }
+        self.find(&parse(stored)?).map(|rule| rule.target_base.as_str())
+    }
+
     /// Every pair of rules where one covers the other, narrower rule last.
     /// The narrower rule wins for the paths it covers.
     #[must_use]

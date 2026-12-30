@@ -2475,11 +2475,14 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         }
         base.dateLabels = dateLabels;
         if (extraColumns.length === 0) return base;
-        return {
-          ...base,
-          extra: Object.fromEntries(extraColumns.flatMap((key) =>
-            extra?.[key] === undefined ? [] : [[key, extra[key]]])),
-        };
+        const fields = Object.fromEntries(extraColumns.flatMap((key) =>
+          extra?.[key] === undefined ? [] : [[key, extra[key]]]));
+        if (typeof fields.location === "string" && !row.id.startsWith("file:")) {
+          const shown = pathMappings.shown(fields.location);
+          fields.location = shown.path;
+          if (shown.mappedRoot) fields.locationMappedRoot = shown.mappedRoot;
+        }
+        return { ...base, extra: fields };
       };
       const folder = folderViews.get(viewId);
       if (folder) return wait(folder.slice(Math.max(0, offset), Math.max(0, offset) + len).map(project));
@@ -4157,7 +4160,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (!row) return Promise.reject(new Error("That track is no longer in the library."));
       // A copy: the panel must not be able to edit the backend's own record.
       const detail = detailsOf(row);
-      return wait({ ...detail, dateCreatedLabel: formatShortDate(detail.dateCreated) });
+      return wait({ ...detail, ...pathMappings.shown(detail.path), dateCreatedLabel: formatShortDate(detail.dateCreated) });
     },
     trackPlaylists: (trackId) => {
       if (!ready) return notReady();

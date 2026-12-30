@@ -66,7 +66,11 @@ export interface RowDto {
    * Attribute column. Sent only when true.
    */
   missing?: boolean;
-  /** Extra database fields requested for visible browser columns. */
+  /**
+   * Extra database fields requested for visible browser columns. With
+   * `location` comes `locationMappedRoot`, the start of it that a path
+   * mapping put there, only when one did.
+   */
   extra?: Record<string, string | number | boolean | null>;
   /** Selected Devices database row; Explorer and collection rows omit this. */
   deviceSource?: DeviceTrackSource;
@@ -2497,6 +2501,8 @@ export interface TrackDetails {
   releaseDate: string;
   /** The audio file's absolute path. */
   path: string;
+  /** The start of `path` that a path mapping put there. Sent only then. */
+  mappedRoot?: string;
   hotCueAutoLoad: boolean;
   publish: boolean;
   hasArtwork: boolean;

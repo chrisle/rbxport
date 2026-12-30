@@ -53,6 +53,9 @@ pub struct TrackDetailsDto {
     pub date_created_label: String,
     pub release_date: String,
     pub path: String,
+    /// The start of `path` that a path mapping put there. Sent only then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapped_root: Option<String>,
     pub hot_cue_auto_load: bool,
     pub publish: bool,
     /// Whether `rbl://localhost/artwork/<id>` will serve anything for this track.
@@ -153,6 +156,7 @@ fn details_dto(d: rbl_db::details::TrackDetails, has_artwork: bool) -> TrackDeta
         date_created: d.date_created,
         release_date: d.release_date,
         path: d.path,
+        mapped_root: d.mapped_root,
         hot_cue_auto_load: d.hot_cue_auto_load,
         publish: d.publish,
         has_artwork,

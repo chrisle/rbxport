@@ -39,6 +39,7 @@ import { previewFromClick, WaveformPreview } from "./WaveformPreview";
 import styles from "./TrackTable.module.css";
 import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, GridLockIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
 import { Artwork } from "@/components/Artwork";
+import { MappedPath } from "@/components/MappedPath";
 import { RatingStar } from "@/components/RatingStar";
 import { RecordIcon } from "@/components/icons";
 import { EXTRA_COLUMNS, FIXED_WIDTH, reorderTarget, type ColumnKey, type ColumnSpec } from "@/lib/columns";
@@ -843,7 +844,10 @@ const TrackRow = memo(function TrackRow({
             role="gridcell"
             data-i18n-ignore={row.dateLabels?.[col.key] !== undefined || undefined}
           >
-            {col.key === "title" ? titleMarker : null}{cellText(row, col.key, colorNames)}
+            {col.key === "title" ? titleMarker : null}
+            {col.key === "location"
+              ? <MappedPath path={cellText(row, col.key, colorNames)} root={row.extra?.locationMappedRoot} />
+              : cellText(row, col.key, colorNames)}
           </div>
         );
       })}
