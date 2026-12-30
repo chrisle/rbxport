@@ -1,5 +1,18 @@
 [
   {
+    "version": "1.15.0",
+    "date": "2026-12-30",
+    "changes": [
+      "(New) Choose which Info panel edits to save to your audio files in Preferences → RBX → rekordbox → Audio file tags. You can also save keys detected during analysis independently of manual edits.",
+      "(New) One Mac installer now works on both Intel and Apple silicon Macs, with experimental support for macOS High Sierra 10.13.6 on Intel.",
+      "(Fixed) Sync Manager now imports cues and play history from USB drives for tracks that rekordbox merged or imported from an older library.",
+      "(Fixed) Backing up your library is less likely to interrupt deck playback.",
+      "(Fixed) On macOS, downloading an update no longer causes RBXport to lose access to your music folders. Updates install when you quit or choose Restart Now.",
+      "(Improved) On first launch, RBXport guides you through granting access to folders, drives and the local network on macOS. LINK waits until you finish before joining automatically.",
+      "(Improved) The track list and Info panel highlight the mapped part of a track’s Location in green so you can see which folder a path mapping changed."
+    ]
+  },
+  {
     "version": "1.14.1",
     "date": "2026-12-23",
     "changes": [
