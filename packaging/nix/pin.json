@@ -1,6 +1,6 @@
 {
-  "version": "1.14.1",
-  "hash": "sha256-5+meWv1RnQXbe4E2Siqc/QZx/BZGmA0lssicoFFXEwU=",
+  "version": "1.15.0",
+  "hash": "sha256-PDHVoX4JWBfm/gmZqz2+ZfcFKJqz1TH1SXemwjhzmDE=",
   "source": {
     "pnpmDepsHash": "sha256-IviV13Hj6lyOmlOs+3+xpkiQ1t2E5xfaduRrgplSkg8=",
     "cargoOutputHashes": {
