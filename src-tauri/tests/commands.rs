@@ -3113,6 +3113,165 @@ fn analysis_writes_the_detected_key_into_the_file_in_the_display_notation() {
     assert_eq!(row.key, alphanumeric.key, "the reloaded browser row exposes the saved key");
 }
 
+// ------------------------------- #1434: analysis of a file lofty cannot rewrite
+
+/// The chord AIFF of [`write_chord_aiff`] with a last `ID3 ` chunk holding a
+/// `TKEY`, odd-sized and without the pad byte the format asks for, its
+/// `FORM` size counting only what is there: a layout some taggers leave.
+/// lofty 0.22 drops that chunk by its size plus a pad byte, one byte past
+/// the end of the file.
+fn write_chord_aiff_with_unpadded_id3(path: &Path) -> Vec<u8> {
+    write_chord_aiff(path);
+    let mut bytes = std::fs::read(path).unwrap();
+    // ID3v2.4, one UTF-8 `TKEY` of "Am": a 10-byte header and a 13-byte frame.
+    let mut tag = b"ID3\x04\x00\x00\x00\x00\x00\x0D".to_vec();
+    tag.extend_from_slice(b"TKEY\x00\x00\x00\x03\x00\x00\x03Am");
+    assert_eq!(tag.len() % 2, 1, "an odd-sized chunk");
+    bytes.extend_from_slice(b"ID3 ");
+    bytes.extend_from_slice(&u32::try_from(tag.len()).unwrap().to_be_bytes());
+    bytes.extend_from_slice(&tag);
+    let form = u32::try_from(bytes.len() - 8).unwrap();
+    bytes[4..8].copy_from_slice(&form.to_be_bytes());
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+/// One `analyse_track` call as the Analyze queue makes it: the deck drawing
+/// on, and the key written into the file when `key_tag` is.
+fn analyse_drawn(
+    s: &Shell,
+    id: &str,
+    settings: rbxport_lib::analysis::AnalysisSettings,
+    key_tag: bool,
+) -> Result<rbxport_lib::analysis::AnalysisResultDto, rbxport_lib::AppError> {
+    let notation = key_tag.then(|| serde_json::from_str("\"classic\"").unwrap());
+    run(rbxport_lib::analysis::analyse_track(
+        s.handle(),
+        s.state(),
+        s.app.state::<Arc<rbxport_lib::grid::GridEditor>>(),
+        id.to_owned(),
+        None,
+        Some(settings),
+        notation,
+        Some(true),
+        Some(serde_json::from_str("\"classic\"").unwrap()),
+    ))
+}
+
+/// The files in `dir`, by name: a temporary copy left by a failed tag write
+/// would show here.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// #1434: analysing such an AIFF with "Write the value to the ID3 tag" on
+/// panicked in the key write after the analysis was saved, and the command
+/// failed with an internal error. The analysis stands, as with any file a
+/// key cannot be written into: the result is returned, the files and the row
+/// agree, the audio file keeps its bytes, no copy is left beside it, and the
+/// deck's drawing is over. With the preference off nothing touches the file.
+#[test]
+fn analysing_an_aiff_whose_last_odd_id3_chunk_lacks_its_pad_byte_saves_the_analysis_and_leaves_the_file() {
+    use rbxport_lib::analysis::AnalysisSettings;
+    let s = shell();
+    s.app.manage(Arc::new(rbxport_lib::grid::GridEditor::at(&s._dir.path().join("editor"))));
+    let folder = s._dir.path().join("issue-1434");
+    std::fs::create_dir(&folder).unwrap();
+    let audio = folder.join("issue-1434 Unpadded.aiff");
+    let bytes = write_chord_aiff_with_unpadded_id3(&audio);
+    assert_eq!(rbl_db::key_tag::read_key(&audio).unwrap().as_deref(), Some("Am"), "the tag reads");
+    let report = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
+    let id = report.tracks[0].id.clone();
+    let before = names_in(&folder);
+
+    for (settings, key_tag) in [
+        (AnalysisSettings::default(), true),
+        (AnalysisSettings { bpm_grid: false, ..AnalysisSettings::default() }, true),
+        (AnalysisSettings::default(), false),
+    ] {
+        let what = format!("bpm_grid {} key_tag {key_tag}", settings.bpm_grid);
+        let result = analyse_drawn(&s, &id, settings.clone(), key_tag).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(!result.key.is_empty(), "{what}: a triad has a key");
+        assert_eq!(std::fs::read(&audio).unwrap(), bytes, "{what}: the file keeps its bytes");
+        assert_eq!(names_in(&folder), before, "{what}: no copy is left beside it");
+
+        let db = Db::open(s.location.clone(), OpenMode::ReadOnly).unwrap();
+        let (scale, path): (String, String) = db
+            .connection()
+            .query_row(
+                "SELECT k.ScaleName, c.AnalysisDataPath FROM djmdContent c JOIN djmdKey k ON k.ID = c.KeyID WHERE c.ID = ?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(scale, result.key, "{what}: the row has the key the answer names");
+        if settings.bpm_grid {
+            assert_eq!(path, result.analysis_path, "{what}: the row names the files");
+            let dat = rbl_anlz::resolve(&s.state().share_root(), &path).unwrap();
+            let anlz = rbl_anlz::Anlz::read(&dat).expect("the DAT is there");
+            assert_eq!(anlz.beat_grid().unwrap().len() as u32, result.beats, "{what}: the grid the answer counts");
+            // The drawing is over: the deck is served the saved preview.
+            let served = run(commands::track_waveform(s.state(), id.clone(), "pwav".into(), None, None)).unwrap();
+            let tauri::ipc::InvokeResponseBody::Raw(served) = tauri::ipc::IpcResponse::body(served).unwrap() else {
+                panic!("{what}: raw waveform bytes")
+            };
+            assert_eq!(served, anlz.waveform(b"PWAV").unwrap().1, "{what}: the saved waveform, not the drawing");
+        }
+    }
+}
+
+/// #1434: that AIFF cut short anywhere in its first bytes or its trailing
+/// `ID3 ` chunk, analysed again with the key write on and off: the command
+/// answers or refuses, never panics. A refusal leaves the row as it was; the
+/// file keeps its bytes unless the detected key was written into it, and no
+/// copy is left beside it.
+#[test]
+fn analysing_a_truncated_aiff_answers_or_refuses_never_panics() {
+    use rbxport_lib::analysis::AnalysisSettings;
+    let s = shell();
+    s.app.manage(Arc::new(rbxport_lib::grid::GridEditor::at(&s._dir.path().join("editor"))));
+    let folder = s._dir.path().join("issue-1434-cut");
+    std::fs::create_dir(&folder).unwrap();
+    let audio = folder.join("issue-1434 Cut.aiff");
+    let seed = write_chord_aiff_with_unpadded_id3(&audio);
+    let report = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
+    let id = report.tracks[0].id.clone();
+    let key_only = AnalysisSettings { bpm_grid: false, ..AnalysisSettings::default() };
+    let stored = |s: &Shell| -> (Option<String>, Option<i64>) {
+        let db = Db::open(s.location.clone(), OpenMode::ReadOnly).unwrap();
+        db.connection()
+            .query_row("SELECT KeyID, BPM FROM djmdContent WHERE ID = ?1", [&id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+    };
+    for cut in (0..64).step_by(4).chain(seed.len() - 40..seed.len()) {
+        let bytes = &seed[..cut];
+        for key_tag in [true, false] {
+            std::fs::write(&audio, bytes).unwrap();
+            let what = format!("cut at {cut} of {}, key_tag {key_tag}", seed.len());
+            let row_before = stored(&s);
+            match analyse_drawn(&s, &id, key_only.clone(), key_tag) {
+                Ok(result) => {
+                    let now = std::fs::read(&audio).unwrap();
+                    if now != bytes {
+                        assert!(key_tag, "{what}: the file changed with the key write off");
+                        assert_eq!(rbl_db::key_tag::read_key(&audio).unwrap().as_deref(), Some(result.key.as_str()), "{what}");
+                    }
+                }
+                Err(e) => {
+                    assert_ne!(e.kind, ErrorKind::Internal, "{what}: {e:?}");
+                    assert_eq!(stored(&s), row_before, "{what}: a refusal leaves the row");
+                    assert_eq!(std::fs::read(&audio).unwrap(), bytes, "{what}: the file keeps its bytes");
+                }
+            }
+            let left = names_in(&folder);
+            assert_eq!(left.len(), 1, "{what}: no copy is left beside it: {left:?}");
+        }
+    }
+}
+
 /// What Auto Analysis does after File > Import: the imported track's id goes
 /// to `analyse_track`, and once the queue drains the library is re-read. The
 /// track must then have a waveform and a grid to edit (#132).
