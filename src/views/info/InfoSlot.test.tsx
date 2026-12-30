@@ -87,4 +87,15 @@ describe("InfoSlot", () => {
     expect(onWidthChange).toHaveBeenLastCalledWith(bounds.min + 64);
   });
 
+
+  it("names the handle for another panel when given a label", () => {
+    act(() => {
+      root.render(
+        <InfoSlot width={322} bounds={bounds} onWidthChange={vi.fn()} label="Resize the My Tag panel">
+          <aside>panel</aside>
+        </InfoSlot>,
+      );
+    });
+    expect(host.querySelector('[role="separator"]')!.getAttribute("aria-label")).toBe("Resize the My Tag panel");
+  });
 });

@@ -78,6 +78,8 @@ export interface Session {
   subHeight: number;
   /** The Information panel's dragged width; null until it has been dragged. */
   infoWidth: number | null;
+  /** The My Tag panel's dragged width; null until it has been dragged. */
+  myTagWidth: number | null;
   /** Which deck the browser's Traffic Light reads: the MASTER menu above the list. */
   trafficLight: TrafficLightSource;
   /**
@@ -149,6 +151,7 @@ export const DEFAULT_SESSION: Session = {
   subTreeWidth: DEFAULT_SUB_TREE_WIDTH,
   subHeight: DEFAULT_SUB_HEIGHT,
   infoWidth: null,
+  myTagWidth: null,
   trafficLight: "master",
   artworkMode: "partial",
   waveformZoom: { a: DETAIL_BARS, b: DETAIL_BARS },
@@ -259,6 +262,7 @@ export function sanitiseSession(value: unknown): Session {
     subTreeWidth: widthOrDefault(raw.subTreeWidth, DEFAULT_SUB_TREE_WIDTH),
     subHeight: widthOrDefault(raw.subHeight, DEFAULT_SUB_HEIGHT),
     infoWidth: raw.infoWidth === null ? null : widthOrDefault(raw.infoWidth, 0) || null,
+    myTagWidth: raw.myTagWidth === null ? null : widthOrDefault(raw.myTagWidth, 0) || null,
     trafficLight: TRAFFIC_LIGHT_SOURCES.includes(raw.trafficLight as TrafficLightSource)
       ? (raw.trafficLight as TrafficLightSource)
       : "master",

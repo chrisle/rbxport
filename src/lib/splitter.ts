@@ -113,8 +113,8 @@ export function infoBounds(body: number, tree: number, subOpen: boolean): Splitt
   };
 }
 
-/** `--s-mytag-w`. */
-const MYTAG_WIDTH = 322;
+/** `--s-mytag-w`: My Tag's width until it is dragged. */
+export const MYTAG_WIDTH = 322;
 
 /** A narrow window does not squeeze the Information panel past this; a drag still may. */
 const INFO_FLOOR = 240;
@@ -143,11 +143,12 @@ export function fitTree(requested: number, body: number, right: number): number 
 }
 
 /** The least the open side panels need: the sub-browser beside the list, and Information or My Tag. */
-export function sidePanels(body: number, subBeside: boolean, panel: "info" | "myTag" | null, infoWidth: number | null): number {
+export function sidePanels(body: number, subBeside: boolean, panel: "info" | "myTag" | null, infoWidth: number | null, myTagWidth: number | null = null): number {
   const info = infoWidth === null
     // The stylesheet's own width until it is dragged: --s-info-w, capped at a share of the row.
     ? Math.min(557, body * (subBeside ? 0.25 : 0.33))
     : Math.min(infoWidth, INFO_FLOOR);
-  // My Tag's width is fixed, --s-mytag-w.
-  return (subBeside ? subBounds(body).min : 0) + (panel === "myTag" ? MYTAG_WIDTH : panel === "info" ? info : 0);
+  // My Tag starts at --s-mytag-w; once dragged it keeps the Information panel's floor.
+  const myTag = myTagWidth === null ? MYTAG_WIDTH : Math.min(myTagWidth, INFO_FLOOR);
+  return (subBeside ? subBounds(body).min : 0) + (panel === "myTag" ? myTag : panel === "info" ? info : 0);
 }

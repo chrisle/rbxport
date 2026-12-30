@@ -16,6 +16,8 @@ interface InfoSlotProps {
   children: ReactNode;
   /** Extra class for the slot, e.g. to span both lines of the browser row. */
   className?: string | undefined;
+  /** The handle's accessible name; the Information panel's unless given. */
+  label?: string | undefined;
 }
 
 /**
@@ -23,7 +25,7 @@ interface InfoSlotProps {
  * left edge: the same convention as the tree and the sub-browser, so the
  * panel can be narrowed when it takes too much of the window (#860).
  */
-export function InfoSlot({ width, bounds, onWidthChange, children, className }: InfoSlotProps) {
+export function InfoSlot({ width, bounds, onWidthChange, children, className, label }: InfoSlotProps) {
   const t = useTranslation();
   const from = useRef<{ x: number; width: number } | null>(null);
   const slot = useRef<HTMLDivElement>(null);
@@ -67,7 +69,7 @@ export function InfoSlot({ width, bounds, onWidthChange, children, className }: 
         onKeyDown={onKeyDown}
         role="separator"
         aria-orientation="vertical"
-        aria-label={t("Resize the information panel")}
+        aria-label={label ?? t("Resize the information panel")}
         aria-valuenow={width === null ? undefined : width}
         aria-valuemin={bounds.min}
         aria-valuemax={fitInfo(Number.MAX_SAFE_INTEGER, bounds)}

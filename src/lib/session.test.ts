@@ -46,6 +46,7 @@ describe("sanitiseSession", () => {
       subWidth: 700,
       subTreeWidth: 240,
       infoWidth: 420,
+      myTagWidth: 380,
       trafficLight: "b",
       artworkMode: "full",
       waveformZoom: { a: 4, b: 32 },
@@ -78,6 +79,14 @@ describe("sanitiseSession", () => {
     expect(sanitiseSession({}).subHeight).toBe(DEFAULT_SUB_HEIGHT);
     expect(sanitiseSession({ subHeight: -1 }).subHeight).toBe(DEFAULT_SUB_HEIGHT);
     expect(sanitiseSession({ subHeight: 400.2 }).subHeight).toBe(400);
+  });
+
+  it("leaves the My Tag panel at its default unless a usable width was stored", () => {
+    expect(DEFAULT_SESSION.myTagWidth).toBeNull();
+    expect(sanitiseSession({}).myTagWidth).toBeNull();
+    expect(sanitiseSession({ myTagWidth: "wide" }).myTagWidth).toBeNull();
+    expect(sanitiseSession({ myTagWidth: -5 }).myTagWidth).toBeNull();
+    expect(sanitiseSession({ myTagWidth: 400.4 }).myTagWidth).toBe(400);
   });
 
   it("leaves the information panel at its default unless a usable width was stored", () => {
