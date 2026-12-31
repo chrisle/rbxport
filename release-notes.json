@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.16.0-nightly.202612311100",
+    "date": "2026-12-31",
+    "changes": [
+      "(New) Let users resize the My Tag panel.",
+      "(Fixed) Stop replaying lost-cover notices after the stick is repaired.",
+      "(Fixed) Keep syncing when a retained playlist or album cover is missing.",
+      "(Fixed) Refuse an AIFF tag write lofty would cut past the file's end.",
+      "(Fixed) Clip the resizable My Tag panel and keep the rekordbox note."
+    ]
+  },
+  {
     "version": "1.15.0",
     "date": "2026-12-30",
     "changes": [
