@@ -2043,5 +2043,6 @@
   "Done": "Готово",
   "Not Now": "Не сейчас",
   "System Settings could not be opened.": "Системные настройки не удалось открыть.",
-  "Allow Access": "Разрешить доступ"
+  "Allow Access": "Разрешить доступ",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

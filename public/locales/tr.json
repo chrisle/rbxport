@@ -2041,5 +2041,6 @@
   "Done": "Bitti",
   "Not Now": "Şimdi Değil",
   "System Settings could not be opened.": "Sistem Ayarları açılamadı.",
-  "Allow Access": "Erişime İzin Ver"
+  "Allow Access": "Erişime İzin Ver",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

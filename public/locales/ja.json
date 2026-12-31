@@ -2047,5 +2047,6 @@
   "Done": "完了",
   "Not Now": "後で",
   "System Settings could not be opened.": "システム設定を開けませんでした。",
-  "Allow Access": "アクセスを許可"
+  "Allow Access": "アクセスを許可",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

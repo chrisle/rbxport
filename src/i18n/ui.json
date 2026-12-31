@@ -1872,6 +1872,7 @@
   "{label}: '{title}' changed on the USB. Import its changes before syncing.",
   "{label}: device-only track '{title}' would be lost",
   "{label}: playlist '{name}' changed on the USB. Import or reconcile it before syncing.",
+  "{name}: artwork missing from the USB; left without artwork",
   "{narrow} is used before {broad}",
   "{playlists} → {devices}",
   "{rate}/s",

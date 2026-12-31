@@ -2043,5 +2043,6 @@
   "Done": "完成",
   "Not Now": "稍後",
   "System Settings could not be opened.": "無法開啟系統設定。",
-  "Allow Access": "允許存取"
+  "Allow Access": "允許存取",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

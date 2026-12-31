@@ -2040,5 +2040,6 @@
   "Done": "Kész",
   "Not Now": "Most nem",
   "System Settings could not be opened.": "A rendszerbeállításokat nem sikerült megnyitni.",
-  "Allow Access": "Hozzáférés engedélyezése"
+  "Allow Access": "Hozzáférés engedélyezése",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

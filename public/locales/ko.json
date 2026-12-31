@@ -2038,5 +2038,6 @@
   "Done": "완료",
   "Not Now": "나중에",
   "System Settings could not be opened.": "시스템 설정을 열 수 없습니다.",
-  "Allow Access": "접근 허용"
+  "Allow Access": "접근 허용",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

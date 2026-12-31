@@ -2040,5 +2040,6 @@
   "Done": "Terminer",
   "Not Now": "Pas maintenant",
   "System Settings could not be opened.": "Les paramètres système n'ont pas pu être ouverts.",
-  "Allow Access": "Autoriser l’accès"
+  "Allow Access": "Autoriser l’accès",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

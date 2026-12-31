@@ -2038,5 +2038,6 @@
   "Done": "Klar",
   "Not Now": "Inte nu",
   "System Settings could not be opened.": "Systeminställningar kunde inte öppnas.",
-  "Allow Access": "Tillåt åtkomst"
+  "Allow Access": "Tillåt åtkomst",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

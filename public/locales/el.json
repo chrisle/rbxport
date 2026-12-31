@@ -2042,5 +2042,6 @@
   "Done": "Ολοκλήρωση",
   "Not Now": "Όχι τώρα",
   "System Settings could not be opened.": "Δεν ήταν δυνατό το άνοιγμα των ρυθμίσεων συστήματος.",
-  "Allow Access": "Να επιτραπεί η πρόσβαση"
+  "Allow Access": "Να επιτραπεί η πρόσβαση",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

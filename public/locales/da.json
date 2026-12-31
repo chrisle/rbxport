@@ -2036,5 +2036,6 @@
   "Done": "Udført",
   "Not Now": "Ikke nu",
   "System Settings could not be opened.": "Systemindstillinger kunne ikke åbnes.",
-  "Allow Access": "Tillad adgang"
+  "Allow Access": "Tillad adgang",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

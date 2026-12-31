@@ -534,12 +534,26 @@ fn a_retained_playlist_keeps_its_cover_when_its_original_track_is_removed() {
     assert_eq!(std::fs::read(root.join(track_cover.trim_start_matches('/'))).unwrap(), b"new track cover");
     assert!(sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap().up_to_date);
 
-    let one_path = root.join("PIONEER/rekordbox/exportLibrary.db");
-    let original_catalog = std::fs::read(&one_path).unwrap();
+    // A cover lost from the stick does not stop the sync (#1437): the
+    // playlist is kept with no artwork and the report names it.
     std::fs::remove_file(root.join(playlist_cover.trim_start_matches('/'))).unwrap();
     assert!(!verify(root).unwrap().is_ok());
-    assert!(sync(root, &[second], &[playlist(10, &[0])]).is_err());
-    assert_eq!(std::fs::read(&one_path).unwrap(), original_catalog);
+    let report = sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap();
+    assert!(report.verified);
+    let lost: Vec<_> = report.warnings.iter().filter(|w| w.reason == "playlist-artwork-missing").collect();
+    assert_eq!(lost.len(), 1, "{:?}", report.warnings);
+    assert_eq!(lost[0].title, "Playlist 10");
+    assert_eq!(lost[0].detail.as_deref(), Some(playlist_cover.as_str()));
+    let (blank, kept_track_cover) = cover_paths();
+    assert_eq!(blank, None);
+    assert_eq!(kept_track_cover, track_cover);
+    assert_eq!(std::fs::read(root.join(track_cover.trim_start_matches('/'))).unwrap(), b"new track cover");
+    let copy = rbl_export::snapshot::open_catalog_copy(&root.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();
+    let members: i64 = copy.database().connection().query_row(
+        "SELECT COUNT(*) FROM playlist_content WHERE playlist_id=1", [], |row| row.get(0)).unwrap();
+    assert_eq!(members, 1);
+    assert!(verify(root).unwrap().is_ok());
+    assert!(sync(root, &[second], &[playlist(10, &[0])]).unwrap().up_to_date);
 }
 
 #[test]
@@ -571,11 +585,25 @@ fn an_album_cover_survives_removing_the_track_that_supplied_its_image() {
     assert_eq!(std::fs::read(root.join(track_cover.trim_start_matches('/'))).unwrap(), b"track cover");
     assert!(sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap().up_to_date);
 
-    let before = std::fs::read(&db).unwrap();
+    // A cover lost from the stick leaves the album blank and the sync goes
+    // on (#1437), reporting the album once.
     std::fs::remove_file(album_cover).unwrap();
     assert!(!verify(root).unwrap().is_ok());
-    assert!(sync(root, &[second], &[playlist(10, &[0])]).is_err());
-    assert_eq!(std::fs::read(db).unwrap(), before);
+    let report = sync(root, std::slice::from_ref(&second), &[playlist(10, &[0])]).unwrap();
+    assert!(report.verified);
+    let lost: Vec<_> = report.warnings.iter().filter(|w| w.reason == "album-artwork-missing").collect();
+    assert_eq!(lost.len(), 1, "{:?}", report.warnings);
+    assert_eq!(lost[0].title, "Album");
+    let copy = rbl_export::snapshot::open_catalog_copy(&db).unwrap();
+    let (album_image, track_image): (Option<i64>, i64) = copy.database().connection().query_row(
+        "SELECT NULLIF(a.image_id, 0), t.image_id FROM content t JOIN album a USING (album_id)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(album_image, None);
+    assert!(track_image > 0);
+    assert_eq!(std::fs::read(root.join(track_cover.trim_start_matches('/'))).unwrap(), b"track cover");
+    assert!(verify(root).unwrap().is_ok());
+    assert!(sync(root, &[second], &[playlist(10, &[0])]).unwrap().up_to_date);
 }
 
 #[test]

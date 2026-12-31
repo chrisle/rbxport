@@ -2043,5 +2043,6 @@
   "Done": "Concluído",
   "Not Now": "Agora não",
   "System Settings could not be opened.": "Não foi possível abrir as configurações do sistema.",
-  "Allow Access": "Permitir acesso"
+  "Allow Access": "Permitir acesso",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

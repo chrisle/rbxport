@@ -2041,5 +2041,6 @@
   "Done": "Dokončit",
   "Not Now": "Teď ne",
   "System Settings could not be opened.": "Nastavení systému nelze otevřít.",
-  "Allow Access": "Povolit přístup"
+  "Allow Access": "Povolit přístup",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

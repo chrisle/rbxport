@@ -2037,5 +2037,6 @@
   "Done": "Voltooid",
   "Not Now": "Niet nu",
   "System Settings could not be opened.": "Systeeminstellingen kunnen niet worden geopend.",
-  "Allow Access": "Toegang toestaan"
+  "Allow Access": "Toegang toestaan",
+  "{name}: artwork missing from the USB; left without artwork": "{name}: artwork missing from the USB; left without artwork"
 }

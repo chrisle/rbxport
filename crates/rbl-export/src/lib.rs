@@ -2004,8 +2004,8 @@ fn export_cancellable_inner(
     // Artwork by where it comes from: two tracks of one album share one
     // image, and the stick carries it once.
     let mut retained_artwork = RetainedArtwork {
-        playlists: retained_playlist_artwork(destination, &before, playlists)?,
-        albums: retained_album_artwork(destination, &before, tracks, &ids)?,
+        playlists: retained_playlist_artwork(destination, &before, playlists, &mut report.warnings)?,
+        albums: retained_album_artwork(destination, &before, tracks, &ids, &mut report.warnings)?,
         banks: retained_bank_artwork(destination, &before.hot_cue_banks)?,
     };
     let mut artwork = Intern::default();
@@ -3797,27 +3797,44 @@ fn write_hot_cue_banks(
     Ok(())
 }
 
+/// A retained playlist or album cover as the stick holds it now.
+enum RetainedCover<'a> {
+    Kept(&'a String),
+    /// Its image file is gone from the stick (`Some`), or its image row is
+    /// (`None`).
+    Lost(Option<String>),
+}
+
+/// Artwork is optional on a stick, so a lost cover leaves its playlist or
+/// album blank and the sync goes on (#1437), as a track whose cover file is
+/// missing already does. A path outside the stick is still refused.
+fn retained_cover<'a>(root: &Path, cover: Option<&'a String>) -> Result<RetainedCover<'a>> {
+    let Some(path) = cover.filter(|path| !path.is_empty()) else { return Ok(RetainedCover::Lost(None)) };
+    Ok(if checked_under(root, path)?.is_file() { RetainedCover::Kept(path) } else { RetainedCover::Lost(Some(path.clone())) })
+}
+
+fn lost_cover_warning(title: &str, reason: &str, path: Option<String>) -> ExportWarning {
+    ExportWarning { track_id: 0, title: title.to_owned(), reason: reason.into(), detail: path }
+}
+
 /// Keep artwork on a playlist only after reconciliation has identified its
 /// device row. A new playlist can reuse an old numeric ID on first export.
 fn retained_playlist_artwork(
-    root: &Path, before: &snapshot::Snapshot, playlists: &[SourcePlaylist],
+    root: &Path, before: &snapshot::Snapshot, playlists: &[SourcePlaylist], warnings: &mut Vec<ExportWarning>,
 ) -> Result<BTreeMap<u32, String>> {
     let mut retained = BTreeMap::new();
     for playlist in playlists {
         let Some(cover) = before.playlist_artwork.get(&playlist.device_id) else { continue };
-        let Some(path) = cover.as_ref().filter(|path| !path.is_empty()) else {
-            return Err(ExportError::Conflict(format!("Playlist '{}' has a missing OneLibrary artwork reference.", playlist.name)));
-        };
-        if !checked_under(root, path)?.is_file() {
-            return Err(ExportError::Conflict(format!("Playlist '{}' has missing artwork on the USB.", playlist.name)));
+        match retained_cover(root, cover.as_ref())? {
+            RetainedCover::Kept(path) => { retained.insert(playlist.device_id, path.clone()); }
+            RetainedCover::Lost(path) => warnings.push(lost_cover_warning(&playlist.name, "playlist-artwork-missing", path)),
         }
-        retained.insert(playlist.device_id, path.clone());
     }
     Ok(retained)
 }
 
 fn retained_album_artwork(
-    root: &Path, before: &snapshot::Snapshot, tracks: &[SourceTrack], ids: &[u32],
+    root: &Path, before: &snapshot::Snapshot, tracks: &[SourceTrack], ids: &[u32], warnings: &mut Vec<ExportWarning>,
 ) -> Result<BTreeMap<u32, AlbumCover>> {
     if before.album_artwork_by_track.is_empty() {
         return Ok(BTreeMap::new());
@@ -3825,18 +3842,23 @@ fn retained_album_artwork(
     let known: BTreeMap<_, _> = before.one.iter().flat_map(|library| &library.tracks)
         .map(|track| (track.id, track.album.as_str())).collect();
     let mut retained = BTreeMap::new();
+    let mut lost_albums = BTreeSet::new();
     for (track, &id) in tracks.iter().zip(ids) {
         let Some(device) = &track.device else { continue };
         let Some(cover) = before.album_artwork_by_track.get(&device.id) else { continue };
         if known.get(&device.id) != Some(&track.album.as_str()) {
             continue;
         }
-        let Some(path) = cover.as_ref().filter(|path| !path.is_empty()) else {
-            return Err(ExportError::Conflict(format!("Album '{}' has a missing OneLibrary artwork reference.", track.album)));
+        let path = match retained_cover(root, cover.as_ref())? {
+            RetainedCover::Kept(path) => path,
+            RetainedCover::Lost(path) => {
+                // One warning per album, however many of its tracks are synced.
+                if lost_albums.insert((before.covered_album_ids.get(&device.id).copied(), track.album.as_str())) {
+                    warnings.push(lost_cover_warning(&track.album, "album-artwork-missing", path));
+                }
+                continue;
+            }
         };
-        if !checked_under(root, path)?.is_file() {
-            return Err(ExportError::Conflict(format!("Album '{}' has missing artwork on the USB.", track.album)));
-        }
         retained.insert(id, AlbumCover { original_album: before.covered_album_ids.get(&device.id).copied(), path: path.clone() });
     }
     Ok(retained)
