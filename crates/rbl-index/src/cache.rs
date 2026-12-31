@@ -65,7 +65,11 @@ use crate::{Cue, Cues, Library, Playlists, Row, TagCategory};
 /// 18 keeps the Analysis Lock bit (0x80) in the analysed column, which the
 /// browser's lock icon reads (issue #1192).
 /// 19 keeps sparse other-device and local download flags for missing-file scans.
-pub const FORMAT: u32 = 19;
+/// 20 stores cues on rbxport's true-audio timeline: earlier snapshots kept the
+/// raw rekordbox MP3 timeline values, which are 1,105 + optional 1,152 frames
+/// later and played/sought late after the decoder began trimming the declared
+/// MP3 delay.
+pub const FORMAT: u32 = 20;
 
 const MAGIC: &[u8; 4] = b"RBLX";
 

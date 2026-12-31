@@ -251,24 +251,23 @@ fn pcm_and_flac_land_on_the_beat() {
 }
 
 #[test]
-fn mp3_pins_current_lame_decode_timeline() {
+fn mp3_lands_on_the_beat_on_its_true_audio_timeline() {
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("c.wav");
     write_wav(&wav, 44_100, &burst_samples(44_100));
     let mp3 = dir.path().join("c.mp3");
     rbl_audio::compatibility::convert(&wav, &mp3, rbl_audio::compatibility::Format::Mp3).unwrap();
-    // Pins RBXport's current behavior only: the 1105-frame LAME delay plus the
-    // 1152-frame decoder delay (2257) stay in the timeline, so beat 1 is ~+2259.
-    // This is not evidence of stock rekordbox MP3 behavior ([UNKNOWN]: no stock
-    // rekordbox analysis yet). The window absorbs encoder-version variance of a
-    // few frames.
+    // The declared LAME delay and padding are trimmed by symphonia's gapless
+    // reader, so the MP3 lands on the same beat as the lossless fixtures
+    // (~+2 frames from the onset threshold). It used to be +2259: 1,105
+    // untrimmed encoder/decoder frames plus the 1,152-frame Info-frame lead.
     let off = report(
         "mp3",
         44_100,
         &deck_left(&mp3, 44_100),
         &analysis_mono(&mp3),
     );
-    assert_offsets("mp3", &off, 2259, 40);
+    assert_offsets("mp3", &off, 2, 5);
 }
 
 #[test]
