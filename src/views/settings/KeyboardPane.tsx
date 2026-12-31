@@ -29,6 +29,7 @@ import {
 import { KEYMAP, KEYMAP_GROUPS, keyForPlatform, type KeymapGroup } from "@/lib/keymap";
 import {
   BINDINGS, chordFromEvent, describeChord, detectPlatform, fixedJump, sameChord, type KeyChord, type KeyOverrides,
+  platformLabel,
 } from "@/lib/shortcuts";
 import { usePreferencesContext } from "@/store/usePreferences";
 import styles from "./Preferences.module.css";
@@ -287,7 +288,7 @@ export function KeyboardPane() {
                   data-dim={row.built ? undefined : ""}
                   title={row.built ? undefined : t("rekordbox has this; it is not built here")}
                 >
-                  <span className={styles.keyName}>{t(row.label)}</span>
+                  <span className={styles.keyName}>{t(platformLabel(row.label))}</span>
                   {row.bindingId !== null ? (
                     <button
                       type="button"
@@ -295,7 +296,7 @@ export function KeyboardPane() {
                       data-listening={listening === row.bindingId || arming === row.bindingId ? "" : undefined}
                       data-changed={row.changed ? "" : undefined}
                       data-shell={row.shell ? "" : undefined}
-                      aria-label={`${t(row.label)} key`}
+                      aria-label={`${t(platformLabel(row.label))} key`}
                       aria-description={row.defaultUncaptured ? t("Default not captured") : undefined}
                       title={listening === row.bindingId || arming === row.bindingId
                         ? t("Press the new key; Escape keeps this one, Backspace takes it away")

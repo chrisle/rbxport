@@ -1,3 +1,5 @@
+import { platformLabel } from "@/lib/shortcuts";
+
 /** The shell uses the same active translations as the interface. */
 export function nativeMenuLabels(t: (source: string) => string): Record<string, string> {
   return Object.fromEntries([
@@ -62,5 +64,5 @@ export function nativeMenuLabels(t: (source: string) => string): Record<string, 
     "Full Browser",
     "Help",
     "Report bug…",
-  ].map(key => [key, t(key)]));
+  ].map(key => [key, t(platformLabel(key))]));
 }

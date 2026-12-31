@@ -310,6 +310,8 @@ export interface Platform {
   mac: boolean;
   /** True on Linux, where the window manager owns the title bar. */
   linux?: boolean;
+  /** True on Windows, where the file manager is Explorer. */
+  windows?: boolean;
 }
 
 /** Whether the platform's primary modifier is held, and only it. */
@@ -847,5 +849,17 @@ export function detectPlatform(): Platform {
   // `platform` is deprecated but is the only reliable signal in WKWebView;
   // userAgent carries "Macintosh" there too, so either answers.
   const hint = `${navigator.platform ?? ""} ${navigator.userAgent}`;
-  return { mac: /Mac|iPhone|iPad/.test(hint), linux: /Linux/.test(hint) };
+  const mac = /Mac|iPhone|iPad/.test(hint);
+  const linux = /Linux/.test(hint);
+  // A Linux or Mac browser can send a Windows user agent (Playwright's
+  // "Desktop Chrome" does), so the host's own name wins.
+  return { mac, linux, windows: !mac && !linux && /Windows|Win32|Win64/.test(hint) };
+}
+
+/**
+ * A menu label as this platform words it. "Show in Finder" stays the name the
+ * menus are keyed and translated by; Windows reads it as "Show in Explorer".
+ */
+export function platformLabel(label: string, platform: Platform = detectPlatform()): string {
+  return label === "Show in Finder" && platform.windows === true ? "Show in Explorer" : label;
 }

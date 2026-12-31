@@ -3256,7 +3256,7 @@ test("errors go to the status bar in red, not over the deck", async ({ page }) =
   // A refusal lands in the footer, in red. A browser has no Finder, so the
   // menu item that asks for one is a real failure rather than a staged one.
   await page.locator('[role="gridcell"][data-col="title"]').nth(3).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Show in Finder" }).click();
+  await page.getByRole("menuitem", { name: /^Show in (Finder|Explorer)$/ }).click();
 
   const footer = page.getByRole("contentinfo");
   const alert = footer.getByRole("alert");
