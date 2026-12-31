@@ -9,6 +9,10 @@ const unmeasured = new Set(["recovering", "database", "verifying-all", "verifyin
 /** How far through the current stage the export is, or undefined when the stage reports no measure. */
 export function stagePercent(job: ExportProgress): number | undefined {
   if (job.state === "done") return 100;
+  // Publication counts the files it has flushed and moved into place (#1417).
+  if (job.state === "publishing" && job.unit === "files") {
+    return job.total > 0 ? Math.min(100, Math.max(0, Math.floor(job.done / job.total * 100))) : undefined;
+  }
   if (unmeasured.has(job.state)) return undefined;
   const percent = (done: number, total: number) => Math.min(100, Math.max(0, Math.floor(done / total * 100)));
   const file = job.unit === "bytes" ? fraction(job.bytesDone ?? 0, job.bytesTotal ?? 0)

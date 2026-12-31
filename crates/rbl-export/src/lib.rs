@@ -1470,6 +1470,24 @@ fn save_phase<T, E>(phase: &'static str, operation: impl FnOnce() -> std::result
     result
 }
 
+/// Where the publication inside "Saving verified export" spent its time:
+/// counts and milliseconds only, never paths (#1417).
+fn log_publication_timing(timing: &rbl_core::durable::PublicationTiming) {
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        staged_synced = timing.staged_synced,
+        images = timing.images,
+        entries = timing.entries,
+        staged_flush_ms = ms(timing.staged_flush),
+        intent_ms = ms(timing.intent),
+        publish_ms = ms(timing.publish),
+        create_dirs_ms = ms(timing.create_dirs),
+        dir_flushes_ms = ms(timing.dir_flushes),
+        renames_ms = ms(timing.renames),
+        "USB publication timing"
+    );
+}
+
 /// Export with optional conversion of audio outside the common CDJ formats.
 /// Conversion shares the export's staging/publication and never edits sources.
 /// Check that an export still targets the device catalog it was prepared for.
@@ -3060,16 +3078,21 @@ fn export_cancellable_inner(
     let seed_history = seed_history && before.history.is_empty() && before.legacy_history.is_empty()
         && empty_history_export_tree(destination, root_name).unwrap_or(false);
     catalogs::protect_player_catalog_publication(&mut files, &mut required_absent);
+    let (reused, copied, converted) = (report.reused, report.tracks_added + report.tracks_updated, report.converted);
     let published = save_phase("publication", || {
-        publication.commit_retained_staged_checked(&files, &required_absent, || {
+        publication.commit_retained_staged_observed(&files, &required_absent, || {
             catalogs::require_no_catalog_rollback_journal(&db_dir)?;
             check_catalog_revision(destination, options.migration_catalog_revision)?;
             incremental::check_publication_catalogs(destination, root_name, root, &initial_databases, checkpoint.as_deref(), cancelled)
+        }, &mut |done, total| {
+            // A long save on a slow stick still shows it is moving (#1417).
+            progress(&ExportProgress { stage: "publishing", unit: "files", done, total, reused, copied, converted, ..Default::default() });
         })
     });
-    if let Ok(staged_synced) = published {
-        tracing::info!(staged_synced, "USB publication staging barriers");
+    if let Ok(timing) = &published {
+        log_publication_timing(timing);
     }
+    let published = published.map(|_| ());
     if let Err(error) = published {
         if rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) {
             if let Err(rollback) = publication.rollback() {

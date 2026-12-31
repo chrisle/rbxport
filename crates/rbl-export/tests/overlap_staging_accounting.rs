@@ -84,7 +84,7 @@ fn ordinary_overlapping_relocations_are_included_in_temporary_staging_space() {
         let mut staged = 0;
         let report =
             rbl_export::export_with_options(&root, &tracks, &lists, &[], &options, &mut |p| {
-                if p.stage == "publishing" {
+                if p.stage == "publishing" && p.unit != "files" {
                     staged = fs::read_dir(&root)
                         .unwrap()
                         .map(Result::unwrap)

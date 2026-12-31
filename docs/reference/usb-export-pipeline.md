@@ -1051,8 +1051,16 @@ covers every `fsync` before it on the device.
 
 Journal intent, the stage rename, every flush in `finish`, recovery,
 verification, rollback, finalize and retirement are unchanged. `commit` and
-`commit_retained` stay serial. Export logs `USB publication staging
-barriers` with `staged_synced` next to the `publication` save-phase timing.
+`commit_retained` stay serial. Export logs `USB publication timing` next to
+the `publication` save-phase timing (#1417). It holds counts and
+milliseconds only, never paths: `staged_synced`, the staged `images` flushed
+before intent and the journal `entries` published; `staged_flush_ms` for the
+pre-intent barriers, `intent_ms` for writing intent, the input check and the
+journal rename, and `publish_ms` for the roll-forward, split into
+`create_dirs_ms`, `dir_flushes_ms` and `renames_ms`. The same counts drive
+the `publishing` progress events (`unit: "files"`): each staged image
+flushed, then each journal entry published, so **Saving verified export**
+shows a percentage that moves on a slow stick instead of a bare label.
 
 On a disposable `hdiutil` FAT32 image on macOS 26 (FSKit `msdos` driver),
 `fsync` and `F_FULLFSYNC` both succeed on files and directories, and inode

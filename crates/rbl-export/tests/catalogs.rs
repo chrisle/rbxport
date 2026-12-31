@@ -534,7 +534,7 @@ fn resumed_export_refuses_edits_after_playlist_migration() {
     let published_classic = fs::read(&classic).unwrap();
     let mut external_edit = None;
     let error = export_with_options(root.path(), &tracks, &lists, &[], &options, &mut |progress| {
-        if progress.stage == "publishing" {
+        if progress.stage == "publishing" && progress.unit != "files" {
             let writer = rbl_onelibrary::playlists::open_read_write(&one).unwrap();
             writer.execute_batch("UPDATE property SET deviceName='Changed after review'").unwrap();
             drop(writer);
@@ -2064,7 +2064,7 @@ fn first_hidden_export_refuses_a_sync_core_wal_that_arrives_before_intent() {
     let wal = dir.join("exportSyncCore.db-wal");
     let options = rbl_export::ExportOptions { root: Some(rbl_export::ExportRoot::Hidden), ..Default::default() };
     let error = rbl_export::export_with_options(root.path(), &[track], &[], &[], &options, &mut |progress| {
-        if progress.stage == "publishing" {
+        if progress.stage == "publishing" && progress.unit != "files" {
             fs::write(&wal, b"external WAL image").unwrap();
         }
     }).unwrap_err();

@@ -102,7 +102,7 @@ fn accepts_wal_reader(missing_shm: bool) {
     let wal_before = std::fs::read(sidecar(usb.path(), "-wal")).unwrap();
     let mut publishing = false;
     let report = sync(usb.path(), &tracks, "After", &mut |p| {
-        if p.stage == "publishing" {
+        if p.stage == "publishing" && p.unit != "files" {
             publishing = true;
             assert_eq!(std::fs::read(db(usb.path())).unwrap(), main_before);
             assert_eq!(
@@ -286,7 +286,7 @@ fn staging_never_creates_wal_sidecars_on_a_checkpointed_wal_catalog() {
     let main_before = std::fs::read(db(usb.path())).unwrap();
     let mut publishing = false;
     let report = sync(usb.path(), &tracks, "After", &mut |p| {
-        if p.stage == "publishing" {
+        if p.stage == "publishing" && p.unit != "files" {
             publishing = true;
             assert_eq!(std::fs::read(db(usb.path())).unwrap(), main_before);
             for suffix in ["-wal", "-shm"] {
