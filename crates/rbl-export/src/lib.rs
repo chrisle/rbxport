@@ -2926,7 +2926,10 @@ fn export_cancellable_inner(
             structure: String::new(),
             r1_files,
             device_sources: reconcile::capture_sources(publication.stage(), &after)?,
-            kept_existing: report.kept_existing, warnings: report.warnings.clone(),
+            kept_existing: report.kept_existing,
+            // A lost cover is cleared by this sync, so its notice is not
+            // replayed by a later up-to-date one (#1437).
+            warnings: report.warnings.iter().filter(|warning| !is_lost_cover_warning(warning)).cloned().collect(),
             source_analysis_recovery: true,
             request, inputs: source_revisions.clone(), outputs: BTreeMap::new(), databases: BTreeMap::new(),
             analysis_recipes, analysis_cues: analysis_cue_receipts, artwork_recipes, transform_version: incremental::TRANSFORM_VERSION,
@@ -3811,6 +3814,10 @@ enum RetainedCover<'a> {
 fn retained_cover<'a>(root: &Path, cover: Option<&'a String>) -> Result<RetainedCover<'a>> {
     let Some(path) = cover.filter(|path| !path.is_empty()) else { return Ok(RetainedCover::Lost(None)) };
     Ok(if checked_under(root, path)?.is_file() { RetainedCover::Kept(path) } else { RetainedCover::Lost(Some(path.clone())) })
+}
+
+fn is_lost_cover_warning(warning: &ExportWarning) -> bool {
+    matches!(warning.reason.as_str(), "playlist-artwork-missing" | "album-artwork-missing")
 }
 
 fn lost_cover_warning(title: &str, reason: &str, path: Option<String>) -> ExportWarning {

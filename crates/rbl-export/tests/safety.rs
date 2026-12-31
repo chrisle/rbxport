@@ -553,7 +553,9 @@ fn a_retained_playlist_keeps_its_cover_when_its_original_track_is_removed() {
         "SELECT COUNT(*) FROM playlist_content WHERE playlist_id=1", [], |row| row.get(0)).unwrap();
     assert_eq!(members, 1);
     assert!(verify(root).unwrap().is_ok());
-    assert!(sync(root, &[second], &[playlist(10, &[0])]).unwrap().up_to_date);
+    let again = sync(root, &[second], &[playlist(10, &[0])]).unwrap();
+    assert!(again.up_to_date);
+    assert!(again.warnings.iter().all(|w| !w.reason.ends_with("-artwork-missing")), "{:?}", again.warnings);
 }
 
 #[test]
@@ -603,7 +605,9 @@ fn an_album_cover_survives_removing_the_track_that_supplied_its_image() {
     assert!(track_image > 0);
     assert_eq!(std::fs::read(root.join(track_cover.trim_start_matches('/'))).unwrap(), b"track cover");
     assert!(verify(root).unwrap().is_ok());
-    assert!(sync(root, &[second], &[playlist(10, &[0])]).unwrap().up_to_date);
+    let again = sync(root, &[second], &[playlist(10, &[0])]).unwrap();
+    assert!(again.up_to_date);
+    assert!(again.warnings.iter().all(|w| !w.reason.ends_with("-artwork-missing")), "{:?}", again.warnings);
 }
 
 #[test]
