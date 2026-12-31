@@ -13,9 +13,12 @@ workspace = true
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "alac", "isomp4", "flac", "wav", "aiff", "pcm", "adpcm"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "alac", "isomp4", "flac", "wav", "aiff", "pcm", "adpcm", "ogg", "vorbis"] }
 rbl-core = { path = "../rbl-core" }
 mp3lame-encoder = "0.2.5"
+# Pure-Rust Opus decoder (RFC 6716): Symphonia 0.5 has an Ogg Opus demuxer
+# but no Opus decoder. Zero dependencies, no FFI.
+opus-pure = "0.2.6"
 rubato = "0.16"
 
 [dev-dependencies]

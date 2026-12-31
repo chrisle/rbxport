@@ -87,7 +87,13 @@ fn keyed(tagged: &TaggedFile) -> Keyed<'_> {
     } else if let Some(mp4) = tagged.tag(TagType::Mp4Ilst).filter(|t| !t.is_empty()) {
         Keyed::Mp4(mp4)
     } else {
-        Keyed::Vorbis(tagged.tag(TagType::VorbisComments).filter(|_| tagged.file_type() == FileType::Flac))
+        // FLAC, Ogg Vorbis and Opus all carry Vorbis comments. rekordbox's
+        // ParseTag::initialize was only statically audited for FLAC's
+        // xiphComment; extending the same lookup to Ogg is [ASSUME] and the
+        // rekordbox Ogg/Opus tag behavior is [UNKNOWN] (no reference rows).
+        Keyed::Vorbis(tagged.tag(TagType::VorbisComments).filter(|_| {
+            matches!(tagged.file_type(), FileType::Flac | FileType::Vorbis | FileType::Opus)
+        }))
     }
 }
 
@@ -115,8 +121,9 @@ fn tag_key(tagged: &TaggedFile) -> String {
 /// The label, read where rekordbox reads it: `ParseTag::parseLabel`
 /// @0x100e4cf7c [OBS static] takes `TPUB` from a non-empty `ID3v2` tag, else
 /// `----:com.apple.iTunes:LABEL` from a non-empty MP4 tag, else the Vorbis
-/// comment `LABEL` or `ORGANIZATION`. An APE tag, an `ID3v1` and RIFF INFO
-/// give none.
+/// comment `LABEL` or `ORGANIZATION` (the Vorbis-comment branch is extended
+/// to Ogg Vorbis and Opus by [ASSUME]; see [`keyed`]). An APE tag, an
+/// `ID3v1` and RIFF INFO give none.
 fn tag_label(tagged: &TaggedFile) -> String {
     let found = match keyed(tagged) {
         Keyed::Id3v2(tag) | Keyed::Mp4(tag) => tag.get_string(&ItemKey::Label),
@@ -133,6 +140,8 @@ fn tag_label(tagged: &TaggedFile) -> String {
 /// - a WAV reads RIFF INFO alone (`WAV::File::InfoTag`, which `TagLib` makes
 ///   empty when the file has none), never its `id3 ` chunk;
 /// - a FLAC reads its Vorbis comments alone (`FLAC::File::xiphComment`);
+///   Ogg Vorbis and Opus are given the same Vorbis-comments-only source here
+///   by [ASSUME] (the audit covered only FLAC; [UNKNOWN] for Ogg);
 /// - an MP3 or AIFF with an `ID3v2` tag (see [`id3v2_tag`]) reads the text
 ///   fields from that tag alone (`GetFirstTextFrame` on `TIT2`, `TPE1`,
 ///   `TALB`, `parseID3v2Comments`, `GetID3V2GenreTextFrame`), so an `ID3v1`
@@ -146,7 +155,9 @@ fn field_sources(tagged: &TaggedFile) -> (Vec<&Tag>, Vec<&Tag>) {
     let union = |kinds: &[TagType]| kinds.iter().filter_map(|k| tagged.tag(*k)).collect::<Vec<_>>();
     match tagged.file_type() {
         FileType::Wav => (only(TagType::RiffInfo), only(TagType::RiffInfo)),
-        FileType::Flac => (only(TagType::VorbisComments), only(TagType::VorbisComments)),
+        FileType::Flac | FileType::Vorbis | FileType::Opus => {
+            (only(TagType::VorbisComments), only(TagType::VorbisComments))
+        }
         FileType::Mp4 => (only(TagType::Mp4Ilst), only(TagType::Mp4Ilst)),
         FileType::Aiff => (only(TagType::Id3v2), only(TagType::Id3v2)),
         FileType::Mpeg => {
@@ -169,7 +180,11 @@ fn field_sources(tagged: &TaggedFile) -> (Vec<&Tag>, Vec<&Tag>) {
 /// 38,681 reference rows [OBS] — 1 on every `.mp3`, 4 on `.m4a`, 5 on `.flac`,
 /// 11 on `.wav`, 12 on `.aiff`/`.aif`. The standalone `.aac` parser returns
 /// type 2; AAC carried in `.m4a` remains type 4. Confirmed ALAC from
-/// [`read_tags`] overrides this extension fallback with type 6. Other extensions stay unset.
+/// [`read_tags`] overrides this extension fallback with type 6. Other
+/// extensions stay unset. [UNKNOWN] `djmdContent.FileType` values for Ogg
+/// Vorbis (`.ogg`) and Opus (`.opus`): no reference rows or rekordbox parse
+/// evidence establish codes for them, so they are deliberately left unset
+/// rather than guessed.
 #[must_use]
 pub fn file_type(path: &Path) -> Option<i64> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -313,7 +328,16 @@ fn read_tagged_with_type(path: &Path, options: ParseOptions) -> Result<(TaggedFi
             };
             Ok((file.into(), kind))
         } else {
-            Probe::open(path).map(|probe| probe.options(options)).and_then(Probe::read).map(|tagged| (tagged, None))
+            let mut probe = Probe::open(path)?;
+            // `.ogg` is the usual extension for both Vorbis and Opus streams,
+            // and lofty infers Vorbis from the extension alone. Sniff the
+            // first Ogg page so an Opus stream in `.ogg` still opens as Opus.
+            if path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("opus")
+            }) {
+                probe = probe.guess_file_type()?;
+            }
+            probe.options(options).read().map(|tagged| (tagged, None))
         }
     };
     let mut relaxed = options;
@@ -486,13 +510,19 @@ pub fn read_tags(path: &Path) -> Result<TrackTags, ImportError> {
 }
 
 #[cfg(test)]
+#[path = "../../rbl-audio/tests/support/ogg_fixtures.rs"]
+mod ogg_fixtures;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
+    use super::ogg_fixtures::{self, Codec};
+
     #[test]
     fn audio_files_are_recognised_by_extension() {
-        for good in ["a.mp3", "a.M4A", "a.flac", "a.aiff", "a.wav"] {
+        for good in ["a.mp3", "a.M4A", "a.flac", "a.aiff", "a.wav", "a.ogg", "a.OPUS"] {
             assert!(is_audio(Path::new(good)), "{good}");
         }
         for bad in ["a.txt", "a.jpg", "a", "a.mp4", "a.mp3.txt"] {
@@ -883,6 +913,50 @@ mod tests {
         assert_eq!((tags.title.as_str(), tags.key.as_str(), tags.label.as_str()), ("T", "Am", "Org"));
         assert_eq!(tags.release_date.as_deref(), Some("2024-03-15"));
         assert_eq!(tags.year, 2024);
+    }
+
+    #[test]
+    fn ogg_vorbis_and_opus_take_their_fields_from_vorbis_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, path) in [
+            ("ogg-vorbis", ogg_fixtures::tagged(dir.path(), Codec::Vorbis)),
+            ("ogg-opus", ogg_fixtures::tagged(dir.path(), Codec::Opus)),
+        ] {
+            let tags = read_tags(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                (
+                    tags.title.as_str(),
+                    tags.artist.as_str(),
+                    tags.album.as_str(),
+                    tags.genre.as_str(),
+                    tags.comment.as_str(),
+                ),
+                ("Ogg Title", "Ogg Artist", "Ogg Album", "House", "A comment yes"),
+                "{name}"
+            );
+            assert_eq!(
+                (tags.label.as_str(), tags.key.as_str()),
+                ("Ogg Label", "Am"),
+                "{name}"
+            );
+            assert_eq!(tags.release_date.as_deref(), Some("2024-03-15"), "{name}");
+            assert_eq!((tags.year, tags.track_no, tags.disc_no), (2024, 3, 2), "{name}");
+            assert_eq!(tags.bpm_x100, Some(12_800), "{name}");
+            assert_eq!(tags.sample_rate, 48_000, "{name}");
+            // [UNKNOWN]: rekordbox's FileType code for Ogg Vorbis/Opus is
+            // not established, so the extension fallback leaves it unset.
+            assert_eq!(file_type(&path), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_opus_stream_with_an_ogg_extension_is_still_read_as_opus() {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = ogg_fixtures::tagged(dir.path(), Codec::Opus);
+        let path = dir.path().join("tagged-ogg-extension.ogg");
+        std::fs::copy(&generated, &path).unwrap();
+        let tags = read_tags(&path).unwrap();
+        assert_eq!(tags.title, "Ogg Title");
     }
 
     #[test]

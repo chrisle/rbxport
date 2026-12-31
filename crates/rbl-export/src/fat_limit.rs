@@ -1303,16 +1303,25 @@ mod tests {
         }
     }
 
-    /// An Ogg Vorbis file whose last page says one second. This build reads
-    /// no Ogg, so it is not a file the sync can convert: it is left for the
-    /// sync to report and nothing of it is written.
+    /// An Ogg Vorbis file whose last page says one second. Ogg is decodable
+    /// now, and its final granule is the timeline declaration, so the sync
+    /// converts the declared second; the length is still known only by
+    /// converting (Vorbis has no exact-size frame count), so a stick too
+    /// small for it is refused before anything is written.
     #[test]
-    fn an_ogg_this_build_cannot_decode_is_left_for_the_sync_to_report() {
+    fn an_ogg_file_converts_on_its_declared_timeline() {
         let path = fixture("understated-duration-22k.ogg");
-        assert!(matches!(
-            rbl_audio::compatibility::inspect(&path),
-            Err(AudioError::Unsupported(_))
-        ));
+        let probe = rbl_audio::compatibility::inspect(&path).unwrap();
+        assert!(!probe.compatible && probe.conversion_frames.is_none(), "{probe:?}");
+        assert_eq!(probe.sample_rate, Some(22_050), "{probe:?}");
+        assert_eq!(probe.frames, Some(22_050), "{probe:?}");
+        for format in [CompatibilityFormat::Wav, CompatibilityFormat::Aiff] {
+            assert!(
+                matches!(size_for(&probe, format.audio()), Size::Unknown),
+                "{format:?}: a declared Vorbis granule is not an enforced frame count"
+            );
+            assert_boundary(&path, format, &WAYS, false, false);
+        }
         let stick = tempfile::tempdir().unwrap();
         on(FileSystem::Fat, || {
             for cache in [None, Some(&PreparationCache::new(stick.path().join("c")))] {
@@ -1326,18 +1335,6 @@ mod tests {
                 .unwrap();
             }
         });
-        let run = run(
-            &path,
-            Case::new(CompatibilityFormat::Wav, Way::Direct, 1000),
-        );
-        assert!(
-            !run.after.keys().any(|path| matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("wav" | "ogg")
-            )),
-            "{:?}",
-            run.after.keys()
-        );
     }
 
     /// A full check does not take the preparation cache's word for a probe or

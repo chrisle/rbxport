@@ -74,6 +74,11 @@ describe("the deck's INFO tab", () => {
     });
   });
 
+  it("names an Opus file from its path when the library has no FileType code", () => {
+    const opus = { ...details, fileType: 0, path: "/Music/track.opus" };
+    expect(deckInfo(row, opus).file[0]).toBe("OPUS File");
+  });
+
   it("shows dashes with no track loaded", () => {
     expect(deckInfo(null, null)).toEqual({
       rating: 0,

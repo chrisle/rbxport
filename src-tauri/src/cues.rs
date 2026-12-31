@@ -106,6 +106,37 @@ pub struct CueChange {
 /// without a Tauri app: everything the commands add around this is the
 /// blocking thread and the reload.
 pub fn apply(writer: &mut rbl_db::write::Writer, edit: CueEdit) -> AppResult<CueChange> {
+    let edit = stored_timeline(writer, edit)?;
+    apply_stored(writer, edit)
+}
+
+/// Converts cue positions from rbxport's true-audio timeline to the rekordbox
+/// timeline `djmdCue` stores. `move_cue` only names the cue, so its owner's
+/// track supplies the offset first.
+fn stored_timeline(writer: &rbl_db::write::Writer, edit: CueEdit) -> AppResult<CueEdit> {
+    let at = |content: &str, ms: u32| {
+        rbl_core::mpeg::true_ms_to_stored(ms, writer.cue_offset_ms(content))
+    };
+    Ok(match edit {
+        CueEdit::Add { track, kind, position_ms } => {
+            let position_ms = at(&track, position_ms);
+            CueEdit::Add { track, kind, position_ms }
+        }
+        CueEdit::AddLoop { track, kind, in_ms, out_ms, beat_loop } => {
+            let in_ms = at(&track, in_ms);
+            let out_ms = at(&track, out_ms);
+            CueEdit::AddLoop { track, kind, in_ms, out_ms, beat_loop }
+        }
+        CueEdit::Move { cue, position_ms } => {
+            let track = owner_of(writer, &cue)?;
+            let position_ms = at(&track, position_ms);
+            CueEdit::Move { cue, position_ms }
+        }
+        other => other,
+    })
+}
+
+fn apply_stored(writer: &mut rbl_db::write::Writer, edit: CueEdit) -> AppResult<CueChange> {
     match edit {
         CueEdit::Add { track, kind, position_ms } => {
             let cue = writer.add_cue(&track, kind.number()?, position_ms).map_err(write_error)?;
@@ -241,6 +272,7 @@ pub fn apply_recorded(writer: &mut rbl_db::write::Writer, edit: CueEdit) -> AppR
         | CueEdit::ActiveLoop { cue, .. }
         | CueEdit::Delete { cue } => owner_of(writer, cue)?,
     };
+    let edit = stored_timeline(writer, edit)?;
     let before = writer.cue_rows(&track).map_err(write_error)?;
     // The pad may still look empty while its prior write's cue refetch is
     // pending. A normal add never replaces an occupied hot slot. Explicit
@@ -281,7 +313,7 @@ pub fn apply_recorded(writer: &mut rbl_db::write::Writer, edit: CueEdit) -> AppR
             return Ok((CueChange { track, cue }, revision));
         }
     }
-    let change = apply(writer, edit)?;
+    let change = apply_stored(writer, edit)?;
     let after = writer.cue_rows(&change.track).map_err(write_error)?;
     let revision = CueRevision::between(&change.track, &before, &after);
     Ok((change, revision))
@@ -572,6 +604,71 @@ mod tests {
 
     fn kind(json: &str) -> Result<CueKind, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    fn write_lame_mp3(path: &std::path::Path) {
+        fn frame(mode: u8) -> Vec<u8> {
+            let mut frame = vec![0u8; 1044];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0xE0, mode << 6]);
+            frame
+        }
+        let mode = 1;
+        let mut info = frame(mode);
+        let side = 4 + 32;
+        info[side..side + 4].copy_from_slice(b"Info");
+        info[side + 4..side + 8].copy_from_slice(&0x0Fu32.to_be_bytes());
+        let lame = side + 120;
+        info[lame..lame + 9].copy_from_slice(b"Lavc63.1.");
+        let trim = (576u32 << 12) | 0x05A0;
+        info[lame + 21..lame + 24].copy_from_slice(&trim.to_be_bytes()[1..]);
+        let mut bytes = info;
+        for _ in 0..2 {
+            let mut audio = frame(mode);
+            audio[4..8].copy_from_slice(&[1, 2, 3, 4]);
+            bytes.extend_from_slice(&audio);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn an_mp3_hot_cue_is_written_to_the_stored_rekordbox_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = dir.path().join("click.mp3");
+        write_lame_mp3(&mp3);
+        let location = fixture::build(dir.path(), Shape::default()).unwrap();
+        let db = Db::open(location.clone(), OpenMode::ReadWrite).unwrap();
+        let track = track_id(1);
+        db.connection().execute(
+            "UPDATE djmdContent SET FolderPath=?1, FileNameL='click.mp3' WHERE ID=?2",
+            rusqlite::params![mp3.to_string_lossy(), &track],
+        ).unwrap();
+        drop(db);
+        let writer = Writer::open(location.clone(), dir.path().join("backups")).unwrap();
+        let db = Db::open(location, OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let mut f = Fixture { dir, writer, library };
+        // A hot cue on the true-audio click at 0 ms is stored at 51 ms in
+        // `djmdCue`, and reads back as 0 ms in rblportal's index.
+        apply_recorded(&mut f.writer, CueEdit::Add {
+            track: track.clone(), kind: CueKind::Hot('A'), position_ms: 0,
+        }).unwrap();
+        let stored: i64 = f.writer.library().connection().query_row(
+            "SELECT InMsec FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0",
+            [&track], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored, 51);
+        f.reload(&track);
+        assert_eq!(f.cues(&track)[0].position_ms, 0);
+        // Moving it to true 1,000 ms stores 1,051 ms and reads back 1,000.
+        let cue = f.cues(&track)[0].id.to_string();
+        apply_recorded(&mut f.writer, CueEdit::Move { cue, position_ms: 1_000 }).unwrap();
+        let stored: i64 = f.writer.library().connection().query_row(
+            "SELECT InMsec FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0",
+            [&track], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored, 1_051);
+        f.reload(&track);
+        assert_eq!(f.cues(&track)[0].position_ms, 1_000);
     }
 
     #[test]

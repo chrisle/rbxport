@@ -9,10 +9,10 @@ use std::sync::Arc;
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{
-        CodecParameters, DecoderOptions, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32BE,
-        CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE,
+        CodecParameters, DecoderOptions, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_OPUS,
+        CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE,
         CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE,
-        CODEC_TYPE_PCM_S32LE,
+        CODEC_TYPE_PCM_S32LE, CODEC_TYPE_VORBIS,
     },
     formats::{FormatOptions, FormatReader, Packet},
     io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions},
@@ -326,6 +326,17 @@ pub fn inspect(path: &Path) -> Result<AudioProperties> {
     });
     let mp3_gapless = (p.codec == CODEC_TYPE_MP3)
         .then_some(p.n_frames.is_some() && p.delay.is_some() && p.padding.is_some());
+    // Ogg Opus reports its final granule as n_frames, which includes the
+    // pre-skip; the track length is the declared granule minus the pre-skip.
+    let frames = if matches!(p.codec, CODEC_TYPE_OPUS | CODEC_TYPE_VORBIS) {
+        let timeline = crate::timeline(path, p.codec, p.sample_rate.unwrap_or(0));
+        timeline
+            .end
+            .map(|end| end.saturating_sub(timeline.skip).saturating_add(timeline.silence))
+            .or(p.n_frames)
+    } else {
+        p.n_frames
+    };
     // MP3 and PCM WAV are copied byte for byte whatever their sample rate or
     // bitrate (maintainer decision on #217); only AIFF keeps the rate gate.
     let rate_ok = matches!(ext.as_str(), "mp3" | "wav") || matches!(p.sample_rate, Some(44_100 | 48_000));
@@ -333,7 +344,7 @@ pub fn inspect(path: &Path) -> Result<AudioProperties> {
         && rate_ok
         && p.channels.is_some_and(|c| matches!(c.count(), 1 | 2)),
         sample_rate: p.sample_rate, bit_depth: source_bits(p),
-        channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames: p.n_frames, mp3_gapless, conversion_frames: conversion_frames(p) })
+        channels: p.channels.and_then(|c| u32::try_from(c.count()).ok()), frames, mp3_gapless, conversion_frames: conversion_frames(p) })
 }
 
 struct Output {
@@ -533,18 +544,33 @@ pub fn convert_observed_limited_classified(source: &Path, destination: &Path, ta
     let (format, _) = open_compatibility(source)?;
     let params = &format.reader.default_track().ok_or(AudioError::NoTrack)?.codec_params;
     let target = Target::new(target, params.sample_rate, source_bits(params));
-    convert_probed(format, destination, target, byte_limit, progress)
+    let timeline = ogg_timeline(source, params);
+    convert_probed(format, destination, target, byte_limit, progress, timeline)
 }
 
 /// Convert to an exact target, such as the one a cache key or size estimate
 /// was computed for.
 pub fn convert_to_target_classified(source: &Path, destination: &Path, target: Target, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
     let (format, _) = open_compatibility(source)?;
-    convert_probed(format, destination, target, byte_limit, progress)
+    let params = &format.reader.default_track().ok_or(AudioError::NoTrack)?.codec_params;
+    let timeline = ogg_timeline(source, params);
+    convert_probed(format, destination, target, byte_limit, progress, timeline)
+}
+
+/// Ogg codecs carry their own start/end declaration (Opus pre-skip and end
+/// granule, Vorbis end granule); other formats keep symphonia's reader
+/// timeline unchanged.
+fn ogg_timeline(source: &Path, params: &CodecParameters) -> crate::Timeline {
+    if matches!(params.codec, CODEC_TYPE_OPUS | CODEC_TYPE_VORBIS) {
+        crate::timeline(source, params.codec, params.sample_rate.unwrap_or(0))
+    } else {
+        crate::Timeline::default()
+    }
 }
 
 #[allow(clippy::too_many_lines, reason = "linear streaming decode and resample loop")]
-fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Target, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> ConversionResult<u64> {
+#[allow(clippy::too_many_arguments, reason = "conversion target, limit, progress and Ogg timeline")]
+fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Target, byte_limit: Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool, timeline: crate::Timeline) -> ConversionResult<u64> {
     let track = format.reader.default_track().ok_or(AudioError::NoTrack)?;
     let track_id = track.id;
     let params = &track.codec_params;
@@ -560,8 +586,7 @@ fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Target, 
     if rate == 0 {
         return Err(error("unknown sample rate").into());
     }
-    let mut decoder = symphonia::default::get_codecs()
-        .make(params, &DecoderOptions::default())
+    let mut decoder = crate::codec::make_decoder(params, &DecoderOptions::default())
         .map_err(error)?;
     let mut output = Output::new(destination, target, byte_limit)?;
     let out_rate = target.rate;
@@ -573,6 +598,8 @@ fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Target, 
     let mut delay = resampler.as_ref().map_or(0, Resampler::output_delay);
     let mut pending = [Vec::<f32>::new(), Vec::<f32>::new()];
     let mut input_frames = 0_u64;
+    let mut decoded_at = 0_u64;
+    let cut_at = timeline.cut_at_end.then_some(timeline.end).flatten().unwrap_or(u64::MAX);
     loop {
         if !progress(input_frames * 1000 / u64::from(rate), expected_frames.map(|n| n * 1000 / u64::from(rate))) {
             return Err(ConversionError::Cancelled);
@@ -594,8 +621,18 @@ fn convert_probed(mut format: ProbedFormat, destination: &Path, target: Target, 
         }
         let mut samples = SampleBuffer::<f32>::new(audio.capacity() as u64, *audio.spec());
         samples.copy_interleaved_ref(audio);
-        input_frames += (samples.samples().len() / channels) as u64;
-        for frame in samples.samples().chunks_exact(channels) {
+        let frames = (samples.samples().len() / channels) as u64;
+        let packet_start = decoded_at;
+        decoded_at = decoded_at.saturating_add(frames);
+        let keep_from = packet_start.max(timeline.skip);
+        let keep_end = decoded_at.min(cut_at);
+        if keep_end <= keep_from {
+            continue;
+        }
+        let skipped = (keep_from - packet_start) as usize;
+        let kept = (keep_end - keep_from) as usize;
+        input_frames += kept as u64;
+        for frame in samples.samples().chunks_exact(channels).skip(skipped).take(kept) {
             pending[0].push(frame[0]);
             pending[1].push(frame[channels - 1]);
         }
@@ -768,7 +805,7 @@ mod tests {
         let result = convert_probed(format, &destination, Target::new(Format::Wav, Some(RATE), Some(16)), None, &mut |position_ms, _| {
             decoded_audio |= position_ms > 0;
             true
-        });
+        }, crate::Timeline::default());
         assert!(decoded_audio, "WAV packets were decoded before the fault");
         assert!(matches!(result, Err(ConversionError::Source(AudioError::Io(error)))
             if error.raw_os_error() == Some(MEDIA_ERROR)));
