@@ -839,3 +839,27 @@ button.keyBadge:hover { background: var(--c-button-hover, var(--c-raised)); }
   -webkit-font-smoothing: antialiased;
   padding-block: 20px 18px;
 }
+
+.settingsInfo {
+  display: inline-flex;
+  position: relative;
+  vertical-align: middle;
+  margin-left: 6px;
+  cursor: help;
+}
+.settingsInfo > span {
+  display: none;
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% + 5px);
+  left: -50px;
+  padding: 5px 8px;
+  background: var(--c-raised);
+  color: var(--c-text);
+  border-radius: 4px;
+  white-space: nowrap;
+  font-weight: 400;
+  pointer-events: none;
+}
+.settingsInfo:hover > span,
+.settingsInfo:focus > span { display: block; }

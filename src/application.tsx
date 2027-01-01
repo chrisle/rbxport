@@ -1,3 +1,4 @@
+import { dragCoveredTitleBar } from "./lib/windowDrag";
 import { startupFailure } from "./compat/startupFailure";
 import { StrictMode, Suspense, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -11,6 +12,7 @@ import * as Sentry from "@sentry/react";
 // Suppress the webview's Reload/Inspect menu in every app window. Leave
 // propagation intact so the app's context-menu handlers still receive it.
 window.addEventListener("contextmenu", (event) => event.preventDefault());
+window.addEventListener("mousedown", dragCoveredTitleBar, true);
 
 const el = document.getElementById("root");
 if (!el) throw new Error("#root missing from index.html");

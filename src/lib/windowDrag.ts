@@ -44,3 +44,22 @@ export function toggleWindowMaximise(): void {
     }
   })();
 }
+
+// Native modal backdrops retarget presses to the dialog itself. Capture
+// before a custom backdrop can dismiss its dialog on the same press.
+export function dragCoveredTitleBar(event: MouseEvent): void {
+  if (!isTauri || event.button !== 0 || !(event.target instanceof Element)) return;
+  if (event.target.closest("[data-window-titlebar]")) return;
+  if (!document.querySelector('dialog[open], [aria-modal="true"]')) return;
+  const bar = document.querySelector("[data-window-titlebar]");
+  if (!bar) return;
+  const containsPress = (element: Element) => {
+    const { left, right, top, bottom } = element.getBoundingClientRect();
+    return event.clientX >= left && event.clientX < right && event.clientY >= top && event.clientY < bottom;
+  };
+  if (!containsPress(bar)) return;
+  const dialog = event.target.closest('dialog[open], [aria-modal="true"]');
+  if (dialog && containsPress(dialog)) return;
+  event.stopPropagation();
+  startWindowDrag(event);
+}

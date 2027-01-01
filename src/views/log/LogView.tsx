@@ -119,7 +119,8 @@ export function LogView({ windowed = false, onClose }: { windowed?: boolean; onC
 
   const body = (
     <section className={styles.window} role="dialog" aria-label={t("Log")} aria-modal={windowed ? undefined : true}>
-      <header className={styles.title} onMouseDown={windowed ? startWindowDrag : undefined}>
+      <header className={styles.title} data-window-titlebar={windowed ? "" : undefined}
+        onMouseDown={windowed ? startWindowDrag : undefined}>
         {t("Log")}
         {windowed ? null : <button type="button" aria-label={t("Close")} onClick={onClose}>×</button>}
       </header>

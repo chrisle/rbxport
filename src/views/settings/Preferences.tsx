@@ -35,7 +35,7 @@ import { DjSystemPane, DJ_SYSTEM_TABS, type DjSystemTab } from "./DjSystemPane";
 import { KeyboardPane } from "./KeyboardPane";
 import { USB_EXPORT_SECTIONS, UsbExportPane } from "./UsbExportPane";
 import { BackupsPane } from "./BackupsPane";
-import { ArchiveRestore, FolderSymlink, RefreshCw } from "lucide-react";
+import { ArchiveRestore, FolderSymlink, Info, RefreshCw } from "lucide-react";
 import { LinkPane } from "./LinkPane";
 import { PathMappings } from "./PathMappings";
 import { RekordboxPane } from "./RekordboxPane";
@@ -179,6 +179,7 @@ export function Preferences({
   const [tabs, setTabs] = useState<Tabs>(FIRST_TABS);
   const [query, setQuery] = useState("");
   const t = useTranslation();
+  const settingsHint = t("These are RBXport settings.");
   const { reset, preferences } = usePreferencesContext();
   const { reportOpen, openReport, closeReport } = useReportWindow();
 
@@ -256,6 +257,7 @@ export function Preferences({
             the middle of the app's own title bar grey on every OS. */}
         <header
           className={styles.titlebar}
+          data-window-titlebar={windowed ? "" : undefined}
           onMouseDown={windowed ? startWindowDrag : undefined}
           onDoubleClick={windowed ? toggleWindowMaximise : undefined}
         >
@@ -283,7 +285,15 @@ export function Preferences({
             <ul className={styles.panes} role="tablist" aria-orientation="vertical">
               {PANES.map(({ id, label, Icon }) => (
                 <li key={id}>
-                  {id === "rekordbox" ? <h4 className={styles.paneGroupHeading}>RBXport</h4> : null}
+                  {id === "rekordbox" ? (
+                    <h4 className={styles.paneGroupHeading}>
+                      RBXport
+                      <span className={styles.settingsInfo} role="img" aria-label={settingsHint} tabIndex={0}>
+                        <Info size={13} aria-hidden="true" />
+                        <span aria-hidden="true">{settingsHint}</span>
+                      </span>
+                    </h4>
+                  ) : null}
                   <button
                     type="button"
                     role="tab"

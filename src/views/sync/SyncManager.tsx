@@ -1125,6 +1125,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     >
       <header
         className={styles.titlebar}
+        data-window-titlebar={windowed ? "" : undefined}
         onMouseDown={windowed ? startWindowDrag : undefined}
         onDoubleClick={windowed ? toggleWindowMaximise : undefined}
       >

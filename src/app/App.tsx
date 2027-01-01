@@ -3786,6 +3786,7 @@ function AppBody() {
       <div
         className={styles.titleBar}
         data-testid="title-bar"
+        data-window-titlebar=""
         onMouseDown={startWindowDrag}
         onDoubleClick={toggleWindowMaximise}
       >

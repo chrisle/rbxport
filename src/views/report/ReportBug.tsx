@@ -151,7 +151,8 @@ export function ReportBug({ onClose, windowed = false }: { onClose: () => void; 
   const currentError = [error, verificationError && t("Verification failed ({code}).", { code: verificationError })].filter(Boolean).join(" ");
   const body = (
     <section className={styles.dialog} role="dialog" aria-label="Report bug" aria-modal={windowed ? undefined : true}>
-      <header className={styles.title} onMouseDown={windowed ? startWindowDrag : undefined}>
+      <header className={styles.title} data-window-titlebar={windowed ? "" : undefined}
+        onMouseDown={windowed ? startWindowDrag : undefined}>
         Report bug
         {windowed ? null : <button type="button" aria-label="Close report" onClick={onClose}>×</button>}
       </header>
