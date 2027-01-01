@@ -9,6 +9,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { enabled, SEPARATOR, type MenuContext, type MenuRow } from "@/lib/contextMenus";
+import { platformLabel } from "@/lib/shortcuts";
 import styles from "./ContextMenu.module.css";
 
 /** Kept off the window's edges, so a menu opened near one is still readable. */
@@ -143,7 +144,7 @@ export function ContextMenu<A extends string>({
                 onClose();
               }}
             >
-              <span className={styles.label}>{row.label}</span>
+              <span className={styles.label}>{row.literal ? row.label : platformLabel(row.label)}</span>
               {row.submenu === true || row.items ? (
                 <span className={styles.arrow} aria-hidden />
               ) : null}

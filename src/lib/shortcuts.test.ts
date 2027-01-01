@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   actionFor, beatLoopLength, BINDINGS, chordFromEvent, describeChord, dispatch, FIXED_JUMPS, fixedJump, hotCuePad,
-  isTyping, detectPlatform, eqKillBand, matchBinding, memoryCueNumber, menuAccelerator, sameChord, type Platform,
+  isTyping, detectPlatform, eqKillBand, matchBinding, memoryCueNumber, menuAccelerator, platformLabel, sameChord, type Platform,
 } from "./shortcuts";
 
 const MAC: Platform = { mac: true };
@@ -88,9 +88,21 @@ describe("detectPlatform", () => {
     const originalUserAgent = navigator.userAgent;
     Object.defineProperty(navigator, "platform", { configurable: true, value: "Linux armv8l" });
     Object.defineProperty(navigator, "userAgent", { configurable: true, value: "Mozilla/5.0 Linux" });
-    expect(detectPlatform()).toEqual({ mac: false, linux: true });
+    expect(detectPlatform()).toEqual({ mac: false, linux: true, windows: false });
     Object.defineProperty(navigator, "platform", { configurable: true, value: originalPlatform });
     Object.defineProperty(navigator, "userAgent", { configurable: true, value: originalUserAgent });
+  });
+});
+
+describe("platformLabel", () => {
+  it("names Explorer on Windows and leaves Finder elsewhere", () => {
+    expect(platformLabel("Show in Finder", { mac: false, windows: true })).toBe("Show in Explorer");
+    expect(platformLabel("Show in Finder", { mac: true })).toBe("Show in Finder");
+    expect(platformLabel("Show in Finder", { mac: false, linux: true })).toBe("Show in Finder");
+  });
+
+  it("leaves other labels alone", () => {
+    expect(platformLabel("Reload Tag", { mac: false, windows: true })).toBe("Reload Tag");
   });
 });
 
