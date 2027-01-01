@@ -22,6 +22,8 @@ declare global {
 let host: HTMLDivElement;
 let root: Root;
 let asked: string[];
+/** Answers the requests in `asked`, in order; none is answered unless a test does. */
+let answers: Array<(data: Uint8Array) => void>;
 let previews: Array<[string, number]>;
 let stops: number;
 let previewRefusal: Error | null;
@@ -52,6 +54,7 @@ beforeEach(async () => {
   vi.useFakeTimers();
   vi.resetModules();
   asked = [];
+  answers = [];
   previews = [];
   stops = 0;
   previewRefusal = null;
@@ -61,7 +64,7 @@ beforeEach(async () => {
   setBackend({
     trackWaveform: (trackId: string) => {
       asked.push(trackId);
-      return new Promise<Uint8Array>(() => {});
+      return new Promise<Uint8Array>((resolve) => { answers.push(resolve); });
     },
     // The module subscribes once on load; nothing is re-analysed here.
     onAnalysisChanged: () => () => undefined,
@@ -142,6 +145,59 @@ describe("WaveformPreview", () => {
     // bound below a screen's worth still holds.
     expect(asked.length).toBeGreaterThan(0);
     expect(asked.length).toBeLessThan(20);
+  });
+
+  it("withdraws a queued request when its row scrolls away before its turn (#1440)", async () => {
+    // A scroll that pauses on each screen for longer than the settle time
+    // queues a request for every row it passes. Rows that are gone must not
+    // keep their place in the queue: the rows on screen would wait behind an
+    // IPC round trip, file read and main-thread drawing for each of them.
+    const screen = (from: number, to: number) => (
+      <>
+        {Array.from({ length: to - from }, (_, i) => (
+          <WaveformPreview key={from + i} trackId={`row-${from + i}`} width={120} height={20} hotCues={[]} durationSec={300} />
+        ))}
+      </>
+    );
+    act(() => root.render(screen(0, 40)));
+    void act(() => vi.advanceTimersByTime(200));
+    await settle();
+    const first = asked.length;
+    expect(first).toBeLessThan(40);
+
+    // Scrolled on: the rows still waiting are gone, a new screen settles.
+    act(() => root.render(screen(100, 110)));
+    void act(() => vi.advanceTimersByTime(200));
+    await settle();
+    // The requests already on the channel finish (empty: not analysed).
+    for (const answer of answers.splice(0)) answer(new Uint8Array());
+    await settle();
+    await settle();
+
+    const after = asked.slice(first);
+    expect(after.every(id => Number(id.slice(4)) >= 100)).toBe(true);
+    expect(new Set(after)).toEqual(new Set(Array.from({ length: 10 }, (_, i) => `row-${100 + i}`)));
+  });
+
+  it("still delivers a queued request to a row that remains on screen", async () => {
+    const rows = (ids: string[]) => (
+      <>{ids.map(id => <WaveformPreview key={id} trackId={id} width={120} height={20} hotCues={[]} durationSec={300} />)}</>
+    );
+    const many = Array.from({ length: 30 }, (_, i) => `row-${i}`);
+    act(() => root.render(rows(many)));
+    void act(() => vi.advanceTimersByTime(200));
+    await settle();
+    // Half the queue scrolls away; the last row stays.
+    act(() => root.render(rows(many.slice(0, 20).concat("row-29"))));
+    void act(() => vi.advanceTimersByTime(200));
+    await settle();
+    for (let round = 0; round < 5 && !asked.includes("row-29"); round++) {
+      for (const answer of answers.splice(0)) answer(new Uint8Array());
+      await settle();
+      await settle();
+    }
+    expect(asked).toContain("row-29");
+    expect(asked.filter(id => ["row-20", "row-25", "row-28"].includes(id))).toEqual([]);
   });
 });
 

@@ -33,6 +33,10 @@ const cache = new WaveformCache(500);
 interface PreviewRequest {
   trackId: string;
   retired: boolean;
+  /** Mounted rows still waiting on this request. */
+  users: number;
+  /** Past the concurrency gate: the backend has been, or is being, asked. */
+  started: boolean;
   promise: Promise<RenderedWaveform | null>;
 }
 const inFlight = new Map<string, PreviewRequest>();
@@ -109,7 +113,7 @@ function release(): void {
   waiting.shift()?.();
 }
 
-async function load(
+function load(
   trackId: string,
   key: string,
   width: number,
@@ -117,15 +121,37 @@ async function load(
   dpr: number,
   palette: WavePalette,
   half: boolean,
-): Promise<RenderedWaveform | null> {
-  const existing = inFlight.get(key);
-  if (existing) return existing.promise;
+): { promise: Promise<RenderedWaveform | null>; drop: () => void } {
+  const request = inFlight.get(key) ?? start();
+  request.users += 1;
+  let dropped = false;
+  // A row that scrolls away before its request has passed the gate withdraws
+  // it. Without this every row a scroll settled on for a moment stayed in the
+  // queue after it was gone, and the queue was first in, first out: the rows
+  // on screen waited behind the IPC round trip, file read and main-thread
+  // drawing of every row already scrolled past (#1440). A request that has
+  // started is left to finish, so scrolling back finds it cached.
+  const drop = () => {
+    if (dropped) return;
+    dropped = true;
+    request.users -= 1;
+    if (request.users > 0 || request.started) return;
+    request.retired = true;
+    if (inFlight.get(key) === request) inFlight.delete(key);
+  };
+  return { promise: request.promise, drop };
 
-  const request: PreviewRequest = { trackId, retired: false, promise: read() };
-  async function read(): Promise<RenderedWaveform | null> {
+  function start(): PreviewRequest {
+    const fresh: PreviewRequest = { trackId, retired: false, users: 0, started: false, promise: Promise.resolve(null) };
+    fresh.promise = read(fresh);
+    inFlight.set(key, fresh);
+    return fresh;
+  }
+  async function read(request: PreviewRequest): Promise<RenderedWaveform | null> {
     await acquire();
     try {
       if (request.retired) return null;
+      request.started = true;
       const backend = await getBackend();
       if (request.retired) return null;
       const data = await backend.trackWaveform(trackId, waveformKindOf(palette, false));
@@ -145,9 +171,6 @@ async function load(
       if (inFlight.get(key) === request) inFlight.delete(key);
     }
   }
-
-  inFlight.set(key, request);
-  return request.promise;
 }
 
 export interface WaveformPreviewProps {
@@ -219,9 +242,12 @@ export const WaveformPreview = memo(function WaveformPreview({
 
     let timer: number | undefined;
     let revision = 0;
+    let drop: (() => void) | undefined;
     const refresh = () => {
       const current = ++revision;
       window.clearTimeout(timer);
+      drop?.();
+      drop = undefined;
       const cached = cache.get(key);
       if (cached) {
         paint(cached);
@@ -229,7 +255,9 @@ export const WaveformPreview = memo(function WaveformPreview({
       }
       // A row a flick goes past unmounts before making a request.
       timer = window.setTimeout(() => {
-        void load(trackId, key, width, height, dpr, palette, half).then((rendered) => {
+        const request = load(trackId, key, width, height, dpr, palette, half);
+        drop = request.drop;
+        void request.promise.then((rendered) => {
           if (current !== revision) return;
           paint(rendered);
         });
@@ -246,6 +274,7 @@ export const WaveformPreview = memo(function WaveformPreview({
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      drop?.();
       listeners.delete(refresh);
       if (listeners.size === 0) visibleRows.delete(trackId);
     };
